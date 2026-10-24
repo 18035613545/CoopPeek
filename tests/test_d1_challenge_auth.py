@@ -598,7 +598,8 @@ class D1ProtocolSurface(unittest.TestCase):
         # auth-002（2026-09-18）：2.3 = proof 绑定 user + 域分隔串
         # net-045（2026-10-09）：2.4 = 视频帧载荷带单调递增帧序号
         # net-051（2026-10-23）：2.5 = 质量反馈（控制消息）
-        self.assertEqual(common.PROTOCOL_VERSION, (2, 5))
+        # v2.0（2026-10-24）：2.6 = 小队房间（控制消息 + PEERS 的可选扩展键）
+        self.assertEqual(common.PROTOCOL_VERSION, (2, 6))
         # 挑战-应答的准入门槛仍是 2.3（认证面未变），帧序号门槛另由 VIDEO_SEQ_MINOR 把关
         self.assertEqual(common.PROTO_CHAL_MIN_MINOR, 3)
         # net-051：2.5 **不抬** VIDEO_SEQ_MINOR —— 反馈走控制通道，视频载荷布局没变。

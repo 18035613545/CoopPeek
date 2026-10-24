@@ -57,6 +57,7 @@ def _load_heavy():
     share_mod, codec_mod = _share, _codec
 
 import diag
+import invite
 import logger
 import splash
 import ui_common
@@ -98,8 +99,11 @@ from common import (
     parse_addr,
     # net-051（v2.5）：质量反馈的字段口径与解析（两端共用同一份定义）
     parse_feedback,
+    # v2.0 · P1（小队房间）：房间成员与房间名的解析口径（两端共用同一份定义）
+    parse_room_members,
     parse_video_auto,
     recv_msg,
+    room_name_of,
     # C1（优化方案 2026-09-17）：原 _cfg_int/_cfg_float 私有副本并入 common。
     safe_float,
     safe_int,
@@ -275,6 +279,34 @@ def _dpapi_decrypt(token):
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "[::1]"})
 
 
+def _proto_minor_of(reply):
+    """从一条回包里取共享端的协议次版本；返回 (字段可用?, 次版本或 None)。
+
+    net-049（2026-10-24）：`_apply_probe_proto`（首次探测，全量落账）与
+    `_refresh_host_proto`（连接期间的刷新，只更新不���空）共用这一份判据——
+    两处各写一遍的话，改一处忘另一处，"能不能重新协商"与"协商到什么值"
+    就会对不上（症状：共享端升级后观看端仍按旧次版本解帧，且日志看不出异常）。
+
+    判据与 `_apply_probe_proto` 原实现**逐字一致**（R8-UI-01 口径）：
+      · `proto` 必须是 list/tuple、长度 ≥ 2、主版本与本机相同；
+      · 次版本必须是**真 int**（`bool` 排除——`isinstance(True, int)` 为真，
+        漏判会把 `true` 当成次版本 1 而错开 v2.4 布局）；
+      · float 次版本**不采信**（那是 JSON 里的畸形载荷，不是版本号）。
+
+    区别只在"字段可用"的含义上：主版本不同 → 字段不可用（交给
+    `proto_compatible` 口径处理），而不是"次版本未知"。
+    """
+    proto = reply.get("proto") if isinstance(reply, dict) else None
+    valid = (isinstance(proto, list | tuple) and len(proto) >= 2
+             and proto[0] == PROTOCOL_VERSION[0])
+    if not valid:
+        return False, None
+    minor = proto[1]
+    if isinstance(minor, int) and not isinstance(minor, bool):
+        return True, minor
+    return True, None
+
+
 def _canonical_addr(addr):
     """把地址规范化为 (host_lower, port) 用于去重比较；非法地址抛 ValueError。
 
@@ -411,6 +443,11 @@ class Channel:
         self.multiview = False                # 对方支持观看组（cap/peers 确认）
         self._cap_event = threading.Event()   # cap/peers 到达置位（set_share 等待）
         self.peers = []                       # [{id,name,addr}]，随 self.lock 读写
+        # v2.0 · P1（小队房间）：房间成员全景（**含没在共享的人**）与房间名。
+        # `room_members` 为 None 表示"服务端没提供房间信息"（旧版共享端）——
+        # 房间区据此显示"服务端未提供房间信息（版本过旧）"，而不是谎称"只有我"。
+        self.room_members = None
+        self.room_name = ""
         self.watch_source = "local"           # 当前观看源（"local"/"peer:<n>"）
         self.share_enabled = False            # 用户共享开关（不持久化，每次启动默认关）
         self._share = None                    # ScreenShareSession 或 None
@@ -511,19 +548,50 @@ class Channel:
 
         属性访问走 getattr：测试里大量 `Channel.__new__(Channel)` 绕过 `__init__`。
         """
-        proto = reply.get("proto") if isinstance(reply, dict) else None
-        valid = (isinstance(proto, list | tuple) and len(proto) >= 2
-                 and proto[0] == PROTOCOL_VERSION[0])
-        host_minor = None
-        if valid and isinstance(proto[1], int) and not isinstance(proto[1], bool):
-            host_minor = proto[1]
+        valid, host_minor = _proto_minor_of(reply)
         self._host_minor = host_minor
         self._expect_seq = bool(
             host_minor is not None and host_minor >= VIDEO_SEQ_MINOR)
+        proto = reply.get("proto") if isinstance(reply, dict) else None
         try:
             self._chal_capable = bool(valid and proto[1] >= PROTO_CHAL_MIN_MINOR)
         except TypeError:
             self._chal_capable = False
+
+    def _refresh_host_proto(self, reply):
+        """net-049：从回包里**重新**协商共享端的次版本（只更新，不清空）。
+
+        与 `_apply_probe_proto` 的区别是本方法的**语义**：
+
+        - `_apply_probe_proto` 是"首次探测"的**全量落账**：字段缺失即判"能力未知"，
+          `_host_minor=None` / `_expect_seq=False` / `_chal_capable=False`。
+        - `_refresh_host_proto` 是"连接期间的一次刷新"：**只有回包确实带了可用的
+          proto 时才更新**，字段缺失就**原样保留**——因为回包的 proto 字段是
+          **可选**的（1.5.0 / 1.6.0 的登录成功回包就不带它），一缺就清空会把刚从
+          probe / CHAL 读到的正确值抹掉。
+
+        为什么需要它（net-049，2026-10-24）：`_chal_capable` 是**跨连接持久缓存**，
+        一旦置位，后续重连走挑战-应答分支、**不再读回包里的 proto**，于是
+        `_expect_seq` 与 `_host_minor` 永远停在第一次探测时的值——共享端换版本
+        （或换地址、换机器）之后，观看端仍按旧次版本解帧。这是一条**静默失同步**：
+        net-048 修好后它的后果已降级为"序号遥测字段不更新"，但失同步本身仍在。
+
+        CHAL 回包（host 的 `_issue_challenge` 一直带 proto）与 net-049 之后的
+        AUTH_RESULT 回包（统一出口 `_auth_msg_body`，必带 proto）都提供了重新
+        协商的机会，把它们读进来就完成了"每次连接重新协商"。
+
+        本方法**不动 `_chal_capable`**：那是"服务端是否实现挑战-应答"的结论，
+        由 probe 路径判定，与次版本无关。在这里改它会把 1.5.0 服务端**不带 proto
+        的登录成功回包**误读成"不支持挑战-应答"，从而在下次重连时永久拒绝明文
+        口令（auth-003 想要防的那件事，反而被自己引入）。
+        """
+        valid, host_minor = _proto_minor_of(reply)
+        if not valid:
+            return False
+        self._host_minor = host_minor
+        self._expect_seq = bool(
+            host_minor is not None and host_minor >= VIDEO_SEQ_MINOR)
+        return True
 
     def _note_video_seq(self, seq):
         """net-045（2026-10-09）：登记收到的帧序号，统计丢帧缺口。
@@ -1304,12 +1372,28 @@ class Channel:
                     self.multiview = True
                     self.peers = [p for p in rows
                                   if isinstance(p, dict) and isinstance(p.get("id"), str)]
+                # v2.0 · P1（小队房间）：`members` 是**可选扩展键**——旧共享端不带它，
+                # 此时 `room_members` 保持 None，房间区显示"服务端未提供房间信息"。
+                # **不能**把它显示成"房间里只有我"：那会让用户以为队友没上线。
+                members = parse_room_members(msg)
+                if members is not None:
+                    with self.lock:
+                        self.room_members = members
+                        self.room_name = room_name_of(msg)
                 self._cap_event.set()
                 self._on_peers_updated()
                 self._maybe_resume_share()
         elif action == Act.REQ_KEYFRAME:
             # host 转达（别的 viewer 正在观看本机共享）：请求上传器补关键帧
             self.request_keyframe()
+        elif action == Act.SHARE_INVITE:
+            # v2.0 · P1：有人请求我开共享。**由我决定开不开**——host 不替成员开，
+            # 共享开关是本机设备的行为。收到后弹提示（不自动开）。
+            self._on_share_invite(msg)
+        elif action == Act.SHARE_DEMAND:
+            # v2.0 · P3（按需共享）：host 告诉我"当前有没有人在看我的流"。
+            # 没人看 → 暂停采集与编码（连接保持）；有人看 → 恢复。
+            self._on_share_demand(msg)
         elif action == Act.WATCH_REJECT:
             # 第 9 条：host 拒绝切源（订阅自身/源已失效）。本地已提交的新源未生效，
             # 回落 local（host 永不拒绝 local），避免状态栏长期谎报「源:队友·X」。
@@ -1422,6 +1506,9 @@ class Channel:
                         reply = probe
                     elif self._chal_capable:
                         reply = self._auth_via_challenge(sock, action, user, password)
+                        # net-049：挑战应答的回包（CHAL / AUTH_RESULT）也带 proto，
+                        # 每次连接都据此重新协商共享端的次版本。
+                        self._refresh_host_proto(reply)
                     else:
                         # auth-003（2026-09-18）：不再回退到"明文口令过网"——中间人
                         # 剥掉 probe 的 proto 字段即可把新版观看端降级到旧直发路径，
@@ -1435,6 +1522,11 @@ class Channel:
                         return False
                 elif action in (Act.LOGIN, Act.REGISTER) and self._chal_capable:
                     reply = self._auth_via_challenge(sock, action, user, password)
+                    # net-049：**每次连接都重新协商**。旧实现只在首次 probe 时读
+                    # `proto`，之后 `_chal_capable` 一旦置位就再也不读——共享端
+                    # 换版本后观看端仍按旧次版本解帧（静默失同步）。挑战应答的
+                    # CHAL 回包与 AUTH_RESULT 回包都带 proto，这里刷新一次。
+                    self._refresh_host_proto(reply)
                 elif action in (Act.LOGIN, Act.REGISTER):
                     # 能力缓存已判定服务端不支持挑战-应答（如上次探测后重连）——
                     # 同样拒绝明文口令（auth-003：不留降级路径）
@@ -1558,6 +1650,19 @@ class Channel:
         chal = recv_msg(sock)
         if not isinstance(chal, dict):
             return {"ok": False, "msg": "服务端响应异常"}
+        # net-049（2026-10-24）：**每次连接都在这里重新协商**共享端的次版本。
+        # CHAL 回包是这条路径上**最早**拿到共享端 proto 的地方（host 的
+        # `_issue_challenge` 一直带 proto），比等 AUTH_RESULT 更早也更可靠——
+        # 后者要等整个应答走完才有，且失败回包的 proto 未必带。
+        #
+        # 修的是什么：`_chal_capable` 是**跨连接持久缓存**，一旦置位，后续重连
+        # 走挑战-应答分支就**不再读回包里的 proto**，于是 `_expect_seq` 与
+        # `_host_minor` 永远停在第一次探测时的值。共享端换版本（或换地址、换机器）
+        # 之后，观看端仍按旧次版本解帧——一条静默失同步。
+        #
+        # 只更新、不清空：字段缺失（1.5.0/1.6.0 的 CHAL 回包不一定带）时保留原值，
+        # 绝不能因为"这次没带"就把已协商好的次版本抹成 None。
+        self._refresh_host_proto(chal)
         if chal.get("action") != Act.CHAL:
             # 服务端直接拒绝（如账号不存在/版本过旧）：chal 本身就是 auth_result
             return chal
@@ -1875,6 +1980,62 @@ class Channel:
         session = self._share
         if session is not None:
             session.request_keyframe()
+
+    def request_share(self, target):
+        """向 host 请求某个成员开启共享（v2.0 · P1）。返回是否发出。
+
+        走 `_send_ctrl_async`（fire-and-forget）：这是**请求**而不是状态变更，
+        等回执没有意义（旧 host 连这个 action 都不认识）。同步发会在主线程里
+        阻塞最多 2 秒——正是 ui-009 当初要治的毛病。
+        """
+        if not isinstance(target, str) or not target.startswith("peer:"):
+            return False
+        return self._send_ctrl_async({"action": Act.SHARE_REQUEST, "target": target})
+
+    def _on_share_invite(self, msg):
+        """收到"请开共享"的请求（v2.0 · P1）：弹提示，由本机用户决定。
+
+        **不自动开共享**：共享开关是本机设备上的行为，收到网络消息就自动开
+        等于让任何房间里的人都能让本机开始采集屏幕。必须由用户点确认。
+
+        提示走 owner 的 UI（跨线程 → root.after）；owner 不在时只记日志。
+        """
+        requester = msg.get("from")
+        if not isinstance(requester, str):
+            requester = "有人"
+        requester = requester.strip()[:64] or "有人"
+        log.info("频道[%s] 收到 %s 的开共享请求，等待本机确认", self.name, requester)
+        owner = self.owner
+        if owner is None:
+            return
+
+        def _ask():
+            try:
+                owner._ask_share_invite(self, requester)
+            except Exception:
+                log.warning("显示开共享请求提示失败", exc_info=True)
+
+        owner._post_ui(_ask)
+
+    def _on_share_demand(self, msg):
+        """收到"当前有没有人在看我的流"（v2.0 · P3）：据此暂停/恢复上传。
+
+        **不在这条路径上改 `share_enabled`**——那会让人以为"共享已关闭"，
+        而实际只是"暂时没人看"。共享开关仍由用户控制。
+        """
+        active = msg.get("active")
+        if not isinstance(active, bool):
+            return
+        session = self._share
+        if session is None:
+            return
+        try:
+            session.set_demand(active)
+        except Exception:
+            log.warning("频道[%s] 设置按需共享状态失败", self.name, exc_info=True)
+            return
+        log.info("频道[%s] 按需共享：%s", self.name,
+                 "恢复上传（有人在看）" if active else "暂停上传（暂无订阅者）")
 
     def set_share(self, on):
         """开/关本频道屏幕共享。返回 (ok, 提示)；开时校验对方能力（cap 确认）。
@@ -2574,10 +2735,14 @@ class ViewerApp:
                 log.warning("UI 回调执行失败", exc_info=True)
 
     def _on_peers_changed(self):
-        """频道 peers 更新回调（主线程）：立即刷新画面源卡片与共享按钮。"""
+        """频道 peers 更新回调（主线程）：立即刷新画面源卡片、房间区与共享按钮。"""
         if self.running and self.panel is not None:
             try:
                 self._panel_refresh_sources()
+            except Exception:
+                pass
+            try:
+                self._panel_refresh_room()
             except Exception:
                 pass
 
@@ -2754,6 +2919,42 @@ class ViewerApp:
         self._share_btn = ttk.Button(ops, text="共享本机屏幕", style="Accent.TButton",
                                      command=self._panel_toggle_share)
         self._share_btn.pack(side="left", padx=(6, 0))
+
+        # ---------- 小队房间区（卡片，v2.0 · P1） ----------
+        # 放在"画面源"区**上方**：房间是全景（谁在线、谁在共享、谁在看谁），
+        # 画面源是"可订阅的源"（最快的切源入口）。全景在上、可用源在下，
+        # 与"先看人、再选源"的操作顺序一致。
+        roomcard = ttk.Frame(panel, style="Card.TFrame")
+        roomcard.pack(fill="x", padx=14, pady=6)
+        self._room_title = ttk.Label(roomcard, text="小队房间",
+                                     style="Section.TLabel")
+        self._room_title.pack(anchor="w", padx=10, pady=(8, 2))
+        room_tree = ttk.Treeview(
+            roomcard, columns=("mark", "member", "state"),
+            show="headings", style="Panel.Treeview", height=4,
+        )
+        room_tree.heading("mark", text="")
+        room_tree.heading("member", text="成员")
+        room_tree.heading("state", text="状态")
+        room_tree.column("mark", width=64, minwidth=56, stretch=False, anchor="center")
+        room_tree.column("member", width=180, minwidth=140, stretch=True)
+        room_tree.column("state", width=170, minwidth=120, stretch=True)
+        room_tree.tag_configure("room_sharing", foreground=COL_ONLINE)
+        room_tree.tag_configure("room_stale", foreground=COL_OFFLINE)
+        room_tree.pack(fill="x", padx=10, pady=(0, 6))
+        room_tree.bind("<Double-1>", self._panel_on_room_double)
+        room_tree.bind("<Button-3>", self._panel_on_room_right)
+        self._room_tree = room_tree
+        self._room_rows = []   # iid -> 房间成员 id
+        self._room_selected = None
+        # 房间区底部：房间名 + 「请求共享」按钮（对选中成员）
+        room_ops = ttk.Frame(roomcard, style="Card.TFrame")
+        room_ops.pack(fill="x", padx=10, pady=(0, 8))
+        self._room_name_label = ttk.Label(room_ops, text="", style="CardDim.TLabel")
+        self._room_name_label.pack(side="left")
+        self._room_req_btn = ttk.Button(room_ops, text="请求共享", style="Panel.TButton",
+                                        command=self._panel_request_share)
+        self._room_req_btn.pack(side="right")
 
         # ---------- 画面源区（卡片，MultiView） ----------
         srccard = ttk.Frame(panel, style="Card.TFrame")
@@ -3005,6 +3206,7 @@ class ViewerApp:
             self._panel_suppress_select = False
             self._sync_share_button()
             self._panel_refresh_sources()
+            self._panel_refresh_room()
         except Exception:
             # 第 91 条：原本 tree.delete/insert、selection_set、_sync_share_button、
             # _panel_refresh_sources 全裸奔，任一抛异常（如 Treeview 内部 Tcl 错误）会在末尾
@@ -3276,6 +3478,233 @@ class ViewerApp:
             except Exception:
                 pass
 
+    def _room_rows_of(self, ch):
+        """把房间成员列表转成面板行 (mark, member, state, mid)。
+
+        与画面源区**分工**（不重复）：
+        - 画面源区列的是"可订阅的源"（正在共享的人）；
+        - 房间区列的是"房间里所有��"（含没在共享的人）——这是画面源区**没有**的
+          信息，也是"我这边看不到你，你开一下共享"这句话能成立的前提。
+        """
+        if ch is None:
+            return []
+        with ch.lock:
+            members = ch.room_members
+            watching = ch.watch_source
+        if members is None:
+            # 服务端没提供房间信息（旧版共享端）——**如实说**，不谎称"只有我"。
+            return []
+        rows = []
+        for m in members:
+            mid = m.get("id")
+            name = m.get("name") or mid
+            if m.get("self"):
+                name = "%s（我）" % name
+            # 状态列：优先说"正在共享"（那是可被订阅的），再说"在看谁"。
+            if m.get("sharing"):
+                state = "正在共享"
+                if m.get("stale"):
+                    state += "（无信号）"
+            elif m.get("watching") and m["watching"] != "local":
+                state = "在看队友"
+            else:
+                state = "未共享"
+            # "▶ 观看中"标的是**本机正在看的那一路**（`ch.watch_source`），
+            # 不是"这个成员在看谁"（`m["watching"]`，那是 host 记的**对方**的订阅）。
+            # 两者混用会标错行：把"张三在看李四"当成"我在看张三"。
+            # 自己那一行永不标——自己看自己不是"正在观看某个源"。
+            mark = "▶ 观看中" if (watching == mid and not m.get("self")) else ""
+            rows.append((mark, name, state, mid))
+        return rows
+
+    def _panel_refresh_room(self):
+        """重建"小队房间"卡片行：全员名单 + 状态。
+
+        刷新时机与画面源区一致（500ms 节拍 + peers 变化时立刻刷），
+        但**只在内容变化时**才动 Treeview——否则选中行会被拽掉。
+        """
+        if self._room_tree is None:
+            return
+        ch = self._target_channel()
+        tree = self._room_tree
+        rows = self._room_rows_of(ch)
+        # 房间名：空名时退回频道名（房间名是可选的）
+        room_name = ""
+        if ch is not None:
+            with ch.lock:
+                room_name = ch.room_name or ""
+        title = "小队房间" + (" · %s" % room_name if room_name else "")
+        try:
+            if self._room_title.cget("text") != title:
+                self._room_title.configure(text=title)
+            self._room_name_label.configure(
+                text=("服务端未提供房间信息（版本过旧）"
+                      if ch is not None and ch.room_members is None else ""))
+        except Exception:
+            pass
+        # 保留选中行对应的成员 id
+        keep = None
+        if self._room_selected is not None and self._room_rows:
+            try:
+                row_idx = int(self._room_selected)
+                if 0 <= row_idx < len(self._room_rows):
+                    keep = self._room_rows[row_idx]
+            except (ValueError, TypeError):
+                keep = None
+        # 结构未变：只更新值变化的行
+        if (self._room_rows
+                and len(self._room_rows) == len(rows)
+                and [r[3] for r in rows] == list(self._room_rows)):
+            for i, (mark, member, state, _mid) in enumerate(rows):
+                values = (mark, member, state)
+                tags = self._room_tags(mark, state)
+                iid = str(i)
+                try:
+                    cur_values = tuple(tree.item(iid, "values"))
+                    cur_tags = tuple(tree.item(iid, "tags"))
+                except Exception:
+                    continue
+                if cur_values != values or cur_tags != tags:
+                    tree.item(iid, values=values, tags=tags)
+            return
+        try:
+            y_top = tree.yview()[0]
+        except Exception:
+            y_top = 0.0
+        self._room_rows = []
+        tree.delete(*tree.get_children())
+        for i, (mark, member, state, mid) in enumerate(rows):
+            tree.insert("", "end", iid=str(i), values=(mark, member, state),
+                        tags=self._room_tags(mark, state))
+            self._room_rows.append(mid)
+        if keep is not None and keep in self._room_rows:
+            try:
+                tree.selection_set(str(self._room_rows.index(keep)))
+            except Exception:
+                pass
+        if y_top:
+            try:
+                tree.yview("moveto", y_top)
+            except Exception:
+                pass
+
+    @staticmethod
+    def _room_tags(mark, state):
+        """房间行的颜色标签：正在共享=绿，无信号=红。"""
+        if "无信号" in state:
+            return ("room_stale",)
+        if "正在共享" in state:
+            return ("room_sharing",)
+        return ()
+
+    def _room_member_at(self, event=None):
+        """取鼠标/选中位置对应的房间成员；返回 (mid, member_dict) 或 (None, None)。
+
+        两种取法：给了 event 就按鼠标所在行取，否则按当前选中行取
+        （「请求共享」按钮走的是后者）。
+        """
+        ch = self._target_channel()
+        if ch is None or not self._room_rows:
+            return None, None
+        idx = None
+        if event is not None:
+            try:
+                item = self._room_tree.identify_row(event.y)
+                idx = int(item) if item else None
+            except (ValueError, TypeError):
+                idx = None
+        if idx is None:
+            sel = self._room_tree.selection()
+            if sel:
+                try:
+                    idx = int(sel[0])
+                except (ValueError, TypeError):
+                    idx = None
+        if idx is None or not (0 <= idx < len(self._room_rows)):
+            return None, None
+        mid = self._room_rows[idx]
+        with ch.lock:
+            members = ch.room_members or []
+            for m in members:
+                if m.get("id") == mid:
+                    return mid, dict(m)
+        return mid, None
+
+    def _panel_on_room_double(self, event):
+        """双击房间行：正在共享 → 切源看ta；没在共享 → 请求对方开共享。
+
+        双击就**请求共享**是有意为之：房间里最想做的两个动作就是"看 ta"和
+        "让 ta 开共享"，而"没在共享"的那一行除了请求没有别的可做。
+        """
+        mid, member = self._room_member_at(event)
+        if mid is None or member is None:
+            return
+        self._room_selected = self._room_rows.index(mid) if mid in self._room_rows else None
+        if member.get("sharing"):
+            self._panel_watch_member(mid, member)
+        else:
+            self._panel_request_share_to(mid, member)
+
+    def _panel_on_room_right(self, event):
+        """右键房间行：弹菜单（请求共享 / 观看）。"""
+        mid, member = self._room_member_at(event)
+        if mid is None or member is None:
+            return
+        self._room_selected = self._room_rows.index(mid) if mid in self._room_rows else None
+        menu = tk.Menu(self.panel, tearoff=0)
+        if member.get("sharing"):
+            menu.add_command(label="观看这个队友",
+                             command=lambda: self._panel_watch_member(mid, member))
+        else:
+            menu.add_command(label="请求开共享",
+                             command=lambda: self._panel_request_share_to(mid, member))
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def _panel_watch_member(self, mid, member):
+        """切到指定成员的流（先切活动频道，再 switch_source）。"""
+        ch = self._target_channel()
+        if ch is None:
+            self._panel_set_status("无可用频道", error=True)
+            return
+        if self.channels[self.active_idx] is not ch:
+            try:
+                idx = self.channels.index(ch)
+            except ValueError:
+                return
+            self.switch_channel(idx)
+            self._panel_selected = idx
+        if not ch.switch_source(mid):
+            self._panel_set_status("切换源失败（源不可用或未连接）", error=True)
+            return
+        self._panel_set_status("已观看：%s" % self._describe_source(ch, mid))
+
+    def _panel_request_share(self):
+        """「请求共享」按钮：对选中成员发起请求。"""
+        mid, member = self._room_member_at()
+        if mid is None or member is None:
+            self._panel_set_status("请先在房间里选中一个成员", error=True)
+            return
+        self._panel_request_share_to(mid, member)
+
+    def _panel_request_share_to(self, mid, member):
+        """向指定成员发"请开共享"（SHARE_REQUEST）。"""
+        ch = self._target_channel()
+        if ch is None:
+            self._panel_set_status("无可用频道", error=True)
+            return
+        if member.get("self"):
+            self._panel_set_status("这是你自己", error=True)
+            return
+        name = member.get("name") or mid
+        ok = ch.request_share(mid)
+        if not ok:
+            self._panel_set_status("请求发送失败（通道未连接）", error=True)
+            return
+        self._panel_set_status("已请求 %s 开启共享（等他同意）" % name)
+
     def _panel_on_src_select(self, event=None):
         """单击源行：仅选中（操作目标），不切换观看。"""
         sel = self._src_tree.selection()
@@ -3380,6 +3809,44 @@ class ViewerApp:
             except Exception:
                 log.warning("viewer 配置未能写盘（另一实例持锁？）：改动仅本次运行有效")
         return ok
+
+    def _ask_share_invite(self, ch, requester):
+        """弹出"有人请你开共享"的确认框（v2.0 · P1）。
+
+        **必须由用户点确认**——收到网络消息就自动开共享，等于让房间里任何人都
+        能让本机开始采集屏幕。拒绝时不回执（host 只做单向转发，回执是 P2 的
+        后续项）：请求方那边会继续显示"已请求，等他同意"，直到对方开共享
+        或离线——这是可接受的降级，不引入新的协议面。
+        """
+        try:
+            ok = messagebox.askyesno(
+                APP_TITLE,
+                "%s 请求你开启屏幕共享。\n\n"
+                "开启后对方可以看到你的屏幕画面。\n"
+                "是否开启？" % requester)
+        except Exception:
+            log.warning("显示开共享请求提示失败", exc_info=True)
+            return
+        if not ok:
+            log.info("频道[%s] 拒绝了 %s 的开共享请求", ch.name, requester)
+            try:
+                self._panel_set_status("已拒绝 %s 的共享请求" % requester)
+            except Exception:
+                pass
+            return
+        # 走既有的开启共享路径（能力确认 → 启动上传会话），不新增上传逻辑
+        ret = ch.set_share(True)
+        ok, err = ret if isinstance(ret, tuple) else (False, "未知错误")
+        if ok:
+            try:
+                self._panel_set_status("已开启共享（%s 在等你）" % requester)
+            except Exception:
+                pass
+        else:
+            try:
+                self._panel_set_status("开启共享失败：%s" % (err or "未知错误"), error=True)
+            except Exception:
+                pass
 
     def _panel_set_status(self, text, error=False):
         """在底部状态标签显示消息（错误红色/成功绿色），3 秒后恢复默认。"""
@@ -3611,13 +4078,28 @@ class ViewerApp:
 
         tk.Label(win, text="首次使用向导", bg=COL_BG, fg=COL_FG,
                  font=("Microsoft YaHei", 14, "bold")).pack(pady=(14, 4))
-        tk.Label(win, text="请输入队友的共享端地址，格式：主机:端口（每行一个，可填写多个）",
+        tk.Label(win, text="请输入队友的共享端地址，格式：主机:端口（每行一个，可填写多个）\n"
+                           "也可以直接粘贴队友给的邀请码（TV2: 开头）",
                  bg=COL_BG, fg=COL_DIM, font=("Microsoft YaHei", 9)).pack(pady=(0, 6))
         entry = tk.Text(win, bg="#2a2a3c", fg=COL_FG, insertbackground=COL_FG,
                         relief="flat", height=5, font=("Consolas", 10),
                         padx=8, pady=6, highlightthickness=1,
                         highlightbackground="#3a3a52")
         entry.pack(fill="x", padx=16)
+
+        # v2.0 · P0（一键接入）：从剪贴板直接取邀请码。队友在聊天里发来一串
+        # `TV2:…`，用户不必手动选中再复制——省掉最容易出错的一步。
+        def _paste():
+            try:
+                text = self.root.clipboard_get()
+            except Exception as e:
+                self._panel_set_status("读取剪贴板失败：%s" % e, error=True)
+                return
+            if not (text or "").strip():
+                self._panel_set_status("剪贴板是空的")
+                return
+            entry.insert("1.0", text.strip())
+            entry.focus_set()
 
         btns = tk.Frame(win, bg=COL_BG)
         btns.pack(fill="x", padx=16, pady=(10, 14))
@@ -3641,6 +4123,9 @@ class ViewerApp:
         tk.Button(btns, text="开始使用", bg=COL_ACCENT, fg="#ffffff", relief="flat",
                   activebackground="#8a70ff", activeforeground="#ffffff",
                   padx=16, pady=4, command=_confirm).pack(side="right", padx=(0, 8))
+        tk.Button(btns, text="粘贴邀请码", bg=COL_CTRL, fg=COL_FG, relief="flat",
+                  activebackground="#3a3a52", activeforeground=COL_FG,
+                  padx=16, pady=4, command=_paste).pack(side="left")
         try:
             win.grab_set()
         except Exception:
@@ -3648,7 +4133,11 @@ class ViewerApp:
         self.root.wait_window(win)
 
     def _wizard_apply(self, text):
-        """解析向导输入：每行"名称 地址"或"地址"，调用 add_channel 添加；返回 (新增数, 跳过行数)。"""
+        """解析向导输入：每行"名称 地址"或"地址"，调用 add_channel 添加；返回 (新增数, 跳过行数)。
+
+        v2.0 · P0（一键接入）：每行也可能是**邀请码**（`TV2:...`）。
+        邀请码自带地址与房间名，比手工抄地址更不容易错。
+        """
         added = 0
         failed = 0
         idx = 0
@@ -3657,11 +4146,23 @@ class ViewerApp:
             if not line:
                 continue
             idx += 1
-            if " " in line:
+            name = None
+            addr = line
+            # 邀请码：整行就是 `TV2:...`（含 base64url 载荷，无空格）
+            if line.startswith(invite.INVITE_PREFIX):
+                try:
+                    info = invite.parse_invite(line)
+                except invite.InviteError as exc:
+                    failed += 1
+                    log.warning("向导跳过无效邀请码 %r：%s", line[:24], exc)
+                    continue
+                addr = info["addr"]
+                name = info["room_name"] or info["display_name"]
+            elif " " in line:
                 parts = line.split(None, 1)
                 name, addr = parts[0], parts[1].strip()
-            else:
-                name, addr = "频道%d" % idx, line
+            if not name:
+                name = "频道%d" % idx
             try:
                 self.add_channel(name, addr)
                 added += 1

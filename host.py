@@ -127,6 +127,8 @@ from common import (  # noqa: F401
     recv_msg,
     register_policy,
     release_file_lock,
+    # v2.0 · P1（小队房间）：房间成员快照的可比对键（与观看端共用同一份定义）
+    room_members_key,
     safe_float,
     safe_int,
     save_config,
@@ -169,6 +171,10 @@ SEND_MS_WINDOW_S = 2.0
 #: B8：共享成员超过该时长没有任何上行帧，就在 roster 里标注为"无信号"（幽灵源）。
 #: 成员侧共享会话自行终止时既不发 unshare 也不产帧，观众选中它只会停在最后一帧。
 _MEMBER_STALE_S = 10.0
+
+# v2.0 · P1（小队房间）："请求开共享"转发的冷却时长（秒）。
+# 少了它，"连点请求"会把目标成员的提示框刷屏——提醒变成了骚扰。
+_SHARE_REQ_COOLDOWN_S = 10.0
 
 
 def _sanitize(text, token):
@@ -650,6 +656,12 @@ class ClientInfo:
         self.watch_source = "local"  # "local" 或共享成员的 "peer:<n>"
         self.need_key = True         # 视频订阅者是否在等关键帧（新连接/切换源后为 True）
         self.share_id = None         # 登记为共享成员后的 "peer:<n>"；None=未共享
+        # v2.0 · P1（小队房间）：**每个入册连接**都有的房间成员 id。
+        # 未共享的观众是 "viewer:<n>"——房间里"没在共享的队友"也必须存在，
+        # 否则房间视图只能看到共享者（那正是 P1 要补的缺口）。
+        # id 由调用方（`_handle_client_inner`）在入册时分配——分配必须**原子递增**
+        # （本构造可能被多个线程并发调用），所以不在这里自己算。
+        self.viewer_id = None
         # net-040（2026-09-24）：被 net-020 配额限流的 UNSHARE 在此挂起，
         # 由接收循环的空闲 tick 在配额窗口内补做（原先直接丢弃 → 幽灵源）
         self.pending_unshare = False
@@ -1289,6 +1301,19 @@ class HostRuntime:
         # 关键帧请求把紧随其后的反馈转达也压掉（反馈是持续信号，关键帧是一次性事件）。
         self._peer_fb_lock = threading.Lock()
         self._peer_fb_at = {}
+        # v2.0 · P1（小队房间）："请求开共享"的转发冷却表。
+        # 键是 (请求者 id, 目标 peer id)：同一对之间 10 秒内只转发一次，
+        # 防止"连点请求"把目标成员的提示框刷屏（那等于把提醒做成了骚扰）。
+        self._req_lock = threading.Lock()
+        self._req_at = {}
+        # v2.0 · P1（小队房间）：房间状态节拍的"上一次快照键"。
+        # 键变了才广播——否则每秒给所有客户端发一遍全量名单是无谓的带宽与锁开销。
+        self._room_state_key = None
+        self._room_state_lock = threading.Lock()
+        # v2.0 · P3（按需共享）：每个 `peer:<n>` 上一次下发的"有人看"状态。
+        # 键是 share_id，值是 bool（True=有人在订阅）。**只在变化时下发**——
+        # 每秒给每个成员发一次"状态没变"是纯浪费的带宽。
+        self._demand_state = {}
         # 第 55 条：串行化 roster 广播（快照 + 发送），防陈旧快照覆盖新快照。
         # 与 clients_lock 分离：clients_lock 只在快照瞬间持有，_roster_lock 只保护
         # 「谁是发送者 / 是否有未消化的脏标记」。获取顺序恒为 _roster_lock → clients_lock，
@@ -1353,6 +1378,12 @@ class HostRuntime:
         self.accounts = AccountManager()
         self.frp = FrpManager(cfg)
         self._next_share_id = 0  # 共享成员序号（连接递增分配，断开不复用）
+        # v2.0 · P1（小队房间）：房间成员序号（每个入册连接一个 viewer:<n>）。
+        # 与 `_next_share_id` 各走一套：两者前缀不同不会互相撞，而 `peer:<n>`
+        # 的语义（**可被订阅的源**）必须保持不变。
+        # 递增在 clients_lock 内做（见 `_handle_client_inner` 的入册处），
+        # 故不需要额外锁。
+        self._next_viewer_id = 0
         self._server = None
         self._server_thread = None
         # 第 18 条：服务线程致命启动错误（如端口被占）置此，供 GUI 显示而非静默死亡
@@ -1503,30 +1534,25 @@ class HostRuntime:
                 failed = []
                 with self.clients_lock:
                     snapshot = list(self.clients.items())
-                rows = []
-                for _, c in snapshot:
-                    if not c.share_id:
-                        continue
-                    if isinstance(c.addr, tuple):
-                        host, port = c.addr[0], c.addr[1]
-                    else:
-                        host, port = str(c.addr), None
-                    if host.startswith("::ffff:"):
-                        host = host[7:]  # IPv4-mapped 剥前缀，显示真实 IPv4
-                    addr_txt = host if port is None else "%s:%s" % (host, port)
-                    row = {"id": c.share_id,
-                           "name": (c.username or "").strip() or addr_txt,
-                           "addr": addr_txt}
-                    # B8：超过 _MEMBER_STALE_S 没有上行帧的成员标注为"无信号"（它的共享
-                    # 会话很可能已自行终止），避免观众选中"幽灵源"停在最后一帧却毫无提示。
-                    # 只在真的无信号时才加这个键——roster 消息格式对旧观看端保持兼容。
-                    if time.monotonic() - getattr(c, "last_up_at", 0.0) > _MEMBER_STALE_S:
-                        row["stale"] = True
-                    rows.append(row)
+                    rows, members = _build_roster(self.clients)
                 msg = {"action": Act.PEERS, "peers": rows}
+                # v2.0 · P1：`members` 是**可选扩展键**——旧观看端只读 `peers`，
+                # 行为完全不变；新观看端据此渲染"房间成员"全景（含没在共享的人）。
+                msg["members"] = members
+                # 房间名（可选键）：空串表示"没起名"，观看端退回显示频道名。
+                # 用模块级函数而不是 self._room_name()：测试替身（RuntimeStub）
+                # 只实现被断言到的那部分接口，多要求一个方法就会让它全线报错。
+                msg["room"] = {"name": _room_name_of(self)}
                 for sock, info in snapshot:
                     try:
-                        info.send_ctrl(sock, msg)
+                        # v2.0 · P1：`self_id` 是**只针对收件人**的标量——"哪一行是我"。
+                        # 成员表是所有人共享的一份快照，不能把"自己"写进共享的行里
+                        # （那要发 N 份不同的消息，构造成本 O(N²)）。改成一个
+                        # 只对收件人成立的字段，成员表本身就能共享引用。
+                        out = dict(msg)
+                        out["self_id"] = (getattr(info, "share_id", None)
+                                          or getattr(info, "viewer_id", None) or "")
+                        info.send_ctrl(sock, out)
                     except OSError as e:
                         # 第 105 条（B4）：可能已写出半截消息，连接必须移除
                         log.debug("向 %s 推送 roster 失败（按连接损坏处理）: %s", info.addr, e)
@@ -1690,6 +1716,52 @@ def handle_client(sock, addr, runtime):
         _handle_client_inner(sock, addr, runtime)
     finally:
         runtime.release_conn()
+
+
+def _auth_msg_body(ok, text, extra=None):
+    """构造 `AUTH_RESULT` 回包的消息体；**必然带 `proto`**（net-049）。
+
+    net-049（v2.6）：观看端的 `_chal_capable` 是**跨连接持久缓存**——一旦置位，
+    后续重连走挑战-应答分支，就**不再从回包里读 `proto`**，于是 `_expect_seq`
+    与 `_host_minor` 永远停在第一次探测时的值。共享端换版本（或换地址、换机器）
+    之后，观看端仍按旧次版本解帧。这是一条**静默失同步**：net-048 修好后它的
+    后果已降级为"序号遥测字段不更新"，但失同步本身仍在。
+
+    修法的关键是**回包必带 proto，且失败回包也带**：若失败回包不带，观看端会把
+    "这条回包没有 proto"读成"服务端不支持挑战-应答"，从而**永久拒绝明文口令**
+    （比现状更糟）。
+
+    因此**只有这一个字段构造点**：所有 `AUTH_RESULT` 回包都经它，字段必然齐全。
+    在 11 处发送点各加一个字段是错的做法——漏一处就复现上述故障。
+    """
+    msg = {"action": Act.AUTH_RESULT, "ok": bool(ok), "msg": text,
+           "proto": list(PROTOCOL_VERSION)}
+    if isinstance(extra, dict):
+        for k, v in extra.items():
+            if k not in ("action", "ok", "msg", "proto"):
+                msg[k] = v
+    return msg
+
+
+def _auth_result(sock, ok, text, extra=None):
+    """发一条 `AUTH_RESULT` 回包（认证阶段，走裸 socket）。见 `_auth_msg_body`。"""
+    send_msg(sock, _auth_msg_body(ok, text, extra))
+
+
+def _auth_result_ctrl(sock, info, ok, text, addr):
+    """`_auth_result` 的控制通道版本：走 `info.send_ctrl`（带写锁）。
+
+    net-049：`_dispatch_ctrl` 的迟到认证分支回的是 `AUTH_RESULT`，必须与认证阶段
+    的回包**同款带 proto**——否则观看端在迟到路径上会读到"没有 proto"，
+    把能力缓存刷成 False。这里与 `_auth_result` 共用 `_auth_msg_body`，
+    避免两处各写一份字段、日后改一处漏一处。
+    """
+    try:
+        info.send_ctrl(sock, _auth_msg_body(ok, text))
+        return True
+    except OSError as e:
+        log.debug("客户端 %s 认证回包发送失败（可能已写出半截消息）: %s", addr, e)
+        return False
 
 
 def _reply_ctrl(sock, info, obj, addr):
@@ -1967,7 +2039,9 @@ def _auth_required_phase(sock, addr, runtime, auth_cfg):
         send_msg(sock, reply)
 
     def _reject_and_close(text, why_log=None):
-        send_msg(sock, {"action": Act.AUTH_RESULT, "ok": False, "msg": text})
+        # net-049：走统一出口，回包必带 proto（失败回包也带——漏了会让观看端
+        # 把"服务端不支持挑战-应答"误读成永久结论，从而永久拒绝明文口令）。
+        _auth_result(sock, False, text)
         if why_log:
             log.warning("客户端 %s %s", addr, why_log)
         sock.close()
@@ -2088,7 +2162,7 @@ def _auth_required_phase(sock, addr, runtime, auth_cfg):
                         ok, text = False, "挑战校验失败"
                     else:
                         ok, text = runtime.accounts.register_derived(user, raw_salt, raw_dk)
-                send_msg(sock, {"action": Act.AUTH_RESULT, "ok": ok, "msg": text})
+                _auth_result(sock, ok, text)   # net-049：统一出口（必带 proto）
                 if ok:
                     return True, user
                 log.warning("客户端 %s 认证失败: %s（%s）", addr, text, user or "-")
@@ -2106,7 +2180,7 @@ def _auth_required_phase(sock, addr, runtime, auth_cfg):
                                 "请更新观看端后将 auth.chal_response 改回 require",
                                 addr, user or "-")
                     ok, text = runtime.accounts.authenticate(user, password)
-                    send_msg(sock, {"action": Act.AUTH_RESULT, "ok": ok, "msg": text})
+                    _auth_result(sock, ok, text)   # net-049：统一出口（必带 proto）
                     if ok:
                         return True, user
                     log.warning("客户端 %s 认证失败: %s（%s）", addr, text, user or "-")
@@ -2135,7 +2209,7 @@ def _auth_required_phase(sock, addr, runtime, auth_cfg):
                                 "请更新观看端后将 auth.chal_response 改回 require",
                                 addr, user or "-")
                     ok, text = runtime.accounts.register(user, password)
-                    send_msg(sock, {"action": Act.AUTH_RESULT, "ok": ok, "msg": text})
+                    _auth_result(sock, ok, text)   # net-049：统一出口（必带 proto）
                     if ok:
                         return True, user
                     log.warning("客户端 %s 注册失败: %s（%s）", addr, text, user or "-")
@@ -2147,8 +2221,8 @@ def _auth_required_phase(sock, addr, runtime, auth_cfg):
                 # 观看端无凭据时的探测：告知需要登录，但不作为认证失败告警记录。
                 # D1：随带 proto，供新版观看端判定服务端是否支持挑战-应答
                 # （旧服务端的回复没有该字段 → 走 allow_legacy 直发路径）。
-                send_msg(sock, {"action": Act.AUTH_RESULT, "ok": False,
-                                "msg": "需要登录", "proto": list(PROTOCOL_VERSION)})
+                # net-049：走统一出口，回包必带 proto。
+                _auth_result(sock, False, "需要登录")
                 # 第 30 条：probe 后保持连接，等观看端在同一 socket 提交真实凭据。
                 # auth-005：此时用户可能正对着登录框输入，窗口收紧到
                 # AUTH_DIALOG_WINDOW_S（覆盖观看端登录框 120s 上限），
@@ -2238,16 +2312,14 @@ def _auth_optional_phase(sock, addr):
             log.warning("客户端 %s 协议版本不兼容（proto=%r，服务端=%s）",
                         addr, msg.get("proto"), PROTOCOL_VERSION)
             if PROTO_ENFORCE:
-                send_msg(sock, {"action": Act.AUTH_RESULT, "ok": False,
-                                "msg": "协议版本不匹配，请更新观看端"})
+                _auth_result(sock, False, "协议版本不匹配，请更新观看端")
                 sock.close()
                 return False, None
         # net-047：本条路径只处理一条可选 auth 消息，不需要按连接去重——
         # 命中即拒绝断开，不会走到第二条。
         legacy_reason = _legacy_viewer_seq_reason(addr, msg)
         if legacy_reason:
-            send_msg(sock, {"action": Act.AUTH_RESULT, "ok": False,
-                            "msg": legacy_reason})
+            _auth_result(sock, False, legacy_reason)   # net-049：统一出口（必带 proto）
             sock.close()
             return False, None
         # B1：非字符串 user 不再抛 AttributeError（那会被下面 except 记成"可选 auth 解析
@@ -2261,9 +2333,7 @@ def _auth_optional_phase(sock, addr):
         # auth-018（2026-09-20）：这条路径在未认证前读取对端可控的 user，且无长度
         # 校验（准入关闭时任何人都能走到这里）——进日志前先截断。
         user = _clip(user, MAX_USERNAME_LEN)
-        send_msg(sock, {"action": Act.AUTH_RESULT, "ok": True,
-                        "msg": "账户准入已关闭，无需登录",
-                        "proto": list(PROTOCOL_VERSION)})
+        _auth_result(sock, True, "账户准入已关闭，无需登录")   # net-049：统一出口
         if user:
             log.info("客户端 %s 在准入关闭状态发送登录：%s（已直接放行）", addr, user)
             return True, user
@@ -2402,6 +2472,66 @@ def _forward_feedback_to_peer(runtime, source, fb, addr, cooldown=2.0):
     return True
 
 
+def _ctrl_share_request(sock, info, runtime, msg, addr):
+    """v2.0 · P1：转发"请队友开共享"的请求。
+
+    链路：观看端 A --SHARE_REQUEST{target}--> host --SHARE_INVITE--> 成员端 C。
+
+    **目标必须校验**：target 必须是当前 roster 里真实存在的 `peer:<n>`。
+    不校验就等于开了一个"任意 peer id 探测器"——它能让客户端在房间外
+    探测谁在线（虽然本实现不回执，但消息会真的发出去），也会把畸形 target
+    变成一条永远送达不了的死信。
+
+    **成员端是发起方**：host 只转发，**不替成员开共享**——共享开关是成员自己
+    设备上的行为，host 替他开等于越权（而且会采集他没同意采集的画面）。
+
+    冷却：(请求者, 目标) 10 秒内只转发一次。少了它，"连点请求"会把目标成员的
+    提示框刷屏——那等于把提醒做成了骚扰。
+
+    旧共享端不认识 SHARE_REQUEST → 走到 `_dispatch_ctrl` 末尾无 else → 静默忽略，
+    两端照常互通（请求石沉大海是**可接受**的降级）。
+    """
+    target = msg.get("target")
+    if not isinstance(target, str) or not target.startswith("peer:"):
+        log.debug("客户端 %s 的 share_request 目标非法 %r，忽略", addr, target)
+        return False
+    # 目标必须**在线且正在共享**——只有共享者才需要被请求开共享。
+    # 离线的人（viewer:<n>）没有可请求的源。
+    target_sock = _sharer_sock(runtime, target)
+    if target_sock is None:
+        log.info("客户端 %s 请求的对象 %s 不在共享名单里，忽略", addr, target)
+        return False
+    # 不能请求自己。
+    if info.share_id == target:
+        log.debug("客户端 %s 请求自己开共享，忽略", addr)
+        return False
+    requester = (info.username or "").strip() or addr
+    # 冷却表
+    now = time.monotonic()
+    lock = getattr(runtime, "_req_lock", None)
+    table = getattr(runtime, "_req_at", None)
+    key = (getattr(info, "share_id", None) or getattr(info, "viewer_id", None) or addr,
+           target)
+    if isinstance(table, dict) and lock is not None:
+        try:
+            with lock:
+                last = table.get(key, 0.0)
+                if now - last < _SHARE_REQ_COOLDOWN_S:
+                    log.debug("客户端 %s 对 %s 的请求被冷却（%.1f 秒内重复）",
+                              addr, target, _SHARE_REQ_COOLDOWN_S)
+                    return False
+                table[key] = now
+        except Exception:
+            pass
+    _send_ctrl_safe(runtime, target_sock, {
+        "action": Act.SHARE_INVITE,
+        "from": requester,
+        "from_addr": addr,
+    })
+    log.info("客户端 %s（%s）请求 %s 开启共享，已转达", addr, requester, target)
+    return True
+
+
 def _dispatch_ctrl(sock, info, runtime, msg, addr, auth_cfg):
     """处理一条控制消息；返回 None 表示继续，返回字符串表示致命原因（需断开）。
 
@@ -2463,6 +2593,9 @@ def _dispatch_ctrl(sock, info, runtime, msg, addr, auth_cfg):
         # net-051（v2.5）：观看端上报质量反馈。旧版共享端不认识这个 action，
         # 走到末尾无 else 分支 → 静默忽略，两端照常互通。
         _handle_feedback(sock, info, runtime, msg, addr)
+    elif action == Act.SHARE_REQUEST:
+        # v2.0 · P1：转发"请队友开共享"。旧版共享端不认识这个 action → 静默忽略。
+        _ctrl_share_request(sock, info, runtime, msg, addr)
     elif action in (Act.PROBE, Act.LOGIN, Act.REGISTER):
         # 第 100 条：迟到超过 2 秒的认证消息。准入关闭时上面的可选 auth 窗口（select 2s）
         # 已把本连接按"旧客户端"放行，此后到达的 probe/login 若无人应答，观看端会把
@@ -2477,8 +2610,7 @@ def _dispatch_ctrl(sock, info, runtime, msg, addr, auth_cfg):
         # 的入口只有 `_auth_required_phase` / `_auth_optional_phase` / 本分支。
         legacy_reason = _legacy_viewer_seq_reason(addr, msg)
         if legacy_reason:
-            if not _reply_ctrl(sock, info, {"action": Act.AUTH_RESULT, "ok": False,
-                                            "msg": legacy_reason}, addr):
+            if not _auth_result_ctrl(sock, info, False, legacy_reason, addr):
                 return "控制消息写入失败（连接已损坏）"
             # 返回致命原因 → 统一收尾关闭连接；否则旧观看端会每 2 秒重连一次，
             # 把 host 的未认证名额与日志刷满。
@@ -2495,15 +2627,14 @@ def _dispatch_ctrl(sock, info, runtime, msg, addr, auth_cfg):
         # 键时 _do_auth 按 True 处理，本分支却当作"准入关闭"，把对端任意 user 采纳进
         # info.username 并广播进 roster（身份伪造）。同族两处（2181/2891）本次一并收口。
         if auth_cfg.get("enabled", True):
-            if not _reply_ctrl(sock, info, {"action": Act.AUTH_RESULT, "ok": False,
-                                            "msg": "需要登录"}, addr):
+            if not _auth_result_ctrl(sock, info, False, "需要登录", addr):
                 return "控制消息写入失败（连接已损坏）"
         else:
             if late_user:
                 # 名字进 roster 前过统一净化（G5）：非字符串已挡，游离代理位/控制字符在这里挡
                 info.username = _sanitize_username(late_user)
-            if not _reply_ctrl(sock, info, {"action": Act.AUTH_RESULT, "ok": True,
-                                            "msg": "账户准入已关闭，无需登录"}, addr):
+            if not _auth_result_ctrl(sock, info, True,
+                                     "账户准入已关闭，无需登录", addr):
                 return "控制消息写入失败（连接已损坏）"
             log.debug("客户端 %s 迟到的认证消息（%s），已按准入关闭放行", addr, action)
     return None
@@ -2668,6 +2799,11 @@ def _handle_client_inner(sock, addr, runtime):
     reason = "异常"
     try:
         with runtime.clients_lock:
+            # v2.0 · P1（小队房间）：分配房间成员 id。**必须在 clients_lock 内**
+            # ——递增与入册要原子，否则两个并发连接可能拿到同一个 viewer:<n>
+            # （房间视图里出现两个同名成员，而"请求共享"会发给错的那个）。
+            runtime._next_viewer_id = getattr(runtime, "_next_viewer_id", 0) + 1
+            info.viewer_id = "viewer:%d" % runtime._next_viewer_id
             runtime.clients[sock] = info
             count = len(runtime.clients)
         # 每个客户端一个独立发送线程：慢客户端只淘汰自己，不拖累其他观看端
@@ -2752,6 +2888,84 @@ def route_frame(runtime, source, frame, is_key=False, is_jpeg=False, send_timeou
                 except OSError:
                     _drop_client(runtime, sock, info, "发送失败")
     return len(targets)
+
+
+def _room_name_of(runtime):
+    """房间名（v2.0 · P1）：来自配置 `host.room_name`，空串表示"没起名"。
+
+    房间名**只影响显示**——不参与寻址、不参与鉴权，因此这里对任何异常
+    取值都退回空串，而不是让一次坏配置把整个 roster 广播打断。
+
+    模块级函数（而不是 `HostRuntime` 的方法）：调用方可能是测试替身
+    （RuntimeStub 只实现被断言到的那部分接口），多要求一个方法就会让它报错。
+    """
+    cfg = getattr(runtime, "cfg", None)
+    if not isinstance(cfg, dict):
+        return ""
+    try:
+        host_cfg = cfg_section(cfg, "host")
+        name = host_cfg.get("room_name", "")
+    except Exception:
+        return ""
+    if not isinstance(name, str):
+        return ""
+    return name.strip()[:64]
+
+
+def _build_roster(clients):
+    """由客户端表构造 (peers_rows, members) 两份名单。
+
+    v2.0 · P1：模块级函数（而不是 `HostRuntime` 的方法），因为调用方有两类——
+    `HostRuntime.broadcast_roster` 与房间状态节拍 `_room_state_tick`——后者拿到的
+    可能是**测试替身**（RuntimeStub 只实现被断言到的那部分接口）。做成模块级
+    函数后，两边都能直接调用，不必要求替身实现额外的方法。
+
+    名单的两段分工（**不能互相取代**）：
+    - `peers_rows`：只含**正在共享**的人 —— 这是 1.x 观看端的唯一数据源，
+      动它就破坏旧版兼容（旧观看端靠它画"画面源"卡片）。
+    - `members`：**每个入册连接**一行（含没在共享的人）—— 这才是"房间里现在
+      有谁"的答案。旧版只有共享者列表，于是"没在共享的队友"在房间里**根本
+      不存在**（P1 要补的正是这个）。
+    """
+    rows = []
+    members = []
+    for _, c in clients.items():
+        if isinstance(c.addr, tuple):
+            host, port = c.addr[0], c.addr[1]
+        else:
+            host, port = str(c.addr), None
+        if host.startswith("::ffff:"):
+            host = host[7:]  # IPv4-mapped 剥前缀，显示真实 IPv4
+        addr_txt = host if port is None else "%s:%s" % (host, port)
+        display = (c.username or "").strip() or addr_txt
+        member = {
+            "id": c.share_id or c.viewer_id,
+            "name": display,
+            "addr": addr_txt,
+            "sharing": bool(c.share_id),
+            "watching": getattr(c, "watch_source", "local") or "local",
+        }
+        # B8：超过 _MEMBER_STALE_S 没有上行帧的成员标注为"无信号"（它的共享
+        # 会话很可能已自行终止），避免观众选中"幽灵源"停在最后一帧却毫无提示。
+        # 只在真的无信号时才加这个键——roster 消息格式对旧观看端保持兼容。
+        #
+        # v2.0 · P1：**只对共享者判 stale**。没在共享的人根本没有上行帧
+        # （last_up_at 恒为 0.0），若一并按"距上次上行帧超过阈值"判定，
+        # 每一个观众都会被打上"无信号"——房间里所有没共享的队友都显示异常。
+        if c.share_id and (time.monotonic()
+                           - getattr(c, "last_up_at", 0.0) > _MEMBER_STALE_S):
+            member["stale"] = True
+        members.append(member)
+        if not c.share_id:
+            continue
+        row = {"id": c.share_id,
+               "name": display,
+               "addr": addr_txt}
+        # B8：同上（`peers` 侧的兼容格式）
+        if member.get("stale"):
+            row["stale"] = True
+        rows.append(row)
+    return rows, members
 
 
 def _live_share_ids(runtime):
@@ -3386,7 +3600,9 @@ def run_server(runtime):
     for target, args in ((_capture_loop, (runtime, p)),
                          (_encode_loop, (runtime, p)),
                          (_send_loop, (runtime,)),
-                         (_perf_loop, (runtime, p))):
+                         (_perf_loop, (runtime, p)),
+                         # v2.0 · P1：房间状态节拍（名单变化时才广播）
+                         (_room_state_loop, (runtime,))):
         threads.append(threading.Thread(target=target, args=args, daemon=True))
     for t in threads:
         t.start()
@@ -4188,6 +4404,92 @@ def _perf_loop(runtime, p):
             # 界面看着正常。兜底后：异常被记录、本次评估跳过、线程继续；下一拍重读配置，
             # 用户改回有效值即自动恢复。统计日志在配置读取之前，故仍每秒输出。
             log.exception("性能节拍异常，跳过本次评估（线程继续，配置修复后自动恢复）")
+
+
+def _room_state_loop(runtime):
+    """v2.0 · P1（小队房间）：房间状态节拍——**有变化才**广播名单。
+
+    为什么需要它：roster 名单里除了"谁在线"，还有**谁在看谁**（`watching`）
+    与**谁没信号**（`stale`）。前者在 WATCH 事件时变，后者随时间推移自然变
+    （共享会话自行终止后无人再上行）。这两种变化都没有对应的"成员增减"事件，
+    于是没有触发点——房间视图会**停在旧状态**：看板上写着"张三在看李四"，
+    而张三早就切走了。
+
+    为什么**不**跟 WATCH 事件一一对应地广播：WATCH 本身有 net-020 的限速
+    （`allow_ctrl_broadcast`，burst 3/10s），而每次 WATCH 都触发一次 O(N)
+    全量广播，两者叠加会互相打脸——用户狂切源时，名单广播被限流挡掉，
+    房间视图反而更新不了。
+
+    为什么**复用** `broadcast_roster` 而不是另写一套发送循环（第 55 条）：
+    两套发送循环会互相把对方的快照顶掉——那正是第 55 条的原始故障形态。
+    这里的做法是"节拍只负责**判断有没有变**，发送仍然走 broadcast_roster
+    那唯一一条通道"。
+
+    节拍间隔 1 秒：房间视图不需要更高精度，而更高频只是白烧 CPU 与带宽。
+    """
+    while not runtime.stop_event.is_set():
+        # 等 1 秒，但要在 stop_event 置位后**立即**退出——stop_event.wait 返回 True
+        # 表示被唤醒（停止），否则是超时（正常一拍）。
+        if runtime.stop_event.wait(1.0):
+            return
+        try:
+            _room_state_tick(runtime)
+        except Exception:
+            # 与 _perf_loop 同口径：一次异常不得杀死房间节拍线程。
+            # 房间视图只是"锦上添花"，它挂了不影响共享主链路。
+            log.exception("房间状态节拍异常，跳过本次评估（线程继续）")
+
+
+def _room_state_tick(runtime):
+    """房间状态一拍：算键 → 变了就广播名单；并按需下发改档（SHARE_DEMAND）。"""
+    with runtime.clients_lock:
+        _rows, members = _build_roster(runtime.clients)
+    key = room_members_key(members)
+    with runtime._room_state_lock:
+        if key == runtime._room_state_key:
+            changed = False
+        else:
+            runtime._room_state_key = key
+            changed = True
+    if changed:
+        runtime.broadcast_roster()
+    # v2.0 · P3（按需共享）：订阅数变化时告诉该成员"有人在看/没人看"。
+    # 与名单广播**分开**：名单是发给所有人的，这份是发给**某一个成员**的。
+    _demand_tick(runtime)
+
+
+def _demand_tick(runtime):
+    """v2.0 · P3：给每个共享成员下发"当前有没有订阅者"（只在变化时下发）。
+
+    无人订阅时成员端暂停采集与编码——N 人互看时，房主的上行是被"没人看的
+    那一路"白白撑爆的。**不��行**是关键的：断线会让观众的订阅失效。
+    """
+    try:
+        with runtime.clients_lock:
+            sharers = [(s, c) for s, c in runtime.clients.items()
+                       if getattr(c, "share_id", None)]
+            counts = {}
+            for c in runtime.clients.values():
+                src = getattr(c, "watch_source", None)
+                if src:
+                    counts[src] = counts.get(src, 0) + 1
+    except Exception:
+        return
+    table = getattr(runtime, "_demand_state", None)
+    if not isinstance(table, dict):
+        return
+    for sock, info in sharers:
+        share_id = info.share_id
+        active = counts.get(share_id, 0) > 0
+        if table.get(share_id) == active:
+            continue
+        table[share_id] = active
+        _send_ctrl_safe(runtime, sock, {"action": Act.SHARE_DEMAND,
+                                        "active": active})
+        log.info("成员 %s 当前%s订阅者，已下发按需共享状态",
+                 share_id, "有" if active else "无")
+
+
 def _install_excepthooks():
     """第 15 条 → 第 136 条（C3）：实现收拢至 ui_common.install_excepthooks。
 

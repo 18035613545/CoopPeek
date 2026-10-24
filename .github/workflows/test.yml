@@ -124,4 +124,52 @@ jobs:
           $exe = Get-ChildItem dist -Filter "TeamVision-Setup-*.exe" | Select-Object -First 1
           if (-not $exe) { throw "安装包未生成" }
           "安装包: $($exe.Name) $([math]::Round($exe.Length/1MB,1)) MB" | Write-Output
+      - name: Smoke test (装到临时目录 → 跑一次 fps-host.exe --console → 写出 config.json)
+        # 设计文档 §4.2：把"能编出来"变成"能用"。
+        # 这一步验的是**上一道门验不到的东西**：产物能不能被真正装起来、
+        # 启动起来、并在隔离的数据目录里写出 config.json。
+        #
+        # 为什么必须隔离 LOCALAPPDATA：共享端启动会写 %LOCALAPPDATA%\TeamVision
+        # （配置/账户/日志）。不隔离的话它会写到 runner 的真实数据目录——
+        # 那既是污染，也让"写出了 config.json"这条断言失去意义（可能是上一轮留下的）。
+        # 为什么用 /NOICONS 与不建快捷方式：CI runner 上建桌面快捷方式没意义。
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $setup = Get-ChildItem dist -Filter "TeamVision-Setup-*.exe" | Select-Object -First 1
+          if (-not $setup) { throw "安装包未生成" }
+          $installDir = Join-Path $env:RUNNER_TEMP "tv-install"
+          $dataDir = Join-Path $env:RUNNER_TEMP "tv-data"
+          New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
+
+          "静默安装到 $installDir"
+          # /DIR 的值加引号：Inno 的命令行解析按空格切参，路径含空格时
+          # 不加引号会被截成 "D:\a\_temp"（恰好无空格时没事，但 runner
+          # 的 TEMP 路径不保证）。
+          $p = Start-Process -FilePath $setup.FullName -ArgumentList @(
+            "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/NOICONS",
+            "/DIR=`"$installDir`"") -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "安装失败，退出码 $($p.ExitCode)" }
+
+          $hostExe = Join-Path $installDir "fps-host\fps-host.exe"
+          if (-not (Test-Path $hostExe)) { throw "安装后找不到 $hostExe" }
+
+          # 隔离数据目录后启动共享端
+          $env:LOCALAPPDATA = $dataDir
+          $proc = Start-Process -FilePath $hostExe -ArgumentList "--console" -PassThru
+          try {
+            $cfg = Join-Path $dataDir "TeamVision\config.json"
+            $deadline = (Get-Date).AddSeconds(60)
+            while ((Get-Date) -lt $deadline) {
+              if (Test-Path $cfg) { break }
+              if ($proc.HasExited) { throw "fps-host.exe 启动即退出，退出码 $($proc.ExitCode)" }
+              Start-Sleep -Milliseconds 500
+            }
+            if (-not (Test-Path $cfg)) { throw "启动 60 秒仍未写出 config.json（$cfg）" }
+            "已写出 config.json: $cfg"
+            # 配置必须能被解析成 JSON（写出一堆乱码也算"写出了"）
+            $null = Get-Content $cfg -Raw | ConvertFrom-Json
+          } finally {
+            if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
+          }
 

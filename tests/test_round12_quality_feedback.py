@@ -748,10 +748,13 @@ class TestProtocolCompat(unittest.TestCase):
 
     def test_video_payload_layout_gate_unchanged(self):
         """2.5 只加控制消息，**视频载荷布局的门槛不得跟着抬**——
-        抬了 VIDEO_SEQ_MINOR 就等于让所有 1.5.0 观看端在认证期被拒（net-047 先例）。"""
+        抬了 VIDEO_SEQ_MINOR 就等于让所有 1.5.0 观看端在认证期被拒（net-047 先例）。
+
+        v2.0（2.6，小队房间）沿用同一条口径：同样只加控制消息与 `PEERS` 的
+        **可选扩展键**，视频载荷布局与这两个门槛都不得跟着动。"""
         self.assertEqual(common.VIDEO_SEQ_MINOR, 4)
         self.assertEqual(common.PROTO_CHAL_MIN_MINOR, 3)
-        self.assertEqual(common.PROTOCOL_VERSION, (2, 5))
+        self.assertEqual(common.PROTOCOL_VERSION, (2, 6))
 
     def test_unknown_action_is_ignored_by_old_peer(self):
         """旧版观看端不认识 feedback：共享端按动作分发，末尾无 else → 静默忽略，

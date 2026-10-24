@@ -15,6 +15,7 @@ import os
 import tempfile
 import unittest
 
+import common
 import update_check
 
 
@@ -57,6 +58,16 @@ def _assets(role, version, file_id=1):
     return [{"name": EXE % (role.capitalize(), version),
              "browser_download_url": "https://h.example/dl/%s" % version,
              "id": file_id}]
+
+
+def _newer_than_current():
+    """返回一个**必定比当前版本新**的版本号（构造"有新版"的假发布列表用）。
+
+    从 `common.APP_VERSION` 推导而不是写死：写死的版本号在版本号一升之后
+    就不再"更新"（1.7.0 < 2.0.0），用例会从"验接线"变成"验版本号"。
+    """
+    major, minor, patch = (int(x) for x in common.APP_VERSION.split("."))
+    return "%d.%d.%d" % (major, minor + 1, patch)
 
 
 class TestNewerReleaseFollowingLatest(_Base):
@@ -163,9 +174,15 @@ class TestCheckUpdateIsWired(unittest.TestCase):
         self.cfg = {"update_check": {"enabled": True}}
 
     def _releases(self):
-        return [{"tag_name": "v1.7.0",
-                 "html_url": "https://h.example/r/v1.7.0",
-                 "assets": _assets("viewer", "1.7.0", 11)}]
+        # 版本号**从 APP_VERSION 推导**：这组用例的意图是"存在比本机**更新**的
+        # 版本时给出提示"，而不是"1.7.0 比 1.5.0 新"。写死版本号的话，
+        # APP_VERSION 一升（1.6.0 → 2.0.0）这条用例就变成"1.7.0 比 2.0.0 新"——
+        # 假绿直接变假红，而失败原因（"本机版本"变了）与这条用例要验的东西
+        # （"接线"是否正确）毫无关系。
+        newer = _newer_than_current()
+        return [{"tag_name": "v%s" % newer,
+                 "html_url": "https://h.example/r/v%s" % newer,
+                 "assets": _assets("viewer", newer, 11)}]
 
     def _check(self, role, calls=None):
         return update_check.check_update(self.cfg, now=1e9,
@@ -175,7 +192,7 @@ class TestCheckUpdateIsWired(unittest.TestCase):
     def test_viewer_is_prompted_for_viewer_package(self):
         msg = self._check("viewer")
         self.assertIsNotNone(msg)
-        self.assertIn("v1.7.0", msg)
+        self.assertIn("v%s" % _newer_than_current(), msg)
 
     def test_host_is_not_prompted_for_viewer_only_release(self):
         """最新那次发布只有观看端的包 → 共享端**不该**被提示去装它

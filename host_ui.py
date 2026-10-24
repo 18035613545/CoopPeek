@@ -17,6 +17,7 @@ from tkinter import messagebox, simpledialog, ttk
 import mss
 
 import diag
+import invite
 import logger as logger_mod
 import ui_common
 import update_check
@@ -245,6 +246,27 @@ class HostConsole:
         # 要做的下一件事通常是"去控制台把远端端口对上"，此前只能在 README 里找网址。
         self._link_label(addr_row, "服务商控制台", update_check.PANEL_URL).pack(
             side="left", padx=(8, 0))
+        # v2.0 · P0（一键接入）：生成邀请码并复制到剪贴板——队友粘贴一下就建好频道，
+        # 不用手抄 "IP:端口"。这是"部署门槛"这条漏斗上最短的一刀。
+        self._button(addr_row, "复制邀请码", self._copy_invite_code).pack(
+            side="left", padx=(8, 0))
+
+        # ---------- 房间名（v2.0 · P1） ----------
+        # 放在公网地址下面而不是 frpc 区：房间名是**给人看**的（队友在观看端
+        # 看到"小队A·现在有谁"），与隧道配置无关。
+        # 房间名**只影响显示**——不参与寻址、不参与鉴权，所以空着也能用。
+        room_row = tk.Frame(header, bg=COL_BG)
+        room_row.pack(fill="x", pady=(4, 0))
+        tk.Label(room_row, text="小队房间名", bg=COL_BG, fg=COL_DIM,
+                 font=("Microsoft YaHei", 9)).pack(side="left")
+        self._room_name_var = tk.StringVar(
+            value=(self.runtime.cfg.get("host") or {}).get("room_name", "")
+            if isinstance(self.runtime.cfg.get("host"), dict) else "")
+        self._room_name_entry = tk.Entry(
+            room_row, textvariable=self._room_name_var, bg=COL_CTRL, fg=COL_FG,
+            insertbackground=COL_FG, relief="flat", font=("Microsoft YaHei", 9))
+        self._room_name_entry.pack(side="left", fill="x", expand=True, padx=8)
+        self._button(room_row, "保存", self._save_room_name).pack(side="left")
 
         # ---------- frpc 区 ----------
         frp_card = self._card(self.root, "frpc 隧道")
@@ -269,6 +291,10 @@ class HostConsole:
         btns.pack(fill="x", padx=10, pady=(4, 8))
         self._button(btns, "启动隧道", self._frp_start, accent=True).pack(side="left")
         self._button(btns, "停止隧道", self._frp_stop).pack(side="left", padx=(8, 0))
+        # v2.0 · P0（一键接入）：粘贴 frpc 配置原文 → 自动填好上面三个字段。
+        # 用户最常卡住的就是"token / 隧道 ID / 公网地址填哪个"——填错一个字符
+        # 的症状是"连接提前关闭"，而两端日志都正常，最难排查。
+        self._button(btns, "粘贴配置", self._frp_paste_config).pack(side="left", padx=(8, 0))
 
         # ---------- 传输参数区 ----------
         trans_card = self._card(self.root, "传输参数")
@@ -536,6 +562,49 @@ class HostConsole:
         self.root.clipboard_append(addr)
         self._set_status("公网地址已复制到剪贴板并保存")
 
+    def _copy_invite_code(self):
+        """v2.0 · P0（一键接入）：生成邀请码并复制到剪贴板。
+
+        队友在观看端粘贴它即建好频道（地址已带在里面），不用手抄 "IP:端口"——
+        手抄是"连不上"这类故障的高发环节（错一位字符的症状是"连接提前关闭"，
+        而两端日志都正常）。
+
+        **地址来源**：优先用顶部「公网地址」框里的值（那是队友真正要连的地址）；
+        没有就退回 frp 区的值。两者都没有则如实提示——**不猜、不用 127.0.0.1**
+        （把回环地址做成邀请码，队友粘贴后必然连不上，而用户看不出原因）。
+        """
+        addr = (self._addr_var.get() or "").strip() or \
+            (self._frp_addr_var.get() or "").strip()
+        if not addr:
+            self._set_status("还没有公网地址——请先在 frpc 区填写（隧道未配好时队友连不上）",
+                             error=True)
+            return
+        # 房间名随邀请码一起走：队友粘贴后建好的频道**就叫这个名字**，
+        # 而不是"频道1"——省掉"这个频道到底是哪支队"的一次确认。
+        room_name = ""
+        # getattr：测试替身可能没有这个输入框（只实现被断言到的那部分接口）。
+        # 没有房间名不是错误——邀请码照样生成，只是队友那边看不到名字。
+        room_var = getattr(self, "_room_name_var", None)
+        if room_var is not None:
+            try:
+                room_name = (room_var.get() or "").strip()[:64]
+            except Exception:
+                room_name = ""
+        try:
+            code = invite.make_invite(addr, room_name)
+        except invite.InviteError as e:
+            self._set_status("生成邀请码失败：%s" % e, error=True)
+            return
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(code)
+        except Exception as e:
+            messagebox.showerror("复制邀请码", "写入剪贴板失败：%s\n\n邀请码：%s" % (e, code),
+                                 parent=self.root)
+            return
+        self._set_status("邀请码已复制：%s（发给队友，观看端粘贴即可）" % code)
+        log.info("已生成并复制邀请码（地址 %s）", addr)
+
     def _save_cfg(self, section=None):
         """保存配置；失败时把原因明示到状态栏（cfg-013，2026-09-24）。
 
@@ -547,6 +616,99 @@ class HostConsole:
         if not ok:
             self._set_status("保存失败：另一实例正占用配置，改动仅本次运行有效", error=True)
         return ok
+
+    def _save_room_name(self):
+        """保存小队房间名（v2.0 · P1）。
+
+        房间名**只影响显示**——不参与寻址、不参与鉴权，所以这里不做任何校验，
+        连"重名""超长"都不拦（超长截断到 64 字符，与 common 的字段上限一致）。
+
+        存的是 `host.room_name`；**立即生效**（下一拍房间广播就会带上新名字），
+        不需要重启服务。
+        """
+        name = (self._room_name_var.get() or "").strip()[:64]
+        host_cfg = self.runtime.cfg.get("host")
+        if not isinstance(host_cfg, dict):
+            self._set_status("配置结构异常，房间名未保存", error=True)
+            return
+        host_cfg["room_name"] = name
+        self._room_name_var.set(name)
+        if self._save_cfg("host"):
+            self._set_status("房间名已保存：%s" % (name or "（未命名）"))
+            # 立即广播一次：房间名变了，队友那边该看到新名字。
+            try:
+                self.runtime.broadcast_roster()
+            except Exception:
+                pass
+        else:
+            self._set_status("房间名保存失败（另一实例正占用配置）", error=True)
+
+    def _frp_paste_config(self):
+        """v2.0 · P0（一键接入）：粘贴 frpc 配置原文 → 自动填 token / 隧道 ID / 公网地址。
+
+        用户最常卡住的就是这三个字段：填错一个字符的症状是"连接提前关闭"，
+        而**两端日志都正常**——这类故障最难排查。粘贴一次配置把它们全填对，
+        比让用户对着控制台文档逐字段抄要可靠得多。
+
+        解析在 `invite.py`（纯函数，无副作用），这里只做 UI 接线：
+        读剪贴板 → 解析 → 回填字段 → 如实报告**哪些字段没找到**。
+
+        **不自动保存**：只回填输入框，由用户点「启动隧道」时统一保存——
+        自动保存会覆盖用户已填的其它字段，而这三项的改动应当可见、可撤销。
+        """
+        try:
+            text = self.root.clipboard_get()
+        except Exception as e:
+            messagebox.showerror(
+                "粘贴配置", "读取剪贴板失败：%s\n\n"
+                "请改用「Ctrl+V」把配置粘贴到下面的输入框里。" % e,
+                parent=self.root)
+            return
+        if not (text or "").strip():
+            messagebox.showinfo("粘贴配置", "剪贴板是空的。", parent=self.root)
+            return
+        try:
+            out = invite.parse_frpc_config(text)
+        except invite.InviteError as e:
+            messagebox.showerror(
+                "粘贴配置",
+                "没能从这段文本里读出隧道信息：\n\n%s\n\n"
+                "支持的格式示例：\n"
+                "  [common]\n"
+                "  server_addr = frps.example.com\n"
+                "  token = 你的访问密钥\n"
+                "  remote_port = 20001" % e,
+                parent=self.root)
+            return
+        filled = []
+        if out["token"]:
+            self._frp_token_var.set(out["token"])
+            filled.append("访问密钥")
+        if out["tunnel_ids"]:
+            self._frp_tunnel_var.set(out["tunnel_ids"])
+            filled.append("隧道 ID")
+        if out["public_addr"]:
+            self._frp_addr_var.set(out["public_addr"])
+            filled.append("公网地址")
+        missing = []
+        if not out["token"]:
+            missing.append("访问密钥 token")
+        if not out["public_addr"]:
+            missing.append("公网地址（需要 server_addr 与 remote_port 都在配置里）")
+        if missing:
+            # **如实报告缺哪几项**，不静默留空——静默留空的症状是"启动隧道
+            # 后连不上"，而用户完全不知道自己漏了什么。
+            messagebox.showwarning(
+                "粘贴配置",
+                "已填好：%s\n\n没能从配置里读出：%s\n\n"
+                "请手动补上后再启动隧道。" % ("、".join(filled) or "（无）",
+                                              "、".join(missing)),
+                parent=self.root)
+        else:
+            self._set_status("已从粘贴的配置填好：%s" % "、".join(filled))
+        log.info("粘贴 frpc 配置：填好 %s%s",
+                 "、".join(filled) or "（无）",
+                 ("；缺 %s" % "、".join(missing)) if missing else "")
 
     def _frp_start(self):
         """保存隧道配置并启动 frpc。

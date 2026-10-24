@@ -63,7 +63,14 @@ MAGIC_SERVER = b"OK02"
 #: 所以 (2,5) 观看端对 (2,4) 共享端只是反馈没人收，反之亦然，两种组合都照常工作。
 #: 握手主判仍是 MAGIC（旧客户端拒绝行为不变），proto 字段随认证期 CTRL 消息携带，
 #: 服务端据此判断对端能力（观看端以 auth_result.proto 的次版本号作为探测结果）。
-PROTOCOL_VERSION = (2, 5)
+#: v2.6（v2.0 · P1/P2/P3）：小队房间——`SHARE_REQUEST` / `SHARE_INVITE` /
+#: `SHARE_INVITE_REPLY` / `SHARE_DEMAND` 四个**控制消息**；`PEERS` 消息增加
+#: **可选键** `members`（房间成员全景，含没在共享的人）。
+#:
+#: 与 v2.5 一样**不动视频载荷布局**（`VIDEO_SEQ_MINOR` 仍是 4、帧头仍是 14 字节），
+#: 所以 2.0 ↔ 1.5.0 / 1.6.0 照常互连。旧端遇到新 action 一律静默忽略；
+#: 旧端读 `PEERS` 时只看 `peers` 键，**行为完全不变**。
+PROTOCOL_VERSION = (2, 6)
 
 #: 观看端要求的最低次版本：v2.2 的 proof 只签 nonce、且原实现信任对端下发的
 #: KDF 参数（auth-002）；新版只与 ≥ 该版本的共享端走挑战-应答，旧版本明确拒绝
@@ -164,6 +171,134 @@ class Act:
     # 观看端把"我这边看得卡"报给共享端，共享端判定该降谁的码率后，
     # 把建议码率发给真正持有编码器的那一端（MultiView 里可能是队友的机器）。
     FB_ADJUST = "fb_adjust"
+    # v2.0 · P1（小队房间）：观看端→共享端，请求队友开启共享（"我这边看不到你"）。
+    SHARE_REQUEST = "share_request"
+    # v2.0 · P1：共享端→目标成员，转发上面的请求（带请求者名字）。
+    # 成员端是**发起方**：收到后由成员自己决定开不开，host 不替成员开共享。
+    SHARE_INVITE = "share_invite"
+    # v2.0 · P1：成员端→共享端，对 SHARE_INVITE 的答复（接受/拒绝）。
+    SHARE_INVITE_REPLY = "share_invite_reply"
+    # v2.0 · P3（按需共享）：共享端→某个成员，"你这路上行当前有没有人看"。
+    # 无人订阅时成员端暂停采集与编码（**不��线**——断线会让观众的订阅失效）。
+    SHARE_DEMAND = "share_demand"
+
+
+# ---------------------------------------------------------------------------
+# v2.0 · P1（小队房间）：房间成员状态的字段口径——**两端共用的单一真源**
+# ---------------------------------------------------------------------------
+#
+# 为什么要共用一份定义：房间成员列表是**共享端组装的、观看端解析的**。
+# 两端各写一套字段名/类型判断的话，同一个成员会在两端显示成不同的样子
+# （共享端看到"在共享"、观看端看到"没共享"），而这种不一致极难从症状反推。
+#
+# 消息形态（`PEERS` 的**可选扩展键**，不是新 action）：
+#   {"action": "peers",
+#    "peers":  [...],      # 原有：共享者列表（旧观看端的唯一数据源，**不动**）
+#    "members":[ {...} ],  # 新增：房间成员全景（含没在共享的人）
+#    "room":   {"name": "..."}}
+#
+# 旧观看端只读 `peers` → 行为完全不变（源列表仍是"共享者卡片"）。
+# 新观看端读 `members` → 渲染"房间成员"列表。
+
+#: 房间成员行的字段上限（防止对端发超长字符串撑爆 UI/日志）。
+ROOM_MEMBER_NAME_MAX = 64
+
+
+def parse_room_members(msg):
+    """从一条 `PEERS` 消息里取出房间成员列表；返回 list[dict] 或 None。
+
+    **返回 None 表示"服务端没提供房间信息"**（旧版共享端，或消息里没有
+    `members` 键）。这个区分很重要：新观看端连到旧服务端时，房间区必须显示
+    "服务端未提供房间信息（版本过旧）"，而**不能**显示成"房间里只有我"——
+    后者会让用户以为队友没上线。
+
+    每个成员行的规范化字段：
+      id        str   "peer:<n>"（共享者）或 "viewer:<n>"（未共享的观众）
+      name      str   显示名（已截断到 ROOM_MEMBER_NAME_MAX）
+      addr      str   地址文本（可空）
+      sharing   bool  是否正在共享
+      watching  str   该成员当前在看哪个源（"local" / "peer:<n>"）
+      stale     bool  共享成员长时间无上行帧（B8 的"无信号"语义）
+      self      bool  该成员就是本机（自己看自己）
+
+    字段一律**夹紧/丢弃非法值**，不抛异常——这份数据来自对端，
+    畸形数据不该让观看端崩掉（对端可能是不兼容版本，也可能被中间人篡改）。
+    """
+    if not isinstance(msg, dict):
+        return None
+    rows = msg.get("members")
+    if not isinstance(rows, list):
+        return None
+    # v2.0 · P1：共享端在**每份发往单个客户端**的 roster 里带 `self_id`（该客户端
+    # 自己的房间成员 id）。host 的 roster 是一次快照发给所有人的，若把"哪一行是
+    # 我"写进共享的成员表，就必须给每个客户端各发一份不同的消息（O(N²) 的构造
+    # 成本）；改成一个**只针对收件人**的标量字段，成员表本身就能共享引用。
+    self_id = msg.get("self_id")
+    if not isinstance(self_id, str):
+        self_id = ""
+    out = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        mid = row.get("id")
+        if not isinstance(mid, str) or not mid:
+            continue
+        name = row.get("name")
+        if not isinstance(name, str):
+            name = ""
+        name = name.strip()[:ROOM_MEMBER_NAME_MAX]
+        addr = row.get("addr")
+        addr = addr.strip()[:ROOM_MEMBER_NAME_MAX] if isinstance(addr, str) else ""
+        watching = row.get("watching")
+        watching = watching if isinstance(watching, str) else "local"
+        out.append({
+            "id": mid,
+            "name": name,
+            "addr": addr,
+            "sharing": bool(row.get("sharing", False)),
+            "watching": watching,
+            "stale": bool(row.get("stale", False)),
+            "self": bool(row.get("self", False)) or (bool(self_id) and mid == self_id),
+        })
+    return out
+
+
+def room_name_of(msg):
+    """从一条 `PEERS` 消息里取房间名；返回 str（没有则空串）。
+
+    房间名是**可选**字段（旧共享端不带 `room` 键），所以这里返回空串而不是
+    None——空串与"没有房间名"在 UI 上是同一件事（显示频道名即可），
+    两种都不该让观看端崩掉。
+    """
+    if not isinstance(msg, dict):
+        return ""
+    room = msg.get("room")
+    if isinstance(room, dict):
+        name = room.get("name")
+    elif isinstance(room, str):
+        name = room
+    else:
+        name = ""
+    if not isinstance(name, str):
+        return ""
+    return name.strip()[:ROOM_MEMBER_NAME_MAX]
+
+
+def room_members_key(members):
+    """把成员列表压成一个可比较的键；用于"有没有变化"的判定。
+
+    只取**会变的展示字段**：`id` / `name` / `sharing` / `watching` / `stale`。
+    不取 `addr`——地址不会在一次连接周期内变，纳入只会让键无谓地抖动。
+
+    用键而不是逐字段深比：深比要在 1 秒节拍里反复做，键比较是一次 join。
+    """
+    if not members:
+        return ()
+    return tuple(
+        (m.get("id"), m.get("name"), bool(m.get("sharing")),
+         m.get("watching"), bool(m.get("stale")))
+        for m in members if isinstance(m, dict)
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -358,7 +493,7 @@ VIDEO_FLAG_KEY = 0x01
 
 #: 品牌与应用信息
 APP_NAME = "队友视野"
-APP_VERSION = "1.6.0"
+APP_VERSION = "2.0.0"
 APP_COPYRIGHT = "Copyright © 2026 TeamVision Team"
 #: 作者署名（显示于启动画面与 exe 版本信息）
 APP_AUTHOR = "by 西琳"
@@ -404,6 +539,9 @@ DEFAULT_CONFIG = {
         # 需要局域网直连时在共享端控制台把监听地址改成 0.0.0.0；公网共享走 frp 隧道。
         "listen_host": "127.0.0.1",
         "port": 5700,
+        # v2.0 · P1（小队房间）：房间名。**可选**——空串表示"没起名"，
+        # 观看端这时显示频道名而不是空白。房间名只影响显示，不参与任何鉴权或寻址。
+        "room_name": "",
         "fps": 30,
         "jpeg_quality": 80,
         "scale": 1.0,

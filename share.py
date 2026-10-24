@@ -54,6 +54,12 @@ class ScreenShareSession:
         self._name = name
         self._stop = threading.Event()
         self._key_evt = threading.Event()
+        # v2.0 · P3（按需共享）：当前是否**有人在看**。
+        # 置位 = 有订阅者（正常上传）；清零 = 无人订阅（暂停采集与编码，连接保持）。
+        # 默认置位：**没人下发 SHARE_DEMAND 时必须照常上传**——把"按需"做成
+        # 默认开启会让"共享开着但对方看不到"变成常态故障。
+        self._demand = threading.Event()
+        self._demand.set()
         host_cfg = ((cfg or {}).get("host", {})) if isinstance(cfg, dict) else {}
         host_cfg = host_cfg if isinstance(host_cfg, dict) else {}
         capture_cfg = host_cfg.get("capture")
@@ -157,6 +163,25 @@ class ScreenShareSession:
         """线程安全：请求尽快补一帧可独立解码的帧（host 转达的 req_keyframe）。"""
         self._key_evt.set()
 
+    def set_demand(self, active):
+        """v2.0 · P3（按需共享）：设置"当前有没有人在看"。
+
+        - `active=True`：恢复采集与编码（有人在订阅）。
+        - `active=False`：**暂停采集与编码**，但**连接与通道保持**。
+
+        为什么是"暂停"而不是"断开"：断开会让观众端的订阅失效——观众那边
+        正在看的一路会突然断流，而观众其实还在线、只是此刻没人看他。
+
+        暂停时**保留最后一帧**（`last_frame` / `last_packed` 不清），恢复瞬间
+        能立刻补出画面，而不是重新编码一整轮 GOP。
+
+        线程安全：只置/清一个 Event，上传线程下一轮循环就能看到。
+        """
+        if active:
+            self._demand.set()
+        else:
+            self._demand.clear()
+
     def apply_feedback(self, fb):
         """按观看端反馈下调上行码率；返回调整后的码率（Kbps），未调整返回 None。
 
@@ -248,6 +273,19 @@ class ScreenShareSession:
         try:
             while not self._stop.is_set():
                 t0 = time.perf_counter()
+                # v2.0 · P3（按需共享）：没人订阅时**不 grab 画面**——省 CPU 与上行。
+                # 连接与通道保持（**不**断开），观众端的订阅不失效。
+                # 保留 last_frame/last_packed：恢复瞬间能立刻补出画面。
+                if not self._demand.is_set():
+                    # 等待期间仍响应"请求关键帧"：有观众刚订阅过来时，
+                    # host 会转达 req_keyframe，这里直接用最后一帧应答，
+                    # 让对方立刻看到画面而不是等下一个 GOP。
+                    if self._key_evt.is_set() and last_packed is not None:
+                        if self._send_key_response(last_frame, last_packed,
+                                                   last_is_video):
+                            self._key_evt.clear()
+                    time.sleep(min(0.1, interval))
+                    continue
                 # net-051（v2.5）：久未收到"卡"的反馈 → 码率往配置值回升一档。
                 # 放在循环头部：恢复是"没有消息时"发生的事，不能等下一条反馈才想起来。
                 self._maybe_restore_bitrate()

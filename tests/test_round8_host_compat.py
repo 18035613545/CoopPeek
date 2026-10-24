@@ -188,12 +188,19 @@ class TestRejectWiringInAllThreeEntries(unittest.TestCase):
         self.assertNotIn("legacy_warned", src)   # 去重标志随拒绝一起退休
 
     def test_optional_phase_rejects(self):
-        """准入关闭路径：拒绝后必须 close + 返回 False（不是只发一句就放行）。"""
+        """准入关闭路径：拒绝后必须 close + 返回 False（不是只发一句就放行）。
+
+        net-049（2026-10-24）：回包不再就地拼 `{"action": Act.AUTH_RESULT, ...}`，
+        而是走统一出口 `_auth_result()`（**必带 proto**）。断言跟着改成
+        "调用 `_auth_result`"——`AUTH_RESULT` 这个字面量现在只在
+        `_auth_msg_body` 里出现一次，而那正是"字段必然齐全"的唯一保证点
+        （见 `TestAuthResultAlwaysCarriesProto`）。
+        """
         src = self._src(host._auth_optional_phase)
         self.assertIn("_legacy_viewer_seq_reason", src)
         idx = src.index("_legacy_viewer_seq_reason")
         tail = src[idx:idx + 400]
-        self.assertIn("AUTH_RESULT", tail)
+        self.assertIn("_auth_result", tail)
         self.assertIn("sock.close()", tail)
         self.assertIn("return False, None", tail)
 
