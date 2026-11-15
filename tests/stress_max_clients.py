@@ -34,7 +34,7 @@ CONFIG = os.path.join(ROOT, "config.json")
 PY = os.environ.get("E2E_PYTHON", r"F:/conda/envs/fps-screen/python.exe")
 PORT = int(os.environ.get("E4_STRESS_PORT", "5799"))
 CAP = 32
-LOG_DIR = os.path.join(tempfile.gettempdir(), "teamvision_e4_stress")
+LOG_DIR = os.path.join(tempfile.gettempdir(), "cooppeek_e4_stress")
 
 k32 = ctypes.windll.kernel32
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
@@ -113,7 +113,7 @@ def probe_handshake(timeout=3.0):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="TeamVision E4 压测：max_clients 门控 + fd 泄漏")
+    ap = argparse.ArgumentParser(description="CoopPeek E4 压测：max_clients 门控 + fd 泄漏")
     ap.add_argument("--n", type=int, default=100, help="握手前空连接数，默认 100")
     args = ap.parse_args()
 
@@ -122,7 +122,7 @@ def main():
         return 2
 
     os.makedirs(LOG_DIR, exist_ok=True)
-    backup = os.path.join(tempfile.gettempdir(), "teamvision_e4_stress_config.bak")
+    backup = os.path.join(tempfile.gettempdir(), "cooppeek_e4_stress_config.bak")
     shutil.copy2(CONFIG, backup)
     failures = []
     host_p = None

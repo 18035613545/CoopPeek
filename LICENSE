@@ -1,11 +1,11 @@
-队友视野 TeamVision 软件许可协议（非商业用途）
+联机一眼 CoopPeek 软件许可协议（非商业用途）
 
-Copyright (c) 2026 TeamVision Team · by 西琳。保留所有权利。
+Copyright (c) 2026 CoopPeek Team · by 西琳。保留所有权利。
 
 一、授权范围
 在遵守本协议全部条款的前提下，作者授予您一项有限的、不可转让、不可再授权、
 可撤销的使用许可，允许您出于**个人学习与非商业目的**使用、复制本项目及其产物
-（包括但不限于源代码、可执行文件 fps-host.exe / fps-viewer.exe 与安装包）。
+（包括但不限于源代码、可执行文件 cooppeek-host.exe / cooppeek-viewer.exe 与安装包）。
 
 二、禁止商业用途
 未经作者事先书面许可，**严禁**将本项目或其任何产物、衍生作品用于任何商业用途，
@@ -17,7 +17,7 @@ Copyright (c) 2026 TeamVision Team · by 西琳。保留所有权利。
 
 三、分发与修改
 1. 您可以为非商业目的复制、分发本项目，但必须完整保留本协议、版权声明
-   （"Copyright (c) 2026 TeamVision Team · by 西琳"）及"禁止商业用途"标注，
+   （"Copyright (c) 2026 CoopPeek Team · by 西琳"）及"禁止商业用途"标注，
    不得删除或篡改；
 2. 您可以为非商业目的修改本项目，但衍生作品同样受本协议约束，且不得以任何形式
    用于商业用途；

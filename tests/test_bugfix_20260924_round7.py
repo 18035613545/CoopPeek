@@ -622,7 +622,7 @@ class TestLogPruning(unittest.TestCase):
         logs = tempfile.TemporaryDirectory()
         self.addCleanup(logs.cleanup)
         for i in range(logger_mod._KEEP_DIAGS + 3):
-            p = os.path.join(logs.name, "TeamVision-diag-20260920-0000%02d-pid1.zip" % i)
+            p = os.path.join(logs.name, "CoopPeek-diag-20260920-0000%02d-pid1.zip" % i)
             with open(p, "wb") as f:
                 f.write(b"PK")
             os.utime(p, (time.time() + i, time.time() + i))   # 新的在后

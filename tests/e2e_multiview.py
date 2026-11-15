@@ -44,7 +44,7 @@ CONFIG = os.path.join(ROOT, "config.json")
 PY = os.environ.get("E2E_PYTHON", r"F:/conda/envs/fps-screen/python.exe")
 HOST = PY  # 调用方须用 fps-screen python 运行本脚本
 PORT = int(os.environ.get("E2E_PORT", "5792"))
-APP_TITLE = "TeamVision"
+APP_TITLE = "CoopPeek"  # 仅用于打印；窗口匹配靠「画面控制台」子串，与产品名解耦
 
 HWND_TOPMOST, HWND_NOTOPMOST = -1, -2
 SWP_NOMOVE, SWP_NOSIZE, SWP_NOACTIVATE = 0x0002, 0x0001, 0x0010
@@ -556,7 +556,7 @@ def main():
     # 改为先判存在并给出可操作提示，避免丑陋 traceback。
     if not os.path.exists(CONFIG):
         print("config.json 不存在（全新克隆？）。本测试需基于既有配置运行；"
-              "请先启动一次 fps-host\\fps-host.exe / fps-viewer\\fps-viewer.exe "
+              "请先启动一次 cooppeek-host\\cooppeek-host.exe / cooppeek-viewer\\cooppeek-viewer.exe "
               "（或源码 python host.py）生成默认 config.json 后重试。",
               flush=True)
         sys.exit(2)

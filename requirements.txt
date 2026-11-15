@@ -4,6 +4,13 @@
 # 下限锚定到与实测兼容的版本、上限挡住下一个大版本（破坏性变更通常发生在大版本）。
 # 注释里的「实测」= 本项目实际跑通 H.264/NVENC 的 fps-screen 环境版本（2026-09-03）。
 mss>=9.0.1,<11              # 实测 10.2.0
+# UI 框架（v2.1 起从 Tk 迁至 Qt）：圆角/半透明/阴影/QSS 分层是 KOOK 风格观感的前提，
+# 而 Tk 只能靠图片元素伪造圆角、且无阴影与动效。
+# 下界 6.6：Qt 6.6 起 QSS 对 border-radius + 半透明背景的组合在 Windows 上表现稳定。
+# 上界 <7：Qt 大版本变更会重排 QSS 选择器与高 DPI 策略，属破坏性变更。
+# 实测 6.9.2（Windows build 26100）；cp39-abi3 wheel 对 Python 3.10 可用。
+# 体积代价：安装包增量需按 build_exe.bat 实测（见 docs/install.md）。
+PySide6>=6.6,<7
 # 阶段 B1（优化方案 2026-09-17）：opencv-python → headless。本项目 UI 全走 Tk，从不调用
 # cv2.imshow/waitKey/namedWindow，headless 在 Linux/CI 上不会拖入 Qt/GTK 依赖链；
 # Windows 上两者 wheel 内容等价（仅元数据差异），体积中性。

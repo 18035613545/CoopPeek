@@ -35,7 +35,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONFIG = os.path.join(ROOT, "config.json")
 PY = os.environ.get("E2E_PYTHON", r"F:/conda/envs/fps-screen/python.exe")
 PORT = int(os.environ.get("E4_SOAK_PORT", "5798"))
-LOG_DIR = os.path.join(tempfile.gettempdir(), "teamvision_e4_soak")
+LOG_DIR = os.path.join(tempfile.gettempdir(), "cooppeek_e4_soak")
 
 k32 = ctypes.windll.kernel32
 psapi = ctypes.windll.psapi
@@ -122,7 +122,7 @@ def median(vals):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="TeamVision E4 长稳：viewer 收流 RSS 漂移监测")
+    ap = argparse.ArgumentParser(description="CoopPeek E4 长稳：viewer 收流 RSS 漂移监测")
     ap.add_argument("--minutes", type=float, default=480.0, help="总时长（分钟），默认 8h")
     ap.add_argument("--interval", type=float, default=300.0, help="采样间隔（秒），默认 5min")
     ap.add_argument("--drift", type=float, default=0.20, help="RSS 相对基线的失败阈值，默认 20%%")
@@ -136,7 +136,7 @@ def main():
         return 2
 
     os.makedirs(LOG_DIR, exist_ok=True)
-    backup = os.path.join(tempfile.gettempdir(), "teamvision_e4_soak_config.bak")
+    backup = os.path.join(tempfile.gettempdir(), "cooppeek_e4_soak_config.bak")
     shutil.copy2(CONFIG, backup)
     try:
         with open(CONFIG, encoding="utf-8") as f:

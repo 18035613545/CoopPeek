@@ -49,7 +49,7 @@ def _splash_path():
 
 def _brand_text():
     """返回产品名文字（common 常量缺失时回退默认值）。"""
-    name = getattr(common, "APP_NAME", "队友视野")
+    name = getattr(common, "APP_NAME", "联机一眼")
     ver = getattr(common, "APP_VERSION", "1.0.0")
     return "%s v%s" % (name, ver)
 

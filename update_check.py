@@ -37,7 +37,7 @@ from common import APP_VERSION, data_dir
 
 log = logger_mod.get_logger()
 
-REPO = "18035613545/TeamVision"
+REPO = "18035613545/CoopPeek"
 RELEASES_LIST_URL = "https://api.github.com/repos/%s/releases?per_page=10" % REPO
 RELEASES_URL = "https://github.com/%s/releases" % REPO
 #: 隧道服务商控制台（共享端「公网地址」旁的链接）。穿透本身是外部工具，

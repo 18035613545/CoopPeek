@@ -1,11 +1,11 @@
 # UTF-8
 #
 # PyInstaller --version-file 版本信息文件（中文简体，Unicode 编码）
-# 供 fps-host.exe / fps-viewer.exe 使用
+# 供 cooppeek-host.exe / cooppeek-viewer.exe 使用
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(1, 5, 0, 0),
-    prodvers=(1, 5, 0, 0),
+    filevers=(2, 0, 0, 0),
+    prodvers=(2, 0, 0, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -18,14 +18,14 @@ VSVersionInfo(
       [
         StringTable(
           u'080404b0',
-          [StringStruct(u'CompanyName', u'TeamVision · by 西琳'),
-           StringStruct(u'FileDescription', u'队友视野 - 队友实时画面传输程序'),
-           StringStruct(u'FileVersion', u'1.5.0'),
-           StringStruct(u'InternalName', u'TeamVision'),
-           StringStruct(u'LegalCopyright', u'Copyright (c) 2026 TeamVision Team · by 西琳 · 禁止商业用途'),
-           StringStruct(u'OriginalFilename', u'TeamVision.exe'),
-           StringStruct(u'ProductName', u'队友视野 TeamVision'),
-           StringStruct(u'ProductVersion', u'1.5.0')])
+          [StringStruct(u'CompanyName', u'CoopPeek · by 西琳'),
+           StringStruct(u'FileDescription', u'联机一眼 - 联机队友实时画面共享工具'),
+           StringStruct(u'FileVersion', u'2.0.0'),
+           StringStruct(u'InternalName', u'CoopPeek'),
+           StringStruct(u'LegalCopyright', u'Copyright (c) 2026 CoopPeek Team · by 西琳 · 禁止商业用途'),
+           StringStruct(u'OriginalFilename', u'CoopPeek.exe'),
+           StringStruct(u'ProductName', u'联机一眼 CoopPeek'),
+           StringStruct(u'ProductVersion', u'2.0.0')])
       ]),
     VarFileInfo([VarStruct(u'Translation', [2052, 1200])])
   ]

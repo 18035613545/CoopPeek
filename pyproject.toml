@@ -10,9 +10,15 @@
 # 扫过 `tests/`，实测该目录 89 处违规，其中就有 `F821 Undefined name 'fy2'`
 # （tests/test_panel_float_no_overlap.py 的 T-14 核心不变量，被 `or` 短路掩盖到
 # 从未求值）与 `F823 Local variable 'delay' referenced before assignment`。
-# 范围由此扩到 `tests/`：CI 的调用清单是 `ruff check *.py tests`。
+# 范围由此扩到 `tests/`。
 #
-# 强制范围由 CI 的调用清单决定（`ruff check *.py tests`）。per-file-ignores 只写
+# 2026-11-12（v2.1，UI 迁至 PySide6）：同一类缺口第三次出现——新增的 `ui/` 包
+# 一开始也不在清单里。这不是推测：本次把 `ui` 纳入后，实测立刻查出 12 处
+# 违规（9 处未使用导入 + 3 处 B905 无 strict 的 zip），其中 B905 那三处正是
+# "按等长假设写的 zip"，一旦上游长度不符就会静默少更新一行。范围由此扩到
+# `ui/`：CI 的调用清单是 `ruff check *.py tests ui`。
+#
+# 强制范围由 CI 的调用清单决定（`ruff check *.py tests ui`）。per-file-ignores 只写
 # 具体文件/目录 + 具体规则号、不写 "*.py" 兜底——ruff 对多条匹配的 per-file-ignores
 # 取并集，兜底会把核心文件一起豁免掉。
 [tool.ruff]

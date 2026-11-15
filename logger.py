@@ -17,7 +17,7 @@ import tempfile
 import threading
 import time
 
-from common import data_dir, exe_dir
+from common import APP_ID, data_dir, exe_dir
 
 #: 全局日志器名称
 LOGGER_NAME = "sakura"
@@ -173,13 +173,13 @@ class _DateRotatingFileHandler(logging.handlers.RotatingFileHandler):
                     # dist-020（2026-10-09）：这行原本是 `log.debug(...)`，`log` 未定义（F821）。
                     _bootstrap_note("日志清理跳过 %s（被占用/只读？）", name)
                     continue
-            # ③ dist-018（2026-09-24）：诊断包（TeamVision-diag-*.zip）也落在 logs 目录，
+            # ③ dist-018（2026-09-24）：诊断包（<APP_ID>-diag-*.zip）也落在 logs 目录，
             #    而本函数的筛选口径只认 `app_*` + `.log` → 多次导出（崩溃排障常连点几次）
             #    后无界堆积，且按支持提示"把 logs 里的包发出去"时易拿错陈旧包
             #    （内含旧内网地址、用户名等线索）。只保留最近 _KEEP_DIAGS 个。
             diags = []
             for name in os.listdir(self._log_dir):
-                if name.startswith("TeamVision-diag-") and name.endswith(".zip"):
+                if name.startswith("%s-diag-" % APP_ID) and name.endswith(".zip"):
                     try:
                         st = os.stat(os.path.join(self._log_dir, name))
                     except OSError:
@@ -260,7 +260,7 @@ def _writable_log_dir():
     安装到 Program Files 后非管理员运行时 exe_dir()/logs 不可写，原代码在 import 期
     os.makedirs 直接抛 PermissionError，窗口都不出现。这里依次尝试：
     可写数据目录（common.data_dir()，与 config.json/accounts.json 同一目录）
-    → exe_dir()/logs → 临时目录/TeamVision-logs，对每个候选实际写一个探测文件验证可写，
+    → exe_dir()/logs → 临时目录/<APP_ID>-logs，对每个候选实际写一个探测文件验证可写，
     返回第一个可用目录；全不可写返回 None。
 
     第 102 条：改为优先跟随 common.data_dir()，让配置、账户、日志落在同一处，
@@ -271,7 +271,7 @@ def _writable_log_dir():
     if base:
         candidates.append(os.path.join(base, "logs"))
     candidates.append(os.path.join(exe_dir(), "logs"))
-    candidates.append(os.path.join(tempfile.gettempdir(), "TeamVision-logs"))
+    candidates.append(os.path.join(tempfile.gettempdir(), "%s-logs" % APP_ID))
     for d in candidates:
         try:
             os.makedirs(d, exist_ok=True)

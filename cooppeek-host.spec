@@ -5,6 +5,10 @@ from PyInstaller.utils.hooks import collect_all
 # 收集 PyAV（FFmpeg DLL 位于 av.libs）：H.264 硬件/软件视频编码
 _av_datas, _av_binaries, _av_hiddenimports = collect_all('av')
 
+# v2.1（UI 迁至 PySide6）：理由同 cooppeek-viewer.spec——完整收集后按模块精确剔除，
+# 平台插件 platforms/qwindows.dll 缺失会导致"双击无反应"。
+_pyside_datas, _pyside_binaries, _pyside_hiddenimports = collect_all('PySide6')
+
 # 启动图 splash.png 内嵌进 exe：splash.py 冻结时从 sys._MEIPASS/assets 读取，
 # 程序自带启动图，不再依赖 exe 同级的 assets 目录。
 _splash_datas = [('assets/splash.png', 'assets')]
@@ -12,27 +16,27 @@ _splash_datas = [('assets/splash.png', 'assets')]
 a = Analysis(
     ['host.py'],
     pathex=['vendor'],
-    binaries=_av_binaries,
-    datas=_av_datas + _splash_datas,
-    hiddenimports=['dxcam'] + _av_hiddenimports,
+    binaries=_av_binaries + _pyside_binaries,
+    datas=_av_datas + _pyside_datas + _splash_datas,
+    hiddenimports=['dxcam'] + _av_hiddenimports + _pyside_hiddenimports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
     # 阶段 B1（优化方案 2026-09-17）：显式排除用不到的重模块，防止在"非干净"构建机上
     # 被依赖图意外吸入（当前实测环境中它们本就不在图中，收益≈0，属防御性配置）。
-    # tkinter 绝不能出现在这里——host_ui.py 的 UI 全靠它。
+    # v2.1：UI 已迁到 PySide6，**不得**再排除 PySide6（此前排除是因为 UI 是 Tk）。
     excludes=[
         'unittest', 'doctest', 'pydoc', 'test', 'lib2to3',
         'distutils', 'setuptools', 'pkg_resources', 'pip', 'wheel',
         'IPython', 'jupyter', 'pytest',
-        'matplotlib', 'scipy', 'pandas', 'PyQt5', 'PyQt6', 'PySide2', 'PySide6', 'wx',
+        'matplotlib', 'scipy', 'pandas', 'PyQt5', 'PyQt6', 'PySide2', 'wx',
     ],
     noarchive=False,
     optimize=0,
 )
 
 # dist-025（2026-09-24）：dxcam/comtypes 是纯 Python 包，PyInstaller 会把它们编进 exe 内嵌的
-# PYZ（实测 dist\fps-host\_internal 下没有任何 dxcam/comtypes 文件），所以
+# PYZ（实测 dist\cooppeek-host\_internal 下没有任何 dxcam/comtypes 文件），所以
 # build_installer.bat 里那种 if exist 产物守卫查不到它们。干净克隆/CI（vendor\ 被 .gitignore，需按
 # docs/install.md §6.2/§6.3 离线装入）缺 dxcam 时 PyInstaller 只记一条 hidden import 警告继续
 # 出包，host 运行期静默退回 mss → 独占全屏黑屏，而安装包照报“已生成”。这里直接在分析结果
@@ -54,6 +58,17 @@ _B1_PRUNE = ('cv2\\opencv_videoio_ffmpeg', 'pil\\_avif', 'pil\\_webp')
 a.binaries = [b for b in a.binaries
               if not any(p in b[0].lower().replace('/', '\\') for p in _B1_PRUNE)]
 
+# v2.1（UI 迁至 PySide6）：平台插件硬校验。Qt 缺 platforms\qwindows.dll 时进程能起来、
+# 窗口却永远不出现、控制台也无输出（console=False），是"双击没反应"最贵的一种形态。
+# 口径与上面的 dxcam 校验一致：缺即失败并给出可执行的中文原因。
+_qt_platform = [b for b in a.binaries
+                if b[0].lower().replace('/', '\\').endswith('platforms\\qwindows.dll')]
+if not _qt_platform:
+    raise SystemExit(
+        "[错误] 产物缺 Qt 平台插件 platforms\\qwindows.dll：GUI 窗口将无法创建（进程会静默"
+        "退出，用户看到的是「双击 exe 没反应」）。请确认 requirements.txt 里的 PySide6 已装入"
+        " fps-screen 环境后重跑 build_exe.bat。")
+
 pyz = PYZ(a.pure)
 
 # 第 131 条：由 onefile 改为 onedir（COLLECT）。
@@ -67,7 +82,7 @@ exe = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name='fps-host',
+    name='cooppeek-host',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -90,5 +105,5 @@ coll = COLLECT(
     strip=False,
     upx=False,
     upx_exclude=[],
-    name='fps-host',
+    name='cooppeek-host',
 )

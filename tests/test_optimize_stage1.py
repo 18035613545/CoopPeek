@@ -9,6 +9,10 @@
 
 hermetic：用 socket.socketpair() 提供真实 fd（select 需要真 socket），runtime 用
 MagicMock 提供 clients/clients_lock/stop_event/broadcast_roster。
+
+v2.1：本文件必须**在模块级**先建好 QApplication。绘制链会走到 QPixmap，而 Qt 在
+没有 QGuiApplication 时创建 QPixmap 不是抛 Python 异常，而是直接让进程死掉
+（退出码 0xC0000409，runner 拿不到任何结果）。
 """
 import copy
 import json
@@ -28,6 +32,21 @@ import numpy as np
 import common
 import host
 import viewer
+
+
+def _ensure_qapp():
+    """建（或复用）QApplication。必须在任何 QPixmap 之前调用。"""
+    try:
+        from PySide6.QtWidgets import QApplication
+    except Exception:
+        return None
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+    return app
+
+
+_QAPP = _ensure_qapp()
 
 viewer._load_heavy()  # A3（第 133 条）：本文件 patch 真实 cv2 的属性，先触发惰性加载
 
@@ -573,20 +592,21 @@ class TestAuthMessageVisible(unittest.TestCase):
         self.assertEqual(snap[0]["auth_msg"], "用户名或密码错误")
 
     def test_panel_preview_shows_auth_reason(self):
-        # 不建真实 Tk：同一进程里反复创建/销毁 Tcl 解释器会在 GC 时触发
-        # "Tcl_AsyncDelete: async handler deleted by the wrong thread" 硬崩溃，
-        # 这里用 MagicMock 断言 configure 的实参即可（真实 Tk 路径由 stage0 覆盖）。
+        """认证失败原因必须显示在预览信息行上（原实现 auth_msg 只写不读）。
+
+        v2.1：预览信息与占位文字统一走 `panel.set_preview_text(text, info)` /
+        `set_preview_pixmap(pix, info)`，不再直接 configure Tk Label。
+        """
         app = viewer.ViewerApp.__new__(viewer.ViewerApp)
         app.running = True
         app.panel = mock.MagicMock()
         app._panel_visible = lambda: True
+        app._schedule_panel_refresh = lambda fn, ms: None
         app.active_idx = 0
         app._panel_selected = None
         app._panel_last_idx = -1
         app._panel_last_serial = -1
         app._panel_photo = None
-        app._preview_label = mock.MagicMock()
-        app._preview_info = mock.MagicMock()
         ch = mock.MagicMock()
         ch.lock = threading.RLock()
         ch.name = "alice"
@@ -598,10 +618,11 @@ class TestAuthMessageVisible(unittest.TestCase):
 
         app._panel_refresh_preview()
 
-        info_texts = [c.kwargs.get("text") for c in app._preview_info.configure.call_args_list]
-        self.assertTrue(any(t and "用户名或密码错误" in t for t in info_texts), info_texts)
-        # 同时验证 A3 的清理写法（image="" 而不是 None）
-        self.assertEqual(app._preview_label.configure.call_args.kwargs.get("image"), "")
+        call = app.panel.set_preview_text.call_args
+        self.assertIsNotNone(call, "认证失败时没有写入预览占位文字")
+        text, info = call.args[:2]
+        self.assertEqual(text, "暂无画面")
+        self.assertIn("用户名或密码错误", info, "预览信息行没带上认证失败原因")
 
 
 # ---------------------------------------------------------------- B4：控制消息写入失败
@@ -697,17 +718,18 @@ class TestNoRedundantFrameCopy(unittest.TestCase):
 
         captured = []
 
-        def fake_resize(src, size, interpolation=None):
+        def fake_pixmap(src, fw, fh):
             captured.append(src)
             raise RuntimeError("stop here")
 
-        # 阶段 A1 起全帧的第一个消费者是 cv2.resize（先缩放后转换），B5 的"只取引用"
-        # 语义随之下移：这里断言 resize 收到的是同一对象，而非任何 copy。
-        with mock.patch.object(viewer.cv2, "resize", fake_resize):
+        # 阶段 A1 起"全帧的第一个消费者"是缩略图生成；B5 的"只取引用"语义随之下移：
+        # 这里断言 `_preview_pixmap` 收到的是同一对象，而非任何 copy。
+        # v2.1：缩放搬进 `_preview_pixmap`（QImage.scaled），cv2 已不参与。
+        with mock.patch.object(viewer.ViewerApp, "_preview_pixmap", staticmethod(fake_pixmap)):
             app._panel_refresh_preview()
 
         self.assertTrue(captured)
-        self.assertIs(captured[0], frame)
+        self.assertIs(captured[0], frame, "预览链对帧做了拷贝（B5：应只取引用）")
 
 
 # ---------------------------------------------------------------- B6：解码代数校验

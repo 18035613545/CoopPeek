@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""FPS 画面共享主机端：屏幕采集（mss/dxgi）+ H.264 视频编码（NVENC 硬件/x264 回退）+
+"""画面共享主机端：屏幕采集（mss/dxgi）+ H.264 视频编码（NVENC 硬件/x264 回退）+
 TCP 广播 + 樱花 frpc 集成 + 图形控制台。
 
 第七轮优化（pro-video-codec）：
@@ -1114,7 +1114,7 @@ class FrpManager:
                 raw_dir = os.path.dirname(frpc_path)
                 if raw_dir:
                     search_dirs.append(raw_dir if os.path.isabs(raw_dir) else os.path.join(exe_dir(), raw_dir))
-                # app_dirs()：onedir 打包时 exe 在 <安装根>\fps-host\，frpc.exe 通常
+                # app_dirs()：onedir 打包时 exe 在 <安装根>\cooppeek-host\，frpc.exe 通常
                 # 放在安装根，因此除了 exe 目录还要搜上一级
                 search_dirs.extend(app_dirs())
                 # SakuraFrpLauncher 的默认安装目录（用户常见安装位置）
@@ -4512,7 +4512,7 @@ def print_public_addr(cfg):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="FPS 画面共享主机端（屏幕采集 + JPEG 编码 + TCP 广播 + 樱花 frpc）")
+    parser = argparse.ArgumentParser(description="画面共享主机端（屏幕采集 + JPEG 编码 + TCP 广播 + 樱花 frpc）")
     parser.add_argument("--port", type=int, help="可选：覆盖配置中的监听端口（会持久化到 config.json）")
     parser.add_argument("--console", action="store_true", help="强制命令行模式（不显示图形控制台）")
     args = parser.parse_args()
@@ -4592,8 +4592,15 @@ def main():
     gui = None
     if not args.console:
         try:
-            # ui-020：DPI 已在上方（建 splash 之前）声明，此处不再重复调用——
-            # 重复调用的返回值恒 False，只会制造误导。
+            # ui-020：DPI 已在上方（建 splash 之前）声明，此处不再重复调用。
+            #
+            # v2.1 订正（2026-11-12 实测）：原注释写"重复调用的返回值恒 False"，
+            # 这句是错的。`enable_dpi_awareness()` 的三级回退里第二级
+            # `SetProcessDpiAwareness(2)` 在进程**已经是 PER_MONITOR** 时同样返回
+            # S_OK，于是函数返回 True——即"重复调用恒 False"不成立，而"返回 True
+            # 就等于升到了 PerMonitorV2"同样不成立（V1 与 V2 在该 API 上无法区分）。
+            # 真正的判据是复查上下文等级（见 ui/dpi.py 的 declared_per_monitor_v2）。
+            # 行为不变：仍然不重复调用，因为多调一次没有收益，只会制造这种误导。
             import host_ui
             gui = host_ui.HostConsole(runtime)
         except Exception as e:

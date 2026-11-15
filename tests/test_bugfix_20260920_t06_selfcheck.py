@@ -344,11 +344,23 @@ class TestDpiDeclaredBeforeFirstWindow(unittest.TestCase):
                          "声明失败完全静默：面板/日志无从知道（第 36 条的原症状）")
 
     def test_viewer_order(self):
+        """观看端 DPI 声明必须早于**任何窗口**。
+
+        v2.1：splash 不再是 `tk.Tk()`，而是 `ui.splash.create_splash()`（Qt 窗口）。
+        约束的对象没变——Windows 在进程创建第一个 HWND 时就把 DPI 感知定死
+        （第 36 条 / ui-020），顺序错了之后再声明服务端直接 E_ACCESSDENIED。
+        因此断言改为"声明早于 create_splash"。
+        """
         dpi = self._first(viewer.main, "enable_dpi_awareness")
-        tk = self._first(viewer.main, "Tk")
-        self.assertLess(dpi[0], tk[0],
-                        "观看端 DPI 声明晚于 splash 的 tk.Tk()：高缩放下文字发虚"
+        splash = self._first(viewer.main, "create_splash")
+        self.assertLess(dpi[0], splash[0],
+                        "观看端 DPI 声明晚于 splash 创建：高缩放下文字发虚"
                         "（与 host 侧顺序应当一致）")
+
+    def test_viewer_does_not_create_tk_window(self):
+        """main() 里不得再出现 `tk.Tk()`（Tk 与 Qt 抢同一个消息循环）。"""
+        self.assertEqual(self._calls(viewer.main, "Tk"), [],
+                         "main() 仍建 Tk 根窗口：与 Qt 主循环冲突，会留幽灵窗")
 
     def test_heavy_imports_do_not_preempt_the_declaration(self):
         """声明必须早于任何会自己抬 DPI 等级的导入（dxcam 在模块级调 SetProcessDpiAwareness）。

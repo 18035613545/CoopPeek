@@ -382,18 +382,23 @@ class TestPollTextBranchBookkeeping(unittest.TestCase):
 
 
 class TestPollUsesRealBookkeeping(unittest.TestCase):
-    """结构侧证据：文字分支的三行簿记确实写在真实源码里（范式同 item97 第三段）。"""
+    """结构侧证据：文字分支的三行簿记确实写在真实源码里（范式同 item97 第三段）。
+
+    v2.1：`poll` 的主体拆进了 `_poll_once`（`poll` 只留 try/finally 与退避回写），
+    因此结构断言改看 `_poll_once`。要守的东西完全没变：三行簿记必须在文字分支里、
+    且早退判据必须含 status 维度。
+    """
 
     def test_text_branch_records_all_three_fields(self):
         import inspect
         import re
-        src = inspect.getsource(viewer.ViewerApp.poll)
+        src = inspect.getsource(viewer.ViewerApp._poll_once)
         self.assertRegex(src, r"self\._last_frame_serial\s*=\s*serial",
-                         "poll 里找不到文字分支的 serial 落账（ui-029 回退）")
+                         "_poll_once 里找不到文字分支的 serial 落账（ui-029 回退）")
         self.assertRegex(src, r"self\._last_channel_idx\s*=\s*self\.active_idx",
-                         "poll 里找不到 active_idx 落账")
+                         "_poll_once 里找不到 active_idx 落账")
         self.assertRegex(src, r"self\._last_channel_status\s*=\s*status",
-                         "poll 里找不到 status 落账（判据的状态维度会永久失配）")
+                         "_poll_once 里找不到 status 落账（判据的状态维度会永久失配）")
         # 三行必须落在"贴图之外"的文字分支里：即出现在 `_show_frame(` 之后
         tail = src[src.rfind("_show_frame("):]
         for name in ("_last_frame_serial", "_last_channel_idx", "_last_channel_status"):
@@ -404,9 +409,9 @@ class TestPollUsesRealBookkeeping(unittest.TestCase):
 
     def test_poll_judgement_includes_status(self):
         import inspect
-        src = inspect.getsource(viewer.ViewerApp.poll)
+        src = inspect.getsource(viewer.ViewerApp._poll_once)
         self.assertIn("_last_channel_status", src.split("_update_status_overlay")[0],
-                      "poll 的早退判据里没有状态维度（ui-002 回退）")
+                      "早退判据里没有状态维度（ui-002 回退）")
 
 
 if __name__ == "__main__":

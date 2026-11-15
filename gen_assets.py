@@ -29,7 +29,7 @@ TEXT_DIM = (138, 138, 154)          # #8a8a9a 署名等弱化文字
 WHITE = (255, 255, 255, 255)
 
 #: 第 99 条：中文字体候选（按优先级）。旧实现硬编码 C:/Windows/Fonts 且只 catch
-#: OSError，缺字体时静默回退 load_default()（仅拉丁字形）→「队友视野」渲染成豆腐块，
+#: OSError，缺字体时静默回退 load_default()（仅拉丁字形）→ 中文标题渲染成豆腐块，
 #: 脚本却照报「生成完成」。改为动态系统字体目录 + 多候选 + 回退时告警。
 _FONT_CANDIDATES_BOLD = ("msyhbd.ttc", "msyh.ttc", "simhei.ttf", "simsun.ttc")
 _FONT_CANDIDATES_REGULAR = ("msyh.ttc", "msyhbd.ttc", "simhei.ttf", "simsun.ttc")
@@ -45,7 +45,7 @@ def _system_font_dir():
 def _load_brand_font(size, bold=True):
     """加载中文字体（粗体优先 msyhbd）；逐个候选尝试，全失败才回退默认字体并告警。
 
-    第 99 条：回退到 load_default()（仅拉丁字形）时「队友视野」会渲染成方框（豆腐块），
+    第 99 条：回退到 load_default()（仅拉丁字形）时中文字会渲染成方框（豆腐块），
     旧实现静默回退、脚本照报「生成完成」。这里在回退时向 stderr 打印明确告警，提示中文
     可能渲染为方框、需安装中文字体后重新生成，避免静默产出坏资源。
     """
@@ -57,9 +57,9 @@ def _load_brand_font(size, bold=True):
         except OSError:
             continue
     print("警告：在 %s 未找到任何中文字体（尝试过 %s），回退 Pillow 默认字体——"
-          "splash.png 中的「队友视野」等中文会渲染为方框（豆腐块）。"
+          "splash.png 中的「%s」等中文会渲染为方框（豆腐块）。"
           "请安装微软雅黑/中文字体后重新运行本脚本。"
-          % (font_dir, "、".join(candidates)), file=sys.stderr)
+          % (font_dir, "、".join(candidates), common.APP_NAME), file=sys.stderr)
     return ImageFont.load_default()
 
 
@@ -158,10 +158,10 @@ def gen_splash():
         x = (w - tw) / 2 - bbox[0]
         draw.text((x, y), text, font=font, fill=fill)
 
-    # 主标题：队友视野（白色，约 48px 粗体）
-    _center_text(170, "队友视野", _load_brand_font(48), WHITE)
-    # 副标题：TeamVision v{版本}（浅紫，约 20px，版本取自 common.APP_VERSION）
-    _center_text(235, "TeamVision v%s" % common.APP_VERSION,
+    # 主标题：APP_NAME（白色，约 48px 粗体）。取常量而非硬编码，改名时只动 common。
+    _center_text(170, common.APP_NAME, _load_brand_font(48), WHITE)
+    # 副标题：APP_NAME_EN v{版本}（浅紫，约 20px，版本取自 common.APP_VERSION）
+    _center_text(235, "%s v%s" % (common.APP_NAME_EN, common.APP_VERSION),
                  _load_brand_font(20, bold=False), TEXT_PURPLE)
     # 作者署名：底部居中（暗灰，约 15px，取自 common.APP_AUTHOR）
     author = getattr(common, "APP_AUTHOR", "by 西琳")

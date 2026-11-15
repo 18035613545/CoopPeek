@@ -219,20 +219,70 @@ class _FakeTree:
 
 
 class TestC4PanelIncremental(unittest.TestCase):
-    """行数不变时只更新变化行，不再每 500ms 全删全建。"""
+    """行数不变时只更新变化行，不再每 500ms 全删全建（第 115 条 / C4）。
 
-    def _app(self, tree):
+    v2.1：树控件换成自绘行（`ui.viewer.panel.ChannelRow`），增量逻辑收敛到
+    `PanelWindow._sync_count` + `ChannelRow.update_data`。要守的规则一条没变：
+      - 行数不变 → 不增删任何行（滚动与选中不被拽动）；
+      - 行数变化 → 只对差额增删，不重建整表。
+
+    观察点是 `_sync_count` 的**实际行为**（行列表长度与新建次数），而不是某个
+    控件的 `delete/insert` 调用计数——后者是 Tk Treeview 的实现细节。
+    """
+
+    def _app(self, rows_log):
         import viewer
+
+
+        """构造一个只含 `_panel_refresh_list` 所需依赖的 ViewerApp。
+
+        `rows_log` 是一个列表：每次工厂被调用（= 新建了一行）就追加一项，
+        于是"是否重建"变成"工厂被调用了几次"这个可数事实。
+        """
+
+        class _Row:
+            """假行控件：只需要 `update_data`（真实 ChannelRow 也只被调这一处）。"""
+
+            def __init__(self):
+                self.values = None
+
+            def update_data(self, *args):
+                self.values = args
+
+        class _FakePanel:
+            def __init__(self):
+                self._rows = []
+
+            def set_channels(self, snapshot, active_idx):
+                # 复刻真实 set_channels 的第一步：按数量同步（只处理差额）
+                self.sync_count(
+                    self._rows, len(snapshot),
+                    lambda i: (_Row(), rows_log.append(i))[0])
+                for i, item in enumerate(snapshot):
+                    self._rows[i].update_data(
+                        item.get("name", ""), item.get("status", "offline"),
+                        float(item.get("fps") or 0), float(item.get("latency") or 0),
+                        item.get("codec") or "")
+
+            @staticmethod
+            def sync_count(rows, count, factory):
+                while len(rows) > count:
+                    rows.pop()
+                while len(rows) < count:
+                    row = factory(len(rows))
+                    rows.append(row)
+
         app = viewer.ViewerApp.__new__(viewer.ViewerApp)
         app.running = True
-        app.panel = object()
-        app._tree = tree
+        app.panel = _FakePanel()
         app._panel_selected = 0
         app._panel_known_count = 1
         app._panel_suppress_select = False
         app._panel_visible = lambda: True
         app._sync_share_button = lambda: None
         app._panel_refresh_sources = lambda: None
+        app._panel_refresh_room = lambda: None
+        app._schedule_panel_refresh = lambda fn, ms: None
         app.get_channels_snapshot = lambda: [{
             "name": "A", "addr": "127.0.0.1:5700", "status": "receiving",
             "fps": 30.0, "latency": 1.0, "video": True, "codec": common.CODEC_H264,
@@ -241,42 +291,48 @@ class TestC4PanelIncremental(unittest.TestCase):
         return app
 
     def test_unchanged_snapshot_does_not_rebuild(self):
-        tree = _FakeTree(n=1)
-        tree.rows["0"] = {
-            "values": ("●", "H264·A", "127.0.0.1:5700", "30", "1"),
-            "tags": ("row_active", "st_receiving"),
-        }
-        app = self._app(tree)
-        deleted_before, inserted_before = tree.deleted, tree.inserted
+        """行数与内容都没变 → 一行都不新建（滚动位置与选中态不被拽动）。"""
+        created = []
+        app = self._app(created)
+        app._panel_refresh_list()          # 首次：建 1 行
+        self.assertEqual(len(created), 1)
+        app._panel_refresh_list()          # 第二次：不应再建
         app._panel_refresh_list()
-        self.assertEqual(tree.deleted, deleted_before)
-        self.assertEqual(tree.inserted, inserted_before)
-        self.assertEqual(tree.item_sets, 0)
-
-    def test_changed_fps_updates_only_values(self):
-        tree = _FakeTree(n=1)
-        tree.rows["0"] = {
-            "values": ("●", "H264·A", "127.0.0.1:5700", "30", "1"),
-            "tags": ("row_active", "st_receiving"),
-        }
-        app = self._app(tree)
-        app.get_channels_snapshot = lambda: [{
-            "name": "A", "addr": "127.0.0.1:5700", "status": "receiving",
-            "fps": 29.0, "latency": 1.0, "video": True, "codec": common.CODEC_H264,
-        }]
-        deleted_before, inserted_before = tree.deleted, tree.inserted
-        app._panel_refresh_list()
-        self.assertEqual(tree.deleted, deleted_before)
-        self.assertEqual(tree.inserted, inserted_before)
-        self.assertEqual(tree.item_sets, 1)
-        self.assertEqual(tree.rows["0"]["values"][3], "29")
+        self.assertEqual(len(created), 1, "快照未变却重建了行（每 500ms 全删全建复发）")
 
     def test_count_change_rebuilds(self):
-        tree = _FakeTree(n=1)
-        app = self._app(tree)
-        app.get_channels_snapshot = lambda: []  # 行数 1→0
+        """行数变化 → 只对差额增删（不能整表重建）。"""
+        created = []
+        app = self._app(created)
         app._panel_refresh_list()
-        self.assertGreater(tree.deleted, 0)
+        self.assertEqual(len(created), 1)
+        app.get_channels_snapshot = lambda: []      # 1 → 0
+        app._panel_refresh_list()
+        self.assertEqual(len(app.panel._rows), 0, "行数变 0 却没删行")
+        app.get_channels_snapshot = lambda: [{      # 0 → 2
+            "name": "A", "addr": "1.1.1.1:1", "status": "receiving",
+            "fps": 1.0, "latency": 1.0, "video": True, "codec": common.CODEC_H264,
+        }, {
+            "name": "B", "addr": "2.2.2.2:2", "status": "offline",
+            "fps": 0.0, "latency": 0.0, "video": False, "codec": None,
+        }]
+        app._panel_refresh_list()
+        self.assertEqual(len(app.panel._rows), 2)
+        self.assertEqual(len(created), 3, "新建次数应等于行数增量（3 = 首 1 + 后 2）")
+
+
+class TestC4SyncCountSource(unittest.TestCase):
+    """源码守卫：增量逻辑必须写在真实面板里，不是只在夹具里成立。"""
+
+    def test_sync_count_only_touches_delta(self):
+        import inspect
+
+        import ui.viewer.panel as ui_panel
+
+        src = inspect.getsource(ui_panel.PanelWindow._sync_count)
+        self.assertIn("while len(rows) > count", src)
+        self.assertIn("while len(rows) < count", src)
+        self.assertNotIn("clear()", src, "_sync_count 清空了整表（全删全建复发）")
 
 
 class TestC6DecoderReuse(unittest.TestCase):

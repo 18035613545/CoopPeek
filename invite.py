@@ -3,7 +3,7 @@
 
 ## 要解决什么
 
-队友要用上 TeamVision，今天要走完六步：**装包 → 知道公网地址 → 观看端新建频道填
+队友要用上 CoopPeek，今天要走完六步：**装包 → 知道公网地址 → 观看端新建频道填
 地址 → 注册账号 → 点"共享本机屏幕" → 在源列表里找到他**。`docs/faq.md` 里"连不上"
 一类占了 6 行，全在这条链上。前面几轮修的（A0 双栈回环、公网自检、可点的下载入口）
 都是这条链上的**补丁**，链本身一点没变短。
@@ -37,7 +37,7 @@ import binascii
 import json
 import re
 
-from common import parse_addr
+from common import APP_NAME_EN, parse_addr
 
 #: 邀请码前缀：一眼可辨、剪贴板里不会与地址混淆。
 INVITE_PREFIX = "TV2:"
@@ -111,7 +111,7 @@ def parse_frpc_config(text):
     判据说明：
     - **token** 取 `auth.token` 或顶层的 `token`（两种写法都见过）。
     - **隧道 ID**：frpc 的 `[[proxies]]` 段里可能有多条隧道；这里取**第一条**
-      （名字通常是 `ssh` / `teamvision` 之类），并优先取 `name` 字段。
+      （名字通常是 `ssh` / `cooppeek` 之类），并优先取 `name` 字段。
       推不出就留空——调用方可以手填。
     - **本地端口**：`local_port`（默认 5700 = 本项目共享端默认端口）。
     - **远端端口**：`remote_port`。
@@ -235,7 +235,7 @@ def parse_invite(text):
     if not s:
         raise InviteError("邀请码是空的")
     if not s.startswith(INVITE_PREFIX):
-        raise InviteError("这不是 TeamVision 邀请码（应以 %s 开头）" % INVITE_PREFIX)
+        raise InviteError("这不是 %s 邀请码（应以 %s 开头）" % (APP_NAME_EN, INVITE_PREFIX))
     body = s[len(INVITE_PREFIX):].strip()
     if not body:
         raise InviteError("邀请码内容是空的")

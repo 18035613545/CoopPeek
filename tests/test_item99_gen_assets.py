@@ -3,7 +3,7 @@
 
 两处缺陷（gen_assets.py）：
 A. 字体加载硬编码 `C:/Windows/Fonts` 且只 catch OSError，缺字体时静默回退
-   `ImageFont.load_default()`（仅拉丁字形）→「队友视野」渲染成方框（豆腐块），脚本却
+   `ImageFont.load_default()`（仅拉丁字形）→中文标题渲染成方框（豆腐块），脚本却
    照报「品牌资源生成完成」。修复=动态系统字体目录（SystemRoot/windir）+ 多中文字体
    候选 + 全失败回退时向 stderr 打印明确告警。
 B. `gen_icon`/`gen_splash` 无提示直接覆盖两个 git 跟踪资源（assets/app.ico、

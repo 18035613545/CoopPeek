@@ -12,7 +12,12 @@
       残留图像、占位文字永远不可见。
 
 hermetic：A1 用假 server + 注入 spawn；A2 用 tmp 目录与模块级 _DATA_DIR 注入；
-A3/B9 需要真实 Tk（Tcl 图像生命周期是 Tk 侧行为，无法用 mock 表达），无显示环境时 skip。
+A3/B9 的绘制链用例改为记录型替身（v2.1 起界面是 Qt）。
+
+v2.1：本文件必须**在模块级**先建好 QApplication。Qt 在**没有** QGuiApplication 时
+创建 QPixmap 不是抛 Python 异常，而是直接让进程死掉（本机实测退出码 0xC0000409，
+表现为"测试跑到一半无声消失"，连 runner 都拿不到结果）。绘制链会走到 QPixmap，
+`ui` 里的 try/except 挡不住这种进程级崩溃。
 """
 import os
 import shutil
@@ -26,6 +31,21 @@ import numpy as np
 import common
 import host
 import viewer
+
+
+def _ensure_qapp():
+    """建（或复用）QApplication。必须在任何 QPixmap 之前调用。"""
+    try:
+        from PySide6.QtWidgets import QApplication
+    except Exception:
+        return None
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+    return app
+
+
+_QAPP = _ensure_qapp()
 
 viewer._load_heavy()  # A3（第 133 条）：本文件 patch 真实 cv2 的属性，先触发惰性加载
 
@@ -231,111 +251,63 @@ class TestAccountSaveFailure(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
-# ---------------------------------------------------------------- A3 / B9：Tk 图像
+# ---------------------------------------------------------------- A3 / B9：绘制链
+#
+# v2.1：这里原本有三个用 tk.Label / ImageTk.PhotoImage 做夹具的用例，测的是
+# Tk 时代的图像生命周期（`label.configure(image="")` 清不干净、清空后再 configure
+# 会抛 TclError）。Qt 之后那套控件不存在了，但**三条规则仍然有效**，且已有更合适
+# 的落点：
+#   - 清图后文字可见  → ui.viewer.overlay.show_text（由 test_ui_overlay 覆盖）
+#   - 清空分支不抛错  → 这里保留（面板预览的"暂无画面"分支）
+#   - 错误日志节流    → 这里保留（第 102 条：同一条错误 60 秒只记一次）
+# 因此本段只保留后两条，并把夹具从 Tk 换成记录型替身。
 
-def _make_root():
-    """创建（隐藏的）Tk root；无显示环境返回 None。"""
-    import tkinter as tk
-    try:
-        root = tk.Tk()
-    except Exception:
-        return None
-    root.withdraw()
-    return root
 
-
-class TestTkImageLifetime(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.root = _make_root()
-        if cls.root is None:
-            raise unittest.SkipTest("无可用 Tk 显示环境")
-        from PIL import Image
-        cls.Image = Image
-
-    @classmethod
-    def tearDownClass(cls):
-        if getattr(cls, "root", None) is not None:
-            try:
-                cls.root.destroy()
-            except Exception:
-                pass
-
-    def _photo(self):
-        from PIL import ImageTk
-        return ImageTk.PhotoImage(self.Image.new("RGB", (8, 8), (1, 2, 3)))
-
-    def test_show_text_clears_image_and_makes_text_visible(self):
-        import tkinter as tk
-        app = viewer.ViewerApp.__new__(viewer.ViewerApp)
-        app.label = tk.Label(self.root, text="")
-        app._update_status_overlay = lambda: None
-        app.has_frame = True                 # 之前显示过画面 → 必须真正切到文字
-        app._last_text = None
-        app._photo = self._photo()
-        app.label.configure(image=app._photo)
-        app._last_pos_size = None
-        app.user_moved = True                # 跳过窗口定位
-
-        app._show_text("已断开，正在重连…")
-
-        self.assertEqual(app.label.cget("image"), "")          # -image 真的被清空
-        self.assertIn("已断开", app.label.cget("text"))
-        self.assertIsNone(app._photo)                          # 引用可安全释放
-        # 关键回归：清空后再 configure 不得抛 TclError（旧写法会抛）
-        app.label.configure(text="再改一次")
+class TestPanelPreviewClearBranch(unittest.TestCase):
+    """面板预览的"无画面"分支不得抛，且要真的切到占位文字。"""
 
     def test_panel_preview_clear_branch_does_not_raise(self):
-        import tkinter as tk
-
-        from PIL import ImageTk
-        app = viewer.ViewerApp.__new__(viewer.ViewerApp)
-        app.running = True
-        app.panel = mock.MagicMock()          # after(...) 可接受
-        app._panel_visible = lambda: True
-        app.active_idx = 0
-        app._panel_selected = None
-        app._panel_last_idx = 0
-        app._panel_last_serial = 3
-        app.channels = []                     # 无频道 → 走 clear 分支
-        app._preview_label = tk.Label(self.root, text="")
-        app._preview_info = tk.Label(self.root, text="")
-        photo = ImageTk.PhotoImage(self.Image.new("RGB", (8, 8), (4, 5, 6)))
-        app._preview_label.configure(image=photo)
-        app._panel_photo = photo
-
-        app._panel_refresh_preview()          # 不得抛 TclError
-
-        self.assertEqual(app._preview_label.cget("image"), "")
-        self.assertIsNone(app._panel_photo)
-        self.assertEqual(app._preview_label.cget("text"), "暂无画面")
-        app._panel_refresh_preview()          # 第二次（旧写法在这里必炸）
-
-    def test_preview_error_log_is_throttled(self):
         app = viewer.ViewerApp.__new__(viewer.ViewerApp)
         app.running = True
         app.panel = mock.MagicMock()
         app._panel_visible = lambda: True
+        app._schedule_panel_refresh = lambda fn, ms: None
+        app.active_idx = 0
+        app._panel_selected = None
+        app._panel_last_idx = 0
+        app._panel_last_serial = 3
+        app._panel_photo = "旧图引用"
+        app.channels = []                     # 无频道 → 走 clear 分支
+
+        app._panel_refresh_preview()          # 不得抛
+        app.panel.set_preview_text.assert_called_once()
+        self.assertEqual(app.panel.set_preview_text.call_args.args[0], "暂无画面")
+        self.assertIsNone(app._panel_photo)
+        app._panel_refresh_preview()          # 第二次（旧写法在这里必炸）
+
+    def test_preview_error_log_is_throttled(self):
+        """第 102 条：同一条预览错误 60 秒内只记一条（否则 200ms 一条淹没真问题）。"""
+        app = viewer.ViewerApp.__new__(viewer.ViewerApp)
+        app.running = True
+        app.panel = mock.MagicMock()
+        app._panel_visible = lambda: True
+        app._schedule_panel_refresh = lambda fn, ms: None
         app.active_idx = 0
         app._panel_selected = None
         app._panel_last_idx = -1
         app._panel_last_serial = -1
         app._panel_photo = None
-        app._preview_label = mock.MagicMock()
-        app._preview_label.configure.side_effect = RuntimeError("boom")
-        app._preview_info = mock.MagicMock()
+        app.panel.set_preview_pixmap.side_effect = RuntimeError("boom")
         ch = mock.MagicMock()
         ch.lock = threading.RLock()
         ch.name = "alice"
         ch.status = "receiving"
+        ch.auth_msg = ""
         ch.frame_serial = 1
-        # 真实小帧：阶段 A1 起先走 cv2.resize（真实实现），cvtColor 随后被 patch 抛异常。
         ch.last_frame = np.zeros((4, 4, 3), np.uint8)
         app.channels = [ch]
 
-        with mock.patch.object(viewer.cv2, "cvtColor",
-                               side_effect=RuntimeError("bad shape")), \
-                mock.patch.object(viewer, "log") as mlog:
+        with mock.patch.object(viewer, "log") as mlog:
             app._panel_refresh_preview()
             app._panel_refresh_preview()
             app._panel_refresh_preview()

@@ -41,10 +41,10 @@ jobs:
           cache-dependency-path: requirements.txt
       - name: Install deps
         run: pip install -r requirements.txt
-      - name: Lint (全仓根模块 + tests；范围见 pyproject.toml 顶部裁决)
+      - name: Lint (全仓根模块 + tests + ui；范围见 pyproject.toml 顶部裁决)
         run: |
           pip install ruff==0.16.8
-          ruff check *.py tests
+          ruff check *.py tests ui
       - name: Type check (mypy：4 个模块的符号面；函数体未注解故不在检查范围)
         run: |
           pip install mypy==1.17.1
@@ -65,7 +65,7 @@ jobs:
   #
   # 这个 job 把"能自动化的那部分"拉进 CI：编译两个 exe、编安装包、校验产物。
   # 刻意**不含**的两件事：
-  #   - 签名：需要证书（TEAMVIEW_PFX），CI 里没有；sign_exe.ps1 无证书时会自签，
+  #   - 签名：需要证书（TEAMVIEW_PFX），CI 里没有；sign_exe.ps1 无证书时直接跳过签名
   #     那是本机行为，验不了"对外分发"这件事；
   #   - frpc.exe：第三方产物，不在仓库里（installer.iss 对它是 skipifsourcedoesntexist）。
   #
@@ -84,7 +84,7 @@ jobs:
       - name: Install deps
         run: pip install -r requirements.txt
       - name: Vendor dxcam/comtypes (spec 的硬校验缺一即失败)
-        # fps-host.spec 里有一道硬校验：产物分析里找不到 dxcam/comtypes 就 SystemExit。
+        # cooppeek-host.spec 里有一道硬校验：产物分析里找不到 dxcam/comtypes 就 SystemExit。
         # vendor/ 被 .gitignore（里面是第三方代码），干净克隆必然缺——必须在这里补上，
         # 否则打包 job 永远只报"缺 dxcam"，测不到真正的打包问题。
         # dxcam 必须取自 GitHub ra1nty/DXcam（PyPI 上的 0.0.5 是滞后的旧版），
@@ -94,18 +94,18 @@ jobs:
       - name: Build exes (PyInstaller，版本与本机构建一致)
         run: |
           python -m pip install pyinstaller==6.21.0
-          pyinstaller --noconfirm --clean fps-host.spec
-          pyinstaller --noconfirm --clean fps-viewer.spec
+          pyinstaller --noconfirm --clean cooppeek-host.spec
+          pyinstaller --noconfirm --clean cooppeek-viewer.spec
       - name: Verify exe artifacts
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          foreach ($p in @("dist\fps-host\fps-host.exe", "dist\fps-viewer\fps-viewer.exe")) {
+          foreach ($p in @("dist\cooppeek-host\cooppeek-host.exe", "dist\cooppeek-viewer\cooppeek-viewer.exe")) {
             if (-not (Test-Path $p)) { throw "产物缺失: $p" }
           }
           # 视频编解码的 FFmpeg DLL 必须打进去：漏了 import av 失败被 codec.py 静默
           # 吞掉，用户端无声退回 JPEG（带宽 5-20 倍回退）——这正是 dist-068 的成因。
-          $av = Get-ChildItem -Recurse "dist\fps-viewer\_internal" -Filter "av*.dll" -ErrorAction SilentlyContinue
+          $av = Get-ChildItem -Recurse "dist\cooppeek-viewer\_internal" -Filter "av*.dll" -ErrorAction SilentlyContinue
           if (-not $av) { throw "观看端产物里没有 av 的 FFmpeg DLL —— collect_all('av') 可能被抹掉了" }
       - name: Install Inno Setup 6
         run: choco install innosetup --yes --no-progress
@@ -121,22 +121,22 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $exe = Get-ChildItem dist -Filter "TeamVision-Setup-*.exe" | Select-Object -First 1
+          $exe = Get-ChildItem dist -Filter "CoopPeek-Setup-*.exe" | Select-Object -First 1
           if (-not $exe) { throw "安装包未生成" }
           "安装包: $($exe.Name) $([math]::Round($exe.Length/1MB,1)) MB" | Write-Output
-      - name: Smoke test (装到临时目录 → 跑一次 fps-host.exe --console → 写出 config.json)
+      - name: Smoke test (装到临时目录 → 跑一次 cooppeek-host.exe --console → 写出 config.json)
         # 设计文档 §4.2：把"能编出来"变成"能用"。
         # 这一步验的是**上一道门验不到的东西**：产物能不能被真正装起来、
         # 启动起来、并在隔离的数据目录里写出 config.json。
         #
-        # 为什么必须隔离 LOCALAPPDATA：共享端启动会写 %LOCALAPPDATA%\TeamVision
+        # 为什么必须隔离 LOCALAPPDATA：共享端启动会写 %LOCALAPPDATA%\CoopPeek
         # （配置/账户/日志）。不隔离的话它会写到 runner 的真实数据目录——
         # 那既是污染，也让"写出了 config.json"这条断言失去意义（可能是上一轮留下的）。
         # 为什么用 /NOICONS 与不建快捷方式：CI runner 上建桌面快捷方式没意义。
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $setup = Get-ChildItem dist -Filter "TeamVision-Setup-*.exe" | Select-Object -First 1
+          $setup = Get-ChildItem dist -Filter "CoopPeek-Setup-*.exe" | Select-Object -First 1
           if (-not $setup) { throw "安装包未生成" }
           $installDir = Join-Path $env:RUNNER_TEMP "tv-install"
           $dataDir = Join-Path $env:RUNNER_TEMP "tv-data"
@@ -151,18 +151,18 @@ jobs:
             "/DIR=`"$installDir`"") -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "安装失败，退出码 $($p.ExitCode)" }
 
-          $hostExe = Join-Path $installDir "fps-host\fps-host.exe"
+          $hostExe = Join-Path $installDir "cooppeek-host\cooppeek-host.exe"
           if (-not (Test-Path $hostExe)) { throw "安装后找不到 $hostExe" }
 
           # 隔离数据目录后启动共享端
           $env:LOCALAPPDATA = $dataDir
           $proc = Start-Process -FilePath $hostExe -ArgumentList "--console" -PassThru
           try {
-            $cfg = Join-Path $dataDir "TeamVision\config.json"
+            $cfg = Join-Path $dataDir "CoopPeek\config.json"
             $deadline = (Get-Date).AddSeconds(60)
             while ((Get-Date) -lt $deadline) {
               if (Test-Path $cfg) { break }
-              if ($proc.HasExited) { throw "fps-host.exe 启动即退出，退出码 $($proc.ExitCode)" }
+              if ($proc.HasExited) { throw "cooppeek-host.exe 启动即退出，退出码 $($proc.ExitCode)" }
               Start-Sleep -Milliseconds 500
             }
             if (-not (Test-Path $cfg)) { throw "启动 60 秒仍未写出 config.json（$cfg）" }

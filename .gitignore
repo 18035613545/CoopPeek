@@ -59,3 +59,18 @@ accounts.json.bootstrap-used
 # ---- AI 辅助工具的本地输出目录（.archify/）----
 # 本机 AI 工具的会话/中间产物，不属于仓库内容；此前一直靠"没 add 就没提交"侥幸挡住。
 .archify/
+
+# ---- UI 预览截图（scripts/ui_shots.py 的产物）----
+# 每张都是 15MB 级的全屏 PNG，只用于本机观感验收，没有文档引用它们。
+# 入库会让仓库体积被这些可随时重跑生成的图撑大，且截图含本机字体渲染结果，
+# 换机器重跑就对不上，留档没有意义。
+docs/ui-preview/
+
+# ---- 本地生图产物 ----
+# image-request*.json 是一次性生图请求体，内含带 AccessKeyId 与 signature 的 OSS 临时
+# 上传地址；本仓库是 PUBLIC，提交等于公开存储账号标识。
+# 用通配而不是逐个点名：已经出现过 image-request.json 被挡住、后来的
+# image-request-v2.json 又漏进来的情况——凭据文件的忽略规则必须是**前缀匹配**。
+image-request*.json
+# promo 海报是本地素材，未被任何文档引用，不入库（同样用通配覆盖 -v2/-v3 版本）。
+teamvision-promo*.jpg

@@ -492,9 +492,16 @@ CODEC_HEVC = 0x02  # H.265 / HEVC（带宽较 H.264 再降 30-50%）
 VIDEO_FLAG_KEY = 0x01
 
 #: 品牌与应用信息
-APP_NAME = "队友视野"
+#: 显示名与内部标识分开：APP_NAME 是**给人看**的中文名，APP_NAME_EN / APP_ID 是
+#: **给机器用**的目录名与英文标识。改名时只动这两个常量，别再让字面量散落到
+#: logger / diag / gen_assets 各写一遍——那正是这次重定位要收口的东西。
+APP_NAME = "联机一眼"
+APP_NAME_EN = "CoopPeek"
+#: 数据目录 / 安装目录的目录名真源（%LOCALAPPDATA%\<APP_ID> 等）。
+#: 与 APP_NAME_EN 分开是刻意的：将来若要换英文名而不动用户目录，改这里即可。
+APP_ID = "CoopPeek"
 APP_VERSION = "2.0.0"
-APP_COPYRIGHT = "Copyright © 2026 TeamVision Team"
+APP_COPYRIGHT = "Copyright © 2026 CoopPeek Team"
 #: 作者署名（显示于启动画面与 exe 版本信息）
 APP_AUTHOR = "by 西琳"
 
@@ -1464,8 +1471,8 @@ def _probe_writable(d):
 def app_dirs():
     """与程序相关的目录列表（按优先级）：exe 目录，以及冻结运行时的上一级安装根目录。
 
-    onedir 打包（PyInstaller COLLECT）后 exe 位于 `<安装根>\\fps-host\\` 或
-    `<安装根>\\fps-viewer\\`，而 frpc.exe 等外部程序按习惯放在安装根。搜索外部程序
+    onedir 打包（PyInstaller COLLECT）后 exe 位于 `<安装根>\\cooppeek-host\\` 或
+    `<安装根>\\cooppeek-viewer\\`，而 frpc.exe 等外部程序按习惯放在安装根。搜索外部程序
     时必须把上一级一并纳入，否则同一条配置在 onefile（旧）与 onedir（新）下行为不同。
     """
     dirs = [exe_dir()]
@@ -1479,8 +1486,8 @@ def app_dirs():
 def _data_dir_candidates():
     """默认数据目录候选（按优先级）。
 
-    冻结运行（exe）：先 `%LOCALAPPDATA%\\TeamVision`，再 exe 目录。
-      onedir 打包后共享端与观看端分处 `<安装根>\\fps-host\\`、`<安装根>\\fps-viewer\\`
+    冻结运行（exe）：先 `%LOCALAPPDATA%\\<APP_ID>`，再 exe 目录。
+      onedir 打包后共享端与观看端分处 `<安装根>\\cooppeek-host\\`、`<安装根>\\cooppeek-viewer\\`
       两个子目录，各自以 exe 目录为数据目录会导致 config.json / accounts.json 分家
       （观看端读不到共享端的频道与账户），而且安装包升级覆盖程序目录时会连配置一起删掉。
       统一落到同一个用户目录即可让两端共享配置，也让升级不丢设置。
@@ -1491,13 +1498,13 @@ def _data_dir_candidates():
     local = os.environ.get("LOCALAPPDATA")
     if getattr(sys, "frozen", False):
         if local:
-            candidates.append(os.path.join(local, "TeamVision"))
+            candidates.append(os.path.join(local, APP_ID))
         candidates.append(exe_dir())
     else:
         candidates.append(exe_dir())
         if local:
-            candidates.append(os.path.join(local, "TeamVision"))
-    candidates.append(os.path.join(tempfile.gettempdir(), "TeamVision"))
+            candidates.append(os.path.join(local, APP_ID))
+    candidates.append(os.path.join(tempfile.gettempdir(), APP_ID))
     return candidates
 
 
@@ -1531,10 +1538,10 @@ def data_dir(candidates=None):
 def _migrate_from_exe_dir(name):
     """返回可写数据目录下 name 的路径；若该文件只在旧的 exe 目录存在则先复制过去。
 
-    用于从"绿色版/机器级安装"平滑迁移：老用户 exe 同目录已有 config.json 或
-    accounts.json，升级后数据目录变到 %LOCALAPPDATA%\\TeamVision 时不能丢设置与账户。
-    冻结运行（onedir）时 exe 位于 `<安装根>\\fps-host\\`，而 onefile 时代的配置就在
-    `<安装根>\\`，因此把安装根也作为旧位置候选，否则老用户升级后等于重置了设置。
+    用于从"绿色版/机器级安装"平滑迁移：exe 同目录已有 config.json 或
+    accounts.json 时，数据目录落到 %LOCALAPPDATA%\\<APP_ID> 后不能丢设置与账户。
+    冻结运行（onedir）时 exe 位于 `<安装根>\\cooppeek-host\\`，而 onefile 时代的配置就在
+    `<安装根>\\`，因此把安装根也作为旧位置候选，否则升级后等于重置了设置。
     任何失败都静默（迁移只是尽力而为，绝不影响启动）。
     """
     base = data_dir() or exe_dir()

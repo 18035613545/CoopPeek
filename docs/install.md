@@ -1,4 +1,4 @@
-# 队友视野 TeamVision 安装与部署指南
+# 联机一眼 CoopPeek 安装与部署指南
 
 > 适用于 v2.0.0（开发中；已发布的最新版本为 v1.5.0）。本文档覆盖：产物说明、局域网直连部署、公网穿透（外部工具）要点、
 > `config.json` 字段参考、快速排障、日志与诊断。常见问题速查见 [`faq.md`](faq.md)。
@@ -10,15 +10,15 @@
 ```
 ┌──────────────┐   TCP 直连（同一局域网）   ┌──────────────┐
 │   共享端      │◄───────────────────────────│   观看端      │
-│ fps-host.exe │   默认监听 127.0.0.1:5700   │ fps-viewer   │
+│ cooppeek-host.exe │   默认监听 127.0.0.1:5700   │ cooppeek-viewer   │
 └──────┬───────┘   （局域网直连需改 0.0.0.0） └──────────────┘
        │ 外部隧道（frp / VPN / 端口映射，任选其一）
        ▼
    公网节点IP:远端端口  ──►  共享端 127.0.0.1:5700
 ```
 
-- **共享端（fps-host.exe）**：采集屏幕 → H.264/H.265(HEVC) 视频编码（NVENC 硬件优先，软件/JPEG 自动回退）→ TCP 广播给所有已连接观看端。默认监听 `127.0.0.1:5700`（仅本机与隧道可连；同时监听 IPv4/IPv6 回环，兼容 frpc 以 `localhost` 回连），**局域网直连需在「传输参数」里把监听地址改为 `0.0.0.0` 并重启共享端**。
-- **观看端（fps-viewer.exe）**：连接 `server_addr`（`IP:端口`），按流内 codec 标记自动选择 H.264/HEVC 解码，并悬浮显示画面。默认开启账户准入，首次连接需注册/登录。
+- **共享端（cooppeek-host.exe）**：采集屏幕 → H.264/H.265(HEVC) 视频编码（NVENC 硬件优先，软件/JPEG 自动回退）→ TCP 广播给所有已连接观看端。默认监听 `127.0.0.1:5700`（仅本机与隧道可连；同时监听 IPv4/IPv6 回环，兼容 frpc 以 `localhost` 回连），**局域网直连需在「传输参数」里把监听地址改为 `0.0.0.0` 并重启共享端**。
+- **观看端（cooppeek-viewer.exe）**：连接 `server_addr`（`IP:端口`），按流内 codec 标记自动选择 H.264/HEVC 解码，并悬浮显示画面。默认开启账户准入，首次连接需注册/登录。
 - **两种路径**：
   1. **局域网直连**（最简）：双方在同一局域网，观看端直接填共享端内网 IP。先把监听地址改成 `0.0.0.0`。
   2. **公网穿透**：经隧道工具把内网端口映射到公网（见第 3 节，穿透本身不属于本软件功能范围）。
@@ -32,18 +32,20 @@
 
 | 文件 | 说明 |
 |---|---|
-| `fps-host\fps-host.exe` | 共享端（windowed GUI 控制台）。发布版以 windowed 打包（console=False），`--console` 仅切换为无 GUI 的后台服务模式、**不会弹出控制台窗口**，此时排障看 `logs\app_*.log`；要真正的命令行输出请从源码运行 `python host.py --console` |
-| `fps-host\_internal\` | 共享端运行库（Python 运行时、FFmpeg/NVENC DLL）。**不可删除或拆分到别处** |
-| `fps-viewer\fps-viewer.exe` | 观看端（同样带自己的 `_internal\`） |
+| `cooppeek-host\cooppeek-host.exe` | 共享端（windowed GUI 控制台）。发布版以 windowed 打包（console=False），`--console` 仅切换为无 GUI 的后台服务模式、**不会弹出控制台窗口**，此时排障看 `logs\app_*.log`；要真正的命令行输出请从源码运行 `python host.py --console` |
+| `cooppeek-host\_internal\` | 共享端运行库（Python 运行时、FFmpeg/NVENC DLL）。**不可删除或拆分到别处** |
+| `cooppeek-viewer\cooppeek-viewer.exe` | 观看端（同样带自己的 `_internal\`） |
 | `frpc.exe` | 第三方 frp 客户端（**自行从所选隧道服务下载**，放在两个程序目录的上一级；不使用穿透可删除） |
-| `config.json` | 配置文件（`%LOCALAPPDATA%\TeamVision\`，首次运行自动生成；源码运行时在项目目录） |
+| `config.json` | 配置文件（`%LOCALAPPDATA%\CoopPeek\`，首次运行自动生成；源码运行时在项目目录） |
 | `accounts.json` | 账户表（同目录，PBKDF2 加盐存储，不含明文密码） |
 | `logs\` | 日志目录（`app_YYYYMMDD_pid<N>.log`，host 与 viewer 各带自身 PID 以免争用同一文件；5MB 滚动 × 5 份） |
 | `assets\app.ico` | 程序图标（随安装包写入 `{app}\assets`，供快捷方式与卸载图标用）；启动画面 `splash.png` 由打包内嵌进 exe（`sys._MEIPASS/assets`），安装目录内不再单独出该文件（内嵌缺失时降级为纯文字） |
 
 **系统要求**：Windows 10/11 64 位。观看端无需安装任何环境。
 
-> 也可用 `TeamVision-Setup-1.5.0.exe` 安装包一键安装（Inno Setup 产物，自动放置两个程序目录）。
+> 也可用安装包一键安装（Inno Setup 产物，自动放置两个程序目录）。安装包从
+> [Releases 列表](https://github.com/18035613545/CoopPeek/releases) 获取——
+> CoopPeek 品牌的首个安装包是 v2.0.0，尚未发布。
 
 ---
 
@@ -53,9 +55,9 @@
 
 > ⚠️ 共享端默认只监听 `127.0.0.1`。改 `0.0.0.0` 之前，局域网内其他机器连不上。
 
-1. 双击 `fps-host\fps-host.exe`。控制台「传输参数」→ 监听地址改为 `0.0.0.0` →「应用传输设置」→ 重启共享端，等待「服务已启动，监听 0.0.0.0:5700」。
+1. 双击 `cooppeek-host\cooppeek-host.exe`。控制台「传输参数」→ 监听地址改为 `0.0.0.0` →「应用传输设置」→ 重启共享端，等待「服务已启动，监听 0.0.0.0:5700」。
 2. 确认共享端内网 IP：`ipconfig` 查看 IPv4 地址（如 `192.168.1.100`）。
-3. 双击 `fps-viewer\fps-viewer.exe`，频道管理中地址填 `192.168.1.100:5700`。
+3. 双击 `cooppeek-viewer\cooppeek-viewer.exe`，频道管理中地址填 `192.168.1.100:5700`。
 4. 首次连接按提示注册/登录（默认开启账户准入），连接成功后即可看到悬浮画面。
 
 > 首帧约需 1~2 秒；带宽几百 KB/s ~ 数 MB/s，取决于分辨率与质量设置。
@@ -93,7 +95,7 @@ https://console.natfrp.com ）。隧道只需满足一条：**远端端口 → �
 
 ## 5. config.json 配置参考
 
-配置文件在 `%LOCALAPPDATA%\TeamVision\`（源码运行时在项目目录），缺失时程序自动生成默认配置；
+配置文件在 `%LOCALAPPDATA%\CoopPeek\`（源码运行时在项目目录），缺失时程序自动生成默认配置；
 旧配置升级时自动补全新字段（不覆盖已有值）。**默认值以代码 `common.py` 的 `DEFAULT_CONFIG`
 为单一真源**；若文档与代码不符，以代码为准。
 
@@ -162,7 +164,7 @@ https://console.natfrp.com ）。隧道只需满足一条：**远端端口 → �
 | `server_addr` | `127.0.0.1:5700` | 默认连接地址（无频道时使用） |
 | `display_width` | `480` | 悬浮窗显示宽度（像素），高度按原比例 |
 | `alpha` | `0.9` | 窗口不透明度 0~1 |
-| `click_through` | `true` | 鼠标穿透（不挡游戏操作） |
+| `click_through` | `true` | 鼠标穿透（不挡你手头的操作） |
 | `panel_topmost` | `true` | 悬浮窗置顶 |
 | `channels` | `[]` | 频道列表 `[{"name":"默认频道","addr":"IP:端口"}]`；为空时回退 server_addr |
 | `feedback_interval_s` | `3.0` | 质量反馈上报周期（秒，1.6.0 起）：观看端定期把实测体验（解码积压/丢帧/RTT/单帧解码耗时）报给共享端，共享端据此调画质——**带宽不够**降码率、**本机解码跟不上**降分辨率与帧率。`0` = 关闭上报（共享端退回纯发送侧判据） |
@@ -172,7 +174,7 @@ https://console.natfrp.com ）。隧道只需满足一条：**远端端口 → �
 ## 6. 快速排障
 
 > 用户向「现象 → 处理」速查表已下沉到 [`faq.md`](faq.md)；本节保留需要看日志/改配置的深度排障。
-> 排查入口：共享端 `%LOCALAPPDATA%\TeamVision\logs\app_当天日期_pid<进程号>.log`（GUI「日志区」实时可见）。
+> 排查入口：共享端 `%LOCALAPPDATA%\CoopPeek\logs\app_当天日期_pid<进程号>.log`（GUI「日志区」实时可见）。
 
 ### 6.1 连接与画面
 
@@ -188,7 +190,7 @@ https://console.natfrp.com ）。隧道只需满足一条：**远端端口 → �
 | 现象 | 可能原因 | 处理 |
 |---|---|---|
 | 采集到错误的显示器 | 多显示器编号与预期不符 | GUI 采集源区下拉选择显示器，或改 `capture.monitor`（从 1 开始） |
-| 想只共享游戏画面 | 全屏占用带宽过大 | 设 `capture.region` 限定区域（如 `{"left":0,"top":0,"width":1280,"height":720}`） |
+| 想只共享屏幕上的一块区域 | 全屏占用带宽过大 | 设 `capture.region` 限定区域（如 `{"left":0,"top":0,"width":1280,"height":720}`） |
 | `dxgi` 后端采集失败 | 未装 dxcam / 显卡不支持 | 程序会自动回退 mss 并写日志；安装 dxcam 到 vendor：`pip install --no-deps "git+https://github.com/ra1nty/DXcam" comtypes --target=.\vendor` 后重新打包。**关键提醒**：PyPI 上的 `dxcam` 只有滞后的 0.0.5，与项目实测/已 vendor 的 0.3.0 不是同一个东西，**不要**用 `pip install dxcam`（会装错版本）；dxcam 必须取自 GitHub `ra1nty/DXcam`，该仓库无 release tag，装的是默认分支 HEAD，装完核对 `vendor\dxcam-*.dist-info` 是否为 0.3.0（要精确复现就 pin 到具体 commit）。`--no-deps` 避免把 numpy 塞进 vendor（numpy 由 conda 提供，否则与观看端分叉）；comtypes 必须显式带上：conda 环境没有它，而 dxcam 依赖它 |
 | 编码耗时偏高 | 分辨率大 + 质量高 | 降 `scale`/`fps`；性能区实时显示「编码 x.x ms」，>20ms 需要调参 |
 
@@ -196,17 +198,17 @@ https://console.natfrp.com ）。隧道只需满足一条：**远端端口 → �
 
 | 现象 | 可能原因 | 处理 |
 |---|---|---|
-| 双击 fps-host.exe 无反应 | 被安全软件拦截 / 缺运行库 / `_internal` 目录缺失 | 查看 `%LOCALAPPDATA%\TeamVision\logs\` 当日日志；确认 `fps-host\` 里的 `_internal\` 与 exe 在一起（onedir 形态不可只拷贝 exe）；确认是 64 位系统 |
-| windowed 模式启动即退 | config.json 损坏 | 删除 `%LOCALAPPDATA%\TeamVision\config.json` 重新生成（旧文件会以 `.corrupt-<时间戳>` 留存） |
+| 双击 cooppeek-host.exe 无反应 | 被安全软件拦截 / 缺运行库 / `_internal` 目录缺失 | 查看 `%LOCALAPPDATA%\CoopPeek\logs\` 当日日志；确认 `cooppeek-host\` 里的 `_internal\` 与 exe 在一起（onedir 形态不可只拷贝 exe）；确认是 64 位系统 |
+| windowed 模式启动即退 | config.json 损坏 | 删除 `%LOCALAPPDATA%\CoopPeek\config.json` 重新生成（旧文件会以 `.corrupt-<时间戳>` 留存） |
 | 升级后局域网连不上了 | 配置已按安全默认迁移为只监听 `127.0.0.1` | 见 §5.2：控制台把监听地址改回 `0.0.0.0` 并重启；日志里有迁移说明 |
-| 需要命令行界面 | 习惯旧版输出 | 发布版 `fps-host.exe` 为 windowed 打包，`--console` 只切到无 GUI 后台模式、**不弹控制台窗口也无 stdout 日志**；要真正的命令行输出请从源码运行 `python host.py --console`。`--port 端口` 覆盖端口对源码版与发布版都有效；发布版排障看 `logs\app_*.log` |
-| 重新打包后 dxgi 失效 | 打包时未带 vendor | 按 §6.2 的 vendor 命令装入后再跑 `build_exe.bat`（fps-host.spec 的 `pathex=['vendor']` 会无条件带上 vendor 中的 dxcam/comtypes） |
+| 需要命令行界面 | 习惯旧版输出 | 发布版 `cooppeek-host.exe` 为 windowed 打包，`--console` 只切到无 GUI 后台模式、**不弹控制台窗口也无 stdout 日志**；要真正的命令行输出请从源码运行 `python host.py --console`。`--port 端口` 覆盖端口对源码版与发布版都有效；发布版排障看 `logs\app_*.log` |
+| 重新打包后 dxgi 失效 | 打包时未带 vendor | 按 §6.2 的 vendor 命令装入后再跑 `build_exe.bat`（cooppeek-host.spec 的 `pathex=['vendor']` 会无条件带上 vendor 中的 dxcam/comtypes） |
 
 ---
 
 ## 7. 日志与诊断指引
 
-- **共享端日志**：`%LOCALAPPDATA%\TeamVision\logs\app_YYYYMMDD_pid<N>.log`（源码运行时在项目目录），包含性能统计、客户端接入/断开、带宽与淘汰记录、frpc 输出（token 已打码），以及启动时的暴露面提示（监听全网卡 / 准入关闭 / 自助注册开放都会写 WARNING）。
+- **共享端日志**：`%LOCALAPPDATA%\CoopPeek\logs\app_YYYYMMDD_pid<N>.log`（源码运行时在项目目录），包含性能统计、客户端接入/断开、带宽与淘汰记录、frpc 输出（token 已打码），以及启动时的暴露面提示（监听全网卡 / 准入关闭 / 自助注册开放都会写 WARNING）。
 - **共享端 GUI**：控制台「性能区」（采集/发送 fps、编码耗时、质量、缩放）与「客户端列表」（每客户端实时 KB/s、累计流量）即为在线诊断面板；「导出诊断包」按钮导出诊断包（自动打码 token/密码）。
 - **观看端诊断**：面板导出的诊断包含各频道**延迟 P50/P95**（30 秒窗口，E4 埋点）；跨机墙钟不完全同步，延迟读数**以相对趋势为主**，绝对值参考 RTT/2。
 - **快速验证链路**：

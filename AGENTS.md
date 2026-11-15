@@ -1,14 +1,14 @@
 # AGENTS.md
 
-队友视野 TeamVision —— Windows 平台的 FPS 游戏低延迟屏幕共享工具(队友端采集并做 H.264/HEVC 编码,主控端解码播放)。v2.0.0（开发中；已发布 v1.5.0）。
+联机一眼 CoopPeek —— Windows 平台的联机队友实时画面共享小工具（队友端采集并做 H.264/HEVC 编码，主控端解码播放）。v2.0.0（开发中；曾以「队友视野 TeamVision」为名发布 v1.5.0）。
 
 ## 环境与命令
 
 - 安装依赖: `setup.bat`(建 conda 环境 `fps-screen` / Python 3.10 + `pip install -r requirements.txt`);国内镜像用 `setup.bat --mirror`
 - 运行: `python host.py`(共享端,默认监听 127.0.0.1:5700)/ `python viewer.py`(主控端)
-- 打包: `build_exe.bat` → `build_installer.bat` → `sign_exe.ps1`(代码签名)
+- 打包: `build_exe.bat` → `build_installer.bat` → `sign_exe.ps1`(可选;仅当配置 `TEAMVIEW_PFX` 时签名,否则跳过并说明"产物未签名")
 - 测试: `run_tests.bat`
-- Lint: `ruff check *.py tests`(口径**只在 CI 的调用清单里**,本地照抄它;范围与豁免理由见 `pyproject.toml` 顶部)
+- Lint: `ruff check *.py tests ui`(口径**只在 CI 的调用清单里**,本地照抄它;范围与豁免理由见 `pyproject.toml` 顶部)
 - 类型检查: `python -m mypy`(覆盖 `pyproject.toml` 的 `files = ["common.py","codec.py","pipeline.py","ui_common.py"]`,另把 `screen.py` 作为 codec 的依赖做符号解析)
   **注意实际保护面**:这 5 个模块的 143 个 `def` **没有一个带返回注解**(本轮实测:common 55 / codec 29 / pipeline 25 / ui_common 7 / screen 27),mypy 默认不开 `--check-untyped-defs`,未注解的函数体**不进类型检查**——即当前查的是模块级语句与少量注解位置,"检查 4 个模块"的保护面比它听起来小得多。
 
@@ -17,6 +17,7 @@
 - `tests/` —— 73 个 `test*.py` 单测;另有 4 个不进 CI 的重负载脚本(`e2e_multiview.py`、`e2e_signalwin.py`、`soak_viewer_8h.py`、`stress_max_clients.py`)
 - `docs/` —— 中文文档;`docs/audit/` 是按模块(auth / capture / cfg / codec / dist / doc / net / test / ui)分列的审计记录
 - `assets/` —— 图标与启动图(`splash.png`),由 `gen_assets.py` 生成
+- `ui/` —— **PySide6 UI 包**(v2.1 起)。`tokens.py` 设计令牌(色/字号/间距/圆角)、`theme.py` 拼 QSS 与字体、`widgets.py` 基础控件、`dialogs.py` 对话框、`splash.py` 启动画面、`dpi.py` DPI 交接;`ui/viewer/`(悬浮窗 `overlay.py` / 控制台 `panel.py` / 装配 `app.py` / UI 端口 `port.py`)与 `ui/host/`(控制台 `console.py`)分列两端。**UI 只能在主线程操作**,工作线程一律经 `port.ViewerPort.post_ui` 入队由主线程 `QTimer` 排空
 - 根目录平铺模块,**不是 Python 包**(无 `__init__.py`):`common.py` 公共库、`host.py` 共享端、`viewer.py` 主控端、`screen.py` 采集、`codec.py` 编解码、`pipeline.py` 传输,另有 `share.py` / `logger.py` / `update_check.py` / `ui_common.py`
 - `*.spec` 是 PyInstaller 配置,`installer.iss` 是 Inno Setup 安装包脚本
 
@@ -33,7 +34,7 @@
 
 `.github/workflows/test.yml` 名为 `tests`。触发条件:push 到 `main`、开 PR、**手动 `workflow_dispatch`**、
 以及打 `v*` tag(第 12 轮补的 `workflow_dispatch` 与 tag 触发)。
-`unit` job 只做四件事:装依赖 → `ruff check *.py tests` → `python -m mypy` → `cmd /c run_tests.bat`。
+`unit` job 只做四件事:装依赖 → `ruff check *.py tests ui` → `python -m mypy` → `cmd /c run_tests.bat`。
 
 另有 `package` job(第 12 轮新增):**只**在 `workflow_dispatch` 或 `v*` tag 时跑,不挂 PR
 (一次完整打包约 10 分钟)。它把 PyInstaller → Inno Setup 这条链拉进 CI:
@@ -55,6 +56,9 @@
 - **`time.monotonic()` 在 Windows 返回的是开机以来的秒数**,不是墙钟。任何构造"距上次收包 N 秒"的对象(`host.ClientInfo.last_rx_at`)的测试,都必须显式把该时间戳钉到确定值,否则本机 uptime 一长就永远绿、CI 那台刚开机的机器必挂。
   真实案例:`tests/test_bugfix_20260920_t02_recvloop.py::TestAccountingCallbacks::test_msg_timeout_floor_is_honoured` —— 开机不足约 16 分钟的机器上必失败。
 - 依赖 Tk 的用例自带 `SkipTest`,headless / CI 上跳过、本机会跑。本机全量通过 ≠ CI 全量通过。
+- **Qt 控件只能在主线程操作**(v2.1)。Tk 时代工作线程碰控件只是"未定义行为",Qt 下是**随机崩溃**,且常在退出时崩、被误当成别的问题。工作线程只 `ViewerPort.post_ui` 入队,由主线程 `QTimer` 排空。
+- **DPI 声明的返回值不可信**(v2.1 实测):`common.enable_dpi_awareness()` 返回 `True` 并不等于进程升到了 PerMonitorV2——它的第二级回退 `SetProcessDpiAwareness(2)` 在进程**已经是 PER_MONITOR** 时同样返回 S_OK。唯一可信判据是复查上下文等级(见 `ui/dpi.py` 的 `declared_per_monitor_v2`)。
+  若宿主程序(如 Windows Terminal)已把子进程锁在非 V2 等级,`SetProcessDpiAwarenessContext(-4)` 与 Qt 的声明**都会失败**,调换顺序救不回来——那不是代码缺陷,不要为此反复改调用顺序。
 - `requirements.txt` 全部钉死 `>=下界,<上界`,并逐条注释了原因(尤其 opencv-python-headless 需要 numpy2 才有可用 wheel)。**不要随手升级或去掉上下界。**
 
 ## 编码
@@ -74,7 +78,7 @@
 
 - 以下含明文 frp token / 口令哈希 / 私钥,已被 `.gitignore` 挡住,**任何情况下不要提交**:`config.json*`、`accounts.json*`、`certs/`、`logs/`、`vendor/`、`.workbuddy/`、`frpc.exe`、`*.e2e_bak`。
 - 本仓库是 **PUBLIC**。提交前确认不含真实内网地址、个人邮箱、本机路径。
-- 签名证书私钥只放 `certs/`,由 `sign_exe.ps1` 在本地消费。
+- 签名证书私钥**不入库**:通过 `TEAMVIEW_PFX` / `TEAMVIEW_PWD` 环境变量提供,由 `sign_exe.ps1` 在本地消费。脚本**已不生成自签证书**(自签只在本机有效,对外分发等于未签名);`certs/` 仍被 `.gitignore` 挡住,可放证书但不要提交。
 
 ## 提交与分支
 

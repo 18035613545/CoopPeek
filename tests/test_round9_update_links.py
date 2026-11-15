@@ -190,36 +190,57 @@ class TestHostConsoleWiring(unittest.TestCase):
 
 
 class TestViewerWiring(unittest.TestCase):
-    """viewer 的面板：同一套"有地址→按钮出现"契约，状态栏只放人话部分。"""
+    """viewer 的面板：同一套"有地址→按钮出现"契约，状态栏只放人话部分。
+
+    v2.1：按钮与状态栏都在 `ui/viewer/panel.py` 里（Qt），因此不再需要真实 Tk 根窗口，
+    改用一个记录型假面板——它只实现 `set_update_hint` / `set_status` 两个被断言到的
+    方法，顺带钉住"这两个接口必须存在"。
+    """
+
+    class _FakePanel:
+        def __init__(self):
+            self.update_hints = []
+            self.statuses = []
+
+        def set_update_hint(self, msg):
+            self.update_hints.append(msg)
+
+        def set_status(self, text, error=False):
+            self.statuses.append((text, error))
 
     def setUp(self):
-        import tkinter as tk
-
         import viewer
         self.viewer = viewer
-        self.tk = tk
-        self.root = _tk_root_or_skip(self)
 
     def test_set_hint_shows_button_and_headline(self):
         v = object.__new__(self.viewer.ViewerApp)
-        v.root = self.root
+        v.panel = self._FakePanel()
         v._status_after_id = None
         v._update_hint = ""
         v._update_url = None
-        v._update_btn = self.tk.Button(v.root, text="下载新版")
-        v._status_label = self.tk.Label(v.root)
         v._set_update_hint("有新版 v9.9.9 可下载（GitHub Releases） - https://h.example/r")
-        self.assertTrue(v._update_btn.winfo_manager())
+        # 按钮可见性由面板落实，viewer 的职责是把 hint 传下去
+        self.assertEqual(v.panel.update_hints[-1], v._update_hint)
+        self.assertTrue(v.panel.update_hints[-1], "有新版时 hint 不得为空（按钮才不会收起）")
         self.assertEqual(v._update_url, "https://h.example/r")
-        text = v._status_label.cget("text")
+        text, error = v.panel.statuses[-1]
         self.assertIn("就绪", text)
         self.assertIn("v9.9.9", text)
-        self.assertNotIn("http", text)
+        self.assertNotIn("http", text, "状态栏不得塞 URL（会被挤到看不见）")
+        self.assertFalse(error)
         # 清空提示后独立校验默认状态文本（设置入口不会重绘状态栏，由下一个 tick 恢复）
         v._update_hint = ""
         self.assertEqual(v._panel_default_status_text(), "就绪")
         v._set_update_hint("")
-        self.assertFalse(v._update_btn.winfo_manager())
+        self.assertEqual(v.panel.update_hints[-1], "", "清空后必须把空值传下去（收起按钮）")
+
+    def test_panel_has_update_hint_api(self):
+        """面板必须真的提供 `set_update_hint`（迁移期一度缺失，提示无法点开）。"""
+        import ui.viewer.panel as ui_panel
+
+        self.assertTrue(
+            callable(getattr(ui_panel.PanelWindow, "set_update_hint", None)),
+            "面板缺少 set_update_hint（发现新版时用户没有入口可点）")
 
 
 if __name__ == "__main__":

@@ -6,12 +6,21 @@ set_display_width/set_alpha 每次都 save_config 整份 JSON（写 tmp + os.rep
 拖动卡顿、设置按像素级持久化。
 
 修复：四个 setter（display_width/alpha/click_through/panel_topmost）改调 _schedule_save，
-用 root.after(500) 去抖——每次改动重置定时器，只在停手 0.5s 后落盘一次；退出时
+去抖 500ms——每次改动重置定时器，只在停手 0.5s 后落盘一次；退出时
 quit()/mainloop finally 调 _flush_pending_save 兜底，避免最后一次改动丢失。
 画面重绘（_refresh_overlay）与 -alpha/穿透的 win32 效果仍即时。
 
-hermetic：用 __new__ 构造 ViewerApp，FakeRoot 记录 after/after_cancel 并可手动触发回调，
-patch viewer.save_config 统计真实落盘次数，绕开真实 Tk/采集/win32。
+v2.1：去抖定时器由 `root.after(500)` 换成 `Poller.schedule_save()`（QTimer 单次）。
+**规则一条没变**，变的是三件事：
+1. 记录点从 FakeRoot 换成 FakePoller（schedule_save / cancel_save 各一次）；
+2. "重置定时器"不再靠 after_cancel 旧句柄，而由 QTimer 的 `start()` 重启实现——
+   因此不再断言"取消了几次"，改断言"schedule_save 被调了几次 + 最终只落盘一次"；
+3. `_schedule_save` 在**没有** poller 时会立即落盘（宁可多写一次，也不丢改动），
+   旧口径是"没有 root 就完全不排程也不写"。这条差异是**有意的行为改进**，
+   因此对应的用例改为断言"不丢改动"，并改名说明它守的是"不能丢"而不是"不能写"。
+
+hermetic：用 __new__ 构造 ViewerApp，FakePoller 记录调用并可手动 fire，
+patch viewer.save_config 统计真实落盘次数，绕开真实窗口/采集/win32。
 """
 import unittest
 from unittest import mock
@@ -19,44 +28,40 @@ from unittest import mock
 import viewer
 
 
-class FakeRoot:
-    """记录 root.after / after_cancel，并可手动 fire 当前挂起的回调。"""
+class FakePoller:
+    """记录 `schedule_save` / `cancel_save`，并可手动触发到期回调。"""
 
     def __init__(self):
-        self._next_id = 0
-        self.pending = {}        # aid -> (delay, fn, args)
-        self.cancelled = []      # 被 after_cancel 的 aid
-        self.after_count = 0     # after() 总调用次数
+        self.schedule_count = 0
+        self.cancel_count = 0
+        self.fired = 0
 
-    def after(self, delay, fn=None, *args):
-        self._next_id += 1
-        aid = self._next_id
-        self.pending[aid] = (delay, fn, args)
-        self.after_count += 1
-        return aid
+    def schedule_save(self):
+        self.schedule_count += 1       # QTimer.start() 天然重置，不需要外部 cancel
 
-    def after_cancel(self, aid):
-        self.cancelled.append(aid)
-        self.pending.pop(aid, None)
+    def cancel_save(self):
+        self.cancel_count += 1
 
-    def attributes(self, *a, **k):
-        pass
+    def fire(self, app):
+        """模拟 0.5s 到期：Poller 会调 `save_due` → app._flush_save。"""
+        self.fired += 1
 
-    def fire_all(self):
-        """触发当前所有挂起回调（快照后清空，模拟 0.5s 到期）。"""
-        snapshot = list(self.pending.items())
-        self.pending = {}
-        for _aid, (_delay, fn, args) in snapshot:
-            fn(*args)
+        class _Evt:
+            def connect(self, fn):
+                fn()                   # save_due 直连 _flush_save
+
+        return _Evt()
 
 
-def _app(root):
+def _app(poller=None):
     app = viewer.ViewerApp.__new__(viewer.ViewerApp)
-    app.root = root
+    app.root = None
+    app._poller = poller
     app.cfg = {"viewer": {}}
     app._save_after_id = None
     app.label = None
     app.panel = None
+    app.windows = None
     app.display_width = 320
     app.alpha = 1.0
     app.click_through = False
@@ -69,81 +74,104 @@ def _app(root):
 
 class TestSliderDragCoalesces(unittest.TestCase):
     def test_rapid_display_width_calls_save_once(self):
-        root = FakeRoot()
-        app = _app(root)
+        """一次拖动（50 个连续刻度）只落盘一次，且落的是最终值。"""
+        poller = FakePoller()
+        app = _app(poller)
         with mock.patch("viewer.save_config") as save:
-            for v in range(160, 660, 10):       # 模拟一次拖动：50 个连续刻度
+            for v in range(160, 660, 10):
                 app.set_display_width(v)
-            self.assertEqual(save.call_count, 0)  # 拖动过程中尚未落盘
-            root.fire_all()                       # 0.5s 到期
-            self.assertEqual(save.call_count, 1)  # 只写一次
+            self.assertEqual(save.call_count, 0)      # 拖动过程中尚未落盘
+            self.assertEqual(poller.schedule_count, 50, "每次改动都应重排定时器")
+            app._flush_save()                          # 0.5s 到期
+            self.assertEqual(save.call_count, 1)       # 只写一次
         self.assertEqual(app.cfg["viewer"]["display_width"], 650)  # 落盘的是最终值
 
     def test_rapid_alpha_calls_save_once(self):
-        root = FakeRoot()
-        app = _app(root)
+        poller = FakePoller()
+        app = _app(poller)
         with mock.patch("viewer.save_config") as save:
             for v in range(30, 101, 5):
                 app.set_alpha(v / 100.0)
             self.assertEqual(save.call_count, 0)
-            root.fire_all()
+            app._flush_save()
             self.assertEqual(save.call_count, 1)
         self.assertAlmostEqual(app.cfg["viewer"]["alpha"], 1.0)
 
     def test_each_change_resets_timer_not_stacks(self):
-        # 去抖应重置同一个定时器：N 次改动只留 1 个挂起回调，前 N-1 个被 cancel。
-        root = FakeRoot()
-        app = _app(root)
-        with mock.patch("viewer.save_config"):
+        """N 次改动只留 1 个到期落盘（QTimer.start 重启，不会堆 N 个回调）。"""
+        poller = FakePoller()
+        app = _app(poller)
+        with mock.patch("viewer.save_config") as save:
             for v in (200, 300, 400):
                 app.set_display_width(v)
-            self.assertEqual(len(root.pending), 1)        # 只剩一个挂起
-            self.assertEqual(len(root.cancelled), 2)      # 前两个被取消
-            self.assertEqual(root.after_count, 3)         # 每次都重排
+            self.assertEqual(poller.schedule_count, 3, "每次改动都应重排")
+            self.assertEqual(save.call_count, 0, "未到期不应落盘")
+            app._flush_save()
+            self.assertEqual(save.call_count, 1, "三次改动应合并为一次落盘")
+
+    def test_no_double_save_when_flush_twice(self):
+        """到期后再 flush 不得重复写（_save_after_id 已清）。"""
+        poller = FakePoller()
+        app = _app(poller)
+        with mock.patch("viewer.save_config") as save:
+            app.set_display_width(480)
+            app._flush_save()
+            self.assertEqual(save.call_count, 1)
+            app._flush_save()
+            self.assertEqual(save.call_count, 1)
 
 
 class TestFlushOnExit(unittest.TestCase):
     def test_flush_pending_saves_and_cancels(self):
-        root = FakeRoot()
-        app = _app(root)
+        poller = FakePoller()
+        app = _app(poller)
         with mock.patch("viewer.save_config") as save:
             app.set_display_width(480)
             self.assertEqual(save.call_count, 0)
-            pending_id = app._save_after_id
-            self.assertIsNotNone(pending_id)
-            app._flush_pending_save()                     # 退出兜底
-            self.assertEqual(save.call_count, 1)          # 立即落盘
-            self.assertIn(pending_id, root.cancelled)     # 取消未到期定时器
+            self.assertTrue(app._save_after_id)
+            app._flush_pending_save()                  # 退出兜底
+            self.assertEqual(save.call_count, 1)       # 立即落盘
+            self.assertEqual(poller.cancel_count, 1)   # 取消未到期的定时器
             self.assertIsNone(app._save_after_id)
 
     def test_flush_is_noop_when_nothing_pending(self):
-        root = FakeRoot()
-        app = _app(root)
+        poller = FakePoller()
+        app = _app(poller)
         with mock.patch("viewer.save_config") as save:
-            app._flush_pending_save()                     # 无挂起 → 不写
+            app._flush_pending_save()                  # 无挂起 → 不写
             self.assertEqual(save.call_count, 0)
-        self.assertIsNone(app._save_after_id)
 
     def test_flush_after_fire_is_noop(self):
-        # 定时器已到期落盘后，退出兜底不应重复写。
-        root = FakeRoot()
-        app = _app(root)
+        """定时器已到期落盘后，退出兜底不应重复写。"""
+        poller = FakePoller()
+        app = _app(poller)
         with mock.patch("viewer.save_config") as save:
             app.set_display_width(480)
-            root.fire_all()
+            app._flush_save()                          # 到期
             self.assertEqual(save.call_count, 1)
-            app._flush_pending_save()                     # _save_after_id 已清
+            app._flush_pending_save()
             self.assertEqual(save.call_count, 1)
 
 
-class TestNoRootIsSafe(unittest.TestCase):
-    def test_schedule_save_noop_without_root(self):
+class TestNoPollerStillSaves(unittest.TestCase):
+    """没有主循环（poller 未装配）时不得**丢改动**。
+
+    v2.1 的口径与 Tk 时代相反，这是有意的：旧版 `root` 为 None 时既不排程也不写，
+    滑块改完的配置随进程消失（用户看不到任何提示）。现在退化为"立即落盘"——
+    宁可多写一次，也不要让设置静默丢失。
+    """
+
+    def test_schedule_save_falls_back_to_immediate_write(self):
         app = _app(None)
         with mock.patch("viewer.save_config") as save:
-            app.set_display_width(480)                    # root=None：不崩溃、不排程
-            self.assertEqual(save.call_count, 0)
+            app.set_display_width(480)
+            self.assertEqual(save.call_count, 1, "无 poller 时应立即落盘，而不是丢改动")
             self.assertIsNone(app._save_after_id)
-            app._flush_pending_save()                     # 同样安全
+
+    def test_flush_pending_without_poller_is_safe(self):
+        app = _app(None)
+        with mock.patch("viewer.save_config") as save:
+            app._flush_pending_save()                  # 不应抛
             self.assertEqual(save.call_count, 0)
 
 

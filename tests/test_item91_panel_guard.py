@@ -11,10 +11,15 @@ cv2.cvtColor/Image.fromarray/resize/PhotoImage/configure 等）全裸奔，只�
 finally **保证**续排 `after` 定时器（列表分支还复位 `_panel_suppress_select`，避免中途抛出后
 选中抑制卡死）。
 
-hermetic：用 ViewerApp.__new__ 构造实例（绕开真实 Tk/接收线程），mock 出会在函数体中途抛异常
-的依赖（tree.delete / cv2.cvtColor），断言——异常被吞且记录、续排 after 仍被调用、抑制标志复位。
-范式同 test_item61_timer.py（__new__ + lambda/MagicMock）。预览成功路径需真实 Tk（ImageTk），
-故只测异常路径（在触及任何 Tk 调用之前即抛出）。
+v2.1 订正：续排机制由 Tk 的 `self.panel.after(ms, fn)` 改为
+`QTimer.singleShot(ms, panel, fn)`（见 `viewer._schedule_panel_refresh`）。**要守的规则
+没有变**——函数体抛异常时异常必须被吞并记录、续排仍须发生、`_panel_suppress_select`
+必须复位；变的只是"续排"这一动作的落点。因此断言口径改为：patch
+`_schedule_panel_refresh` 记录调用（列表 500ms、预览 200ms）。
+
+hermetic：用 ViewerApp.__new__ 构造实例（绕开真实窗口/接收线程），mock 出会在函数体
+中途抛异常的依赖（panel.set_channels / cv2.resize），断言——异常被吞且记录、
+续排仍被调用、抑制标志复位。范式同 test_item61_timer.py（__new__ + lambda/MagicMock）。
 """
 import threading
 import unittest
@@ -28,14 +33,44 @@ viewer._load_heavy()  # A3（第 133 条）：本文件 patch 真实 cv2 的属�
 
 
 class _FakePanel:
-    """记录 after(ms, fn) 调用的假面板 widget。"""
+    """假面板：`isVisible()` 常真；`set_channels` 可被设成抛异常。"""
 
     def __init__(self):
         self.calls = []
+        self.visible = True
+        self.set_channels_error = None
+        self.preview_error = None
 
-    def after(self, ms, fn=None):
-        self.calls.append((ms, fn))
-        return "after#1"
+    # v2.1：续排不再走 panel.after，改由 app._schedule_panel_refresh 记录
+    def isVisible(self):        # noqa: N802 - Qt 命名
+        return self.visible
+
+    def set_channels(self, snapshot, active_idx):
+        if self.set_channels_error is not None:
+            raise self.set_channels_error
+
+    def set_preview_pixmap(self, pix, info):
+        if self.preview_error is not None:
+            raise self.preview_error
+
+    def set_preview_text(self, text, info):
+        if self.preview_error is not None:
+            raise self.preview_error
+
+
+def _ensure_app():
+    """创建（或复用）QApplication。
+
+    v2.1：预览路径会碰 QPixmap，而 Qt 在**没有** QGuiApplication 时创建 QPixmap
+    不是抛 Python 异常，而是直接让进程死掉（退出码 0xC0000409）。所以本文件必须
+    在跑用例前把 app 建好——`_preview_pixmap` 内部吞异常，兜不住这种进程级崩溃。
+    """
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+    return app
 
 
 def _snapshot():
@@ -57,6 +92,10 @@ def _list_app(tree):
     app._tree = tree
     app._sync_share_button = lambda: None
     app._panel_refresh_sources = lambda: None
+    app._panel_refresh_room = lambda: None
+    app.panel.calls = []
+    # 续排记录器：替代 Tk 时代的 panel.after（规则不变，落点变了）
+    app._schedule_panel_refresh = lambda fn, ms: app.panel.calls.append((ms, fn))
     return app
 
 
@@ -67,12 +106,13 @@ class TestPanelRefreshListGuard(unittest.TestCase):
         tree = mock.MagicMock()
         tree.yview.return_value = (0.0,)
         tree.get_children.return_value = ()
-        tree.delete.side_effect = RuntimeError("boom")   # 函数体中途抛出
         app = _list_app(tree)
-        app._panel_suppress_select = True                # 模拟体内已置 True（delete 在其后抛）
+        # 函数体中途抛出（v2.1 的列表刷新走 panel.set_channels）
+        app.panel.set_channels_error = RuntimeError("boom")
+        app._panel_suppress_select = True                # 模拟体内已置 True（抛出在其后）
         with mock.patch.object(viewer, "log") as mlog:
             app._panel_refresh_list()
-        self.assertEqual(len(app.panel.calls), 1)        # 续排 after 仍被调用（未永久停更）
+        self.assertEqual(len(app.panel.calls), 1)        # 续排仍被调用（未永久停更）
         self.assertEqual(app.panel.calls[0][0], 500)
         self.assertFalse(app._panel_suppress_select)     # finally 复位抑制标志（未卡死选中）
         self.assertTrue(mlog.warning.called)             # 异常被记录（非静默）
@@ -90,10 +130,16 @@ class TestPanelRefreshListGuard(unittest.TestCase):
 
 
 class TestPanelRefreshPreviewGuard(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._app = _ensure_app()
+
     def _preview_app(self):
         app = viewer.ViewerApp.__new__(viewer.ViewerApp)
         app.running = True
         app.panel = _FakePanel()
+        app.panel.calls = []
+        app._schedule_panel_refresh = lambda fn, ms: app.panel.calls.append((ms, fn))
         app._panel_visible = lambda: True
         app.active_idx = 0
         app._panel_selected = None
@@ -113,14 +159,15 @@ class TestPanelRefreshPreviewGuard(unittest.TestCase):
         return app
 
     def test_reschedules_after_when_decode_raises(self):
-        # 核心：cv2.cvtColor 对异常形状帧抛异常（在触及任何 Tk 调用前）→ 续排 after 仍须执行、
-        # 异常被记录，预览刷新循环不死。
+        # 核心：面板渲染抛异常（Qt 下真正的落点是 set_preview_pixmap）→
+        # 续排仍须执行、异常被记录，预览刷新循环不死。
+        # 注意不能靠 cv2/QImage 诱发：没有 QGuiApplication 时 QPixmap 是**进程级崩溃**
+        # （0xC0000409），不是 Python 异常，测试会直接带走整个 runner。
         app = self._preview_app()
-        with mock.patch.object(viewer.cv2, "cvtColor",
-                               side_effect=RuntimeError("bad shape")), \
-                mock.patch.object(viewer, "log") as mlog:
+        app.panel.preview_error = RuntimeError("bad shape")
+        with mock.patch.object(viewer, "log") as mlog:
             app._panel_refresh_preview()
-        self.assertEqual(len(app.panel.calls), 1)        # 续排 after 仍被调用（未永久停更）
+        self.assertEqual(len(app.panel.calls), 1)        # 续排仍被调用（未永久停更）
         self.assertEqual(app.panel.calls[0][0], 200)
         self.assertTrue(mlog.warning.called)             # 异常被记录（非静默）
 

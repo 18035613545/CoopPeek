@@ -251,7 +251,7 @@ class TestAppDirs(unittest.TestCase):
         self.assertIn(common.exe_dir(), common.app_dirs())
 
     def test_frozen_run_searches_install_root(self):
-        bundle = os.path.join(self._tmpdir(), "TeamVision", "fps-host")
+        bundle = os.path.join(self._tmpdir(), "CoopPeek", "cooppeek-host")
         with mock.patch.object(common.sys, "frozen", True, create=True), \
                 mock.patch.object(common, "exe_dir", return_value=bundle):
             dirs = common.app_dirs()
@@ -349,7 +349,7 @@ class TestDataDirPreference(unittest.TestCase):
         with mock.patch.object(common.sys, "frozen", True, create=True), \
                 mock.patch.dict(os.environ, {"LOCALAPPDATA": local}):
             candidates = common._data_dir_candidates()
-        self.assertEqual(candidates[0], os.path.join(local, "TeamVision"))
+        self.assertEqual(candidates[0], os.path.join(local, "CoopPeek"))
 
     def test_source_run_prefers_exe_dir(self):
         with mock.patch.dict(os.environ, {"LOCALAPPDATA": "C:\\fake"}):

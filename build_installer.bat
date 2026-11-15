@@ -13,7 +13,7 @@ echo ============================================
 echo.
 
 rem ===== [1/4] 前置检查：dist 产物缺失即中止 =====
-rem dist-002（2026-09-18）：旧实现缺 exe 只打印「提示」继续走——Inno 的 dist\fps-host\*
+rem dist-002（2026-09-18）：旧实现缺 exe 只打印「提示」继续走——Inno 的 dist\cooppeek-host\*
 rem 通配在目录不存在时仅 warning，于是能编译出"安装包已生成"的**空壳包**且脚本 exit 0。
 rem 两个端的 exe 是硬前提，缺失直接失败（CI 才能正确拦截）。
 echo [1/4] 检查 dist 目录下的编译产物...
@@ -34,19 +34,19 @@ if not defined SETUP_BASE (
 )
 set "SETUP_EXE=dist\%SETUP_BASE%.exe"
 echo 安装包目标文件（取自 installer.iss）：%SETUP_EXE%
-if not exist "dist\fps-host\fps-host.exe" (
-    echo [错误] 未找到 dist\fps-host\fps-host.exe，请先运行 build_exe.bat 生成共享端。
+if not exist "dist\cooppeek-host\cooppeek-host.exe" (
+    echo [错误] 未找到 dist\cooppeek-host\cooppeek-host.exe，请先运行 build_exe.bat 生成共享端。
     set "MISSING=1"
 )
-if not exist "dist\fps-viewer\fps-viewer.exe" (
-    echo [错误] 未找到 dist\fps-viewer\fps-viewer.exe，请先运行 build_exe.bat 生成观看端。
+if not exist "dist\cooppeek-viewer\cooppeek-viewer.exe" (
+    echo [错误] 未找到 dist\cooppeek-viewer\cooppeek-viewer.exe，请先运行 build_exe.bat 生成观看端。
     set "MISSING=1"
 )
 rem dist-010（2026-09-20）：两个 exe 都在 ≠ 产物完整。真正承载 python3xx.dll / av.libs /
-rem numpy 的是 _internal 目录，Inno 的 dist\fps-host\* 通配对"目录在、_internal 空了"
+rem numpy 的是 _internal 目录，Inno 的 dist\cooppeek-host\* 通配对"目录在、_internal 空了"
 rem 也不报 warning，于是照样能编出"安装包已生成"的空壳包，用户装完启动即
 rem "Failed to load Python DLL"（第 68 条 spec 被覆盖那一类事故的现成出口）。
-for %%D in (fps-host fps-viewer) do (
+for %%D in (cooppeek-host cooppeek-viewer) do (
     if not exist "dist\%%D\_internal\" (
         echo [错误] 未找到 dist\%%D\_internal 目录，PyInstaller onedir 产物不完整。
         set "MISSING=1"
@@ -124,10 +124,10 @@ echo.
 rem ===== [3/4] 编译安装包 =====
 echo [3/4] 编译安装包 installer.iss ...
 rem dist-025（2026-09-24）：dist\ 会累积历史版本的安装包（本机实测存有 1.3.0 与 1.4.0），
-rem 而 sign_exe.ps1 的默认清单是通配 dist\TeamVision-Setup-*.exe，手工上传也常按目录全选——
+rem 而 sign_exe.ps1 的默认清单是通配 dist\CoopPeek-Setup-*.exe，手工上传也常按目录全选——
 rem 陈旧包会被一并签名/误发。编译前删掉"非当前版本"的旧包：当前版本这一份保留，即使本次
 rem 编译失败也不会提前删掉上一份可用产物（比"先清空 dist\ 全部安装包"风险更小）。
-for %%F in ("dist\TeamVision-Setup-*.exe") do (
+for %%F in ("dist\CoopPeek-Setup-*.exe") do (
     if /i not "%%~nxF"=="%SETUP_BASE%.exe" if exist "%%~F" (
         echo 清理陈旧安装包：%%~nxF
         del /q "%%~F"

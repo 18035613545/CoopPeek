@@ -34,8 +34,8 @@ def _broken_opener(url, timeout=None):
     raise OSError("no network")
 
 
-#: 产物名与 installer.iss 的命名同族：TeamVision-<Host|Viewer>-<版本>-Setup.exe
-EXE = "TeamVision-%s-%s-Setup.exe"
+#: 产物名与 installer.iss 的命名同族：CoopPeek-<Host|Viewer>-<版本>-Setup.exe
+EXE = "CoopPeek-%s-%s-Setup.exe"
 
 
 class _Base(unittest.TestCase):
@@ -148,9 +148,9 @@ class TestDegradation(_Base):
 class TestRoleFilename(unittest.TestCase):
 
     def test_role_from_asset_name(self):
-        self.assertEqual(update_check.role_of_asset_name("TeamVision-Host-1.6.0-Setup.exe"),
+        self.assertEqual(update_check.role_of_asset_name("CoopPeek-Host-1.6.0-Setup.exe"),
                          "host")
-        self.assertEqual(update_check.role_of_asset_name("TeamVision-Viewer-Setup.exe"),
+        self.assertEqual(update_check.role_of_asset_name("CoopPeek-Viewer-Setup.exe"),
                          "viewer")
         # 认不出角色时归为 None：宁可回到"按标签版本"的旧口径，也不替资产猜归属
         self.assertIsNone(update_check.role_of_asset_name("frpc-0.62.1.zip"))
@@ -158,6 +158,14 @@ class TestRoleFilename(unittest.TestCase):
         self.assertIsNone(update_check.role_of_asset_name("ghosting.exe"))
         self.assertIsNone(update_check.role_of_asset_name("previewer.exe"))
         self.assertIsNone(update_check.role_of_asset_name(None))
+
+    def test_role_token_requires_word_boundary(self):
+        # 改名后产物名是 <前缀>-Host-...；角色词必须整词命中。若哪天把前缀写成
+        # 不带连字符的 "cooppeekhost"，`host` 前后都贴着字母 → 匹配失败 →
+        # 「检查更新」认不出自家安装包（且不会有任何报错）。这里把边界语义钉住。
+        self.assertEqual(update_check.role_of_asset_name("cooppeek-host.exe"), "host")
+        self.assertEqual(update_check.role_of_asset_name("cooppeek-viewer.exe"), "viewer")
+        self.assertIsNone(update_check.role_of_asset_name("cooppeekhost.exe"))
 
 
 class TestCheckUpdateIsWired(unittest.TestCase):

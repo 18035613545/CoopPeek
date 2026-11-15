@@ -110,3 +110,120 @@ ui-054｜观看端悬浮窗状态行只显示 fps 与延迟，用户**无法分�
 - 第 117 条｜C8/C10 热键注册结果上屏、频道步进回绕、穿透样式不抛、退出释放热键
 - 第 133 条｜splash 提前到重依赖之前（cv2/av 延迟加载）
 - 第 136 条｜UI 基建（excepthook / 色板 / ttk 风格）收拢至 ui_common.py
+
+### v2.1 · UI 迁至 PySide6（2026-11-12）
+
+- **v2.1-1｜框架换代**：Tk 的圆角/阴影/动画只能靠 `element_create`+PhotoImage
+  伪造，做不出 KOOK/OOPZ 那种联机语音平台观感。新增 `ui/` 包（`tokens` / `theme` /
+  `widgets` / `dialogs` / `splash` / `dpi` + `ui/viewer/` + `ui/host/`），两端界面重做。
+  协议、配置、采集、编解码**一律未动**，故互连矩阵不变
+  ｜`tests/test_ui_tokens.py`、`tests/test_ui_widgets.py`
+- **v2.1-2｜对比度按算式定并锁死**：方案初值里 `FG_TERTIARY` 3.30、强调色 hover
+  调亮后白字 4.03，均不达标。改为 `FG_TERTIARY`=3.98、`ACCENT_HOVER` 变深(5.93)、
+  `ACCENT_PRESSED`(6.63)、前景强调单独用 `ACCENT_TEXT`(5.64)。
+  `CONTRAST_REQUIREMENTS` 表驱动，新增前景色自动纳入检查｜`tests/test_ui_tokens.py`
+- **v2.1-3｜共享请求提示改非模态**（v2.0 §P2）：模态框挡住悬浮窗背后的游戏画面，
+  在游戏里点错就是一次挂机风险。用 `NonModalNotice` + `WA_ShowWithoutActivating`
+  （不抢焦点，否则游戏里按的键会被吃掉）｜`tests/test_ui_dialogs.py`
+- **v2.1-4｜DPI 交接给 Qt，但不以 `enable_dpi_awareness()` 返回值为结论**：实测该函数
+  在进程已是 PER_MONITOR 时同样返回 True（其二级回退 `SetProcessDpiAwareness(2)`
+  幂等成功）。判据改为复查上下文等级（`declared_per_monitor_v2`）。另实测：宿主
+  （如 Windows Terminal）把子进程锁在非 V2 时，手动声明与 Qt 的声明**都会失败**，
+  调换顺序救不回来——不是代码缺陷｜`tests/test_ui_dialogs.py`
+- **v2.1-5｜`ctypes.c_int` 不可哈希导致静默缺陷**：`{0:"UNAWARE",...}.get(value)`
+  会抛 `TypeError` 被 except 吞掉，表现为"读 DPI 等级永远返回 None"
+  （日志里等级恒为"未知"）。改为取 `value.value`｜`tests/test_ui_dialogs.py`
+- **v2.1-6｜`QObject.singleShot` 不存在**（那是 `QTimer` 的静态成员）：Toast 写成
+  `QObject.singleShot(...)` 会在第一次弹提示时抛 `AttributeError`，
+  等于提示条完全不工作｜`tests/test_ui_widgets.py`
+- **v2.1-7｜ui-043 在 Qt 下真的失效过**（重新实现时漏了把尺寸应用到窗口）：Tk 版
+  `label.pack()` 后窗口跟着内容涨，Qt 的 QLabel 不会自己撑开窗口。症状：竖长画面
+  算出了正确的 64x1280 pixmap，窗口却停在 480x1291。补上"按计算结果 resize"
+  ｜`tests/test_ui_overlay.py`
+- **v2.1-8｜ui-043 的等比缩小不收敛**：`disp_w` 有 64 下限，极端竖长比下单轮被卡住
+  （200x4000 按 720 屏高算，一轮压到 64 下限，反算 new_h 仍 1280）。改为循环收敛。
+  另修正约束对象：ui-043 该约束**窗口总高**（画面+状态行），只按画面算会整体溢出
+  （400x2000 实测到 731 > 720）｜`tests/test_ui_overlay.py`
+- **v2.1-9｜`Channel` 与 UI 解耦**：`Channel`（52 方法、约 2000 行）原本直接读
+  `owner._cred_requests` / `_post_ui` / `_panel_set_status` / `_on_peers_changed` /
+  `_ask_share_invite` / `_save_channels`，等于业务对象知道 UI 内部结构。
+  新增 `ui/viewer/port.py` 收成窄协议，`viewer.py` 配"新名优先、旧名回退"取用函数
+  ｜`tests/test_ui_contract.py`
+- **v2.1-10｜Mock 让"新名优先"失效**（真回归）：`getattr(owner,"ask_share_invite",None)`
+  对 `MagicMock` 恒返回子 Mock（callable），于是新名永远"存在"、真实方法一次不调——
+  实测让 `test_v2_room.py` 两个用例从绿变红。判据改为"属性真实定义在实例或类层次上"
+  ｜`tests/test_ui_contract.py`
+- **v2.1-11｜第 115 条/C4 增量刷新在 Qt 下重新实现**：行数不变时按对象 identity
+  复用控件，不全删全建（否则选中丢失、滚动被拽回顶部、多客户端时可见闪烁）
+  ｜`tests/test_ui_panel.py`
+- **v2.1-12｜`set_width_value` 必须屏蔽信号**：否则
+  `set_display_width → 面板同步 → width_changed → set_display_width` 成环，
+  表现为"拖动一次滑块配置被写盘几十次"｜`tests/test_ui_panel.py`
+- **v2.1-13｜打包**：spec 从 `excludes` 移除 Qt 相关项、改 `collect_all('PySide6')`，
+  并加 `platforms\qwindows.dll` **产物硬校验**——缺它的表现是"双击 exe 毫无反应"，
+  在 exe 里看不出任何错误｜—（需实际构建验证，本轮不构建）
+- **v2.1-14｜`ui/` 一度是 lint 盲区**（第三次复发的同类缺口）：纳入
+  `ruff check *.py tests ui` 后实测立刻查出 12 处违规（9 处未使用导入 +
+  3 处 B905 无 strict 的 zip）。范围与理由写进 `pyproject.toml` 顶部｜—
+- **v2.1-15｜`Qt` 允许改窗口标志重建原生窗口**：`PanelWindow.set_topmost` 改完标志
+  后已显示的窗口必须重新 `show()`，否则窗口消失——这与 Tk 的
+  `attributes("-topmost")` 行为不同｜`tests/test_ui_dialogs.py`
+- **v2.1-16｜`OverlayWindow.show_text` 未作废尺寸缓存**（真缺陷，迁移引入）：
+  `show_text` 清图改字后尺寸基准已变，但 `_last_pos_size` 仍是照片时期的 `size_key`。
+  下一帧画面恢复时若尺寸恰好相等就跳过定位，窗口停在文字尺寸的位置上（画面被裁或
+  错位）——正是第 98 条当年要防的症状。Tk 版靠 `ViewerApp._show_text` 置空自己的
+  字段规避，迁移把缓存搬进 overlay 时没搬这一步｜`tests/test_item98_draw_cache.py`
+- **v2.1-17｜面板缺"下载新版"按钮**（真缺陷，迁移引入）：`ui/viewer/panel.py` 的
+  footer 只有状态栏 + 三个按钮，第 9 轮加的更新入口没搬过来，于是"发现新版"只落成
+  状态栏一句话、用户没有可点的地方。补 `set_update_hint(msg)` 与按钮，
+  `ViewerApp._set_update_hint` 恢复真实接线（不再是降级记账）
+  ｜`tests/test_round9_update_links.py`
+- **v2.1-18｜面板窄屏失去纵向避让层**（真缺陷，迁移时"从简"引入）：`_panel_layout`
+  一度只剩"贴屏幕左缘"，横向放不下时面板会**盖住悬浮窗**——用户点不到小窗，也就
+  没法再拖它。补回"纵向躲到小窗下方"的兜底（`_float_rect()` 在 Qt 下能直接给出
+  真实矩形，这层可以也应当保留）｜`tests/test_panel_float_no_overlap.py`
+- **v2.1-19｜`_Clipboard` 的裁决依据错导致顺序依赖**（真缺陷，全量回归暴露）：
+  原先按"有没有 QApplication"选路，而全量套件里只要前面某个用例建了 QApplication，
+  `QApplication.clipboard()` 就返回**真实系统剪贴板**，测试注入的假窗口被绕过——
+  症状是"单独跑绿、全量跑红"，很像随机失败。裁决依据改为"窗口对象是否提供剪贴板
+  能力"，与执行顺序无关｜`tests/test_v2_invite_wiring.py`
+- **v2.1-20｜无 QGuiApplication 时建控件是进程级崩溃，不是 Python 异常**：
+  实测退出码 `0xC0000409`，runner 拿不到任何结果、表现为"测试跑到一半无声消失"。
+  凡是绘制链（QPixmap/QImage）会走到的测试文件，必须在**模块级**先建 QApplication
+  ｜`tests/test_optimize_stage0.py`、`tests/test_optimize_stage1.py`、
+  `tests/test_item91_panel_guard.py`
+- **v2.1-21｜`QImage(ndarray, …)` 在非对齐行宽下是进程级崩溃**（真缺陷，真实窗口暴露）：
+  `show_frame` 与 `_preview_pixmap` 都用 `QImage(frame.data, w, h, w*3, Format_BGR888)`
+  直连 numpy 缓冲。这个构造在 PySide6 下**不持有 Python 侧所有权**，只记裸指针；
+  当行宽 `w*3` 不是 4 的倍数（实测 854×3=2562）时，后续任一次读像素
+  （`scaled` / `QPixmap.fromImage`）都会**访问越界直接崩进程**——不是 Python 异常，
+  `try/except` 完全兜不住，日志里只剩一句"程序异常退出"，崩溃点还会随代码改动在
+  几个调用之间漂移。改为让 QImage **自己分配内存**（`QImage(w,h,fmt)`）再用
+  `np.frombuffer(img.bits())` 写像素，未对齐时**逐行**写（QImage 的
+  `bytesPerLine()` 会做 4 字节补齐：2562→2564，整块拷会让画面斜切）
+  ｜`tests/test_ui_overlay.py::TestShowFramePixelPath`（新增 4 例：非对齐宽/高、
+  对齐宽、非连续视图）
+- **v2.1-22｜非 C 连续帧曾让悬浮窗"一帧都画不出来"**（真缺陷，真实窗口暴露）：
+  PyAV 的 `VideoFrame.to_ndarray()` 返回按 AVFrame 行对齐的数组，`strides[0] > w*3`，
+  不满足 buffer 协议的 C 连续要求，`QImage` 构造直接抛
+  `BufferError: underlying buffer is not C-contiguous`，被 `show_frame` 的 except
+  吞成「画面绘制失败，跳过该帧」（实测 10 秒 667 条）。阴险之处：`w*3 % 32 == 0`
+  的宽度（1920→5760）恰好连续，本机全屏采集看不出问题，换采集区域才炸。
+  现在先 `np.ascontiguousarray` 归一
+  ｜同上（`test_non_contiguous_input_is_accepted`）
+- **v2.1-23｜客户端列表因 `addr` 是元组而整块不刷新**（真缺陷，迁移引入）：
+  `ClientInfo.addr` 是 socket 的 `(ip, port)` **元组**。Tk 的 `Treeview` 插入时
+  自己 `str()` 化，旧版看不出问题；Qt 的 `QLabel.setText` 严格只收 `str`，于是每次
+  500ms 轮询都抛 `TypeError`，被 `_poll` 的兜底吞成一行「状态刷新失败」——表现为
+  **只有客户端列表不刷新，其余状态全正常**，极易误判成网络问题。新增 `_fmt_addr`
+  统一格式化；同时给 `_poll` 的 except 补上 `exc_info=True`（原来只打 `str(e)`，
+  PySide6 的类型错误只有一行、既无调用点也无控件名，只能靠猜）
+  ｜`tests/test_ui_panel.py`（间接覆盖；`_fmt_addr` 为纯格式化，未单列专测）
+- **v2.1-24｜输入框在深色主题下"看不见"**（真实观感缺陷）：
+  `QLineEdit` 等输入控件是 `border: none` + `BG_INPUT(#0F0F14)`，而卡片底
+  `BG_RAISED(#1A1A21)` 与它的对比度只有 **1.1:1**，共享端「传输/采集」两页的
+  监听地址、fps、JPEG 质量、缩放系数与右侧纯文本标签糊在一起，用户分不清哪些能编辑。
+  同一份 QSS 里 `QCheckBox::indicator` 带了 1px 边框，所以复选框一眼可见、输入框反而
+  消失——这个对照本身就证明缺的是边框而不是配色。补 `1px solid DIVIDER`，聚焦时
+  边框转强调色 ｜`tests/test_ui_tokens.py::test_输入框必须带边框`（锁"存在可见描边"，
+  不锁具体色值）

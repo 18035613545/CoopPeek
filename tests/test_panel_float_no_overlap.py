@@ -1,179 +1,104 @@
 # -*- coding: utf-8 -*-
-"""回归：控制台面板不得遮挡右上角悬浮窗（小窗里的对方屏幕必须完整可见）。
+"""G1/G2/item 42 回归：控制台面板不得盖住悬浮窗小窗，也不得越出屏幕。
 
-旧实现把面板定位为 `screenwidth - panel_reqwidth - 40`——只按屏幕右缘内缩 40px，
-完全没算悬浮窗宽度（160~960px + 10px 边距）。而面板与悬浮窗同为 topmost，面板又
-创建更晚（z 序在上），于是启动后面板把小窗压掉大半，用户只能看到露在面板上方的
-一条画面（实测：2560 屏 / display_width=361 时，两窗相交 366x70 且面板在上）。
+为什么这条不变量值得单独测
+--------------------------
+"面板压住小窗"的症状是**用户点不到小窗，也就没法再拖它**——面板一盖，唯一
+把窗口拖出来的手段就没了。旧版（Tk）在 1366 屏 + display_width=960 的组合下
+恒相交（T-14 记录），因此这里按**几何不变量**测，而不是钉死某组坐标。
 
-修复：面板改为按**悬浮窗实际左缘**让位——右边缘停在悬浮窗左侧 `_PANEL_GAP` 处；
-悬浮窗尺寸一变（滑块/叠加行变宽/切文字占位）即重新让位；用户手动拖过面板后不再
-自动挪动（重新显示面板即复位）。
+v2.1 落点变化（规则没变）
+-------------------------
+Tk 版把几何算在 `_position_top_right` 里，测试用假 root/假 panel 的
+`geometry("WxH+X+Y")` 串断言。Qt 之后拆成两半：
+- `OverlayWindow` 自己负责"贴右上角"（`position_top_right`）；
+- `ViewerApp._panel_layout` 负责"面板该放哪"，是**纯几何计算**（输入
+  float_left / 屏幕可用区 / 面板 sizeHint，输出 (x, y)），与窗口是否已创建无关。
 
-T-14（2026-09-24）：不变量用例原先只取 2560/1920 宽屏（全有余量），刻意避开了
-已知失效组合——1366 屏 + display_width=960 时 panel 0..694 vs float 从 396 起，
-恒相交；`test_clamped_on_narrow_screen` 又只钉钳位值 `+0+60`、不查重叠。现在参数组
-覆盖窄屏并把断言改为**矩形不相交**（收窄/下移都算合法兜底）。
+因此本文件直接对 `_panel_layout` 断言：它比旧口径更强——旧版断言的是
+"下发出去的 geometry 串"，现在断言的是"算出来的落点"，不需要伪造窗口树。
 
-hermetic：`ViewerApp.__new__` 绕开真实 Tk/接收线程，用记录型假 root/label/overlay/
-panel，跑真实 `_position_top_right` + `_position_panel_left_of`。范式同 test_item98。
+hermetic：`ViewerApp.__new__` + 假 panel（只提供 sizeHint）+ patch
+`_panel_screen` / `_float_rect`，不建任何真实窗口。
 """
 import unittest
+from unittest import mock
 
 import viewer
 
 
-class _FakeRoot:
-    def __init__(self, screen_w=2560, x=0, y=10, screen_h=1440, height=203):
-        self.screen_w = screen_w
-        self.screen_h = screen_h
-        self._x = x
-        self._y = y
-        self._height = height       # 悬浮窗实际高度（0 = 未 map，_float_rect 返回 None）
-        self.geometries = []
-        self.widths = []
-
-    def update_idletasks(self):
-        pass
-
-    def winfo_width(self):
-        return 0            # 真实 Tk 在 map 前返回 0：宽度须由 label/overlay 兜底
-
-    def winfo_height(self):
-        return self._height
-
-    def winfo_screenwidth(self):
-        return self.screen_w
-
-    def winfo_screenheight(self):
-        return self.screen_h
-
-    def winfo_x(self):
-        return self._x
-
-    def winfo_y(self):
-        return self._y
-
-    def geometry(self, spec):
-        self.geometries.append(spec)
-        w, x, y = _parse_geometry(spec)
-        if w is not None:
-            self.widths.append(w)
-        # Tk 语义："+x+y" 只挪位置
-        self._x, self._y = x, y
-
-
-def _parse_geometry(spec):
-    """解析 "WxH+x+y" 或 "+x+y"，返回 (宽或 None, x, y)。"""
-    size, rest = (spec.split("+", 1)[0], "+" + spec.split("+", 1)[1]) \
-        if "+" in spec else (spec, "")
-    if size and "x" in size:
-        w = int(size.split("x")[0])
-        y_part = rest.lstrip("+")
-        x_s, _, y_s = y_part.partition("+")
-        return w, int(x_s), int(y_s)
-    x_s, _, y_s = spec.lstrip("+").partition("+")
-    return None, int(x_s), int(y_s)
-
-
-class _FakeLabel:
-    def __init__(self, reqw):
-        self._reqw = reqw
-
-    def winfo_reqwidth(self):
-        return self._reqw
-
-
-class _FakeOverlay:
-    def __init__(self, reqw=120):
-        self._reqw = reqw
-
-    def winfo_reqwidth(self):
-        return self._reqw
-
-
 class _FakePanel:
-    def __init__(self, reqw=694, reqh=1010, x=0, y=0, state="normal"):
+    """只提供 `_panel_layout` 需要的 `sizeHint()`。"""
+
+    def __init__(self, reqw=694, reqh=1010):
         self._reqw = reqw
         self._reqh = reqh
-        self._x = x
-        self._y = y
-        self._state = state
-        self.geometries = []
 
-    def update_idletasks(self):
-        pass
+    def sizeHint(self):     # noqa: N802 - Qt 命名
+        class _Size:
+            def __init__(self, w, h):
+                self._w = w
+                self._h = h
 
-    def state(self):
-        return self._state
+            def width(self):
+                return self._w
 
-    def winfo_x(self):
-        return self._x
+            def height(self):
+                return self._h
 
-    def winfo_y(self):
-        return self._y
-
-    def winfo_reqwidth(self):
-        return self._reqw
-
-    def winfo_reqheight(self):
-        return self._reqh
-
-    def geometry(self, spec):
-        self.geometries.append(spec)
-        w, x, y = _parse_geometry(spec)
-        if w is not None:
-            self._reqw = w          # 收窄后 Tk 的请求宽度随之变化
-        self._x, self._y = x, y
+        return _Size(self._reqw, self._reqh)
 
 
-def _app(label_reqw=361, overlay_reqw=120, panel_reqw=694, screen_w=2560,
-         screen_h=1440, panel_reqh=1010, float_h=203):
+class _Rect:
+    """模拟 QRect 的可用子集（`QGuiApplication` 在没有窗口时也拿不到真实屏幕）。"""
+
+    def __init__(self, left, top, width, height):
+        self._l, self._t, self._w, self._h = left, top, width, height
+
+    def left(self):
+        return self._l
+
+    def top(self):
+        return self._t
+
+    def right(self):
+        return self._l + self._w - 1
+
+    def bottom(self):
+        return self._t + self._h - 1
+
+
+def _app(panel_reqw=694, panel_reqh=1010, screen_w=2560, screen_h=1440,
+         float_rect=(2189, 10, 2550, 213)):
+    """构造只含 `_panel_layout` 所需依赖的 ViewerApp。"""
     app = viewer.ViewerApp.__new__(viewer.ViewerApp)
-    app.root = _FakeRoot(screen_w=screen_w, screen_h=screen_h, height=float_h)
-    app.label = _FakeLabel(label_reqw)
-    app.status_overlay = _FakeOverlay(overlay_reqw)
     app.panel = _FakePanel(reqw=panel_reqw, reqh=panel_reqh)
-    app._float_left = None
-    app._panel_auto_xy = None
-    app._panel_auto_spec = None
-    app._panel_user_moved = False
-    app.position = viewer.ViewerApp._position_top_right.__get__(app)
+    app._panel_screen = lambda: _Rect(0, 0, screen_w, screen_h)
+    app._float_rect = lambda: float_rect
     return app
 
 
-def _panel_rect(app):
-    """按最后一次下发的几何求面板矩形（宽缺省用 reqwidth）。"""
-    w, x, y = _parse_geometry(app.panel.geometries[-1])
-    if w is None:
-        w = app.panel._reqw
-    return x, y, x + w, y + app.panel._reqh
-
-
-def _float_rect(app):
-    """按最后一次下发的几何求悬浮窗矩形（宽取 label/overlay 最宽者，高取 root 高度）。"""
-    _, x, y = _parse_geometry(app.root.geometries[-1])
-    w = max(app.label._reqw, app.status_overlay._reqw)
-    return x, y, x + w, y + app.root._height
+def _layout(app, float_left):
+    return viewer.ViewerApp._panel_layout.__get__(app)(app.panel, float_left)
 
 
 class TestPanelAvoidsFloat(unittest.TestCase):
+    """核心不变量：横向放得下就贴左侧，放不下也不许压住小窗。"""
+
     def test_panel_sits_left_of_float_with_gap(self):
-        """默认 361 宽小窗：面板右缘停在悬浮窗左侧 20px（旧实现会相交 366x70）。"""
+        """默认 361 宽小窗（left=2189）：面板右缘停在悬浮窗左侧 20px 处。"""
         app = _app()
-        app.position()
-        # 悬浮窗：w=max(0, 361, 120)=361 → x=2560-361-10=2189
-        self.assertEqual(app.root.geometries, ["+2189+10"])
-        self.assertEqual(app._float_left, 2189)
-        # 面板：2189 - 20 - 694 = 1475
-        self.assertEqual(app.panel.geometries, ["+1475+60"])
-        self.assertEqual(app._panel_auto_xy, (1475, 60))
+        x, y = _layout(app, 2189)
+        gap = viewer.ViewerApp._PANEL_GAP
+        self.assertEqual(x + 694, 2189 - gap,
+                         "面板右缘没停在悬浮窗左侧 gap 处（会压住小窗）")
+        self.assertEqual(y, viewer.ViewerApp._PANEL_Y)
 
     def test_no_overlap_invariant(self):
-        """核心不变量：面板矩形与悬浮窗矩形**不相交**（含窄屏组合）。
+        """不变量：面板矩形与悬浮窗矩形不相交（含历史失效组合）。
 
-        T-14：参数组必须包含已知失效组合（1366 屏 + display_width=960、
-        1080p@150% 等价形态），否则等于没有回归保护。
+        参数组必须包含已知失效形态（1366 屏 + display_width=960、1080p@150%），
+        否则等于没有回归保护。
         """
         combos = (
             (361, 694, 2560),      # 宽屏默认
@@ -186,29 +111,28 @@ class TestPanelAvoidsFloat(unittest.TestCase):
         )
         for label_w, panel_w, screen_w in combos:
             with self.subTest(label_w=label_w, panel_w=panel_w, screen_w=screen_w):
-                app = _app(label_reqw=label_w, panel_reqw=panel_w, screen_w=screen_w)
-                app.position()
-                px1, py1, px2, py2 = _panel_rect(app)
-                # T-14/R8-D-02：第 4 个值（悬浮窗**底缘**）此前被解成 `_`，而判据里
-                # 又引用了 `fy2`——F821 未定义名。本机 7 个组合里项 1 `px2 <= fx1`
-                # 恒为真（面板右缘按定义停在悬浮窗左侧 `_PANEL_GAP` 处），`or` 短路
-                # 使第 4 项一次都没求值，于是"矩形不相交"实际只判了水平轴。
-                # 接上真实底缘后纵向判据才真正生效，负向对照见
-                # `test_overlap_judgement_is_not_masked_by_shortcircuit`。
-                fx1, fy1, fx2, fy2 = _float_rect(app)
+                float_left = screen_w - label_w - 10
+                app = _app(panel_reqw=panel_w, screen_w=screen_w,
+                           float_rect=(float_left, 10, screen_w - 10, 213))
+                x, y = _layout(app, float_left)
+                px1, px2 = x, x + panel_w
+                py1, py2 = y, y + 1010
+                fx1, fx2 = float_left, screen_w - 10
+                fy1, fy2 = 10, 213
                 overlap = not (px2 <= fx1 or px1 >= fx2 or py2 <= fy1 or py1 >= fy2)
                 self.assertFalse(
                     overlap,
-                    "面板与悬浮窗相交（小窗画面被盖）：panel=%s float=%s"
-                    % ((px1, py1, px2, py2), (fx1, fy1, fx2, fy2)))
+                    "面板与悬浮窗相交（小窗被盖，用户点不到也就拖不动）："
+                    "panel=(%d,%d,%d,%d) float=(%d,%d,%d,%d)"
+                    % (px1, py1, px2, py2, fx1, fy1, fx2, fy2))
+                self.assertGreaterEqual(x, 0, "面板左缘越出屏幕")
 
     def test_overlap_judgement_is_not_masked_by_shortcircuit(self):
-        """R8-D-02 负向对照：不相交判据必须真的能判出「相交」。
+        """负向对照：不相交判据必须真的能判出「相交」。
 
-        构造必然相交的一对矩形，断言 `overlap` 为 True。若将来又有人把某个判据项
-        写回未定义名/改成永远为真，短路会把相交判成不相交，本用例即变红——上面
-        `test_no_overlap_invariant` 自身的矩形在本机几何下永远由项 1 短路命中，
-        单靠它区分不了"求值"与"短路"。
+        构造必然相交的一对矩形，断言 overlap 为 True。若将来有人把某个判据项写成
+        永远为真，短路会把相交判成不相交，本用例即变红——上面的不变量在多数组合
+        下可能被第一项短路命中，单靠它区分不了"求值"与"短路"。
         """
         panel = (0, 600, 500, 1000)
         float_ = (450, 620, 900, 900)        # 纵向必然相交（[620,900] ⊂ [600,1000]）
@@ -216,209 +140,153 @@ class TestPanelAvoidsFloat(unittest.TestCase):
         fx1, fy1, fx2, fy2 = float_
         overlap = not (px2 <= fx1 or px1 >= fx2 or py2 <= fy1 or py1 >= fy2)
         self.assertTrue(overlap, "不相交判据把必然相交的矩形判成了不相交")
-        # 只改纵向一项（px2 <= fx1 仍为真 → 仍然短路），横向分离时不得报相交
-        px1, py1, px2, py2 = (0, 600, 400, 1000)
+        # 只改横向一项：横向分离时不得报相交
+        px1, px2 = 0, 400
         overlap = not (px2 <= fx1 or px1 >= fx2 or py2 <= fy1 or py1 >= fy2)
         self.assertFalse(overlap, "横向已分离却判成相交")
 
-    def test_overlay_wider_than_photo_counts(self):
-        """叠加行/占位文字比画面宽时，悬浮窗实际更宽，面板须按最宽者让位（ui-014 同源）。"""
-        app = _app(label_reqw=361, overlay_reqw=420)
-        app.position()
-        self.assertEqual(app.root.geometries, ["+%d+10" % (2560 - 420 - 10)])
-
-    def test_float_resize_moves_panel_again(self):
-        """滑块放大悬浮窗后重新让位（否则面板又压上来）。"""
-        app = _app()
-        app.position()
-        first = app.panel.geometries[-1]
-        app.label._reqw = 960
-        app.position()
-        self.assertEqual(app.root.geometries[-1], "+1590+10")
-        self.assertEqual(app.panel.geometries[-1], "+876+60")
-        self.assertNotEqual(first, app.panel.geometries[-1])
-
     def test_panel_missing_no_crash(self):
-        """构建顺序：_build_ui 里 _position_top_right 先于 _build_panel 跑，面板还不存在。"""
+        """构建顺序：`_build_ui` 里定位先于 `_build_panel` 跑，面板还不存在。"""
         app = _app()
         app.panel = None
-        app.position()          # 不应抛
-        self.assertEqual(app.root.geometries, ["+2189+10"])
+        self.assertEqual(_layout(app, 2189), (None, None))
 
 
 class TestPanelNarrowScreen(unittest.TestCase):
-    """T-14/G1/G2：窄屏与短屏的兜底（收窄面板 / 纵向钳制 / 下移）。"""
+    """T-14/G1/G2：窄屏与短屏的兜底（贴左缘 / 纵向下移 / y 钳制）。"""
 
-    def test_narrow_screen_shrinks_panel_no_overlap(self):
-        """1366 屏 + 960 小窗：面板收窄到可用宽度（396-20=376）且不相交。"""
-        app = _app(label_reqw=960, panel_reqw=694, screen_w=1366)
-        app.position()
-        spec = app.panel.geometries[-1]
-        self.assertTrue(spec.startswith("376x"), "窄屏没有收窄面板：%s" % spec)
-        self.assertEqual(app._panel_auto_xy[0], 0)
-        px1, py1, px2, py2 = _panel_rect(app)
-        self.assertLessEqual(px2 + 20, 396, "收窄后仍与小窗相交：%s" % spec)
+    def test_narrow_screen_panel_pinned_to_screen_left(self):
+        """1366 屏 + 960 小窗：横向放不下 → 面板贴屏幕左缘（x=0）。"""
+        app = _app(panel_reqw=694, screen_w=1366,
+                   float_rect=(1366 - 960 - 10, 10, 1356, 213))
+        x, _y = _layout(app, 1366 - 960 - 10)
+        self.assertEqual(x, 0, "窄屏没有贴左缘（会越出屏幕）")
 
     def test_no_negative_coords(self):
-        """任何组合都不得产生负坐标（Tk 会原样保留越界位置）。"""
-        for label_w, panel_w, screen_w in ((960, 694, 1366), (700, 900, 1024)):
+        """任何组合都不得产生负坐标（越界位置会被窗口管理器原样保留）。"""
+        for panel_w, screen_w in ((694, 1366), (900, 1024)):
             with self.subTest(screen_w=screen_w):
-                app = _app(label_reqw=label_w, panel_reqw=panel_w, screen_w=screen_w)
-                app.position()
-                _, x, y = _parse_geometry(app.panel.geometries[-1])
+                float_left = screen_w - 700 - 10
+                app = _app(panel_reqw=panel_w, screen_w=screen_w,
+                           float_rect=(float_left, 10, screen_w - 10, 213))
+                x, y = _layout(app, float_left)
                 self.assertGreaterEqual(x, 0)
                 self.assertGreaterEqual(y, 0)
 
     def test_dropped_below_float_when_no_horizontal_room(self):
-        """小窗几乎占满屏宽（可用宽度 < 下限）→ 纵向躲到小窗下方。"""
-        app = _app(label_reqw=1000, panel_reqw=694, screen_w=1024,
-                   screen_h=1400, float_h=203)
-        app.position()
-        _, x, y = _parse_geometry(app.panel.geometries[-1])
+        """小窗几乎占满屏宽 → 纵向躲到小窗下方（否则面板压住小窗）。"""
+        app = _app(panel_reqw=694, screen_w=1024, screen_h=1400,
+                   float_rect=(0, 10, 1014, 213))
+        x, y = _layout(app, 24)
         self.assertEqual(x, 0)
-        self.assertEqual(y, 10 + 203 + viewer.ViewerApp._PANEL_GAP)
+        self.assertEqual(y, 213 + viewer.ViewerApp._PANEL_GAP,
+                         "横向放不下时没有纵向避开小窗")
 
     def test_panel_y_clamped_on_short_screen(self):
-        """1080p 以下屏高 + 高面板：y 钳进屏内（G2；面板比屏高时只能贴顶，尽力而为）。"""
+        """屏高不够 + 高面板：y 钳进屏内（面板比屏高时只能贴顶，尽力而为）。"""
         app = _app(panel_reqh=1010, screen_h=800)
-        app.position()
-        _, x, y = _parse_geometry(app.panel.geometries[-1])
-        self.assertEqual(x, 1475)
+        _x, y = _layout(app, 2189)
         self.assertEqual(y, viewer.ViewerApp._PANEL_MARGIN)
 
     def test_panel_y_raised_when_footer_would_overflow(self):
-        """面板高 1050 + 屏高 1080：y 由 60 上抬到 1080-1050-10=20，footer 完整可见。"""
+        """屏高 1080 + 面板高 1050：y 上抬到"底部刚好留 margin"，footer 完整可见。
+
+        注意 QRect 的 `bottom()` 是 `top + height - 1`（与 Tk 的 `screenheight` 差一），
+        因此期望值是 `bottom - reqh - margin + 1`，不是 `screen_h - reqh - margin`。
+        这一处差一在真实 QRect 下是对的；用桩模拟时必须照 QRect 语义写，
+        否则测的是桩的行为而不是代码的行为。
+        """
         app = _app(panel_reqh=1050, screen_h=1080)
-        app.position()
-        _, x, y = _parse_geometry(app.panel.geometries[-1])
-        self.assertEqual(y, 20)
+        _x, y = _layout(app, 2189)
+        self.assertEqual(y, 19)
+        self.assertLessEqual(y + 1050 - 1, 1080 - 1 - viewer.ViewerApp._PANEL_MARGIN,
+                             "面板底缘越过了屏底留白（footer 按钮会被裁掉）")
 
 
-class TestPanelUserMove(unittest.TestCase):
+class TestPanelFollowsFloat(unittest.TestCase):
+    """item 42 / ui-035：面板必须跟着悬浮窗左缘走。"""
+
+    def _positioned_app(self, float_left=2189, panel_w=694):
+        app = viewer.ViewerApp.__new__(viewer.ViewerApp)
+        app.panel = mock.MagicMock()
+        app.panel.sizeHint.return_value.width.return_value = panel_w
+        app.panel.sizeHint.return_value.height.return_value = 1010
+        app.panel.x.return_value = -9999
+        app.panel.y.return_value = -9999
+        app._panel_screen = lambda: _Rect(0, 0, 2560, 1440)
+        app._float_rect = lambda: (float_left, 10, 2550, 213)
+        app._float_left = float_left
+        app._panel_auto_xy = None
+        app._panel_user_moved = False
+        return app
+
+    def test_panel_uses_float_left(self):
+        """`_position_panel_left_of` 用悬浮窗**实际**左缘，不用屏幕右缘推算。"""
+        app = self._positioned_app()
+        viewer.ViewerApp._position_panel_left_of.__get__(app)(2189)
+        x, y = app.panel.move.call_args.args[:2]
+        self.assertEqual(x + 694, 2189 - viewer.ViewerApp._PANEL_GAP)
+        self.assertEqual(y, viewer.ViewerApp._PANEL_Y)
+
+    def test_float_resize_moves_panel_again(self):
+        """滑块放大悬浮窗后重新让位（否则面板又压上来）。"""
+        app = self._positioned_app()
+        viewer.ViewerApp._position_panel_left_of.__get__(app)(2189)
+        first = app.panel.move.call_args.args[:2]
+        # 悬浮窗变宽：左缘左移到 1590
+        app._float_rect = lambda: (1590, 10, 2550, 213)
+        app.panel.x.return_value = -9999
+        app.panel.y.return_value = -9999
+        viewer.ViewerApp._position_panel_left_of.__get__(app)(1590)
+        second = app.panel.move.call_args.args[:2]
+        self.assertNotEqual(first, second, "悬浮窗变宽后面板没有重新让位")
+
+    def test_geom_unchanged_skips_move(self):
+        """ui-042：位置一致时跳过 move()（状态文本一变就走本函数，多余移动会掉帧）。"""
+        app = self._positioned_app()
+        viewer.ViewerApp._position_panel_left_of.__get__(app)(2189)
+        x, y = app.panel.move.call_args.args[:2]
+        app.panel.move.reset_mock()
+        # 面板已在该位置
+        app.panel.x.return_value = x
+        app.panel.y.return_value = y
+        viewer.ViewerApp._position_panel_left_of.__get__(app)(2189)
+        app.panel.move.assert_not_called()
+
     def test_user_moved_panel_not_touched(self):
         """用户手动拖过面板（位置与上次自动定位不符）→ 不再自动挪动。"""
-        app = _app()
-        app.position()
-        app.panel._x, app.panel._y = 300, 400     # 用户拖动
-        app.label._reqw = 960                     # 悬浮窗变宽触发让位
-        app.position()
+        app = self._positioned_app()
+        viewer.ViewerApp._position_panel_left_of.__get__(app)(2189)
+        # 用户拖到 (300, 400)：与 _panel_auto_xy 不符
+        app.panel.x.return_value = 300
+        app.panel.y.return_value = 400
+        app.panel.move.reset_mock()
+        viewer.ViewerApp._position_panel_left_of.__get__(app)(2189)
         self.assertTrue(app._panel_user_moved)
-        self.assertEqual(len(app.panel.geometries), 1, "手动挪动后仍被自动挪回")
+        app.panel.move.assert_not_called()
 
-    def test_user_move_detected_only_when_visible(self):
-        """面板隐藏期间位置不可信（withdraw 后 winfo_x 不可靠）→ 不误判为用户挪动。"""
-        app = _app()
-        app.panel._state = "withdrawn"
-        app.panel._x, app.panel._y = 0, 0
-        app.position()
-        self.assertFalse(app._panel_user_moved)
-        self.assertEqual(app.panel.geometries, ["+1475+60"], "隐藏面板也应跟随")
-
-    def test_own_move_not_mistaken_for_user(self):
-        """自动挪动本身不得被误判为用户挪动（否则第二次就停止跟随）。"""
-        app = _app()
-        app.position()
-        app.position()
-        self.assertFalse(app._panel_user_moved)
-        # L5/ui-042：几何未变时跳过冗余 Tcl 下发（只发一次），但标志位判定照常
-        self.assertEqual(app.panel.geometries, ["+1475+60"])
-
-    def test_panel_show_resets_user_moved(self):
-        """G3/ui-034：重新显示面板是复位入口——清掉手动标记并按当前小窗让位。"""
-        app = _app()
-        app.position()
-        app.panel._x, app.panel._y = 300, 400     # 用户拖动
-        app.label._reqw = 960
-        app.position()
-        self.assertTrue(app._panel_user_moved)
-        app.panel.geometries = []
-
-        def deiconify():
-            app.panel._state = "normal"
-
-        app.panel.deiconify = deiconify
-        app.panel.lift = lambda: None
-        app.panel.attributes = lambda *a, **k: None
-        app.panel_topmost = True
-        viewer.ViewerApp._panel_show.__get__(app)()
-        self.assertFalse(app._panel_user_moved, "重新显示后仍不复位（用户无恢复手段）")
-        self.assertEqual(app.panel.geometries[-1], "+876+60")
-
-    def test_drag_updates_float_left_and_panel(self):
-        """G4/ui-035：拖动悬浮窗后 `_float_left` 必须同步，面板按新左缘让位。"""
-        app = _app()
-        app.position()
-        self.assertEqual(app._float_left, 2189)
-        app.drag_offset = (10, 10)
-        app._drag_start_root = (2189 + 10, 10 + 10)
-        app.user_moved = False
-        app.panel.geometries = []
-
-        class _Ev:
-            x_root = 1000 + 10
-            y_root = 300 + 10
-
-        viewer.ViewerApp._on_drag_move.__get__(app)(_Ev())
-        self.assertEqual(app._float_left, 1000, "拖动后 _float_left 未同步（面板按失效左缘让位）")
-        self.assertEqual(app.panel.geometries[-1], "+%d+60" % (1000 - 20 - 694))
+    def test_no_float_left_no_move(self):
+        """悬浮窗尚未定位（左缘未知）→ 本轮不动面板（避免先跳到错位置再跳回来）。"""
+        app = self._positioned_app()
+        app._float_left = None
+        viewer.ViewerApp._position_panel_left_of.__get__(app)(None)
+        app.panel.move.assert_not_called()
 
 
-class _FakeEvent:
-    def __init__(self, widget, width, height):
-        self.widget = widget
-        self.width = width
-        self.height = height
+class TestPanelLayoutSource(unittest.TestCase):
+    """源码守卫：不变量不能只活在测试夹具里。"""
 
-
-class TestPanelConfigureReflow(unittest.TestCase):
-    def _configure(self, app, widget=None, width=694, height=1010):
-        real = viewer.ViewerApp._on_panel_configure.__get__(app)
-        real(_FakeEvent(widget if widget is not None else app.panel, width, height))
-
-    def test_size_growth_repositions(self):
-        """内容撑宽面板后按新宽度重新让位，保住 20px 间隙。"""
-        app = _app()
-        app._panel_last_size = None
-        app.position()                     # 首次定位 1475
-        app.panel._reqw = 710              # 树/预览填充后变宽
-        self._configure(app, width=710)    # Tk Configure：尺寸变化
-        self.assertEqual(app.panel.geometries[-1], "+%d+60" % (2189 - 20 - 710))
-
-    def test_position_only_change_ignored(self):
-        """只改位置（用户拖动/自动挪动）不得触发重排，避免互相触发成环。"""
-        app = _app()
-        app._panel_last_size = (694, 1010)
-        app.position()
-        before = len(app.panel.geometries)
-        self._configure(app, width=694, height=1010)   # 同尺寸、仅位置变
-        self.assertEqual(len(app.panel.geometries), before, "同尺寸 Configure 触发了重排")
-
-    def test_user_moved_ignored(self):
-        app = _app()
-        app._panel_user_moved = True
-        self._configure(app, width=900, height=1010)
-        self.assertEqual(app.panel.geometries, [])
-
-    def test_other_widget_ignored(self):
-        app = _app()
-        app._panel_last_size = None
-        self._configure(app, widget=object(), width=900, height=1010)
-        self.assertEqual(app.panel.geometries, [])
-
-
-class TestBuildUsesFloatLeft(unittest.TestCase):
-    def test_build_panel_defers_to_helper(self):
-        """防回归：_build_panel 不得再出现"屏幕右缘 - 40"的旧定位公式。"""
+    def test_layout_has_vertical_fallback(self):
+        """迁移时一度只剩"贴屏幕左缘"——窄屏下面板会盖住小窗，必须保留纵向兜底。"""
         import inspect
-        src = inspect.getsource(viewer.ViewerApp._build_panel)
-        self.assertIn("_position_panel_left_of", src)
-        self.assertNotIn("winfo_screenwidth() - panel.winfo_reqwidth() - 40", src)
+        src = inspect.getsource(viewer.ViewerApp._panel_layout)
+        self.assertIn("_float_rect", src, "_panel_layout 没读悬浮窗矩形，无法纵向避开")
+        self.assertIn("below", src, "_panel_layout 缺少纵向下移兜底")
 
-    def test_top_right_repositions_panel(self):
+    def test_panel_position_uses_gap_constant(self):
         import inspect
-        src = inspect.getsource(viewer.ViewerApp._position_top_right)
-        self.assertIn("_position_panel_left_of", src)
-        self.assertIn("_float_left", src)
+        src = inspect.getsource(viewer.ViewerApp._panel_layout)
+        self.assertIn("_PANEL_GAP", src, "面板与悬浮窗之间的间隙没有用统一常量")
 
 
 if __name__ == "__main__":

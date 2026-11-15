@@ -7,7 +7,7 @@
 之外，只有人工能发现。这里把 iss 纳入单测：三处都必须等于 APP_VERSION。
 
 另钉一条安装体验（第 9 轮"部署与更新"）：
-- 卸载不得整目录删除两端共用的 `%LOCALAPPDATA%\\TeamVision`（用户数据原样保留）。
+- 卸载不得整目录删除两端共用的 `%LOCALAPPDATA%\\CoopPeek`（用户数据原样保留）。
 
 注意：曾尝试用 Inno 的 `UninstallablePathsDataFiles` 做"卸载前逐项询问"，但 Inno Setup
 6.7.3 实编译报 `Unrecognized [Setup] section directive`——**不存在这个指令**。因此这里
@@ -48,7 +48,7 @@ class TestInstallerVersion(unittest.TestCase):
         m = re.search(r"^OutputBaseFilename=(.+)$", self.text, re.M)
         self.assertIsNotNone(m)
         self.assertEqual(m.group(1).strip(),
-                         "TeamVision-Setup-%s" % common.APP_VERSION)
+                         "CoopPeek-Setup-%s" % common.APP_VERSION)
 
     def test_header_comment_version_matches(self):
         first = self.text.splitlines()[0]
@@ -68,10 +68,13 @@ class TestInstallerUninstall(unittest.TestCase):
                              "installer.iss 用了 Inno 不存在的指令：%s" % line.strip())
 
     def test_never_wipes_shared_data_dir(self):
-        # 只认两端共用的数据目录；{app} 下的清理仍允许（那是本安装目录自己的残渣）
+        # 只认两端共用的数据目录；{app} 下的清理仍允许（那是本安装目录自己的残渣）。
+        # 用 common.APP_ID 拼正则而不是写死字面量：否则改产品名时这条保护会跟着
+        # 静默失效（旧名不再被搜到，用例照绿）。
+        pattern = r"filesandordirs[^;]*\{localappdata\}\\" + re.escape(common.APP_ID)
         self.assertIsNone(
-            re.search(r"filesandordirs[^;]*\{localappdata\}\\TeamVision", self.text),
-            "卸载清单不应整目录删除两端共用的 %LOCALAPPDATA%\\TeamVision")
+            re.search(pattern, self.text),
+            "卸载清单不应整目录删除两端共用的 %%LOCALAPPDATA%%\\%s" % common.APP_ID)
 
 
 if __name__ == "__main__":

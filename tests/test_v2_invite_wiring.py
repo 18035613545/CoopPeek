@@ -104,6 +104,24 @@ class TestHostConsoleWiring(unittest.TestCase):
             host_ui.HostConsole._frp_paste_config(console)
         self.assertEqual(mb.showerror.call_count, 1)
 
+    def test_clipboard_prefers_window_over_qt(self):
+        """顺序无关性：假窗口自带剪贴板时，**不得**被 Qt 的系统剪贴板顶替。
+
+        这是 2026-11-13 全量回归里"单独跑绿、全量跑红"的根因：
+        `_Clipboard` 原先按"有没有 QApplication"选路，而全量套件里只要前面某个
+        用例建了 QApplication，`QApplication.clipboard()` 就返回**真实系统剪贴板**，
+        于是测试注入的 `root.clipboard_get/append` 被绕过，用例读到本机剪贴板内容。
+        裁决依据改为"窗口对象是否提供剪贴板能力"，与测试执行顺序无关。
+        """
+        from PySide6.QtWidgets import QApplication
+
+        _ = QApplication.instance() or QApplication([])   # 关键：先让 Qt 可用
+        console = host_ui.HostConsole.__new__(host_ui.HostConsole)
+        console.root = mock.Mock()
+        console.root.clipboard_get.return_value = "来自假窗口"
+        self.assertEqual(host_ui._Clipboard(console.root).get_text(), "来自假窗口",
+                         "假窗口的剪贴板被 Qt 系统剪贴板顶替（顺序依赖复发）")
+
     def test_copy_invite_code_uses_public_addr(self):
         """生成邀请码用**队友真正要连的地址**（顶部公网地址框）。"""
         console = host_ui.HostConsole.__new__(host_ui.HostConsole)
@@ -185,9 +203,23 @@ class TestViewerWizardWiring(unittest.TestCase):
         return app
 
     def test_wizard_has_paste_invite_button(self):
+        """向导必须有「粘贴邀请码/从剪贴板粘贴」入口（v2.0 §P0 一键接入）。
+
+        v2.1：按钮随对话框迁入 `ui/dialogs.WizardDialog`，`_maybe_run_wizard`
+        只负责接线。断言因此改为"接线用到了 WizardDialog" + "对话框里真有粘贴"，
+        两者缺任何一半都会让这条链路断掉（有框无按钮 / 有按钮但没接线）。
+        """
         import inspect
-        src = inspect.getsource(viewer.ViewerApp._maybe_run_wizard)
-        self.assertIn("_paste", src, "向导必须有「粘贴邀请码」入口")
+
+        import ui.dialogs as dialogs
+
+        wiring = inspect.getsource(viewer.ViewerApp._maybe_run_wizard)
+        self.assertIn("WizardDialog", wiring, "向导未接到 WizardDialog（入口不存在了）")
+        self.assertIn("accepted_input", wiring, "向导输入没有接线，粘贴了也不会生效")
+        self.assertIn("skipped", wiring, "跳过的落盘信号没接（第 44 条会复发）")
+
+        dlg_src = inspect.getsource(dialogs.WizardDialog)
+        self.assertIn("_paste", dlg_src, "向导对话框里没有「从剪贴板粘贴」入口")
 
     def test_wizard_applies_invite_code_line(self):
         """一行一个邀请码 → 建好频道，名字取房间名。"""
@@ -243,7 +275,7 @@ class TestInviteModuleIsNotPackagedSeparately(unittest.TestCase):
 
     def test_spec_files_exist_for_both_ends(self):
         import os
-        for name in ("fps-host.spec", "fps-viewer.spec"):
+        for name in ("cooppeek-host.spec", "cooppeek-viewer.spec"):
             self.assertTrue(os.path.exists(name), "缺少 %s" % name)
 
     def test_invite_is_importable_without_side_effects(self):

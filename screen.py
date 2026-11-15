@@ -44,7 +44,7 @@ def ensure_vendor_on_path():
     """把项目自带的 `vendor/` 目录接入 `sys.path`（B7，2026-09-11）。
 
     项目把 dxcam 0.3.0 与 comtypes 以 vendored 形式放在 `vendor/`，但全仓没有任何
-    把 `vendor/` 加进搜索路径的代码——`fps-host.spec` 只在**打包**时给
+    把 `vendor/` 加进搜索路径的代码——`cooppeek-host.spec` 只在**打包**时给
     `Analysis(pathex=['vendor'])`。于是源码运行（README 的"从源码构建"、setup.bat、
     `python host.py`）时 `import dxcam` 必然 ModuleNotFoundError，
     `capture.backend`（默认 dxgi）走进 except → **静默降级成 mss(GDI)**：

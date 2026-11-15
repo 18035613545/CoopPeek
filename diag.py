@@ -17,7 +17,7 @@ import time
 import zipfile
 from pathlib import Path
 
-from common import APP_NAME, APP_VERSION, register_policy
+from common import APP_ID, APP_NAME, APP_VERSION, register_policy
 
 _LOG_DATE_RE = re.compile(r"^app_(\d{8})")
 #: auth-012（2026-09-18）：脱敏改为**包含式**键名匹配（大小写不敏感）。旧实现只精确
@@ -173,10 +173,11 @@ def build_report_zip(dest_dir, *, config, logs_dir=None, extra_text="", pid=None
     """
     os.makedirs(dest_dir, exist_ok=True)
     # ui-021（2026-09-20）：文件名带 PID——共享端的工作线程与观看端主线程都往同一个
-    # logs 目录写 `TeamVision-diag-<秒级时间戳>.zip`，同秒启动即互相覆盖、
+    # logs 目录写 `<APP_ID>-diag-<秒级时间戳>.zip`，同秒启动即互相覆盖、
     # 且 os.replace 有一方 FileNotFoundError（这才是同名 .part 的真实跨进程竞争面）。
-    dest = Path(dest_dir) / ("TeamVision-diag-%s-pid%d.zip"
-                             % (time.strftime("%Y%m%d-%H%M%S"), os.getpid()))
+    # 前缀必须与 logger.py 的清理筛选口径一致，否则诊断包会无界堆积。
+    dest = Path(dest_dir) / ("%s-diag-%s-pid%d.zip"
+                             % (APP_ID, time.strftime("%Y%m%d-%H%M%S"), os.getpid()))
     tmp = Path(str(dest) + ".part")
     logs = recent_log_files(logs_dir, pid=pid)
     try:

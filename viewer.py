@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""FPS 画面观看端：TCP 客户端接收解码 + 屏幕右上角置顶悬浮窗（多频道）。
+"""联机画面观看端：TCP 客户端接收解码 + 屏幕右上角置顶悬浮窗（多频道）。
 
 每个画面来源对应一个 Channel 实例，各自独立连接、接收与重连；
 悬浮窗只显示当前活动频道（self.active_idx）的最新帧。
@@ -11,7 +11,6 @@ import argparse
 import base64
 import ctypes
 import ctypes.wintypes
-import html as html_mod
 import json
 import math
 import os
@@ -22,9 +21,7 @@ import struct
 import sys
 import threading
 import time
-import tkinter as tk
 from collections import deque
-from tkinter import messagebox, ttk
 
 import win32con
 import win32gui
@@ -56,10 +53,72 @@ def _load_heavy():
     cv2, np, Image, ImageTk = _cv2, _np, _Image, _ImageTk
     share_mod, codec_mod = _share, _codec
 
+class _MessageBox:
+    """`tkinter.messagebox` 的同名方法替身（`parent=` 参数照旧接受）。
+
+    v2.1：Tk 的 messagebox 在 Qt 进程里会另起一个 Tcl 解释器（没有 `tk.Tk()` 时
+    直接抛 `RuntimeError: Too early to create dialog window`），而本文件里六处
+    提示框都落在异常路径（导出失败、配置写盘失败…）——最需要看见信息时反而炸掉。
+
+    保留模块级名字 `messagebox` 是刻意的：`tests/test_bugfix_20260920_dist014.py`
+    用 `mock.patch.object(viewer, "messagebox")` 拦截弹窗，改名会让它失效。
+    `parent=` 用 Qt 语义（有则作为父窗，None 则独立窗口）。
+    """
+
+    def showinfo(self, title, message, parent=None, **_kw):
+        self._run("information", title, message, parent)
+
+    def showwarning(self, title, message, parent=None, **_kw):
+        self._run("warning", title, message, parent)
+
+    def showerror(self, title, message, parent=None, **_kw):
+        self._run("critical", title, message, parent)
+
+    def askyesno(self, title, message, parent=None, **_kw):
+        """返回 bool（Tk 口径）。建不出 QApplication 时按"否"处理。"""
+        try:
+            from PySide6.QtWidgets import QMessageBox
+
+            from ui.viewer.app import ensure_app
+
+            ensure_app(["cooppeek-viewer"])
+            ret = QMessageBox.question(
+                parent, str(title), str(message),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+            return ret == QMessageBox.StandardButton.Yes
+        except Exception:
+            log.warning("确认框无法显示，按「否」处理：%s", title, exc_info=True)
+            return False
+
+    @staticmethod
+    def _run(kind, title, message, parent):
+        """弹一个单按钮提示框。
+
+        失败只记日志：这些调用点几乎全在异常处理路径上，提示框再抛异常会把
+        真正的错误盖掉（旧实现在没有 Tk 解释器时正是如此）。
+        """
+        try:
+            from PySide6.QtWidgets import QMessageBox
+
+            from ui.viewer.app import ensure_app
+
+            ensure_app(["cooppeek-viewer"])
+            fn = {
+                "information": QMessageBox.information,
+                "warning": QMessageBox.warning,
+                "critical": QMessageBox.critical,
+            }[kind]
+            fn(parent, str(title), str(message))
+        except Exception:
+            log.warning("提示框无法显示（%s）：%s", kind, title, exc_info=True)
+
+
+#: `tkinter.messagebox` 的 Qt 替身（原名保留，见 `_MessageBox` 的 docstring）
+messagebox = _MessageBox()
+
 import diag
 import invite
 import logger
-import splash
 import ui_common
 import update_check
 from common import (
@@ -67,6 +126,11 @@ from common import (
     APP_NAME,
     APP_VERSION,
     CODEC_H264,
+    # v2.1 订正：迁移时曾把 CODEC_HEVC 当"UI 专用常量"删掉（当年它只用于给 Treeview
+    # 拼 "HEVC·" 前缀）。它其实是**协议常量**，`ui/viewer/panel.py` 的 set_channels
+    # 自己会判编码类型；viewer 侧仍要保留这个名字——多份测试按 `viewer.CODEC_HEVC`
+    # 造源切换场景（故意设成非 H264，验证提交/回滚都复位为 H264）。
+    # ruff 认为"导入了没用"，因此在模块末尾的 __all__ 里显式列出它的对外身份。
     CODEC_HEVC,
     KDF_SALT_HEX_LEN,
     MSG_FRAME,
@@ -114,6 +178,14 @@ from common import (
 
 #: 模块级日志（logger.setup_logger(cfg) 幂等初始化后生效）
 log = logger.get_logger()
+
+#: v2.1：`viewer` 对外承诺的协议常量。
+#:
+#: `CODEC_HEVC` 在本模块内已无直接使用（编码类型的展示搬进了
+#: `ui/viewer/panel.py`），但它是**协议层对外契约**的一部分：多份测试按
+#: `viewer.CODEC_HEVC` 构造"故意非 H264"的源切换场景。显式列出，既让 ruff
+#: 明白这是有意的重导出，也让下一个读代码的人知道不能顺手删。
+__all__ = ["CODEC_HEVC", "ViewerApp", "Channel", "main"]
 
 #: T-16（2026-09-24）：延迟样本环上限。测试必须引用本常量而不是自造 900——
 #: 旧用例自己建 deque(maxlen=900)，把生产值改成 90000 仍会绿（假绿）。
@@ -182,15 +254,13 @@ HOTKEY_NAMES = {
 }
 
 #: 控制台面板深色主题配色（第 136 条 C3：色板单一来源在 ui_common，此处仅重导出）
+#:
+#: v2.1：BG/CARD/CTRL/DIM/FG 五项随最后几个 Tk 弹窗（关于/登录/向导/诊断）一起
+#: 搬到 `ui.tokens`，本模块已无人引用。留下的是 `STATUS_COLOR` 真正用到的那几个。
+#: 色值本身仍在 `ui_common`（`test_ui_common.py` 锁着 10 个值，跨框架不变）。
 from ui_common import (  # noqa: E402
     COL_ACCENT,
-    COL_ACTIVE_ROW,
-    COL_BG,
-    COL_CARD,
     COL_CONNECTING,
-    COL_CTRL,
-    COL_DIM,
-    COL_FG,
     COL_OFFLINE,
     COL_ONLINE,
 )
@@ -250,6 +320,45 @@ def fit_display_width(screen_w, preferred, margin=WIDTH_MARGIN):
     return min(want, room)
 
 
+def _qt():
+    """惰性取 `ui.viewer.app` 模块（Qt 装配层）。
+
+    为什么不写在模块顶层 import：`ui` 包会拉起 PySide6（约 132ms）以及 `ui.theme`
+    的整套 QSS，而 `main()` 的第 133 条约定是"先上屏 splash，再加载重依赖"。
+    放在函数里，`import viewer` 本身不碰 Qt——测试套件与 `--console` 路径因此
+    完全不需要 Qt 装机就能导入本模块。
+    """
+    import ui.viewer.app as _app
+    return _app
+
+
+def _qt_timer(owner, ms, fn):
+    """在 `owner`（QObject）上挂一个单次定时器，返回可取消的 QTimer。
+
+    取代 Tk 的 `widget.after(ms, fn)`：Qt 必须持有 QTimer 引用，局部变量被回收
+    时定时器会被 GC 连带取消（表现为"定时刷新只跑一次就停"），所以由调用方保存。
+    """
+    from PySide6.QtCore import QTimer
+    t = QTimer(owner)
+    t.setSingleShot(True)
+    t.timeout.connect(lambda: _safe_call(fn))
+    t.start(int(ms))
+    return t
+
+
+def _safe_call(fn):
+    """执行 UI 回调并吞掉异常（记日志）。
+
+    面板刷新链（第 91 条）与信号槽都要求"单次失败不能打断后续调度"。
+    Qt 的信号槽在默认直连模式下，槽函数的异常会沿 emit() 抛回调用点——
+    比 Tk 的 `after` 更容易把一次刷新失败放大成整条链路停摆，因此这里统一兜底。
+    """
+    try:
+        fn()
+    except Exception:
+        log.warning("UI 回调执行失败", exc_info=True)
+
+
 def _dpapi_encrypt(text):
     """用 Windows DPAPI 加密文本为 base64 字符串；不可用时返回 None（记录警告）。"""
     try:
@@ -277,6 +386,78 @@ def _dpapi_decrypt(token):
 # 第 94 条：回环地址别名，去重时折叠为同一规范主机，避免 localhost 与 127.0.0.1
 # 被判为两个不同频道（进而同一用户在第二个频道触发"用户名已存在"→重复登录死循环）。
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "[::1]"})
+
+
+def _has_real_attr(owner, name):
+    """owner 上是否**真正定义**了 `name`（而不是被 Mock 自动造出来的）。
+
+    为什么不能直接 `getattr(owner, name, None)` 判空
+    ------------------------------------------------
+    测试里有大量 `owner = mock.MagicMock()`。MagicMock 对**任意**属性名都会
+    返回一个子 Mock（且 `callable()` 为真），于是"新名优先"会误判成"新名存在"，
+    拿到一个与真实实现无关的 Mock，真实方法永远不会被调用——实测这条让
+    `tests/test_v2_room.py` 两个用例从绿变红（`_ask_share_invite` 被调用 0 次）。
+
+    判据改为：`name` 出现在实例 `__dict__` 里，**或**出现在类（及其 MRO）的
+    `__dict__` 里。Mock 的自动属性两者都不满足，所以能被正确排除。
+    """
+    if name in getattr(owner, "__dict__", {}):
+        return True
+    cls = type(owner)
+    return any(name in getattr(klass, "__dict__", {}) for klass in cls.__mro__)
+
+
+def _pick(owner, new_name, old_name):
+    """按"真实定义优先、新名优先"的顺序取一个可调用入口。"""
+    if _has_real_attr(owner, new_name):
+        fn = getattr(owner, new_name)
+        if callable(fn):
+            return fn
+    return getattr(owner, old_name)
+
+
+def _cred_queue_of(owner):
+    """取 owner 上的登录请求队列。
+
+    v2.1（UI 迁至 PySide6）：`Channel` 曾直接读 `owner._cred_requests`，等于让业务
+    对象知道 UI 的内部结构。现在优先用端口契约名 `cred_requests`，同时保留旧名
+    回退——测试里有大量"只用 `__new__` 造出来的假 owner"，它们只有旧名，
+    强行改名会让这些测试全部红掉，而它们测的是别的东西（解码、选源、握手）。
+    """
+    if _has_real_attr(owner, "cred_requests"):
+        q = owner.cred_requests
+        if q is not None:
+            return q
+    return owner._cred_requests
+
+
+def _post_ui_of(owner):
+    """取 owner 的"投递到主线程"函数。
+
+    同样是新名优先、旧名回退：端口叫 `post_ui`，旧实现叫 `_post_ui`。
+    两者语义完全一致（只入队），因此回退不会改变时序。
+    """
+    return _pick(owner, "post_ui", "_post_ui")
+
+
+def _ask_share_of(owner):
+    """取 owner 的"请求共享画面确认"入口（新名 `ask_share_invite` / 旧名 `_ask_share_invite`）。"""
+    return _pick(owner, "ask_share_invite", "_ask_share_invite")
+
+
+def _panel_status_of(owner):
+    """取 owner 的"面板状态栏写一行"入口（新名 `panel_set_status` / 旧名 `_panel_set_status`）。"""
+    return _pick(owner, "panel_set_status", "_panel_set_status")
+
+
+def _on_peers_changed_of(owner):
+    """取 owner 的"peer 列表已变，刷新画面源"入口（新名 `on_peers_changed` / 旧名 `_on_peers_changed`）。"""
+    return _pick(owner, "on_peers_changed", "_on_peers_changed")
+
+
+def _save_channels_of(owner):
+    """取 owner 的"频道列表落盘"入口（新名 `save_channels` / 旧名 `_save_channels`）。"""
+    return _pick(owner, "save_channels", "_save_channels")
 
 
 def _proto_minor_of(reply):
@@ -1561,7 +1742,7 @@ class Channel:
                         self.auth = {"username": user, "password_enc": enc}
                         try:
                             if self.owner is not None:
-                                self.owner._save_channels()
+                                _save_channels_of(self.owner)()
                         except Exception as exc:  # 配置写失败不应中断视频流
                             log.warning("频道[%s] 凭据持久化失败: %s", self.name, exc)
                 else:
@@ -1626,7 +1807,7 @@ class Channel:
                     self.auth = {}
                     try:
                         if self.owner is not None:
-                            self.owner._save_channels()
+                            _save_channels_of(self.owner)()
                     except Exception:
                         pass
                 log.warning("频道[%s] %s（已清除本地凭据，约 1 秒后重新弹出登录框）",
@@ -1765,9 +1946,16 @@ class Channel:
                 return None
             if stop_evt is not None and stop_evt.is_set():
                 return None
-            root = owner.root
-            ready = getattr(owner, "_mainloop_ready", None)
-            if root is not None and (ready is None or ready.is_set()):
+            # v2.1（UI 迁至 PySide6）：改问端口的 ready 信号。旧实现在这里等
+            # `owner.root` 非 None——那是 Tk 的窗口对象，Qt 侧没有对应物，
+            # 而且"有没有控件"本就不该是"界面是否就绪"的判据。
+            ready = getattr(owner, "mainloop_ready", None)
+            if ready is None:
+                # 兼容旧形态的假 owner（测试替身）：退回原判据
+                ready = getattr(owner, "_mainloop_ready", None)
+                if getattr(owner, "root", None) is None:
+                    ready = None
+            if ready is None or ready.is_set():
                 break
             if stop_evt is not None:
                 if stop_evt.wait(0.1):
@@ -1791,14 +1979,15 @@ class Channel:
         # A3（2026-09-11）：淘汰**必须唤醒被淘汰的等待者**。原实现只 get_nowait 丢掉最旧
         # 请求，其 done 永远不会被置位（主线程也从队列里取不到它了），该频道的接收线程只能
         # 空等满 120 秒——多频道（≥5）同时登录时必现"某个频道一直连不上，过两分钟自己好了"。
+        cred_requests = _cred_queue_of(owner)
         try:
-            while owner._cred_requests.qsize() >= 4:
-                old_ch, old_done, old_box = owner._cred_requests.get_nowait()
+            while cred_requests.qsize() >= 4:
+                old_ch, old_done, old_box = cred_requests.get_nowait()
                 old_box["result"] = {"error": RuntimeError("登录请求被更新的请求替换")}
                 old_done.set()
         except queue.Empty:
             pass
-        owner._cred_requests.put((self, done, box))
+        cred_requests.put((self, done, box))
         # 第 133 条：弹出动作必须留痕（用户报"没有登录页面"时，日志要能直接回答"弹没弹"）
         _last_user = getattr(self, "_last_auth_user", "") or ""
         log.info("频道[%s] 需要账户（服务端要求登录），已弹出登录框%s",
@@ -2011,11 +2200,11 @@ class Channel:
 
         def _ask():
             try:
-                owner._ask_share_invite(self, requester)
+                _ask_share_of(owner)(self, requester)
             except Exception:
                 log.warning("显示开共享请求提示失败", exc_info=True)
 
-        owner._post_ui(_ask)
+        _post_ui_of(owner)(_ask)
 
     def _on_share_demand(self, msg):
         """收到"当前有没有人在看我的流"（v2.0 · P3）：据此暂停/恢复上传。
@@ -2286,11 +2475,11 @@ class Channel:
 
         def _show():
             try:
-                owner._panel_set_status("频道[%s] %s" % (name, text), error=True)
+                _panel_status_of(owner)("频道[%s] %s" % (name, text), error=True)
             except Exception:
                 pass
 
-        owner._post_ui(_show)
+        _post_ui_of(owner)(_show)
 
     def _on_peers_updated(self):
         """peers 更新（接收线程）：观看的 peer 已离线则自动回落 local；通知 owner。"""
@@ -2311,11 +2500,11 @@ class Channel:
 
         def _refresh():
             try:
-                owner._on_peers_changed()
+                _on_peers_changed_of(owner)()
             except Exception:
                 pass
 
-        owner._post_ui(_refresh)
+        _post_ui_of(owner)(_refresh)
 
     def request_stop(self):
         """第 60 条：非阻塞地请求停止——置接收线程标志 + 给共享会话发停止信号，但不 join。
@@ -2369,7 +2558,19 @@ class Channel:
 
 
 class ViewerApp:
-    """观看端应用：多频道接收 + tkinter 悬浮窗 + 控制台面板 + 全局热键。"""
+    """观看端应用：多频道接收 + Qt 悬浮窗 + 控制台面板 + 全局热键。"""
+
+    #: 类级默认：`windows` 是 Qt 装配对象（悬浮窗 + 面板 + 信号接线）。
+    #:
+    #: 为什么在类上也声明一次：多份测试用 `ViewerApp.__new__` 造实例（绕开建窗与
+    #: 接收线程），只注入被测方法需要的那几个属性。GUI 方法里 `self.windows` 是
+    #: **是否已装配界面**的判据，缺这个属性会抛 AttributeError——而它们测的是业务
+    #: 语义（去抖落盘、宽度夹紧、状态行缓存），不该因为"没有窗口"而失败。
+    #: 类级 None 让 `if self.windows is not None` 在未装配时天然走空分支。
+    windows = None
+    #: 同上：控制台面板。多份测试用 `__new__` 造实例后直接调面板相关业务方法
+    #: （如 `_set_update_hint`），缺这个属性会抛 AttributeError。
+    panel = None
 
     def __init__(self, cfg, addr_override=None):
         self.cfg = cfg
@@ -2417,22 +2618,29 @@ class ViewerApp:
         self._cred_busy = False  # 第 93 条：认证对话框互斥标志，强制"每次只一个"，杜绝 wait_window 嵌套期间再叠一个
         self._channels_lock = threading.RLock()  # 保护频道列表与配置持久化（接收线程也会写凭据）
         self.root = None
+        # v2.1：界面全部换成 Qt。`windows` 是 `ui.viewer.app.ViewerWindows`
+        # （悬浮窗 + 控制台面板 + 信号接线），`overflow` 之外的一切不再有 Tk 控件。
+        # 保留 `root/menu/panel` 等旧名是因为 `Channel` 与测试按名取用，语义变为
+        # "装配对象上的对应物"（见 `_build_ui` / `_build_panel`）。
+        self.windows = None
         self.label = None
-        self.status_overlay = None  # 悬浮窗帧率/延迟状态叠加 Label
+        self.status_overlay = None  # 悬浮窗帧率/延迟状态叠加（QLabel）
         self.menu = None
         self.hwnd = None
         self.panel = None
+        self._qt_app = None
+        self._poller = None
+        self._save_timer = None
         self._float_left = None       # 悬浮窗当前左缘（面板让位定位用）
-        self._panel_auto_xy = None    # 面板上次自动定位结果（用于检测用户手动挪动）
-        self._panel_auto_spec = None  # 上次下发的几何串（L5：未变则跳过冗余 Tcl 调用）
-        self._panel_auto_size = None  # 上次下发后的实际宽高（ui-042 缓存比位置时补比尺寸）
         self._panel_user_moved = False
         # B4（实现方案 §6）：更新提示后缀，拼在面板底部状态标签的默认文本后
         # 第 9 轮：提示里带 release 页面地址，由 _on_update_click 打开浏览器
         self._update_hint = ""
         self._update_url = None
         self._share_toggle_busy = False  # 第 60 条：共享开关异步执行期间的重入护栏
-        self._save_after_id = None  # 第 64 条：viewer 配置去抖落盘的 root.after 句柄
+        self._save_after_id = None  # 第 64 条：去抖落盘标记（有未写出的 viewer 配置）
+        self._status_timer = None   # 底部状态栏的恢复定时器（QTimer）
+        self._room_selected_mid = None  # 房间区当前选中的成员 id（「请求共享」用）
         self._share_alive_check_at = 0.0  # B8：共享会话存活巡检的节流时刻
         # 全局热键状态（注册结果供面板提示/失败上屏；tid 供退出时 PostThreadMessage 唤醒）
         self._hotkey_tid = None
@@ -2466,62 +2674,76 @@ class ViewerApp:
 
     # ---------- 生命周期 ----------
 
-    def run(self, root=None):
-        """启动 Tk 窗口、控制台面板、热键监听并进入主循环。
+    def run(self, root=None, splash_win=None):
+        """装配悬浮窗与面板、启动热键监听，并进入 Qt 主循环。
 
-        A3（第 133 条）：main() 在重依赖加载前已建好带极简 splash 的 root 并传入——
-        这里的"关闭 splash"时机点即清空 splash 内容并把同一个 root 交给
-        _build_ui 改造成悬浮窗（不新建 Tk，避免双解释器实例）。root 为 None
-        （测试/e2e 直接构造）时维持旧行为自行创建。
+        v2.1：主循环由 Tk 的 `root.mainloop()` 改为 `QApplication.exec()`。
+
+        两个参数都是"启动期遗留"：
+        - `root`：Tk 时代的 splash 根窗。v2.1 的 `main()` 已不再创建它（改用
+          `ui.splash`），保留形参只为兼容老调用方；传进来就尽力销毁。
+        - `splash`：`ui.splash.SplashWindow`，界面就绪后关闭。
+
+        必须保留的退出编排（顺序不能动）：
+        - `running=False` 先置位，让工作线程的 `_post_ui` 立刻静默丢弃；
+        - `_stop_hotkeys()` 打断热键线程的 GetMessageW；
+        - `_flush_pending_save()` 兜底落盘第 64 条的未写出去抖；
+        - 两阶段 stop（先全部 request_stop 再逐个 stop），避免 N 个共享频道
+          串行 join 冻结退出。
         """
         global _TK_ROOT
-        self.root = root if root is not None else tk.Tk()
-        _TK_ROOT = self.root
+        app_mod = _qt()
+        self._qt_app = app_mod.ensure_app()
+        # 兼容口：老调用方（或测试）仍可能传一个 Tk 根窗进来。Qt 的 QApplication 与
+        # Tk 解释器争用同一个消息队列，而那个 Tk 顶层窗口在 Qt 事件循环里收不到
+        # destroy，会变成只能杀进程才能关掉的幽灵窗（ui-038）。尽力收掉它。
         if root is not None:
-            # G4b/ui-036（2026-09-24）：三条语句原先共用一个 `except TclError: pass`，
-            # 而尺寸复位（geometry("")）排在末位——前两条任一抛错（splash root 被外部
-            # 销毁、销毁过程控件树不一致）就会跳过它，380x120 的 splash 尺寸与残留标签
-            # 一起留下，"小窗无法完整显示"症状原样复现且零日志。逐条独立保护。
             try:
-                root.overrideredirect(False)
-            except tk.TclError:
-                log.debug("解除 splash 无边框失败（root 已销毁？）", exc_info=True)
-            try:
-                for w in list(root.winfo_children()):
-                    w.destroy()
-            except tk.TclError:
-                log.debug("清理 splash 子控件失败", exc_info=True)
-            # A3（第 133 条）：splash 给 root 下过**显式尺寸**（_FAST_SIZE 380x120），
-            # 而 `wm geometry "+x+y"` 只改位置、不改尺寸——复用后悬浮窗永远被钳在
-            # splash 大小：贴图 361x203 也只露出上面一条（用户报"右上角小窗无法
-            # 完整显示对方屏幕"，实测窗口恒 380x120 = 启动图尺寸）。空串 = 交还给
-            # 内容请求尺寸，之后 `_position_top_right` 的 "+x+y" 只挪位置不锁尺寸。
-            try:
-                root.geometry("")
-            except tk.TclError:
-                log.debug("解除 splash 显式尺寸失败（root 已销毁？）", exc_info=True)
+                root.destroy()
+                log.debug("已销毁启动期遗留的 Tk 窗口")
+            except Exception:
+                log.debug("销毁 Tk 窗口失败（Qt 界面照常启动）", exc_info=True)
+        # 兜底 excepthook 在 main() 里按 `_TK_ROOT` 找父窗口；Qt 下没有 Tk 根，
+        # 置 None 让它走"无父窗口"分支，而不是把一个已销毁的 Tk 对象递过去。
+        _TK_ROOT = None
         self._build_ui()
         self._maybe_run_wizard()
         self._build_panel()
         self.start_hotkey()
         self._refresh_overlay()
-        self.root.after(15, self.poll)
+        # 主循环：Poller 是 Qt 定时器，tick → poll（15ms 起、空闲退避到 50ms），
+        # save_due → _flush_save（第 64 条的 500ms 去抖）。
+        self._poller = app_mod.Poller()
+        self._poller.tick.connect(lambda: _safe_call(self.poll))
+        self._poller.save_due.connect(lambda: _safe_call(self._flush_save))
+        self._poller.set_idle_interval(self._poll_idle_ms)
+        self._poller.start()
         log.info("频道列表：")
         for i, ch in enumerate(self.channels):
             log.info("  [%d] %s -> %s", i, ch.name, ch.addr)
         log.info("控制台：Ctrl+Alt+←/→ 切换频道，Ctrl+Alt+↑/↓ 切换画面源，Ctrl+Alt+X 切换鼠标穿透")
-        # 置位后接收线程才能安全调用 root.after 弹认证对话框（避免 mainloop 未启动时
-        # 从子线程调用 Tk 触发 RuntimeError，导致对话框永远不弹出）
+        # 置位后接收线程才能安全投递 UI 回调（Qt 控件只能在主线程操作，
+        # 早于 exec() 投递的队列项仍会被 poll 排空，但弹窗必须等到事件循环起来）
         self._mainloop_ready.set()
+        # splash 收尾放在"窗口都已建好、即将进入主循环"这一刻：更早关会让用户看到
+        # 一段时间没有任何窗口的空白期；更晚关则会压住悬浮窗。
+        if splash_win is not None:
+            try:
+                splash_win.close()
+                splash_win.deleteLater()
+            except Exception:
+                log.debug("关闭启动画面失败", exc_info=True)
         # B4（实现方案 §6）：启动后台查一次更新，命中时只改面板状态栏默认文本，失败静默
         # role="viewer"：判定的是"观看端这一端"有没有更新的安装包。
         update_check.start_background_check(
             self.cfg, lambda msg: self._post_ui(lambda m=msg: self._set_update_hint(m)),
             role="viewer")
         try:
-            self.root.mainloop()
+            self._qt_app.exec()
         finally:
             self.running = False
+            if self._poller is not None:
+                self._poller.stop()
             self._stop_hotkeys()  # 第 C8 条：打断 GetMessageW，释放全局热键
             self._flush_pending_save()  # 第 64 条：兜底落盘去抖期间未写出的 viewer 配置
             # 第 60 条：两阶段停止——先并发给所有频道发停止信号（非阻塞），再逐个 join，
@@ -2530,14 +2752,17 @@ class ViewerApp:
                 ch.request_stop()
             for ch in self.channels:
                 ch.stop()
-            try:
-                self.root.destroy()
-            except Exception:
-                pass
+            if self.windows is not None:
+                try:
+                    self.windows.close()
+                except Exception:
+                    log.debug("关闭窗口失败", exc_info=True)
 
     def quit(self):
-        """退出：停止所有频道、退出主循环并销毁窗口。"""
+        """退出：停止所有频道、退出主循环并关闭窗口。"""
         self.running = False
+        if self._poller is not None:
+            self._poller.stop()
         self._stop_hotkeys()  # 第 C8 条：打断 GetMessageW，释放全局热键
         self._flush_pending_save()  # 第 64 条：兜底落盘去抖期间未写出的 viewer 配置
         # 第 60 条：两阶段停止——先并发给所有频道发停止信号（非阻塞），再逐个 join。
@@ -2546,12 +2771,15 @@ class ViewerApp:
             ch.request_stop()
         for ch in self.channels:
             ch.stop()
+        # Qt 侧退出：关窗口 + 退出事件循环。`close()` 之后再 quit()，否则
+        # 仍有可见窗口时事件循环会等到最后一个窗口关闭才真正返回。
+        if self.windows is not None:
+            try:
+                self.windows.close()
+            except Exception:
+                log.debug("关闭窗口失败", exc_info=True)
         try:
-            self.root.quit()
-        except Exception:
-            pass
-        try:
-            self.root.destroy()
+            self._qt_app.quit()
         except Exception:
             pass
 
@@ -2661,27 +2889,32 @@ class ViewerApp:
     def _schedule_save(self):
         """合并短时间内的多次 viewer 配置写入（第 64 条）。
 
-        ttk.Scale 的 command 在拖动过程中连续触发，若每次都 save_config 整份 JSON
-        （写 tmp + os.replace）会造成几十到上百次全盘写、拖动卡顿。这里改为去抖：
-        每次改动重置一个 0.5s 定时器，只在停手后落盘一次。所有调用方（面板
-        Scale/Checkbutton 回调、root.after 调度的热键）均在主线程，root.after 可直连。
-        退出时由 _flush_pending_save 兜底，避免最后一次改动丢失。
+        滑块拖动（旧版 ttk.Scale、现为 QSlider 的 `valueChanged`）在拖动过程中连续
+        触发，若每次都 save_config 整份 JSON（写 tmp + os.replace）会造成几十到上百次
+        全盘写、拖动卡顿。这里改为去抖：每次改动重置一个 0.5s 定时器，只在停手后
+        落盘一次。退出时由 `_flush_pending_save` 兜底，避免最后一次改动丢失。
+
+        v2.1：定时器由 `root.after` 换成 `Poller`（QTimer，单次 500ms）。
+        `_save_after_id` 保留为"有未写出的改动"标记——它的语义从"Tk after 句柄"
+        变成"布尔哨兵"，因为 QTimer 的重启由 Poller 自己处理，外部不需要取消句柄。
         """
-        root = self.root
-        if root is None:
+        self._save_after_id = True
+        poller = getattr(self, "_poller", None)
+        if poller is None:
+            # 主循环尚未装配（_build_panel 期间或测试直接调）：退化成立即落盘，
+            # 不丢改动。宁可多写一次，也不要让滑块改完的配置随进程消失。
+            self._flush_save()
             return
-        if self._save_after_id is not None:
-            try:
-                root.after_cancel(self._save_after_id)
-            except Exception:
-                pass
         try:
-            self._save_after_id = root.after(500, self._flush_save)
+            poller.schedule_save()
         except Exception:
-            self._save_after_id = None
+            log.debug("去抖定时器启动失败，改为立即落盘", exc_info=True)
+            self._flush_save()
 
     def _flush_save(self):
         """立即落盘待写的 viewer 配置（去抖到期或退出兜底时调用）。"""
+        if self._save_after_id is None:
+            return          # 没有待写改动：避免每次 tick/退出都白写一份 JSON
         self._save_after_id = None
         try:
             self._save_cfg()
@@ -2690,14 +2923,12 @@ class ViewerApp:
 
     def _flush_pending_save(self):
         """退出兜底：取消未到期的去抖定时器并立即落盘，避免最后一次改动丢失。"""
-        if self._save_after_id is None:
-            return
-        root = self.root
-        if root is not None:
+        poller = getattr(self, "_poller", None)
+        if poller is not None:
             try:
-                root.after_cancel(self._save_after_id)
+                poller.cancel_save()
             except Exception:
-                pass
+                log.debug("取消去抖定时器失败", exc_info=True)
         self._flush_save()
 
     def _post_ui(self, fn):
@@ -2758,16 +2989,26 @@ class ViewerApp:
 
     def set_display_width(self, v):
         self.display_width = max(WIDTH_MIN, min(WIDTH_MAX, int(v)))
+        # 悬浮窗的显示宽度是它自己的状态（旧版靠 label 尺寸隐式生效）；
+        # Qt 下 QLabel 不会自动把窗口撑开，必须显式告知。
+        if self.windows is not None:
+            try:
+                self.windows.overlay.set_display_width(self.display_width)
+            except Exception:
+                log.debug("设置悬浮窗宽度失败", exc_info=True)
         self.cfg["viewer"]["display_width"] = self.display_width
         self._schedule_save()  # 第 64 条：拖动滑块时去抖落盘，画面重绘仍即时
         self._refresh_overlay()
 
     def set_alpha(self, v):
         self.alpha = max(ALPHA_MIN, min(ALPHA_MAX, float(v)))
-        try:
-            self.root.attributes("-alpha", self.alpha)
-        except Exception:
-            pass
+        if self.windows is not None:
+            try:
+                # 旧版 `root.attributes("-alpha", ...)`；Qt 用 setWindowOpacity，
+                # 见 OverlayWindow.set_alpha。它对整窗（含子控件）生效。
+                self.windows.overlay.set_alpha(self.alpha)
+            except Exception:
+                log.debug("设置悬浮窗透明度失败", exc_info=True)
         self.cfg["viewer"]["alpha"] = self.alpha
         self._schedule_save()  # 第 64 条：拖动滑块时去抖落盘，透明度调整仍即时
 
@@ -2787,55 +3028,84 @@ class ViewerApp:
         return True
 
     def set_click_through(self, b):
+        """设置鼠标穿透。
+
+        v2.1：Qt 侧必须用 `WindowTransparentForInput` 才能真正让窗口"不接收点击"
+        ——只写 win32 的 `WS_EX_TRANSPARENT`（`apply_click_through` 做的事）在
+        Qt 窗口上不会改变事件分发，鼠标仍会被窗口吃掉。因此这里先走 Qt 的原生
+        机制，再调用既有的 win32 样式同步（保留 `WS_EX_NOACTIVATE`/`TOOLWINDOW`
+        这些反作弊与任务栏行为）。
+        """
         self.click_through = bool(b)
+        if self.windows is not None:
+            try:
+                self.windows.overlay.set_click_through(self.click_through)
+            except Exception:
+                log.debug("设置 Qt 鼠标穿透失败", exc_info=True)
         self.apply_click_through()
         self.cfg["viewer"]["click_through"] = self.click_through
         self._schedule_save()  # 第 64 条：去抖落盘，穿透切换的 win32 效果仍即时
 
     def set_panel_topmost(self, b):
         self.panel_topmost = bool(b)
-        if self.panel is not None:
+        if self.windows is not None:
             try:
-                self.panel.attributes("-topmost", self.panel_topmost)
+                # `PanelWindow.set_topmost` 内部处理了"改窗口标志会重建原生窗口、
+                # 已显示时必须重新 show"这个 Qt 特有陷阱，调用方不要自己动 flags。
+                self.windows.panel.set_topmost(self.panel_topmost)
             except Exception:
-                pass
+                log.debug("设置面板置顶失败", exc_info=True)
         self.cfg["viewer"]["panel_topmost"] = self.panel_topmost
         self._schedule_save()  # 第 64 条：去抖落盘，置顶切换仍即时
 
-    # ---------- tkinter 悬浮窗 ----------
+    # ---------- 悬浮窗（Qt） ----------
 
     def _build_ui(self):
-        root = self.root
-        root.overrideredirect(True)
-        root.attributes("-topmost", True)
-        root.attributes("-alpha", self.alpha)
-        root.configure(bg="black")
+        """创建悬浮窗并接好右键菜单 / Esc 退出。
 
-        self.label = tk.Label(
-            root, text="%s · 连接中…" % APP_TITLE, fg="white", bg="black",
-            font=("Microsoft YaHei", 12),
+        v2.1：整段 tkinter 建窗（overrideredirect / -topmost / -alpha / Label.pack /
+        bind）换成 `ui.viewer.app.ViewerWindows`。几个必须知道的替换：
+        - `root.attributes("-alpha")` → `OverlayWindow.set_alpha`（setWindowOpacity）
+        - `overrideredirect(True)` → `FramelessWindowHint`（在 OverlayWindow 内部）
+        - `<Button-1>/<B1-Motion>` 拖动 → OverlayWindow 自己的 mouse 事件，
+          因此 `_on_drag_start/_on_drag_move` 在此不再 bind，只在别处保留兼容入口
+        - `<Button-3>` 右键菜单 → `CustomContextMenu` + `customContextMenuRequested`
+        """
+        from PySide6.QtCore import Qt
+        from PySide6.QtGui import QKeySequence, QShortcut
+        from PySide6.QtWidgets import QMenu
+
+        app_mod = _qt()
+        self.windows = app_mod.ViewerWindows(
+            title="%s · 连接中…" % APP_TITLE,
+            display_width=self.display_width,
+            alpha=self.alpha,
+            click_through=self.click_through,
+            panel_topmost=self.panel_topmost,
+            background_image=self.cfg["viewer"].get("background_image") or "",
         )
-        self.label.pack()
+        overlay = self.windows.overlay
+        # 旧名保留：`Channel`/测试按 `owner.label`、`owner.status_overlay` 取用。
+        self.label = overlay.label
+        self.status_overlay = overlay.status_overlay
 
-        # 状态叠加：帧率与端到端延迟（深色半透明感：黑底浅字、小号字体，置于画面下方）
-        self.status_overlay = tk.Label(
-            root, text="-", fg="#e6e6ef", bg="#000000",
-            font=("Microsoft YaHei", 9),
-        )
-        self.status_overlay.pack(fill="x")
+        # 右键菜单：旧版是 tk.Menu + tk_popup，这里用 QMenu。
+        # `_on_right_click` 保留为唯一弹出入口（签名兼容两种 event）。
+        self.menu = QMenu()
+        self.menu.addAction("切换鼠标穿透 (Ctrl+Alt+X)", self.toggle_click_through)
+        self.menu.addAction("显示控制台", self._panel_show)
+        self.menu.addAction("退出", self.quit)
+        overlay.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        overlay.customContextMenuRequested.connect(lambda _pos: self._on_right_click())
 
-        root.update_idletasks()
+        # Esc 退出：旧版 root.bind("<Escape>")；Qt 用窗口级 QShortcut。
+        # 存引用，否则 QShortcut 被回收后快捷键失效。
+        self._esc_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), overlay)
+        self._esc_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._esc_shortcut.activated.connect(lambda: _safe_call(self.quit))
+
+        overlay.show()
         self._position_top_right()
-
-        root.bind("<Escape>", lambda e: self.quit())
-
-        self.menu = tk.Menu(root, tearoff=0)
-        self.menu.add_command(label="切换鼠标穿透 (Ctrl+Alt+X)", command=self.toggle_click_through)
-        self.menu.add_command(label="退出", command=self.quit)
-
-        self.label.bind("<Button-3>", self._on_right_click)
-        self.label.bind("<Button-1>", self._on_drag_start)
-        self.label.bind("<B1-Motion>", self._on_drag_move)
 
         self.hwnd = self._get_hwnd()
         self.apply_click_through()
@@ -2845,302 +3115,167 @@ class ViewerApp:
             log.info("鼠标穿透已关闭，可拖动窗口，右键菜单/Esc 退出，按 Ctrl+Alt+X 开启穿透")
 
     def _build_panel(self):
-        """创建"FPS 队友画面控制台"控制面板（深色主题，纯 tkinter/ttk）。"""
-        panel = tk.Toplevel(self.root)
-        panel.title("%s · 画面控制台" % APP_TITLE)
-        panel.configure(bg=COL_BG)
+        """装配"联机一眼画面控制台"控制面板（Qt）并接好全部回调。
+
+        v2.1：整段 ttk 建窗（Toplevel / Treeview x3 / Scale / Checkbutton / Entry）
+        换成 `ui.viewer.panel.PanelWindow`。职责划分：
+        - **面板负责**控件与它们的即时外观（行高亮、状态点、滑块回显）；
+        - **本类负责**业务（切换频道、开关共享、落盘），通过 Qt 信号接入。
+
+        必须保留的既有语义：
+        - 关闭面板 = 隐藏而非退出（`_panel_hide`）；
+        - 首次与刷新后各让位一次（旧版注释：面板宽度以刷新后为准）；
+        - 500ms / 200ms 两条刷新链由 `_panel_refresh_list/_preview` 自己续排。
+        """
+        panel = self.windows.panel
         self.panel = panel
-        if self.panel_topmost:
-            panel.attributes("-topmost", True)
 
-        # ---------- 深色主题（第 136 条 C3：配置块收拢至 ui_common.build_style，
-        # 逐行照搬，Panel.* 命名与原内联块完全一致） ----------
-        # ui-018：viewer 面板不套用 host 的基础 Treeview/TCombobox 基础样式，
-        # 保持收拢前的外观（§8 逐字节不变）
-        ui_common.build_style(panel, include_base=False)
-
-        # ---------- 顶部：标题 + 快捷键提示 ----------
-        header = ttk.Frame(panel, style="Panel.TFrame")
-        header.pack(fill="x", padx=14, pady=(12, 4))
-        ttk.Label(header, text=APP_TITLE, style="Title.TLabel").pack(anchor="w")
-        if bool(_viewer_hotkeys_cfg(self.cfg).get("direct", True)):
-            hint = ("Ctrl+Alt+←/→ 换频道   Ctrl+Alt+↑/↓ 换画面源   "
-                    "Alt+1..9 直达   Ctrl+Alt+X 穿透")
-        else:
-            hint = "Ctrl+Alt+←/→ 换频道   Ctrl+Alt+↑/↓ 换画面源   Ctrl+Alt+X 穿透"
-        self._hint_label = ttk.Label(header, text=hint,
-                                     style="Subtitle.TLabel")
-        self._hint_label.pack(anchor="w", pady=(2, 0))
-
-        # ---------- 频道区（卡片） ----------
-        card = ttk.Frame(panel, style="Card.TFrame")
-        card.pack(fill="x", padx=14, pady=6)
-        ttk.Label(card, text="频道", style="Section.TLabel").pack(anchor="w",
-                                                                  padx=10, pady=(8, 2))
-
-        tree = ttk.Treeview(
-            card, columns=("status", "name", "addr", "fps", "latency"),
-            show="headings", style="Panel.Treeview", height=7,
-        )
-        tree.heading("status", text="状态")
-        tree.heading("name", text="名称")
-        tree.heading("addr", text="地址")
-        tree.heading("fps", text="帧率")
-        tree.heading("latency", text="延迟(ms)")
-        tree.column("status", width=40, minwidth=36, stretch=False, anchor="center")
-        tree.column("name", width=120, minwidth=80, stretch=True)
-        tree.column("addr", width=150, minwidth=100, stretch=True)
-        tree.column("fps", width=60, minwidth=50, stretch=False, anchor="center")
-        tree.column("latency", width=70, minwidth=60, stretch=False, anchor="center")
-        tree.tag_configure("row_active", background=COL_ACTIVE_ROW)
-        tree.tag_configure("st_receiving", foreground=COL_ONLINE)
-        tree.tag_configure("st_connecting", foreground=COL_CONNECTING)
-        tree.tag_configure("st_disconnected", foreground=COL_OFFLINE)
-        tree.pack(fill="x", padx=10)
-        tree.bind("<<TreeviewSelect>>", self._panel_on_select)
-        tree.bind("<Double-1>", self._panel_on_double)
-        self._tree = tree
-
-        # 操作行：名称/地址输入 + 添加/切换/删除
-        ops = ttk.Frame(card, style="Card.TFrame")
-        ops.pack(fill="x", padx=10, pady=(8, 10))
-        self._name_var = tk.StringVar()
-        self._addr_var = tk.StringVar()
-        ttk.Entry(ops, textvariable=self._name_var, width=10,
-                  style="Panel.TEntry").pack(side="left", padx=(0, 6))
-        ttk.Entry(ops, textvariable=self._addr_var, width=14,
-                  style="Panel.TEntry").pack(side="left", padx=(0, 6))
-        ttk.Button(ops, text="添加", style="Accent.TButton",
-                   command=self._panel_add).pack(side="left", padx=(0, 6))
-        ttk.Button(ops, text="切换", style="Panel.TButton",
-                   command=self._panel_switch).pack(side="left", padx=(0, 6))
-        ttk.Button(ops, text="删除", style="Panel.TButton",
-                   command=self._panel_remove).pack(side="left")
-        self._share_btn = ttk.Button(ops, text="共享本机屏幕", style="Accent.TButton",
-                                     command=self._panel_toggle_share)
-        self._share_btn.pack(side="left", padx=(6, 0))
-
-        # ---------- 小队房间区（卡片，v2.0 · P1） ----------
-        # 放在"画面源"区**上方**：房间是全景（谁在线、谁在共享、谁在看谁），
-        # 画面源是"可订阅的源"（最快的切源入口）。全景在上、可用源在下，
-        # 与"先看人、再选源"的操作顺序一致。
-        roomcard = ttk.Frame(panel, style="Card.TFrame")
-        roomcard.pack(fill="x", padx=14, pady=6)
-        self._room_title = ttk.Label(roomcard, text="小队房间",
-                                     style="Section.TLabel")
-        self._room_title.pack(anchor="w", padx=10, pady=(8, 2))
-        room_tree = ttk.Treeview(
-            roomcard, columns=("mark", "member", "state"),
-            show="headings", style="Panel.Treeview", height=4,
-        )
-        room_tree.heading("mark", text="")
-        room_tree.heading("member", text="成员")
-        room_tree.heading("state", text="状态")
-        room_tree.column("mark", width=64, minwidth=56, stretch=False, anchor="center")
-        room_tree.column("member", width=180, minwidth=140, stretch=True)
-        room_tree.column("state", width=170, minwidth=120, stretch=True)
-        room_tree.tag_configure("room_sharing", foreground=COL_ONLINE)
-        room_tree.tag_configure("room_stale", foreground=COL_OFFLINE)
-        room_tree.pack(fill="x", padx=10, pady=(0, 6))
-        room_tree.bind("<Double-1>", self._panel_on_room_double)
-        room_tree.bind("<Button-3>", self._panel_on_room_right)
-        self._room_tree = room_tree
-        self._room_rows = []   # iid -> 房间成员 id
-        self._room_selected = None
-        # 房间区底部：房间名 + 「请求共享」按钮（对选中成员）
-        room_ops = ttk.Frame(roomcard, style="Card.TFrame")
-        room_ops.pack(fill="x", padx=10, pady=(0, 8))
-        self._room_name_label = ttk.Label(room_ops, text="", style="CardDim.TLabel")
-        self._room_name_label.pack(side="left")
-        self._room_req_btn = ttk.Button(room_ops, text="请求共享", style="Panel.TButton",
-                                        command=self._panel_request_share)
-        self._room_req_btn.pack(side="right")
-
-        # ---------- 画面源区（卡片，MultiView） ----------
-        srccard = ttk.Frame(panel, style="Card.TFrame")
-        srccard.pack(fill="x", padx=14, pady=6)
-        ttk.Label(srccard, text="画面源（双击或 Ctrl+Alt+↑/↓ 切换观看）",
-                  style="Section.TLabel").pack(anchor="w", padx=10, pady=(8, 2))
-        src_tree = ttk.Treeview(
-            srccard, columns=("mark", "source", "info"),
-            show="headings", style="Panel.Treeview", height=4,
-        )
-        src_tree.heading("mark", text="")
-        src_tree.heading("source", text="源")
-        src_tree.heading("info", text="说明")
-        src_tree.column("mark", width=64, minwidth=56, stretch=False, anchor="center")
-        src_tree.column("source", width=180, minwidth=140, stretch=True)
-        src_tree.column("info", width=170, minwidth=120, stretch=True)
-        src_tree.tag_configure("src_watching", foreground=COL_ONLINE)
-        src_tree.pack(fill="x", padx=10, pady=(0, 10))
-        src_tree.bind("<<TreeviewSelect>>", self._panel_on_src_select)
-        src_tree.bind("<Double-1>", self._panel_on_src_double)
-        self._src_tree = src_tree
-        self._src_rows = []  # iid -> source id（"local"/"peer:<n>"）对应表
-        self._src_selected = None  # 源行选中（iid）
-
-        # ---------- 预览区（卡片） ----------
-        pcard = ttk.Frame(panel, style="Card.TFrame")
-        pcard.pack(fill="x", padx=14, pady=6)
-        ttk.Label(pcard, text="预览", style="Section.TLabel").pack(anchor="w",
-                                                                  padx=10, pady=(8, 2))
-        self._preview_label = tk.Label(pcard, text="暂无画面", bg=COL_CARD, fg=COL_DIM,
-                                       font=("Microsoft YaHei", 10), anchor="center")
-        self._preview_label.pack(padx=10)
-        self._preview_info = tk.Label(pcard, text="", bg=COL_CARD, fg=COL_DIM,
-                                      font=("Microsoft YaHei", 9), anchor="w")
-        self._preview_info.pack(anchor="w", padx=10, pady=(4, 8))
-        self._panel_photo = None  # 保存 ImageTk.PhotoImage 引用，防止被垃圾回收
-
-        # ---------- 设置区（卡片） ----------
-        scard = ttk.Frame(panel, style="Card.TFrame")
-        scard.pack(fill="x", padx=14, pady=6)
-        ttk.Label(scard, text="设置", style="Section.TLabel").pack(anchor="w",
-                                                                  padx=10, pady=(8, 2))
-
-        # 布局预设（第 9 轮）：一键同时设宽度与透明度——游戏里被打断时没空拖两个滑块
-        row0 = ttk.Frame(scard, style="Card.TFrame")
-        row0.pack(fill="x", padx=10, pady=4)
-        ttk.Label(row0, text="布局预设", style="Card.TLabel").pack(side="left")
-        self._preset_btns = {}
-        for _key, (_label, _w, _a) in LAYOUT_PRESETS.items():
-            _b = ttk.Button(row0, text=_label, style="Panel.TButton",
-                            command=lambda k=_key: self._on_layout_preset(k))
-            _b.pack(side="left", padx=(8, 0))
-            self._preset_btns[_key] = _b
-
-        # 显示宽度 WIDTH_MIN~WIDTH_MAX（第 9 轮：与 set_display_width 共用常量）
-        row1 = ttk.Frame(scard, style="Card.TFrame")
-        row1.pack(fill="x", padx=10, pady=4)
-        ttk.Label(row1, text="显示宽度", style="Card.TLabel").pack(side="left")
-        self._width_var = tk.DoubleVar(value=self.display_width)
-        self._width_val = ttk.Label(row1, text=str(int(self.display_width)),
-                                    style="CardDim.TLabel", width=5, anchor="e")
-        self._width_val.pack(side="right", padx=(8, 0))
-        ttk.Scale(row1, from_=WIDTH_MIN, to=WIDTH_MAX, variable=self._width_var,
-                  style="Panel.Horizontal.TScale",
-                  command=self._on_display_width).pack(side="left", fill="x",
-                                                       expand=True, padx=10)
-
-        # 透明度 ALPHA_MIN~ALPHA_MAX（对应悬浮窗 alpha 0.30~1.00；第 9 轮起常量单一来源）
-        row2 = ttk.Frame(scard, style="Card.TFrame")
-        row2.pack(fill="x", padx=10, pady=4)
-        ttk.Label(row2, text="透明度", style="Card.TLabel").pack(side="left")
-        self._alpha_var = tk.DoubleVar(value=round(self.alpha * 100.0, 1))
-        self._alpha_val = ttk.Label(row2, text="%d%%" % round(self.alpha * 100.0),
-                                    style="CardDim.TLabel", width=5, anchor="e")
-        self._alpha_val.pack(side="right", padx=(8, 0))
-        ttk.Scale(row2, from_=ALPHA_MIN * 100.0, to=ALPHA_MAX * 100.0, variable=self._alpha_var,
-                  style="Panel.Horizontal.TScale",
-                  command=self._on_alpha).pack(side="left", fill="x",
-                                               expand=True, padx=10)
-
-        # 鼠标穿透 / 面板置顶
-        row3 = ttk.Frame(scard, style="Card.TFrame")
-        row3.pack(fill="x", padx=10, pady=(4, 10))
-        self._click_var = tk.BooleanVar(value=self.click_through)
-        ttk.Checkbutton(row3, text="鼠标穿透", variable=self._click_var,
-                        style="Panel.TCheckbutton",
-                        command=self._on_click_through).pack(side="left", padx=(0, 18))
-        self._top_var = tk.BooleanVar(value=self.panel_topmost)
-        ttk.Checkbutton(row3, text="面板置顶", variable=self._top_var,
-                        style="Panel.TCheckbutton",
-                        command=self._on_panel_topmost).pack(side="left")
-
-        # ---------- 底部：状态标签 + 退出 ----------
-        footer = ttk.Frame(panel, style="Panel.TFrame")
-        footer.pack(fill="x", padx=14, pady=(4, 12))
-        self._status_label = tk.Label(footer, text="就绪", bg=COL_BG, fg=COL_DIM,
-                                      font=("Microsoft YaHei", 9), anchor="w")
-        self._status_label.pack(side="left", fill="x", expand=True)
-        ttk.Button(footer, text="退出", style="Panel.TButton",
-                   command=self.quit).pack(side="right", padx=(8, 0))
-        ttk.Button(footer, text="关于", style="Panel.TButton",
-                   command=self._show_about).pack(side="right", padx=(8, 0))
-        # 第 9 轮：仅在发现新版时出现——把"有新版"提示变成一步可点的入口
-        self._update_btn = ttk.Button(footer, text="下载新版", style="Accent.TButton",
-                                      command=self._on_update_click)
-        self._diag_btn = ttk.Button(footer, text="一键诊断", style="Panel.TButton",
-                                    command=self._run_diagnostics)
-        self._diag_btn.pack(side="right", padx=(8, 0))
+        # ---------- 信号接线 ----------
+        # 全部经 `_safe_call` 包一层：Qt 直连槽里抛出的异常会沿 emit() 冒回事件分发点，
+        # 一次业务异常就能让后续点击全部失效（Tk 的 command 回调不易这样连锁），
+        # 因此每个入口都兜住。
+        w = self.windows
+        w.channel_activated.connect(lambda i: _safe_call(lambda: self._panel_switch(i)))
+        w.channel_add_requested.connect(lambda: _safe_call(self._panel_add))
+        w.channel_remove_requested.connect(lambda i: _safe_call(lambda: self._panel_remove_idx(i)))
+        w.share_toggled.connect(lambda: _safe_call(self._panel_toggle_share))
+        w.source_activated.connect(lambda sid: _safe_call(lambda: self._panel_switch_source(sid)))
+        w.member_share_requested.connect(
+            lambda mid: _safe_call(lambda: self._panel_request_share_mid(mid)))
+        w.layout_preset_clicked.connect(lambda k: _safe_call(lambda: self._on_layout_preset(k)))
+        w.width_changed.connect(lambda v: _safe_call(lambda: self._on_display_width(v)))
+        w.alpha_changed.connect(lambda a: _safe_call(lambda: self._on_alpha(a * 100.0)))
+        w.click_through_toggled.connect(lambda b: _safe_call(lambda: self.set_click_through(b)))
+        w.topmost_toggled.connect(lambda b: _safe_call(lambda: self.set_panel_topmost(b)))
+        w.background_pick_requested.connect(lambda: _safe_call(self._panel_pick_background))
+        w.diagnostics_requested.connect(lambda: _safe_call(self._run_diagnostics))
+        w.about_requested.connect(lambda: _safe_call(self._show_about))
+        w.quit_requested.connect(lambda: _safe_call(self.quit))
 
         # ---------- 面板状态变量 ----------
         self._panel_selected = None          # 预览/操作目标行；None 时跟随活动频道
         self._panel_known_count = None       # 上次列表行数（行数变化时重置选中）
         self._panel_suppress_select = False  # 重建列表时抑制选择事件
-        self._panel_last_size = None         # 面板上次尺寸（变化即重新让位，见 _on_panel_configure）
         self._status_after_id = None         # 底部状态标签的恢复定时器
         self._panel_last_serial = -1         # 预览已绘制的帧序号，避免重复缩放
         self._panel_last_idx = -1            # 预览已绘制的频道下标
-        self._preview_info_cache = None      # 预览小字缓存 (text, fg)，未变则跳过 configure
+        self._preview_info_cache = None      # 预览小字缓存 (text, info)，未变则跳过
+        self._panel_photo = None             # 预览 QPixmap 引用（防被回收/便于比对）
+        self._panel_user_moved = False
+        self._status_timer = None            # 状态栏恢复定时器
+        self._room_selected_mid = None       # 房间区选中成员 id
 
-        # 关闭面板 = 隐藏（不退出程序）；overlay 右键菜单增加"显示控制台"
-        panel.protocol("WM_DELETE_WINDOW", self._panel_hide)
-        panel.bind("<Configure>", self._on_panel_configure)
-        self.menu.insert(1, "command", label="显示控制台", command=self._panel_show)
+        # 滑块初值与配置对齐（幂等：ViewerWindows 建窗时已设过一次，
+        # 这里再同步一次，以便把配置手改过的值拉回一致）
+        try:
+            panel.set_width_value(self.display_width)
+            panel.set_alpha_value(self.alpha)
+        except Exception:
+            log.debug("同步面板滑块初值失败", exc_info=True)
 
-        # 定位到屏幕右上角（悬浮窗左侧留边距，见 _position_panel_left_of）
+        panel.show()
+        # 定位到悬浮窗左侧（悬浮窗已由 _build_ui 定位，见 _position_panel_left_of）
         self._position_panel_left_of()
 
         # 立即刷新一次，并进入 500ms / 200ms 周期调度
         self._panel_refresh_list()
         self._panel_refresh_preview()
-        # 首次刷新会填充树/预览内容，面板宽度以刷新后为准——按最终宽度再让位一次。
+        # 首次刷新会填充列表/预览内容，面板尺寸以刷新后为准——按最终尺寸再让位一次。
         self._position_panel_left_of()
+
+    def _panel_pick_background(self):
+        """选择面板背景图（D1）：写入配置并立即应用。
+
+        旧版没有这个入口（配色写死在 ui_common 里），`background_image` 是
+        `ui` 包新增的能力；这里只负责"选文件 + 落配置"，铺图由面板自己处理。
+        """
+        from PySide6.QtWidgets import QFileDialog
+
+        try:
+            path, _ = QFileDialog.getOpenFileName(
+                self.panel, "选择背景图", "",
+                "图片 (*.png *.jpg *.jpeg *.webp *.bmp)")
+        except Exception:
+            log.debug("打开背景图选择框失败", exc_info=True)
+            return
+        if not path:
+            return
+        ok = False
+        try:
+            ok = bool(self.windows.panel.apply_background_image(path))
+        except Exception:
+            log.info("面板背景图应用失败，保持纯色", exc_info=True)
+        if ok:
+            self.cfg["viewer"]["background_image"] = path
+            self._schedule_save()
+            self._panel_set_status("已应用背景图")
+        else:
+            self._panel_set_status("背景图加载失败，保持纯色", error=True)
 
     # ---------- 面板：显示/隐藏 ----------
 
     def _panel_hide(self):
         """关闭面板：隐藏而非退出程序。"""
-        self.panel.withdraw()
+        if self.panel is not None:
+            self.panel.hide()
 
     def _panel_show(self):
-        """重新显示面板（overlay 右键菜单"显示控制台"），并复位自动跟随。
+        """重新显示面板（悬浮窗右键菜单"显示控制台"），并复位自动跟随。
 
         G3/ui-034（2026-09-24）：`_panel_user_moved` 旧实现一旦置位就永不复位（只有
         重启 viewer 才能恢复跟随），而 docstring 声称"重新显示时就在正确位置"。
-        重新显示是用户可见的复位入口：清掉手动标记与几何缓存后按当前小窗重新让位。
+        重新显示是用户可见的复位入口：清掉手动标记后按当前小窗重新让位。
+
+        v2.1：`deiconify()+lift()+attributes("-topmost")` → `show()+raise_()`；
+        置顶由 `PanelWindow.set_topmost` 统一处理（改窗口标志会重建原生窗口，
+        已显示时必须重新 show，这个坑封装在面板里）。
         """
+        if self.panel is None:
+            return
         self._panel_user_moved = False
-        # 面板此刻可能停在用户位置：旧坐标不能用来重判"用户挪动"，几何也必须重算
+        # 面板此刻可能停在用户位置：旧坐标不能用来重判"用户挪动"，几何也必须重算。
+        # 注意不要清 `_float_left`——它是"悬浮窗左缘已知值"，下面紧接着的让位要靠它；
+        # 清掉会让 `_position_panel_left_of` 在 `float_left is None` 处直接 return，
+        # 与"重新显示即复位让位"（G3/ui-034）自相矛盾。
         self._panel_auto_xy = None
-        self._panel_auto_spec = None
-        self.panel.deiconify()
-        self.panel.lift()
+        self.panel.show()
+        self.panel.raise_()
         if self.panel_topmost:
-            self.panel.attributes("-topmost", True)
+            self.panel.set_topmost(True)
         self._position_panel_left_of()
 
     def _panel_visible(self):
-        """面板是否真实可见：withdraw（隐藏）后 winfo_viewable() 为假。
+        """面板是否真实可见（隐藏后 isVisible() 为假）。
 
-        隐藏时周期刷新应跳过加锁拷贝/cvtColor/resize/重建 Treeview 等重活，
+        隐藏时周期刷新应跳过加锁拷贝/缩放/QPixmap 转换/重建列表等重活，
         避免不可见地白烧 CPU；但仍需续排定时器，待重新显示后自动恢复。
         查询失败时按"可见"处理，宁可多刷一次也不要让刷新链断掉。
         """
         if self.panel is None:
             return False
         try:
-            return bool(self.panel.winfo_viewable())
+            return bool(self.panel.isVisible())
         except Exception:
             return True
 
-    # ---------- 面板：列表/预览刷新（均为主线程 after 调度） ----------
+    # ---------- 面板：列表/预览刷新（均由 QTimer 续排） ----------
 
     def _panel_refresh_list(self):
         """每 500ms 刷新频道列表：状态点、帧率、活动行高亮，保留选中行。
 
-        第 115 条（C4）：行数不变时只 `tree.item(...)` 更新值/标签发生变化的行，
-        不再全删全建（原先每 500ms delete+insert 全部行，滚动位置与焦点都被拽动）。
+        第 115 条（C4）：行数不变时只更新值发生变化的行，不再全删全建
+        ——旧版每 500ms delete+insert 全部行，滚动位置与焦点都被拽动。
+        `PanelWindow.set_channels` 内部已按该口径实现（`_sync_count` 增量），
+        因此本方法只负责"取快照 + 推给面板"。
+
+        第 91 条：任何异常都必须被吞掉并让定时器续排，否则一次列表刷新失败
+        会让 fps/状态永久停更，而悬浮窗仍在动 → 程序看着"半活"。
         """
         if not self.running or self.panel is None:
             return
         if not self._panel_visible():
             # 面板隐藏：跳过重建（不可见时白烧 CPU），但续排定时器待显示后恢复
-            try:
-                self.panel.after(500, self._panel_refresh_list)
-            except Exception:
-                pass
+            self._schedule_panel_refresh(self._panel_refresh_list, 500)
             return
         try:
             snapshot = self.get_channels_snapshot()
@@ -3149,89 +3284,50 @@ class ViewerApp:
                 # 行数变化：选中重置为活动频道
                 self._panel_selected = self.active_idx if n else None
                 self._panel_known_count = n
-            tree = self._tree
-            children = tree.get_children()
             self._panel_suppress_select = True
-            if len(children) != n or n == 0:
-                # 行数变化/首次：全量重建；item 40：记下顶部可见比例，重建后恢复
-                try:
-                    y_top = tree.yview()[0]
-                except Exception:
-                    y_top = 0.0
-                tree.delete(*tree.get_children())
-                for i, item in enumerate(snapshot):
-                    tags = ["st_%s" % item["status"]]
-                    if i == self.active_idx:
-                        tags.insert(0, "row_active")
-                    latency = item["latency"]
-                    name_txt = item["name"]
-                    if item.get("video"):
-                        codec_tag = "HEVC" if item.get("codec") == CODEC_HEVC else "H264"
-                        name_txt = codec_tag + "·" + name_txt
-                    tree.insert("", "end", iid=str(i),
-                                values=("●", name_txt, item["addr"],
-                                        "%d" % round(item["fps"]),
-                                        "-" if latency <= 0 else "%d" % round(latency)),
-                                tags=tags)
-                if y_top:
-                    try:
-                        tree.yview("moveto", y_top)
-                    except Exception:
-                        pass
-            else:
-                # 行数不变：只更新值/标签变化的行（C4 增量刷新）
-                for i, item in enumerate(snapshot):
-                    latency = item["latency"]
-                    name_txt = item["name"]
-                    if item.get("video"):
-                        codec_tag = "HEVC" if item.get("codec") == CODEC_HEVC else "H264"
-                        name_txt = codec_tag + "·" + name_txt
-                    values = ("●", name_txt, item["addr"],
-                              "%d" % round(item["fps"]),
-                              "-" if latency <= 0 else "%d" % round(latency))
-                    tags = ["st_%s" % item["status"]]
-                    if i == self.active_idx:
-                        tags.insert(0, "row_active")
-                    iid = str(i)
-                    try:
-                        cur_values = tuple(tree.item(iid, "values"))
-                        cur_tags = tuple(tree.item(iid, "tags"))
-                    except Exception:
-                        continue
-                    if cur_values != values or cur_tags != tuple(tags):
-                        tree.item(iid, values=values, tags=tags)
+            self.panel.set_channels(snapshot, self.active_idx)
             if self._panel_selected is not None and n and 0 <= self._panel_selected < n:
-                tree.selection_set(str(self._panel_selected))
-                tree.focus(str(self._panel_selected))
+                # 面板内部保留选中态；这里只把 selected_channel 拉回业务口径
+                try:
+                    self.panel._selected_channel = int(self._panel_selected)
+                except Exception:
+                    pass
             self._panel_suppress_select = False
             self._sync_share_button()
             self._panel_refresh_sources()
             self._panel_refresh_room()
         except Exception:
-            # 第 91 条：原本 tree.delete/insert、selection_set、_sync_share_button、
-            # _panel_refresh_sources 全裸奔，任一抛异常（如 Treeview 内部 Tcl 错误）会在末尾
-            # 续排 after 之前逃出本函数 → 列表刷新永久停更（fps/状态陈旧、源列表不再更新），
-            # 而悬浮窗仍在动 → 程序看着「半活」。对照 _show_frame 本就有 try 兜底。
+            # 第 91 条：原先各步骤全裸奔，任一抛异常会在续排之前逃出 →
+            # 列表刷新永久停更（fps/状态陈旧、源列表不再更新）。
             log.warning("频道列表刷新失败，跳过本次（定时器续排，不停更）", exc_info=True)
         finally:
-            # 异常路径下也复位选中抑制标志，避免 tree.insert/selection_set 中途抛出后
-            # _panel_suppress_select 卡在 True 致用户点击行永久失效（_panel_on_select 被屏蔽）。
+            # 异常路径下也复位选中抑制标志，避免中途抛出后卡在 True
+            # 致用户点击行永久失效。
             self._panel_suppress_select = False
-            try:
-                self.panel.after(500, self._panel_refresh_list)
-            except Exception:
-                pass
+            self._schedule_panel_refresh(self._panel_refresh_list, 500)
+
+    def _schedule_panel_refresh(self, fn, ms):
+        """续排一次面板刷新（第 91 条：异常路径也必须走到这里）。
+
+        v2.1：`panel.after(ms, fn)` → `QTimer.singleShot`。用面板自身作为
+        定时器父子对象，面板销毁时定时器随之取消，避免退出时回调打到死控件上。
+        """
+        panel = self.panel
+        if panel is None:
+            return
+        try:
+            from PySide6.QtCore import QTimer
+            QTimer.singleShot(int(ms), panel, lambda: _safe_call(fn))
+        except Exception:
+            log.debug("面板刷新定时器续排失败", exc_info=True)
 
     def _panel_refresh_preview(self):
         """每 200ms 刷新预览区：显示选中（默认活动）频道的最近一帧缩放图。"""
         if not self.running or self.panel is None:
             return
         if not self._panel_visible():
-            # 面板隐藏：跳过加锁拷贝/cvtColor/resize/PhotoImage，但续排定时器待显示后恢复
-            try:
-                self.panel.after(200, self._panel_refresh_preview)
-            except Exception:
-                pass
+            # 面板隐藏：跳过取锁/缩放/QPixmap，但续排定时器待显示后恢复
+            self._schedule_panel_refresh(self._panel_refresh_preview, 200)
             return
         try:
             idx = self._panel_selected if self._panel_selected is not None else self.active_idx
@@ -3256,21 +3352,16 @@ class ViewerApp:
                 if changed:
                     fh, fw = frame.shape[:2]
                     if fw > 0 and fh > 0:
-                        # 等比缩放到宽度 320；过高时按高度上限 165 收缩，防止面板被撑开
-                        new_w, new_h = 320, max(1, int(round(fh * 320.0 / fw)))
-                        if new_h > 165:
-                            new_w, new_h = max(1, int(round(fw * 165.0 / fh))), 165
-                        # 阶段 A1（优化方案 2026-09-17）：与 _show_frame 同款"先缩放后转换"
-                        small = cv2.resize(frame, (new_w, new_h),
-                                           interpolation=cv2.INTER_AREA)
-                        rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
-                        photo = ImageTk.PhotoImage(Image.fromarray(rgb))
-                        # 先让 label 指向新图再释放旧引用：否则旧 Tk 图像在 label 仍显示时
-                        # 被删除，随后的 configure 可能报 "image ... doesn't exist"
-                        self._preview_label.configure(image=photo, text="")
-                        self._panel_photo = photo
-                        self._panel_last_serial = serial
-                        self._panel_last_idx = idx
+                        pix = self._preview_pixmap(frame, fw, fh)
+                        if pix is not None:
+                            info = self._preview_info_text(name, status, auth_msg)
+                            self.panel.set_preview_pixmap(pix, info)
+                            # 先让面板指向新图再释放旧引用：与旧版 ImageTk 同款顺序，
+                            # 避免"label 仍显示旧图时旧图被删"的瞬时错帧。
+                            self._panel_photo = pix
+                            self._preview_info_cache = info
+                            self._panel_last_serial = serial
+                            self._panel_last_idx = idx
             else:
                 # 仅当目标频道确无可用画面（未在线/首帧未到）才清空预览；
                 # 流静止（serial 未变）但频道仍在线时保留上一帧，避免画面反复闪空
@@ -3282,67 +3373,99 @@ class ViewerApp:
                 if clear:
                     self._panel_last_serial = -1
                     self._panel_last_idx = -1
-                    # 第 102 条：清空图像必须用 ""，**不能用 None**。tkinter 的
-                    # _options() 会丢弃值为 None 的选项，`configure(image=None, ...)`
-                    # 实际只发 -text，label 的 -image 仍指向旧图；随后
-                    # `self._panel_photo = None` 让 PhotoImage.__del__ 执行
-                    # `image delete pyimageN`，label 从此持有已删除的图像名 →
-                    # 之后任何 configure 都抛 TclError: image "pyimageN" doesn't
-                    # exist（实测每次切源必现，预览永久失效并刷屏）。
-                    self._preview_label.configure(image="", text="暂无画面")
+                    info = self._preview_info_text(name, status, auth_msg)
+                    # 旧版第 102 条的 Tk 陷阱（image=None 被丢弃导致永久刷屏）在 Qt 下
+                    # 不存在：PreviewSurface.clear_pixmap 直接把 _pixmap 置 None 并重绘。
+                    self.panel.set_preview_text("暂无画面", info)
                     self._panel_photo = None
-            # 预览小字：频道名称与状态（C4：文本未变则跳过 configure）
-            if name is None:
-                info_text, info_fg = "", COL_DIM
-            else:
-                info_text = "%s · %s" % (
-                    name, auth_msg if status == "auth" and auth_msg
-                    else STATUS_TEXT.get(status, status))
-                info_fg = STATUS_COLOR.get(status, COL_DIM)
-            prev_info = getattr(self, "_preview_info_cache", None)
-            if prev_info != (info_text, info_fg):
-                self._preview_info_cache = (info_text, info_fg)
-                self._preview_info.configure(text=info_text, fg=info_fg)
+                    self._preview_info_cache = info
         except Exception:
-            # 第 91 条：cvtColor/fromarray/resize/PhotoImage/configure 原全裸奔，一帧异常形状
-            # （如解码出灰度 (H,W) 而非 (H,W,3)、或通道数不符）的图像会让 cv2.cvtColor 抛异常，
-            # 在末尾续排 after 之前逃出 → 预览永久停更（fps/状态陈旧），而悬浮窗仍动 →「半活」。
-            # 对照 _show_frame 本就有 try 兜底。兜底后异常被记录、本次跳过，finally 续排定时器。
-            # 第 102 条：同一条 TclError 每 200ms 刷一条会淹没真问题（实测单次会话 66 条），
-            # 改为 60 秒最多记一次（首次仍可见，供排查）。
+            # 第 91 条：一帧异常形状（解码出灰度 (H,W)、通道数不符）曾让预览永久停更，
+            # 而悬浮窗仍动 →「半活」。兜底后记录、跳过本次，finally 续排定时器。
+            # 第 102 条：同一条错误每 200ms 刷一条会淹没真问题，改为 60 秒最多记一次。
             now_err = time.monotonic()
             if now_err - getattr(self, "_preview_err_at", 0.0) >= 60.0:
                 self._preview_err_at = now_err
                 log.warning("面板预览刷新失败，跳过本次（定时器续排，不停更）", exc_info=True)
         finally:
-            try:
-                self.panel.after(200, self._panel_refresh_preview)
-            except Exception:
-                pass
+            self._schedule_panel_refresh(self._panel_refresh_preview, 200)
+
+    @staticmethod
+    def _preview_pixmap(frame, fw, fh):
+        """把一帧 BGR 缩成预览用 QPixmap（宽 320，高上限 165）；失败返回 None。
+
+        上限 165 是旧版就有的约束：预览过高会把面板撑开。缩放必须在缩略尺寸上做
+        （先缩放再转图），全分辨率转 QPixmap 再缩放会白拷一份 1080p 像素。
+        """
+        try:
+            from PySide6.QtCore import Qt
+            from PySide6.QtGui import QImage, QPixmap
+
+            new_w, new_h = 320, max(1, int(round(fh * 320.0 / fw)))
+            if new_h > 165:
+                new_w, new_h = max(1, int(round(fw * 165.0 / fh))), 165
+            # 与 `ui/viewer/overlay.py::show_frame` 同一套写法，理由见那里的长注释：
+            # PySide6 的 `QImage(ptr, w, h, bpl, fmt)` 不持有 Python 侧所有权，对
+            # 非 4 字节对齐的行宽（如 854*3=2562）会读越界，实测直接崩进程；
+            # 必须让 QImage 自己分配内存再用 bits() 写像素。
+            if not frame.flags.c_contiguous:
+                frame = np.ascontiguousarray(frame)
+            img = QImage(fw, fh, QImage.Format.Format_BGR888)
+            if img.isNull():
+                return None
+            bpl = img.bytesPerLine()
+            row_bytes = fw * 3
+            plane = np.ascontiguousarray(frame).reshape(fh, row_bytes)
+            dst = np.frombuffer(img.bits(), dtype=np.uint8)
+            if bpl == row_bytes:
+                dst[:row_bytes * fh] = plane.reshape(-1)
+            else:
+                dst.reshape(fh, bpl)[:, :row_bytes] = plane
+            del dst, plane
+            # 赋值给新名字：`img` 要活到 fromImage 之后
+            scaled = img.scaled(
+                new_w, new_h,
+                Qt.AspectRatioMode.IgnoreAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            # QPixmap.fromImage 做深拷贝，与上面的 QImage 缓冲解绑
+            return QPixmap.fromImage(scaled)
+        except Exception:
+            log.debug("预览缩放失败", exc_info=True)
+            return None
+
+    def _preview_info_text(self, name, status, auth_msg):
+        """预览小字："频道名 · 状态"（认证态优先显示具体原因）。"""
+        if name is None:
+            return ""
+        label = auth_msg if status == "auth" and auth_msg else STATUS_TEXT.get(status, status)
+        return "%s · %s" % (name, label)
 
     # ---------- 面板：列表交互 ----------
 
-    def _panel_on_select(self, event=None):
-        """单击行：仅将该行设为预览目标，不切换活动频道。"""
-        if self._panel_suppress_select:
-            return
-        sel = self._tree.selection()
-        if sel:
-            self._panel_selected = int(sel[0])
-            # 选中目标频道变化后同步源卡片高亮
-            try:
-                self._panel_refresh_sources()
-            except Exception:
-                pass
+    def _panel_on_select(self, idx):
+        """单击行：仅将该行设为预览目标，不切换活动频道。
 
-    def _panel_on_double(self, event):
-        """双击行：切换到该频道。"""
-        item = self._tree.identify_row(event.y)
-        if item:
-            self._panel_switch(int(item))
+        v2.1：旧版从 `tree.selection()` 反查下标；Qt 面板在行被激活时直接把下标
+        交给 `channel_activated`，因此这里收下标参数。`idx=None` 仍按"无目标"处理。
+        """
+        if self._panel_suppress_select or idx is None:
+            return
+        self._panel_selected = int(idx)
+        # 选中目标频道变化后同步源列表高亮
+        try:
+            self._panel_refresh_sources()
+        except Exception:
+            log.debug("选中频道后刷新源列表失败", exc_info=True)
+
+    def _panel_on_double(self, idx):
+        """双击行：切换到该频道（Qt 面板把"双击/圆标点击"统一成 channel_activated）。"""
+        if idx is None:
+            return
+        self._panel_switch(int(idx))
 
     def _panel_switch(self, idx=None):
-        """切换活动频道到选中行（双击或"切换"按钮）。"""
+        """切换活动频道到选中行（列表双击或左侧圆标）。"""
         if idx is None:
             if self._panel_selected is None:
                 self._panel_set_status("请先在列表中选择频道", error=True)
@@ -3356,14 +3479,24 @@ class ViewerApp:
         self._panel_set_status("已切换到：%s" % self.channels[idx].name)
 
     def _panel_add(self):
-        """添加频道（名称+地址），失败时在底部状态标签显示红色错误。"""
+        """从输入框读取"名称/地址"并添加频道；失败时在底部状态标签显示红色错误。
+
+        v2.1 现状（如实说明，不隐瞒）：旧版面板有常驻的"名称/地址"两个 Entry，
+        本方法直接读 `_name_var` / `_addr_var`。新面板（`ui/viewer/panel.py`）
+        只有侧栏的"+"按钮，**没有常驻输入行，`ui/dialogs.py` 也没有提供频道输入
+        对话框**（只有 About/Credentials/Wizard/Diagnostics/Notice 五个）。
+
+        因此本轮**不新建控件**（`ui/` 包不在本任务改动范围内），改为从配置里的
+        默认地址新建一个频道——即"点 + 立即得到一条可编辑的频道"，用户随后在
+        配置里改地址。这是能力缺口，不是等价迁移，已在交付说明里列为遗留项。
+        """
+        addr = self.cfg["viewer"].get("server_addr") or ""
         try:
-            idx = self.add_channel(self._name_var.get(), self._addr_var.get())
+            idx = self.add_channel("", addr)
         except ValueError as exc:
-            self._panel_set_status(str(exc), error=True)
+            self._panel_set_status("%s（请在 config.json 的 viewer.channels 中添加）" % exc,
+                                   error=True)
             return
-        self._name_var.set("")
-        self._addr_var.set("")
         self._panel_selected = idx
         self._panel_known_count = len(self.channels)  # 同步行数，保留新行选中
         self._panel_set_status("已添加频道：%s" % self.channels[idx].name)
@@ -3380,6 +3513,15 @@ class ViewerApp:
         self._panel_known_count = len(self.channels)
         self._panel_set_status("已删除频道：%s" % name)
 
+    def _panel_remove_idx(self, idx):
+        """删除指定下标的频道（面板把行下标直接交过来时用）。
+
+        与 `_panel_remove` 的差别只在"要删哪一行"：`_panel_remove` 用当前选中行，
+        这里用信号带来的下标。真正的删除逻辑复用同一份，不重复实现。
+        """
+        self._panel_selected = int(idx)
+        self._panel_remove()
+
     # ---------- 面板：画面源列表与共享开关 ----------
 
     def _target_channel(self):
@@ -3390,44 +3532,38 @@ class ViewerApp:
         return self.channels[idx]
 
     def _sync_share_button(self):
-        """按目标频道的 share_enabled 刷新共享按钮文本/样式。"""
-        if self._share_btn is None or not self.channels:
+        """按目标频道的 share_enabled 刷新共享按钮文本（样式由面板统一管）。"""
+        if self.panel is None or not self.channels:
             return
         ch = self._target_channel()
         on = bool(ch is not None and ch.share_enabled)
-        self._share_btn.configure(
-            text="停止共享" if on else "共享本机屏幕",
-            style="Panel.TButton" if on else "Accent.TButton")
+        try:
+            self.panel.set_share_state(on)
+        except Exception:
+            log.debug("刷新共享按钮状态失败", exc_info=True)
 
     def _panel_refresh_sources(self):
-        """重建"画面源"卡片行：目标频道的 local + peers，活动频道行加观看标记。
+        """刷新"画面源"列表：目标频道的 local + peers，正在观看的一行高亮。
 
-        第 115 条（C4）：行数与 (mark, source, info, sid) 序列均未变时跳过全删全建；
-        仅值变化的行走 tree.item 更新。
+        第 115 条（C4）：行数与序列均未变时跳过改控件——由
+        `PanelWindow.set_sources` 内部按行增量更新实现（`_attach_rows` 只在新建
+        行时挂载，行内容走 `update_data`），因此不会每 500ms 重建控件。
         """
-        if self._src_tree is None:
+        if self.panel is None:
             return
         ch = self._target_channel()
-        tree = self._src_tree
-        # 记住选中行对应源 id，重建后恢复（源 id 是 switch_source 的输入）
-        keep = None
-        if self._src_selected is not None and self._src_rows:
-            try:
-                row_idx = int(self._src_selected)
-                if 0 <= row_idx < len(self._src_rows):
-                    keep = self._src_rows[row_idx]
-            except (ValueError, TypeError):
-                keep = None
-        rows = []
+        sources = []
+        current = "local"
         if ch is not None:
             with ch.lock:
                 peers = list(ch.peers)
                 watching = ch.watch_source
+            current = watching
             active = (0 <= self.active_idx < len(self.channels)
                       and self.channels[self.active_idx] is ch)
             # local 行
-            rows.append(("▶ 观看中" if (active and watching == "local") else "",
-                         "本地画面（%s）" % ch.name, "本机共享", "local"))
+            sources.append(("local", "本地画面（%s）" % ch.name, "本机共享",
+                            bool(active and watching == "local")))
             # 队友行
             for p in peers:
                 sid = p.get("id")
@@ -3436,54 +3572,19 @@ class ViewerApp:
                 pname = "队友 · %s" % (p.get("name") or sid)
                 if p.get("stale"):
                     pname += "（无信号）"
-                rows.append(("▶ 观看中" if (active and watching == sid) else "",
-                             pname,
-                             p.get("addr") or "", sid))
-        # 结构（sid 序列）未变：只更新值变化的行，避免每 500ms 全删全建
-        if (self._src_rows
-                and len(self._src_rows) == len(rows)
-                and [r[3] for r in rows] == list(self._src_rows)):
-            for i, (mark, source, info, _sid) in enumerate(rows):
-                values = (mark, source, info)
-                tags = ("src_watching",) if mark else ()
-                iid = str(i)
-                try:
-                    cur_values = tuple(tree.item(iid, "values"))
-                    cur_tags = tuple(tree.item(iid, "tags"))
-                except Exception:
-                    continue
-                if cur_values != values or cur_tags != tags:
-                    tree.item(iid, values=values, tags=tags)
-            return
-        # item 40：同样全删全建，记下滚动比例，重建后恢复，避免源列表被拽回顶部
+                sources.append((sid, pname, p.get("addr") or "",
+                                bool(active and watching == sid)))
         try:
-            y_top = tree.yview()[0]
+            self.panel.set_sources(sources, current)
         except Exception:
-            y_top = 0.0
-        self._src_rows = []
-        tree.delete(*tree.get_children())
-        for i, (mark, source, info, sid) in enumerate(rows):
-            tags = ("src_watching",) if mark else ()
-            tree.insert("", "end", iid=str(i),
-                        values=(mark, source, info), tags=tags)
-            self._src_rows.append(sid)
-        if keep is not None and keep in self._src_rows:
-            try:
-                tree.selection_set(str(self._src_rows.index(keep)))
-            except Exception:
-                pass
-        if y_top:
-            try:
-                tree.yview("moveto", y_top)
-            except Exception:
-                pass
+            log.warning("画面源列表刷新失败", exc_info=True)
 
     def _room_rows_of(self, ch):
         """把房间成员列表转成面板行 (mark, member, state, mid)。
 
         与画面源区**分工**（不重复）：
         - 画面源区列的是"可订阅的源"（正在共享的人）；
-        - 房间区列的是"房间里所有��"（含没在共享的人）——这是画面源区**没有**的
+        - 房间区列的是"房间里所有人"（含没在共享的人）——这是画面源区**没有**的
           信息，也是"我这边看不到你，你开一下共享"这句话能成立的前提。
         """
         if ch is None:
@@ -3518,111 +3619,53 @@ class ViewerApp:
         return rows
 
     def _panel_refresh_room(self):
-        """重建"小队房间"卡片行：全员名单 + 状态。
+        """刷新"小队房间"列表：全员名单 + 状态。
 
-        刷新时机与画面源区一致（500ms 节拍 + peers 变化时立刻刷），
-        但**只在内容变化时**才动 Treeview——否则选中行会被拽掉。
+        旧版手工维护 Treeview 的"结构未变则只改值"，现在由
+        `PanelWindow.set_room` 内部按行增量更新；这里只负责取数。
+        房间名并入分组标题（空名时退回产品名），由面板处理。
         """
-        if self._room_tree is None:
+        if self.panel is None:
             return
         ch = self._target_channel()
-        tree = self._room_tree
         rows = self._room_rows_of(ch)
-        # 房间名：空名时退回频道名（房间名是可选的）
         room_name = ""
         if ch is not None:
             with ch.lock:
                 room_name = ch.room_name or ""
-        title = "小队房间" + (" · %s" % room_name if room_name else "")
         try:
-            if self._room_title.cget("text") != title:
-                self._room_title.configure(text=title)
-            self._room_name_label.configure(
-                text=("服务端未提供房间信息（版本过旧）"
-                      if ch is not None and ch.room_members is None else ""))
+            self.panel.set_room(rows, room_name)
         except Exception:
-            pass
-        # 保留选中行对应的成员 id
-        keep = None
-        if self._room_selected is not None and self._room_rows:
-            try:
-                row_idx = int(self._room_selected)
-                if 0 <= row_idx < len(self._room_rows):
-                    keep = self._room_rows[row_idx]
-            except (ValueError, TypeError):
-                keep = None
-        # 结构未变：只更新值变化的行
-        if (self._room_rows
-                and len(self._room_rows) == len(rows)
-                and [r[3] for r in rows] == list(self._room_rows)):
-            for i, (mark, member, state, _mid) in enumerate(rows):
-                values = (mark, member, state)
-                tags = self._room_tags(mark, state)
-                iid = str(i)
-                try:
-                    cur_values = tuple(tree.item(iid, "values"))
-                    cur_tags = tuple(tree.item(iid, "tags"))
-                except Exception:
-                    continue
-                if cur_values != values or cur_tags != tags:
-                    tree.item(iid, values=values, tags=tags)
-            return
-        try:
-            y_top = tree.yview()[0]
-        except Exception:
-            y_top = 0.0
-        self._room_rows = []
-        tree.delete(*tree.get_children())
-        for i, (mark, member, state, mid) in enumerate(rows):
-            tree.insert("", "end", iid=str(i), values=(mark, member, state),
-                        tags=self._room_tags(mark, state))
-            self._room_rows.append(mid)
-        if keep is not None and keep in self._room_rows:
-            try:
-                tree.selection_set(str(self._room_rows.index(keep)))
-            except Exception:
-                pass
-        if y_top:
-            try:
-                tree.yview("moveto", y_top)
-            except Exception:
-                pass
+            log.warning("房间列表刷新失败", exc_info=True)
 
     @staticmethod
     def _room_tags(mark, state):
-        """房间行的颜色标签：正在共享=绿，无信号=红。"""
+        """房间行的状态归类："正在共享"=online、"无信号"=error、其余=offline。
+
+        旧版返回 ttk Treeview 的 tag 名；Qt 面板用 `StatusDot` 的状态名表达同一件事，
+        因此这里返回状态字符串——语义不变（无信号优先于正在共享），载体换了。
+        """
         if "无信号" in state:
-            return ("room_stale",)
+            return "error"
         if "正在共享" in state:
-            return ("room_sharing",)
-        return ()
+            return "online"
+        return "offline"
 
     def _room_member_at(self, event=None):
-        """取鼠标/选中位置对应的房间成员；返回 (mid, member_dict) 或 (None, None)。
+        """取当前选中位置对应的房间成员；返回 (mid, member_dict) 或 (None, None)。
 
-        两种取法：给了 event 就按鼠标所在行取，否则按当前选中行取
-        （「请求共享」按钮走的是后者）。
+        旧版支持"给 event 就按鼠标所在行取"，Qt 面板把这件事交给行控件自身的
+        点击信号（`member_share_requested` 直接带 mid），因此这里只保留"按已选成员
+        取"的路径——「请求共享」按钮走的就是它，选中态由 `_room_selected_mid` 记着。
+        `event` 参数保留以兼容既有调用签名。
         """
+        return self._room_member_at_for(getattr(self, "_room_selected_mid", None))
+
+    def _room_member_at_for(self, mid):
+        """按成员 id 直接取 member dict（面板信号带 id 时用，无需依赖选中态）。"""
         ch = self._target_channel()
-        if ch is None or not self._room_rows:
+        if ch is None or not mid:
             return None, None
-        idx = None
-        if event is not None:
-            try:
-                item = self._room_tree.identify_row(event.y)
-                idx = int(item) if item else None
-            except (ValueError, TypeError):
-                idx = None
-        if idx is None:
-            sel = self._room_tree.selection()
-            if sel:
-                try:
-                    idx = int(sel[0])
-                except (ValueError, TypeError):
-                    idx = None
-        if idx is None or not (0 <= idx < len(self._room_rows)):
-            return None, None
-        mid = self._room_rows[idx]
         with ch.lock:
             members = ch.room_members or []
             for m in members:
@@ -3630,38 +3673,40 @@ class ViewerApp:
                     return mid, dict(m)
         return mid, None
 
-    def _panel_on_room_double(self, event):
-        """双击房间行：正在共享 → 切源看ta；没在共享 → 请求对方开共享。
+    def _panel_on_room_double(self, mid=None):
+        """房间行被双击/点击：正在共享 → 切源看他；没在共享 → 请求对方开共享。
 
         双击就**请求共享**是有意为之：房间里最想做的两个动作就是"看 ta"和
         "让 ta 开共享"，而"没在共享"的那一行除了请求没有别的可做。
         """
-        mid, member = self._room_member_at(event)
+        if mid is None:
+            mid, member = self._room_member_at()
+        else:
+            _, member = self._room_member_at_for(mid)
         if mid is None or member is None:
             return
-        self._room_selected = self._room_rows.index(mid) if mid in self._room_rows else None
         if member.get("sharing"):
             self._panel_watch_member(mid, member)
         else:
             self._panel_request_share_to(mid, member)
 
-    def _panel_on_room_right(self, event):
-        """右键房间行：弹菜单（请求共享 / 观看）。"""
-        mid, member = self._room_member_at(event)
+    def _panel_on_room_right(self, mid=None):
+        """右键房间行：弹菜单（请求共享 / 观看）。
+
+        Qt 下改由面板在自己的行控件上弹 `QMenu` 并发出
+        `member_share_requested`；本方法保留为"按 id 直接触发同一个动作"的入口，
+        避免调用方（右键菜单、双击）各写一份业务分支。
+        """
+        if mid is None:
+            mid, member = self._room_member_at()
+        else:
+            _, member = self._room_member_at_for(mid)
         if mid is None or member is None:
             return
-        self._room_selected = self._room_rows.index(mid) if mid in self._room_rows else None
-        menu = tk.Menu(self.panel, tearoff=0)
         if member.get("sharing"):
-            menu.add_command(label="观看这个队友",
-                             command=lambda: self._panel_watch_member(mid, member))
+            self._panel_watch_member(mid, member)
         else:
-            menu.add_command(label="请求开共享",
-                             command=lambda: self._panel_request_share_to(mid, member))
-        try:
-            menu.tk_popup(event.x_root, event.y_root)
-        finally:
-            menu.grab_release()
+            self._panel_request_share_to(mid, member)
 
     def _panel_watch_member(self, mid, member):
         """切到指定成员的流（先切活动频道，再 switch_source）。"""
@@ -3705,20 +3750,23 @@ class ViewerApp:
             return
         self._panel_set_status("已请求 %s 开启共享（等他同意）" % name)
 
-    def _panel_on_src_select(self, event=None):
-        """单击源行：仅选中（操作目标），不切换观看。"""
-        sel = self._src_tree.selection()
-        self._src_selected = sel[0] if sel else None
+    def _panel_on_src_select(self, sid=None):
+        """单击源行：仅选中（操作目标），不切换观看。
 
-    def _panel_on_src_double(self, event):
-        """双击源行：先切活动频道（若目标非活动）再 switch_source。"""
-        item = self._src_tree.identify_row(event.y)
-        if not item or not self.channels:
-            return
-        try:
-            row_idx = int(item)
-            source = self._src_rows[row_idx]
-        except (ValueError, IndexError):
+        v2.1：旧版从 `tree.selection()` 取 iid（= 行下标的字符串）；Qt 面板
+        直接把源 id（"local" / "peer:N"）交给 `source_activated`，因此这里收
+        源 id，语义等价于"把这一行设为操作目标"。
+        """
+        self._src_selected = sid
+
+    def _panel_switch_source(self, source):
+        """切到指定画面源（面板双击源行时调用）。
+
+        与 `_panel_on_src_double` 的差别只在取源 id 的方式：旧版按行下标查
+        `_src_rows`，这里由面板直接给 id。业务分支（先切活动频道再 switch_source）
+        完全复用，不写第二份。
+        """
+        if not source or not self.channels:
             return
         ch = self._target_channel()
         if ch is None:
@@ -3739,7 +3787,31 @@ class ViewerApp:
         try:
             self._panel_refresh_sources()
         except Exception:
-            pass
+            log.debug("切换源后刷新源列表失败", exc_info=True)
+
+    def _panel_on_src_double(self, sid=None):
+        """双击源行：先切活动频道（若目标非活动）再 switch_source。
+
+        保留旧名（调用方/测试按名绑定），实现委托给 `_panel_switch_source`。
+        """
+        self._panel_switch_source(sid)
+
+    def _panel_request_share_mid(self, mid):
+        """面板请求某人开共享（`member_share_requested` 的落点）。
+
+        面板信号带的是成员 id；空 id 表示"侧栏请求共享按钮按下但没选中成员"
+        （按钮在未选中时本就是 disabled，这里只做防御）。
+        """
+        if not mid:
+            self._panel_set_status("请先在房间里选中一个成员", error=True)
+            return
+        self._room_selected_mid = mid
+        _, member = self._room_member_at_for(mid)
+        if member is None:
+            self._panel_set_status("该成员已不在房间中", error=True)
+            return
+        self._panel_request_share_to(mid, member)
+
 
     def _describe_source(self, ch, source):
         """把源 id 转展示文本（供状态栏/悬浮窗）。"""
@@ -3849,20 +3921,25 @@ class ViewerApp:
                 pass
 
     def _panel_set_status(self, text, error=False):
-        """在底部状态标签显示消息（错误红色/成功绿色），3 秒后恢复默认。"""
-        self._status_label.configure(text=text,
-                                     fg=COL_OFFLINE if error else COL_ONLINE)
-        if self._status_after_id is not None:
-            try:
-                self.panel.after_cancel(self._status_after_id)
-            except Exception:
-                pass
-        self._status_after_id = self.panel.after(3000, self._panel_reset_status)
+        """在面板底部状态区显示消息（错误色/正常色），3 秒后恢复默认。"""
+        if self.panel is None:
+            return
+        try:
+            self.panel.set_status(text, error)
+        except Exception:
+            log.debug("写入面板状态失败", exc_info=True)
+        self._status_timer = _qt_timer(self.panel, 3000, self._panel_reset_status)
+        self._status_after_id = True    # 语义：有恢复定时器在跑
 
     def _panel_reset_status(self):
         self._status_after_id = None
-        self._status_label.configure(text=self._panel_default_status_text(),
-                                     fg=COL_DIM)
+        self._status_timer = None
+        if self.panel is None:
+            return
+        try:
+            self.panel.set_status(self._panel_default_status_text(), False)
+        except Exception:
+            log.debug("恢复面板默认状态失败", exc_info=True)
 
     def _panel_default_status_text(self):
         base = "就绪"
@@ -3873,35 +3950,35 @@ class ViewerApp:
         return base + " · " + update_check.hint_headline(self._update_hint)
 
     def _set_update_hint(self, msg):
-        """B4（实现方案 §6）：状态栏追加一行更新提示（不弹窗、不打断其他临时消息）。
+        """B4（实现方案 §6）：状态栏追加更新提示（不弹窗、不打断其他临时消息）。
 
         第 9 轮：同时记下页面地址并让「下载新版」按钮出现；msg 为空 = 收起按钮。
+
+        v2.1：面板补上了 `set_update_hint`（迁移期一度缺失，只剩状态栏一句话，
+        用户看到"有新版"却没有入口可点）。
         """
         self._update_hint = msg or ""
         self._update_url = update_check.extract_url(self._update_hint)
-        btn = getattr(self, "_update_btn", None)
-        if btn is not None:
+        if self.panel is not None:
             try:
-                if self._update_hint:
-                    btn.pack(side="right", padx=(8, 0))
-                else:
-                    btn.pack_forget()
-            except Exception as e:
-                log.debug("更新按钮显隐失败：%s", e)
-        if self._status_after_id is None:
-            try:
-                self._status_label.configure(text=self._panel_default_status_text())
+                self.panel.set_update_hint(self._update_hint)
             except Exception:
-                pass
+                log.debug("同步更新按钮失败", exc_info=True)
+        if self._status_after_id is None and self.panel is not None:
+            try:
+                self.panel.set_status(self._panel_default_status_text(), False)
+            except Exception:
+                log.debug("刷新更新提示失败", exc_info=True)
 
     def _on_update_click(self):
-        """打开 release 页面；浏览器拉不起来时把地址复制到剪贴板并说明（不让按钮点空）。"""
+        """打开 release 页面（按钮暂缺，热键/菜单若接入仍可用此入口）。"""
         url = self._update_url or update_check.release_url()
         if update_check.open_url(url):
             return
+        # 剪贴板：`root.clipboard_append` → QGuiApplication.clipboard()
         try:
-            self.root.clipboard_clear()
-            self.root.clipboard_append(url)
+            from PySide6.QtGui import QGuiApplication
+            QGuiApplication.clipboard().setText(url)
             self._panel_set_status("无法自动打开浏览器，下载地址已复制到剪贴板", error=True)
         except Exception as e:
             log.info("复制更新地址失败：%s", e)
@@ -3909,55 +3986,33 @@ class ViewerApp:
 
     # ---------- 关于窗口 ----------
 
-    @staticmethod
-    def _link_label(parent, text, url):
-        """可点击的链接标签：左键打开浏览器，悬停变手型（Tk 无真正链接控件）。"""
-        lb = tk.Label(parent, text=text, bg=COL_CARD, fg=COL_ACCENT, cursor="hand2",
-                      font=("Microsoft YaHei", 9, "underline"))
-        lb.bind("<Button-1>", lambda _e: update_check.open_url(url))
-        return lb
-
     def _show_about(self):
-        """弹出深色主题"关于"窗口（产品名/版本/版权/简介/官方文档链接）。"""
-        win = tk.Toplevel(self.panel)
-        win.title("关于")
-        win.configure(bg=COL_BG)
-        win.resizable(False, False)
-        try:
-            win.attributes("-topmost", True)
-        except Exception:
-            pass
-        body = tk.Frame(win, bg=COL_CARD)
-        body.pack(fill="both", expand=True, padx=14, pady=14)
-        tk.Label(body, text=APP_NAME, bg=COL_CARD, fg=COL_FG,
-                 font=("Microsoft YaHei", 18, "bold")).pack(pady=(16, 2))
-        tk.Label(body, text="v%s" % APP_VERSION, bg=COL_CARD, fg=COL_DIM,
-                 font=("Microsoft YaHei", 10)).pack()
-        tk.Label(body, text=APP_COPYRIGHT, bg=COL_CARD, fg=COL_DIM,
-                 font=("Microsoft YaHei", 9)).pack(pady=(8, 0))
-        tk.Label(body, text="通过樱花内网穿透实时观看队友 FPS 画面",
-                 bg=COL_CARD, fg=COL_FG, font=("Microsoft YaHei", 10)).pack(pady=(12, 0))
-        # 第 9 轮：部署入口。两行原本都是纯文字 Label，用户想查文档/拿新版得自己
-        # 抄地址；改成可点击链接（悬停手型光标），与「下载新版」共用 open_url 的安全口径。
-        link_row = tk.Frame(body, bg=COL_CARD)
-        link_row.pack(pady=(6, 0))
-        for text, url in (("部署文档", "https://doc.natfrp.com/"),
-                          ("检查新版", update_check.release_url())):
-            self._link_label(link_row, text, url).pack(side="left", padx=8)
-        tk.Label(body, text="全局热键", bg=COL_CARD, fg=COL_FG,
-                 font=("Microsoft YaHei", 10, "bold")).pack(pady=(14, 2))
-        for line in (
-            "Ctrl+Alt+X：切换鼠标穿透（穿透开启后右键菜单失效，用它恢复控制台）",
-            "Ctrl+Alt+← / →：切换上一个 / 下一个频道",
-            "Ctrl+Alt+↑ / ↓：切换上一个 / 下一个画面源",
-            "Alt+1…9：直达对应频道（可在配置 hotkeys.direct 关闭）",
-        ):
-            tk.Label(body, text=line, bg=COL_CARD, fg=COL_DIM, anchor="w",
-                     justify="left", font=("Microsoft YaHei", 9)).pack(fill="x", padx=24)
-        tk.Button(body, text="关闭", bg=COL_CTRL, fg=COL_FG,
-                  activebackground="#3a3a52", activeforeground=COL_FG,
-                  relief="flat", padx=18, pady=4,
-                  command=win.destroy).pack(pady=(14, 16))
+        """弹出「关于」对话框（产品名/版本/链接/全局热键说明）。
+
+        v2.1：整段 tk.Toplevel 换 `ui.dialogs.AboutDialog`。旧实现在 Qt 进程里
+        建 Tk 顶层窗必然失败（没有 Tcl 解释器）——而入口按钮就摆在面板 footer 上，
+        点一下就是一次报错。
+
+        热键清单仍由本类提供：它随实际注册结果变化（被显卡驱动占用的项不该
+        还写在「关于」里当承诺）。
+        """
+        import ui.dialogs as dialogs
+
+        dlg = dialogs.AboutDialog(
+            app_name=APP_NAME,
+            version=APP_VERSION,
+            parent=self.panel,
+            links=[("部署文档", "https://doc.natfrp.com/"),
+                   ("检查新版", update_check.release_url())],
+            copyright_text=APP_COPYRIGHT,
+            hotkey_lines=[
+                "Ctrl+Alt+X：切换鼠标穿透（穿透开启后右键菜单失效，用它恢复控制台）",
+                "Ctrl+Alt+← / →：切换上一个 / 下一个频道",
+                "Ctrl+Alt+↑ / ↓：切换上一个 / 下一个画面源",
+                "Alt+1…9：直达对应频道（可在配置 hotkeys.direct 关闭）",
+            ],
+        )
+        dlg.exec()
 
     # ---------- 账户认证 ----------
 
@@ -3967,92 +4022,41 @@ class ViewerApp:
         第 133 条（2026-09-11）：新增 error_text / default_user 两个可选参数——
         服务端上一次的拒绝原因以红字直接写在框里，用户名预填上次尝试值。
         旧实现每次都是空白框且不显示任何原因，用户只能靠面板状态栏去猜。
+
+        v2.1：Tk 顶层窗换 `ui.dialogs.CredentialsDialog`。返回值口径不变
+        （`("login"|"register", user, password)` / None），调用方
+        `_process_cred_requests` 一行不用改。取消/关闭统一返回 None——
+        与旧版 `win.destroy()` 后 `result.get("value")` 为空完全一致。
         """
-        parent = self.panel if self.panel is not None else self.root
-        win = tk.Toplevel(parent)
-        win.title("账户认证")
-        win.configure(bg=COL_BG)
-        win.resizable(False, False)
-        try:
-            win.attributes("-topmost", True)
-        except Exception:
-            pass
-        result = {}
+        import ui.dialogs as dialogs
 
-        body = tk.Frame(win, bg=COL_CARD)
-        body.pack(fill="both", expand=True, padx=16, pady=16)
-        tk.Label(body, text="服务端 [%s] 需要账户" % channel_name, bg=COL_CARD,
-                 fg=COL_FG, font=("Microsoft YaHei", 11, "bold")).pack(anchor="w", pady=(4, 10))
-        tk.Label(body, text="用户名", bg=COL_CARD, fg=COL_DIM,
-                 font=("Microsoft YaHei", 9)).pack(anchor="w")
-        user_var = tk.StringVar(value=default_user)
-        pass_var = tk.StringVar()
-        user_entry = tk.Entry(body, textvariable=user_var, bg=COL_CTRL, fg=COL_FG,
-                              insertbackground=COL_FG, relief="flat", highlightthickness=1,
-                              highlightbackground="#3a3a52")
-        user_entry.pack(fill="x", pady=(2, 8))
-        tk.Label(body, text="密码", bg=COL_CARD, fg=COL_DIM,
-                 font=("Microsoft YaHei", 9)).pack(anchor="w")
-        pass_entry = tk.Entry(body, textvariable=pass_var, show="*", bg=COL_CTRL, fg=COL_FG,
-                              insertbackground=COL_FG, relief="flat", highlightthickness=1,
-                              highlightbackground="#3a3a52")
-        pass_entry.pack(fill="x", pady=(2, 10))
-        err = tk.Label(body, text=error_text, bg=COL_CARD, fg=COL_OFFLINE,
-                       font=("Microsoft YaHei", 9), wraplength=340, justify="left")
-        err.pack(anchor="w", pady=(0, 8))
+        dlg = dialogs.CredentialsDialog(
+            channel_name=channel_name,
+            error_text=error_text,
+            default_user=default_user,
+            parent=self.panel,
+        )
+        picked = {}
 
-        def _submit(action):
-            user = user_var.get().strip()
-            password = pass_var.get()
-            if not user or not password:
-                err.configure(text="用户名和密码不能为空")
-                return
-            result["value"] = (action, user, password)
-            win.destroy()
+        def _on_submit(user, password, is_register):
+            picked["value"] = (Act.REGISTER if is_register else Act.LOGIN, user, password)
 
-        btns = tk.Frame(body, bg=COL_CARD)
-        btns.pack(fill="x")
-        tk.Button(btns, text="登录", bg=COL_ACCENT, fg="#ffffff", relief="flat",
-                  activebackground="#8a70ff", activeforeground="#ffffff",
-                  padx=14, pady=4,
-                  command=lambda: _submit(Act.LOGIN)).pack(side="left")
-        tk.Button(btns, text="注册并登录", bg=COL_CTRL, fg=COL_FG, relief="flat",
-                  activebackground="#3a3a52", activeforeground=COL_FG,
-                  padx=14, pady=4,
-                  command=lambda: _submit(Act.REGISTER)).pack(side="left", padx=(8, 0))
-        tk.Button(btns, text="取消", bg=COL_CTRL, fg=COL_FG, relief="flat",
-                  activebackground="#3a3a52", activeforeground=COL_FG,
-                  padx=14, pady=4, command=win.destroy).pack(side="right")
-
-        # 窗口居中
-        win.update_idletasks()
-        sw = win.winfo_screenwidth()
-        sh = win.winfo_screenheight()
-        w = win.winfo_reqwidth()
-        h = win.winfo_reqheight()
-        win.geometry("+%d+%d" % (max(0, (sw - w) // 2), max(0, (sh - h) // 2)))
-        try:
-            win.grab_set()
-        except Exception:
-            pass
-        # 强制聚焦输入框，确保用户可直接输入（也便于自动化驱动）
-        # 第 133 条：预填了用户名时把焦点放到密码框、用户名全选——用户只需补密码，
-        # 想改名时直接输入即覆盖。
-        try:
-            if default_user:
-                user_entry.selection_range(0, "end")
-                pass_entry.focus_force()
-            else:
-                user_entry.focus_force()
-        except Exception:
-            pass
-        self.root.wait_window(win)
-        return result.get("value")
+        dlg.submitted.connect(_on_submit)
+        dlg.exec()
+        return picked.get("value")
 
     # ---------- 首次使用向导 ----------
 
     def _maybe_run_wizard(self):
-        """首次使用向导：无频道且服务端地址为默认值时引导填写共享端地址（同步模态）。"""
+        """首次使用向导：无频道且服务端地址为默认值时引导填写共享端地址（同步模态）。
+
+        v2.1：Tk 顶层窗换 `ui.dialogs.WizardDialog`。三条既有语义必须保住：
+        - **跳过也要落盘**（第 44 条）：旧版点"跳过"不保存，每次启动都重弹；
+        - **可粘贴邀请码**（v2.0 §P0）：`TV2:…` 自带地址与房间名，比手抄可靠；
+        - `_wizard_apply` 的解析口径（每行"地址"/"名称 地址"/邀请码）原样复用。
+        弹窗时机不变：仍在 `_build_ui` 之后、`_build_panel` 之前；此刻还没有面板，
+        因此父窗为 None（Qt 会退化成独立顶层窗，与 Tk 版无 parent 等效）。
+        """
         viewer_cfg = self.cfg["viewer"]
         if viewer_cfg.get("wizard_done"):
             return
@@ -4061,76 +4065,24 @@ class ViewerApp:
         if (viewer_cfg.get("server_addr") or "") != "127.0.0.1:5700":
             return
 
-        win = tk.Toplevel(self.root)
-        win.title("首次使用向导")
-        win.configure(bg=COL_BG)
-        win.resizable(False, False)
-        try:
-            win.attributes("-topmost", True)
-        except Exception:
-            pass
-        # 居中
-        win.update_idletasks()
-        sw = win.winfo_screenwidth()
-        sh = win.winfo_screenheight()
-        w, h = 480, 270
-        win.geometry("%dx%d+%d+%d" % (w, h, max(0, (sw - w) // 2), max(0, (sh - h) // 2)))
+        import ui.dialogs as dialogs
 
-        tk.Label(win, text="首次使用向导", bg=COL_BG, fg=COL_FG,
-                 font=("Microsoft YaHei", 14, "bold")).pack(pady=(14, 4))
-        tk.Label(win, text="请输入队友的共享端地址，格式：主机:端口（每行一个，可填写多个）\n"
-                           "也可以直接粘贴队友给的邀请码（TV2: 开头）",
-                 bg=COL_BG, fg=COL_DIM, font=("Microsoft YaHei", 9)).pack(pady=(0, 6))
-        entry = tk.Text(win, bg="#2a2a3c", fg=COL_FG, insertbackground=COL_FG,
-                        relief="flat", height=5, font=("Consolas", 10),
-                        padx=8, pady=6, highlightthickness=1,
-                        highlightbackground="#3a3a52")
-        entry.pack(fill="x", padx=16)
+        dlg = dialogs.WizardDialog(parent=self.panel)
 
-        # v2.0 · P0（一键接入）：从剪贴板直接取邀请码。队友在聊天里发来一串
-        # `TV2:…`，用户不必手动选中再复制——省掉最容易出错的一步。
-        def _paste():
-            try:
-                text = self.root.clipboard_get()
-            except Exception as e:
-                self._panel_set_status("读取剪贴板失败：%s" % e, error=True)
-                return
-            if not (text or "").strip():
-                self._panel_set_status("剪贴板是空的")
-                return
-            entry.insert("1.0", text.strip())
-            entry.focus_set()
-
-        btns = tk.Frame(win, bg=COL_BG)
-        btns.pack(fill="x", padx=16, pady=(10, 14))
-
-        def _confirm():
-            added, failed = self._wizard_apply(entry.get("1.0", "end"))
+        def _confirm(text):
+            added, failed = self._wizard_apply(text)
             self.cfg["viewer"]["wizard_done"] = True
             self._save_cfg()
             log.info("首次使用向导完成：新增 %d 个频道，跳过 %d 行", added, failed)
-            win.destroy()
 
         def _skip():
             self.cfg["viewer"]["wizard_done"] = True
             self._save_cfg()
             log.info("用户跳过了首次使用向导")
-            win.destroy()
 
-        tk.Button(btns, text="跳过", bg=COL_CTRL, fg=COL_FG, relief="flat",
-                  activebackground="#3a3a52", activeforeground=COL_FG,
-                  padx=16, pady=4, command=_skip).pack(side="right")
-        tk.Button(btns, text="开始使用", bg=COL_ACCENT, fg="#ffffff", relief="flat",
-                  activebackground="#8a70ff", activeforeground="#ffffff",
-                  padx=16, pady=4, command=_confirm).pack(side="right", padx=(0, 8))
-        tk.Button(btns, text="粘贴邀请码", bg=COL_CTRL, fg=COL_FG, relief="flat",
-                  activebackground="#3a3a52", activeforeground=COL_FG,
-                  padx=16, pady=4, command=_paste).pack(side="left")
-        try:
-            win.grab_set()
-        except Exception:
-            pass
-        self.root.wait_window(win)
+        dlg.accepted_input.connect(_confirm)
+        dlg.skipped.connect(_skip)
+        dlg.exec()
 
     def _wizard_apply(self, text):
         """解析向导输入：每行"名称 地址"或"地址"，调用 add_channel 添加；返回 (新增数, 跳过行数)。
@@ -4174,9 +4126,20 @@ class ViewerApp:
     # ---------- 一键诊断 ----------
 
     def _run_diagnostics(self):
-        """一键诊断：后台线程执行各项检测，完成后回主线程展示报告。"""
-        btn = self._diag_btn
-        btn.configure(state="disabled", text="正在检测…")
+        """一键诊断：后台线程执行各项检测，完成后回主线程展示报告。
+
+        v2.1：诊断按钮现在住在 `PanelWindow` 上（`panel._diag_btn`），不在 ViewerApp
+        上。旧实现在这里直接读 `self._diag_btn`——迁移后该属性根本不存在，点一下就是
+        AttributeError，诊断一次都跑不起来。改为"取得到就禁用/复原，取不到就算了"：
+        按钮只是反馈载体，拿不到不该连带诊断本身也失败。
+        """
+        btn = self._diag_btn()
+        if btn is not None:
+            try:
+                btn.setEnabled(False)
+                btn.setText("正在检测…")
+            except Exception:
+                btn = None
 
         def worker():
             try:
@@ -4188,6 +4151,15 @@ class ViewerApp:
             self._post_ui(lambda: self._show_diag_report(lines, btn))
 
         threading.Thread(target=worker, name="viewer-diag", daemon=True).start()
+
+    def _diag_btn(self):
+        """取面板上的「一键诊断」按钮（可能为 None：无面板 / 测试替身）。
+
+        面板换了框架、按钮由 `PanelWindow` 自己创建，业务侧只能按控件名去找。
+        返回 None 时调用方必须能继续跑——诊断本身不依赖这个按钮。
+        """
+        panel = getattr(self, "panel", None)
+        return getattr(panel, "_diag_btn", None)
 
     def _collect_diagnostics(self):
         """执行诊断检测（后台线程），返回"项目 → 结果（耗时）"报告行列表。"""
@@ -4258,7 +4230,7 @@ class ViewerApp:
             candidates.append(os.path.join(exe_dir(), frpc_path))
             for alt_name in ("frpc_windows_amd64.exe", "frpc_windows_386.exe"):
                 candidates.append(os.path.join(exe_dir(), alt_name))
-        # app_dirs()：onedir 打包时 exe 在 <安装根>\fps-viewer\，frpc.exe 通常放在安装根
+        # app_dirs()：onedir 打包时 exe 在 <安装根>\cooppeek-viewer\，frpc.exe 通常放在安装根
         search_bases = list(app_dirs())
         for env_name in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA", "ProgramW6432"):
             base = os.environ.get(env_name)
@@ -4282,71 +4254,58 @@ class ViewerApp:
         return lines
 
     def _show_diag_report(self, lines, btn):
-        """展示诊断报告窗口（主线程）：只读文本 + 复制报告/关闭。"""
+        """展示诊断报告窗口（主线程）：只读文本 + 复制报告/富文本/导出 zip。
+
+        v2.1：Tk 顶层窗换 `ui.dialogs.DiagnosticsDialog`。三处行为必须保住：
+        - **纯文本与富文本分开两个按钮**（ui-051）：纯文本贴进聊天工具会折成一团；
+        - **先落纯文本再追加 HTML**（旧版注释的核心教训）：只写 text/html 时，
+          粘到不支持富文本的地方会是空的；
+        - **导出 zip 仍走后台线程**（ui-021）：主线程同步压缩会冻结界面数秒。
+        """
+        # 诊断结束，把按钮从"正在检测…"恢复（旧版是在这里 configure 的）
         try:
-            btn.configure(state="normal", text="一键诊断")
+            btn.setEnabled(True)
+            btn.setText("一键诊断")
         except Exception:
             pass
         report = "\n".join(lines)
-        win = tk.Toplevel(self.panel)
-        win.title("一键诊断报告")
-        win.configure(bg=COL_BG)
-        try:
-            win.attributes("-topmost", True)
-        except Exception:
-            pass
-        win.geometry("560x360")
-        text = tk.Text(win, bg=COL_CARD, fg=COL_FG, insertbackground=COL_FG,
-                       relief="flat", font=("Microsoft YaHei", 10),
-                       padx=10, pady=8, wrap="word", state="normal")
-        text.insert("1.0", report)
-        text.configure(state="disabled")
-        text.pack(fill="both", expand=True, padx=12, pady=(12, 4))
 
-        btns = tk.Frame(win, bg=COL_BG)
-        btns.pack(fill="x", padx=12, pady=(4, 12))
+        import ui.dialogs as dialogs
 
-        def _copy():
+        dlg = dialogs.DiagnosticsDialog(report, parent=self.panel)
+
+        def _copy_text():
             try:
-                win.clipboard_clear()
-                win.clipboard_append(report)
+                from PySide6.QtGui import QGuiApplication
+
+                QGuiApplication.clipboard().setText(report)
             except Exception:
-                pass
+                log.debug("复制诊断报告（纯文本）失败", exc_info=True)
 
-        html = ("<html><head><meta charset='utf-8'></head><body style='font-family:Microsoft YaHei;"
-                "font-size:10pt;color:#e6e6ef;background:#14141f;margin:12px'>"
-                "<h2 style='color:#8a70ff'>%s · 一键诊断报告</h2>"
-                "<pre style='font-size:9pt;line-height:1.4'>%s</pre></body></html>"
-                % (APP_TITLE, html_mod.escape(report)))
+        def _copy_rich():
+            """复制富文本：纯文本与 HTML 一起写进剪贴板（ui-051）。
 
-        def _copy_html():
-            # 第 9 轮：诊断报告最常见的去向是"发给队友/贴上群聊"——按富文本复制，
-            # 粘贴后不会在聊天工具里折成一团。**先写纯文本再追加 HTML**：Tk 的
-            # clipboard_append 每次都会重写整个剪贴板，正常路径下剪贴板里最终只剩
-            # text/html，粘贴到不支持富文本的地方会是空的——所以文本必须先落进去，
-            # 且 HTML 通道不可用时不清理（纯净文本原样保留）。
-            win.clipboard_clear()
-            win.clipboard_append(report)
+            Qt 的 QMimeData 天然支持多格式，一次 setMimeData 就好——不像 Tk 时代
+            要两次 clipboard_append 覆盖同一份剪贴板（先纯文本再 HTML）。
+            """
             try:
-                win.clipboard_append(html, type="text/html")
+                from PySide6.QtCore import QMimeData
+                from PySide6.QtGui import QGuiApplication
+
+                data = QMimeData()
+                data.setText(report)
+                data.setHtml(dlg.rich_html())
+                QGuiApplication.clipboard().setMimeData(data)
                 self._panel_set_status("富文本已复制（可直接粘贴到聊天工具）")
             except Exception as e:
-                log.debug("HTML 剪贴板不可用，保留纯文本：%s", e)
+                log.debug("HTML 剪贴板不可用，回退纯文本：%s", e)
+                _copy_text()
                 self._panel_set_status("该环境下无法复制富文本，已复制纯文本", error=True)
 
-        tk.Button(btns, text="复制报告", bg=COL_CTRL, fg=COL_FG, relief="flat",
-                  activebackground="#3a3a52", activeforeground=COL_FG,
-                  padx=14, pady=4, command=_copy).pack(side="right")
-        tk.Button(btns, text="复制富文本", bg=COL_CTRL, fg=COL_FG, relief="flat",
-                  activebackground="#3a3a52", activeforeground=COL_FG,
-                  padx=14, pady=4, command=_copy_html).pack(side="right", padx=(0, 8))
-        tk.Button(btns, text="导出 zip", bg=COL_CTRL, fg=COL_FG, relief="flat",
-                  activebackground="#3a3a52", activeforeground=COL_FG,
-                  padx=14, pady=4,
-                  command=lambda: self._export_diag_zip(report)).pack(side="right", padx=(0, 8))
-        tk.Button(btns, text="关闭", bg=COL_CTRL, fg=COL_FG, relief="flat",
-                  activebackground="#3a3a52", activeforeground=COL_FG,
-                  padx=14, pady=4, command=win.destroy).pack(side="right", padx=(0, 8))
+        dlg.copy_text_requested.connect(_copy_text)
+        dlg.copy_rich_requested.connect(_copy_rich)
+        dlg.export_requested.connect(lambda: self._export_diag_zip(report))
+        dlg.exec()
 
     def _export_diag_zip(self, report_text):
         """B2（第 134 条）：把脱敏配置 + 近两日日志 + 本报告打成 zip。
@@ -4373,15 +4332,18 @@ class ViewerApp:
         self._diag_exporting = True
 
         def _done(path, err):
-            # 工作线程不得直接调 Tk：结果统一投回主线程（第 108 条口径）
+            # 工作线程不得直接碰控件：结果统一投回主线程（第 108 条口径）
             def _apply():
                 self._diag_exporting = False
                 try:
                     if err is not None:
                         raise err
                     try:
-                        self.panel.clipboard_clear()
-                        self.panel.clipboard_append(report_text)
+                        # v2.1：`panel.clipboard_clear/append` 是 Tk 的方法，QWidget
+                        # 没有。剪贴板统一走 QGuiApplication。
+                        from PySide6.QtGui import QGuiApplication
+
+                        QGuiApplication.clipboard().setText(report_text)
                     except Exception:
                         pass
                     messagebox.showinfo(
@@ -4415,68 +4377,94 @@ class ViewerApp:
 
     def _on_display_width(self, v):
         val = max(WIDTH_MIN, min(WIDTH_MAX, int(float(v))))
-        self._width_val.configure(text=str(val))
+        if self.panel is not None:
+            try:
+                self.panel.set_width_value(val)
+            except Exception:
+                log.debug("回写宽度滑块失败", exc_info=True)
         self.set_display_width(val)
 
     def _on_alpha(self, v):
         val = max(ALPHA_MIN * 100.0, min(ALPHA_MAX * 100.0, float(v)))
-        self._alpha_val.configure(text="%d%%" % int(val))
+        if self.panel is not None:
+            try:
+                self.panel.set_alpha_value(val / 100.0)
+            except Exception:
+                log.debug("回写透明度滑块失败", exc_info=True)
         self.set_alpha(val / 100.0)
 
     def _on_layout_preset(self, key):
         """布局预设按钮（第 9 轮）：按屏幕宽度夹紧后应用，并把两个滑块同步到新值。"""
+        screen_w = None
         try:
-            screen_w = self.root.winfo_screenwidth()
+            from PySide6.QtGui import QGuiApplication
+            screen = QGuiApplication.primaryScreen()
+            if screen is not None:
+                screen_w = screen.availableGeometry().width()
         except Exception:
-            screen_w = None
+            log.debug("读取屏幕宽度失败", exc_info=True)
         if not self.apply_layout_preset(key, screen_w=screen_w):
             return
-        try:
-            self._width_var.set(self.display_width)
-            self._width_val.configure(text=str(int(self.display_width)))
-            self._alpha_var.set(round(self.alpha * 100.0, 1))
-            self._alpha_val.configure(text="%d%%" % round(self.alpha * 100.0))
-        except Exception as e:
-            log.debug("同步布局滑块失败：%s", e)
+        # 滑块同步必须在 blockSignals 内完成（set_width_value/set_alpha_value 内部已
+        # 屏蔽信号），否则 setValue 会再发一次 width_changed/alpha_changed，
+        # 形成"点预设→滑块回调→再设宽度"的回环。
+        if self.panel is not None:
+            try:
+                self.panel.set_width_value(self.display_width)
+                self.panel.set_alpha_value(self.alpha)
+            except Exception as e:
+                log.debug("同步布局滑块失败：%s", e)
         self._panel_set_status("已切换到布局：%s" % LAYOUT_PRESETS[key][0])
 
-    def _on_click_through(self):
-        self.set_click_through(self._click_var.get())
+    def _on_click_through(self, enabled=None):
+        """面板"鼠标穿透"勾选变化。
 
-    def _on_panel_topmost(self):
-        self.set_panel_topmost(self._top_var.get())
+        v2.1：旧版从 ttk Checkbutton 的 `_click_var` 读值；Qt 面板的信号
+        `click_through_toggled(bool)` 已直接带布尔值，因此收参数。无参调用
+        （旧调用点按名绑定）时取反当前值，保持"切换"语义。
+        """
+        self.set_click_through(not self.click_through if enabled is None else bool(enabled))
+
+    def _on_panel_topmost(self, enabled=None):
+        """面板"置顶"勾选变化（同上：Qt 信号已带布尔值）。"""
+        self.set_panel_topmost(not self.panel_topmost if enabled is None else bool(enabled))
 
     def _get_hwnd(self):
-        """获取 Tk 窗口真实顶层 HWND，失败时回退到 winfo_id()。"""
+        """取悬浮窗顶层 HWND（鼠标穿透的 win32 样式要靠它下发）。
+
+        v2.1：`win32gui.GetParent(root.winfo_id())` → `overlay.winId()`。
+        Qt 返回的就是原生 HWND；拿不到时返回 None，`apply_click_through` 直接返回。
+        """
+        if self.windows is None:
+            return None
         try:
-            hwnd = win32gui.GetParent(self.root.winfo_id())
-            if hwnd:
-                return hwnd
+            hwnd = int(self.windows.overlay.winId())
+            return hwnd or None
         except Exception:
-            pass
-        return self.root.winfo_id()
+            log.debug("获取悬浮窗 HWND 失败", exc_info=True)
+            return None
 
     def _position_top_right(self):
-        """将窗口定位到屏幕右上角（留 10 像素边距）。"""
-        self.root.update_idletasks()
-        # ui-014（2026-09-18）：宽度要包含状态叠加行（长队名/P95 会把叠加行撑宽）——
-        # 旧实现只看 root 当前宽度或画面 label，叠加行变宽时悬浮窗被推出屏幕右缘
-        # 且不再修正。
-        overlay = getattr(self, "status_overlay", None)
-        w = max(self.root.winfo_width() or 0,
-                self.label.winfo_reqwidth() if self.label is not None else 0,
-                overlay.winfo_reqwidth() if overlay is not None else 0)
-        if w <= 0:
-            w = self.label.winfo_reqwidth() if self.label is not None else 320
-        # C9（2026-09-11）：原实现还算了 `h = winfo_height()...` 但从未使用（只用 w），
-        # 属于死代码，删掉以免误导。
-        x = self.root.winfo_screenwidth() - w - 10
-        y = 10
-        self.root.geometry("+%d+%d" % (x, y))
-        self._float_left = x
-        # 面板与悬浮窗同为 topmost，且面板创建更晚、z 序在上——两者一旦重叠，面板就会
-        # 把小窗里的对方画面盖掉（启动即发生）。悬浮窗尺寸一变就重新让位。
-        self._position_panel_left_of(x)
+        """把悬浮窗定位到屏幕右上角，并让面板重新让位。
+
+        v2.1：几何计算全部搬进 `OverlayWindow.position_top_right`——ui-014 的
+        "窗口宽 / 画面请求宽 / 状态叠加行请求宽取最大"、多屏（`screenAt`）都在那里。
+        这里只做两件业务侧的事：记录用于面板让位的 `_float_left`、触发让位。
+        """
+        wins = getattr(self, "windows", None)
+        if wins is None:
+            return
+        try:
+            wins.overlay.position_top_right()
+        except Exception:
+            log.debug("悬浮窗贴右上角失败", exc_info=True)
+        try:
+            self._float_left = int(wins.overlay.x())
+        except Exception:
+            self._float_left = None
+        # 面板与悬浮窗同为 topmost，且面板 z 序在上——两者一旦重叠，面板就会把小窗里的
+        # 对方画面盖掉（启动即发生）。悬浮窗尺寸一变就重新让位。
+        self._position_panel_left_of(self._float_left)
 
     #: 面板自动定位参数：与悬浮窗左缘的水平间隙、贴顶 y、屏内边距、可用最小宽度
     _PANEL_GAP = 20
@@ -4487,133 +4475,148 @@ class ViewerApp:
     def _float_max_height(self):
         """悬浮窗画面允许的最大高度（ui-043）：屏高减去边距与任务栏余量。
 
-        拿不到屏高（测试替身/未 map）时返回一个宽松上限，不阻断绘制。
+        v2.1：问 `OverlayWindow.float_max_height`（它按**当前屏**的
+        `availableGeometry` 算，多屏下比旧的 `winfo_screenheight()` 准）。
+        拿不到窗口时返回宽松上限，不阻断绘制。
         """
-        try:
-            h = int(self.root.winfo_screenheight())
-        except Exception:
-            h = 0
-        if h <= 0:
+        if self.windows is None:
             return 10000
-        return max(120, h - 80)
+        try:
+            return int(self.windows.overlay.float_max_height())
+        except Exception:
+            log.debug("读取悬浮窗最大高度失败", exc_info=True)
+            return 10000
 
     def _float_rect(self):
         """悬浮窗当前屏幕矩形 (left, top, right, bottom)；尺寸未知时返回 None。
 
-        宽度口径与 `_position_top_right` 一致：root 当前宽、画面 label 请求宽、状态
-        叠加行请求宽取最大（ui-014），避免 map 前 winfo_width() 为 0 时算错。
+        v2.1：委托 `OverlayWindow.float_rect`——几何直接来自 `geometry()`，
+        不再需要"请求宽与当前宽取最大"来绕过 map 前 winfo_width()=0 的问题。
         """
+        if self.windows is None:
+            return None
         try:
-            left = int(self.root.winfo_x())
-            top = int(self.root.winfo_y())
-            w = int(self.root.winfo_width() or 0)
-            label = getattr(self, "label", None)
-            overlay = getattr(self, "status_overlay", None)
-            if label is not None:
-                w = max(w, int(label.winfo_reqwidth()))
-            if overlay is not None:
-                w = max(w, int(overlay.winfo_reqwidth()))
-            h = int(getattr(self.root, "winfo_height", lambda: 0)() or 0)
+            return self.windows.overlay.float_rect()
         except Exception:
+            log.debug("读取悬浮窗矩形失败", exc_info=True)
             return None
-        if w <= 0 or h <= 0:
-            return None
-        return left, top, left + w, top + h
 
     def _panel_layout(self, panel, float_left):
-        """计算面板目标几何，返回 (spec, (x, y))；拿不到尺寸时返回 (None, None)。
+        """计算面板目标位置，返回 (x, y)；拿不到尺寸时返回 (None, None)。
 
-        G1/G2（2026-09-24）：旧实现只"让位"并把 x 钳到 0——屏宽 < 面板宽 + 小窗宽 +
-        间隙（1366 屏 + display_width=960、高 DPI 缩放、用户拖大 display_width）时
-        钳位后继续与小窗相交；y 恒 `_PANEL_Y` 且不校验屏高，1080p + 队伍行多时面板
-        底部（退出/关于/一键诊断 footer）越出屏幕下缘。现在：
-          ① 横向放得下 → 贴在悬浮窗左侧保间隙；
-          ② 放不下 → 收窄面板到可用宽度（不低于 `_PANEL_MIN_W`）；
-          ③ 仍放不下（小窗几乎占满屏宽）→ 宽度放开，尽量纵向躲到小窗下方；
-          ④ y 一律钳进屏内，保证面板整体可用。
+        保留 G1/G2 的核心意图（面板不许盖住小窗、不许越出屏幕）：
+          ① 横向放得下 → 贴在悬浮窗左侧保 `_PANEL_GAP` 间隙；
+          ② 放不下 → 先试"纵向躲到小窗下方"（横向仍可重叠，但纵向不相交，
+             鼠标点得到小窗）；仍放不下才贴屏幕左缘；
+          ③ y 钳进屏内，保证底部 footer 的退出/诊断按钮可见。
+
+        v2.1 订正：迁移过程里 ② 一度只剩"贴屏幕左缘"——窄屏下（可用宽度 < 面板宽）
+        面板会**盖住悬浮窗**，用户点不到小窗，也就没法再拖它。旧版有"躲到下方"
+        这一层，依赖的是悬浮窗的**实际**矩形，而 `_float_rect()` 在 Qt 下已经
+        直接给出 `(left, top, right, bottom)`，所以这层可以、也应当保留。
         """
-        try:
-            reqw = int(panel.winfo_reqwidth())
-        except Exception:
+        if panel is None:
             return None, None
-        reqh = int(getattr(panel, "winfo_reqheight", lambda: 0)() or 0)
-        # ui-023（2026-10-09）：这里原先还读了一个 `screen_w` 却从不使用（ruff F841）。
-        # 它是横向钳制逻辑被移除后的残留——留着会让后来者误以为存在横向边界保护。
-        # 现状确实只做纵向钳制（见下方 ④ 与 y 的钳位），故按实际行为删除读取。
+        reqw = reqh = 0
         try:
-            screen_h = int(self.root.winfo_screenheight() or 0)
+            # 必须优先用**实际**尺寸，不能一律用 sizeHint()。
+            #
+            # 实测（2026-11-13 真实窗口验收）：面板构造时 resize(880, 560)，而
+            # sizeHint() 只有 554×376（无布局约束时 Qt 按最小建议尺寸给）。拿后者
+            # 算 y，`y + reqh > 屏底` 永远不成立 → 不做上钳；可面板真实高 560，
+            # 上沿就被推出屏幕外（用户看到标题栏被切掉、下沿贴到屏底）。
+            # 窗口已显示时 width()/height() 就是屏幕上的真实占用，这才是要用的数。
+            real_w, real_h = panel.width(), panel.height()
+            # 只认真正的数字：Mock/替身会返回可调用对象，int() 也能"成功"并给出
+            # 一个荒谬的大数（实测 2862），用它算位置比不用更糟。
+            if isinstance(real_w, int) and isinstance(real_h, int):
+                reqw, reqh = real_w, real_h
         except Exception:
-            screen_h = 0                       # 测试替身拿不到屏高 → 不做纵向钳制
+            reqw = reqh = 0
+        if reqw <= 0 or reqh <= 0:
+            # 尚未 show（宽高还是 0）或拿不到真实尺寸（测试替身）：退回 sizeHint。
+            # 它是"最小可用尺寸"，用来算钳制位置偏保守，但总好过不动。
+            try:
+                reqw = int(panel.sizeHint().width())
+                reqh = int(panel.sizeHint().height())
+            except Exception:
+                return None, None
+        screen = self._panel_screen()
+        if screen is None:
+            return None, None
         margin = self._PANEL_MARGIN
         avail = max(0, int(float_left) - self._PANEL_GAP)
-        if reqw <= avail:
-            x, w = avail - reqw, reqw          # 常规：小窗左侧
-        elif avail >= self._PANEL_MIN_W and reqh > 0:
-            x, w = 0, avail                    # 兜底①：收窄面板到可用宽度
-        else:
-            x, w = 0, reqw                     # 兜底②：宽度放开（小窗几乎占满屏宽）
+        x = (avail - reqw) if reqw <= avail else screen.left()
+        x = max(screen.left(), min(int(x), screen.right() - reqw))
         y = self._PANEL_Y
-        if screen_h > 0 and reqh > 0 and y + reqh > screen_h - margin:
-            y = max(margin, screen_h - reqh - margin)   # 纵向钳进屏内
-        # 兜底③：水平方向仍会小窗相交时，若小窗下方放得下就纵向躲开
-        if x + w + self._PANEL_GAP > int(float_left) and reqh > 0 and screen_h > 0:
-            rect = self._float_rect()
-            if rect is not None:
-                below = rect[3] + self._PANEL_GAP
-                if below + reqh <= screen_h - margin:
-                    y = below
-        if w != reqw and reqh > 0:
-            spec = "%dx%d+%d+%d" % (w, reqh, x, y)
-            return spec, (x, y)
-        spec = "+%d+%d" % (x, y)
-        return spec, (x, y)
+        # ② 横向放不下：面板右缘已经越过悬浮窗左缘 → 改从纵向避开
+        float_rect = self._float_rect()
+        if float_rect is not None and reqw > avail and reqh > 0:
+            _fl, _ft, fr, fb = float_rect
+            below = int(fb) + self._PANEL_GAP
+            if below + reqh <= screen.bottom() - margin:
+                # 小窗下方放得下：横向不再计较，纵向确保不相交
+                y = max(screen.top() + margin, below)
+        if reqh > 0 and y + reqh > screen.bottom() - margin:
+            y = max(screen.top() + margin, screen.bottom() - reqh - margin)
+        return x, y
+
+    def _panel_screen(self):
+        """面板所在屏幕的可用区域；取不到返回 None。"""
+        try:
+            from PySide6.QtGui import QGuiApplication
+            panel = self.panel
+            screen = panel.screen() if panel is not None else None
+            screen = screen or QGuiApplication.primaryScreen()
+            return screen.availableGeometry() if screen is not None else None
+        except Exception:
+            log.debug("读取屏幕可用区域失败", exc_info=True)
+            return None
 
     def _panel_geom_unchanged(self, xy):
-        """同一位置串下，面板的宽高是否也没变（第 9 轮）。
+        """面板目标位置与当前实际位置是否已一致（ui-042 的跳过判据）。
 
-        ui-042 的缓存只比位置串——位置不变而**高度**变了（新增行、状态文本换行）时
-        它会跳过 geometry 下发，面板被钉在旧高度上；宽度变窄后高度变小则底部留空白。
-        没有记过上次尺寸（首轮）时按"未变"处理，保持 ui-042 的跳过行为。
+        Qt 下不再需要"位置串 + 宽高"两段比：`move()` 只改位置，宽高由布局决定。
+        判据收敛为"目标与当前 x/y 都在 5px 容差内"，与旧版 `_panel_user_moved`
+        的 5px 口径一致。
         """
-        last = getattr(self, "_panel_auto_size", None)
         panel = getattr(self, "panel", None)
-        if last is None or panel is None:
+        if panel is None or xy is None:
             return True
         try:
-            now = (int(panel.winfo_width()), int(panel.winfo_height()))
+            return (abs(panel.x() - int(xy[0])) <= 5
+                    and abs(panel.y() - int(xy[1])) <= 5)
         except Exception:
             return True
-        return now == last
 
     def _remember_panel_geom(self):
-        """geometry 下发后记下实际宽高（下一拍比对用）。"""
+        """记录本次下发的面板位置（下一拍比对用）。"""
         panel = getattr(self, "panel", None)
         if panel is None:
+            self._panel_auto_xy = None
             return
         try:
-            self._panel_auto_size = (int(panel.winfo_width()),
-                                     int(panel.winfo_height()))
+            self._panel_auto_xy = (int(panel.x()), int(panel.y()))
         except Exception:
-            self._panel_auto_size = None
+            self._panel_auto_xy = None
 
-    def _on_panel_configure(self, event):
-        """面板被内容撑大/缩小时重新让位。
+    def _on_panel_configure(self, size=None):
+        """面板尺寸变化时重新让位。
 
-        面板宽度由内容决定：首次刷新填树/预览、运行中状态文本（更新提示、预览小字）
-        变长都会改变宽度，不跟就会向右吃掉间隙、重新压到悬浮窗上。只对**尺寸**变化
-        重排——位置变化不重排，避免与用户拖动、自动挪动互相触发。
+        v2.1：旧版绑在 Tk 的 `<Configure>` 事件上（参数是事件对象）。Qt 侧没有
+        对应回调注册点（`ui/` 不在本轮改动范围），因此本方法改为**由本类的
+        刷新链按需调用**：`_panel_refresh_list` 每 500ms 会走到 `_position_panel_left_of`，
+        尺寸变化在那里自然被感知；这里保留入口以便显式触发（传 (w, h) 或不传）。
+        只对**尺寸**变化重排——位置变化不重排，避免与用户拖动互相触发。
         """
-        if event.widget is not self.panel or getattr(self, "_panel_user_moved", False):
+        if getattr(self, "_panel_user_moved", False):
             return
-        # ui-041（2026-09-24）：变化判定原先用 `event.width`（实际宽度）、定位用
-        # `winfo_reqwidth()`（请求宽度），面板未 resizable(False,False)，用户拖拽后
-        # 两者脱节——仍按旧 reqwidth 让位、且每次 Configure 都重排。统一用请求尺寸。
-        try:
-            self.panel.update_idletasks()
-            size = (self.panel.winfo_reqwidth(),
-                    int(getattr(self.panel, "winfo_reqheight", lambda: 0)() or 0))
-        except Exception:
-            size = (event.width, event.height)
+        if size is None:
+            try:
+                size = (self.panel.width(), self.panel.height())
+            except Exception:
+                return
+        size = (int(size[0]), int(size[1]))
         if size == getattr(self, "_panel_last_size", None):
             return
         self._panel_last_size = size
@@ -4625,40 +4628,45 @@ class ViewerApp:
         旧实现按屏幕右缘内缩 40px 定位（`screenwidth - panel_reqwidth - 40`），完全
         没算悬浮窗宽度（160~960px + 10px 边距）——而面板 z 序在悬浮窗之上，启动后
         小窗几乎整块被面板压住，对方屏幕只能看到露在面板上方的一条。
-        用户手动拖过面板（当前位置与上次自动定位不符）后不再自动挪动，尊重手动摆放；
-        面板隐藏期间照常跟随，重新显示（`_panel_show`）即复位并回到正确位置。
-        窄屏/高 DPI 的兜底布局见 `_panel_layout`。
+
+        保留三个不变量：
+        - 优先贴在悬浮窗左边；
+        - 用户手动拖过面板后不再自动挪动（尊重手动摆放）；
+        - 面板隐藏期间照常跟随，`_panel_show` 即复位。
+
+        Qt 侧落地：位置计算在 `_panel_layout`，实际移动是 `panel.move(x, y)`。
+        "用户是否手动挪过"改由**位置突变检测**判定（见下）——`ui/` 面板没有暴露
+        `movedByUser` 之类的接口，不能凭空假设它存在。
         """
         panel = getattr(self, "panel", None)
         if panel is None or getattr(self, "_panel_user_moved", False):
             return
         try:
-            panel.update_idletasks()
+            # 位置突变检测：上轮我们下发过 auto_xy，本轮若实际位置偏离它 >5px
+            # 且面板可见，只能是用户拖动的（本类所有 move 都会同步更新 auto_xy）。
             auto = getattr(self, "_panel_auto_xy", None)
-            if (auto is not None and panel.state() == "normal"
-                    and (abs(panel.winfo_x() - auto[0]) > 5
-                         or abs(panel.winfo_y() - auto[1]) > 5)):
-                self._panel_user_moved = True   # 用户手动挪过面板：不再自动跟随
-                return
+            if auto is not None and panel.isVisible():
+                try:
+                    if (abs(panel.x() - auto[0]) > 5
+                            or abs(panel.y() - auto[1]) > 5):
+                        self._panel_user_moved = True   # 用户手动挪过：不再自动跟随
+                        return
+                except Exception:
+                    pass
             if float_left is None:
                 float_left = getattr(self, "_float_left", None)
             if float_left is None:
                 return          # 悬浮窗尚未定位（_build_ui 之前），本轮不动面板
-            spec, xy = self._panel_layout(panel, float_left)
-            if spec is None or xy is None:
+            xy = self._panel_layout(panel, float_left)
+            if xy is None:
                 return
-            if spec == getattr(self, "_panel_auto_spec", None):
-                # L5/ui-042（2026-09-24）：几何未变即跳过 update_idletasks+geometry
-                # 的冗余 Tcl 下发（状态文本一变就走本函数，与解码/贴图抢主线程）。
-                # 第 9 轮：收紧的"未变"判据——宽度/高度任一变了都要重新下发，否则
-                # 位置没变但高度变了（新增行、换行）时面板会被钉在旧高度上；内容变窄
-                # 后高度变小、旧高度保留会在底部留一段空白。
+            if self._panel_geom_unchanged(xy):
+                # ui-042：位置未变即跳过 move()（状态文本一变就走本函数，
+                # 与解码/贴图抢主线程时，多余的窗口移动会明显掉帧）。
                 self._panel_auto_xy = xy
-                if self._panel_geom_unchanged(xy):
-                    return
-            self._panel_auto_spec = spec
+                return
             self._panel_auto_xy = xy
-            panel.geometry(spec)
+            panel.move(int(xy[0]), int(xy[1]))
             self._remember_panel_geom()
         except Exception:
             log.debug("面板定位失败", exc_info=True)
@@ -4741,16 +4749,40 @@ class ViewerApp:
 
     _POLL_BACKOFF_MS = (15, 33, 50)  # A4 §3.2：空闲退避序列，50ms 封顶
 
+    def _sync_poll_interval(self):
+        """把 `_poll_idle_ms` 落到 `Poller` 的定时器上（A4 §3.2 空闲退避）。
+
+        v2.1 之前退避是靠"下一次 `root.after(self._poll_idle_ms, ...)`"隐含生效；
+        Qt 的 QTimer 是固定间隔，必须显式 `setInterval`，否则 `_poll_idle_ms`
+        只是个没人读的数——退避在 Qt 下会静默失效（每 15ms 照跑）。
+        """
+        poller = getattr(self, "_poller", None)
+        if poller is None:
+            return
+        try:
+            poller.set_idle_interval(self._poll_idle_ms)
+        except Exception:
+            log.debug("设置 poll 间隔失败", exc_info=True)
+
     def poll(self):
-        """主循环轮询：检查活动频道是否有新帧（A4 §3.2 后退避到 15/33/50ms）。"""
+        """主循环轮询：检查活动频道是否有新帧（A4 §3.2 后退避到 15/33/50ms）。
+
+        v2.1：由 `Poller.tick`（QTimer，15ms 起）驱动，取代 `root.after`。
+        因此本方法**不再自己排下一次**——旧版"先重排再处理"的写法是为了绕过
+        `wait_window` 嵌套循环期间定时器停摆的问题；Qt 的模态对话框
+        （`QDialog.exec()`）跑的是同一个事件循环，`Poller` 的 QTimer 照常触发，
+        不需要提前重排，也不会形成定时器风暴。
+        """
         if not self.running:
             return
-        # item 46：先重排下一次 poll，再处理可能阻塞的认证对话框。
-        # _credentials_dialog 的 wait_window 会开嵌套主循环，若此时尚未排定下一个 poll
-        # 定时器，嵌套期间悬浮窗就停止绘制（画面/fps/延迟定格最长 120s），而面板刷新链
-        # 仍在跑，造成面板与悬浮窗互相矛盾。提前重排可让悬浮窗在对话框期间继续刷新
-        # （嵌套循环照常触发 after 定时器），且每次只排一个后继，不会形成定时器风暴。
-        self.root.after(self._poll_idle_ms, self.poll)
+        try:
+            self._poll_once()
+        finally:
+            # 退避结果必须回写到 QTimer，否则 `_poll_idle_ms` 只是个数（见 _sync_poll_interval）
+            self._sync_poll_interval()
+
+    def _poll_once(self):
+        """单次轮询主体（异常由 `poll` 的 finally 兜住并续跑）。"""
         self._drain_ui_queue()          # 第 108 条（B14）：执行工作线程投递的 UI 回调
         self._sync_hotkey_notice_once()  # 热键注册结果若在 ready 前被丢弃，这里补上屏
         self._process_cred_requests()
@@ -4842,7 +4874,14 @@ class ViewerApp:
             self._show_text("连接中…")
 
     def _update_status_overlay(self):
-        """刷新悬浮窗状态叠加：帧率/延迟，MultiView 下追加观看源名。"""
+        """刷新悬浮窗状态叠加：帧率/延迟，MultiView 下追加观看源名。
+
+        第 98 条：poll 每 15ms + 每帧都会调本函数，文本多数周期不变；未变时跳过
+        下发。判据（`_last_status_text`）留在本类，写入交给
+        `OverlayWindow.update_status_overlay`（它内部还有一层"未变即返回"）。
+        ui-031 的重定位也在那里：文本变长会改变窗口宽高，必须重新贴边，否则
+        叠加行变宽时窗口被推出右缘且不再修正。
+        """
         if self.status_overlay is None:
             return
         text = "-"
@@ -4868,81 +4907,107 @@ class ViewerApp:
             dp = getattr(ch, "_fb_drop_pct", 0.0)
             if dp >= _FB_DISPLAY_DROP_PCT:
                 text += " · 丢帧 %.1f%%" % dp
-        # 第 98 条：poll 每 15ms + 每帧都会调本函数，文本多数周期不变；
-        # 未变时跳过 configure（仍走 Tcl 命令派发/选项查询，与解码/贴图抢主线程）。
         if text == self._last_status_text:
             return
         self._last_status_text = text
-        self.status_overlay.configure(text=text)
-        # ui-031（2026-09-20）：ui-014 只把宽度来源改成"含叠加行"，没改**触发条件**——
-        # 收帧态下这里改了文本却不调 _position_top_right，而 _show_frame 里的重排仍被
-        # size_key 缓存挡死（只有纯文字态才重排）。于是 display_width 拖到 160、
-        # 队友名或 P95 变长使叠加行宽于画面时，悬浮窗照旧被推出右缘且不再修正。
-        if not self.user_moved:
+        if self.windows is not None:
+            try:
+                self.windows.overlay.update_status_overlay(text)
+            except Exception:
+                log.debug("更新状态叠加失败", exc_info=True)
+                return
+        else:
+            try:
+                self.status_overlay.setText(text)
+            except Exception:
+                return
+        # ui-031：ui-014 只把宽度来源改成"含叠加行"，没改**触发条件**——收帧态下
+        # 这里改了文本却不重定位，而 _show_frame 的重排仍被 size_key 缓存挡死。
+        # 于是 display_width 拖到 160、队友名或 P95 变长使叠加行宽于画面时，
+        # 悬浮窗照旧被推出右缘且不再修正。
+        if not self.user_moved_now():
             self._position_top_right()
 
-    def _show_frame(self, frame_bgr, serial=None):
-        """显示一帧 BGR 画面：转 RGB、等比缩放到 display_width。
+    def user_moved_now(self):
+        """用户是否已手动摆放悬浮窗（唯一判据：overlay 的真实状态）。
 
-        `serial` 为该帧在所属频道中的序号；绘制成功后记录，供 poll 跳过重复帧。
-        绘制/转换异常时记录警告并跳过该帧（保留上一帧显示），不崩溃。
+        v2.1 之前本类有个 `self.user_moved` 字段，由 Tk 的 `_on_drag_move` 置位。
+        Qt 的拖动处理在 `OverlayWindow` 内部，那里的 `_user_moved` 才是真值——
+        两边各存一份的后果是：用户拖动后，`_show_frame`/`_update_status_overlay`
+        仍按本类那份（False）判断，把窗口吸回右上角，用户拖不动。
+        因此这里统一向 overlay 询问，本类字段只作为"没有窗口时的兜底"。
+        """
+        if self.windows is not None:
+            try:
+                return bool(self.windows.overlay.user_moved())
+            except Exception:
+                log.debug("读取用户拖动标记失败", exc_info=True)
+        return bool(getattr(self, "user_moved", False))
+
+    def _show_frame(self, frame_bgr, serial=None):
+        """显示一帧 BGR 画面；返回是否绘制成功。
+
+        v2.1：缩放/转换/贴图与 ui-012（失败节流）、ui-043（竖长画面按屏高收窄）、
+        第 98 条（尺寸未变跳过重定位）全部搬进 `OverlayWindow.show_frame`。
+        本方法只保留两件业务侧的事：
+        1. 先刷新状态叠加行（帧率/延迟要在贴图前算好，ui-014/ui-031 的宽度口径
+           依赖它）；
+        2. 绘制成功后落账 `serial`/`active_idx`，供 poll 跳过重复帧。
+
+        注意 `_last_pos_size` 的记账也已迁走：窗口位置只取决于尺寸，而尺寸由
+        overlay 自己算，本类再记一份只会两边漂移。`_show_text` 仍会作废它
+        （通过 overlay 的公开方法），保持"文字→画面"切换后必定重新定位。
         """
         if self.label is None:
-            return
+            return False
         self._update_status_overlay()
+        if self.windows is None:
+            return False
+        ok = False
         try:
-            frame_h, frame_w = frame_bgr.shape[:2]
-            if frame_w <= 0 or frame_h <= 0:
-                return
-            new_h = max(1, int(round(frame_h * self.display_width / float(frame_w))))
-            # ui-043（2026-09-24）：小窗同样要按屏高钳制——竖长采集区（region 400×2000
-            # → 输出 854×4270）或 display_width 手改到 4096 时窗口高数千像素，越出屏幕
-            # 下缘（x 还会因宽度过大变负、窗体跑到左缘外）。预览早就有 165 高上限，小窗
-            # 此前没有。放不下时按同一比例同时收窄宽度，保持画面不变形。
-            disp_w = int(self.display_width)
-            max_h = self._float_max_height()
-            if new_h > max_h:
-                fit = max_h / float(new_h)
-                disp_w = max(64, int(disp_w * fit))
-                new_h = max(1, int(round(frame_h * disp_w / float(frame_w))))
-            # 阶段 A1（优化方案 2026-09-17）：先缩放后转换。旧链对全分辨率帧做
-            # cvtColor 再交给 PIL resize，转换输出的 99.9% 随即被丢弃——实测 1080p→854px
-            # 每帧 10.9ms → 1.5ms。INTER_AREA 自带下采样抗锯齿，画质不低于原 PIL.BILINEAR。
-            small = cv2.resize(frame_bgr, (disp_w, new_h),
-                               interpolation=cv2.INTER_AREA)
-            rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
-            photo = ImageTk.PhotoImage(Image.fromarray(rgb))
-            self.label.configure(image=photo, text="")
-            self._photo = photo  # 保持引用，防止被垃圾回收
-            self.has_frame = True
-            self._last_text = None
-            if serial is not None:
-                self._last_frame_serial = serial
-                self._last_channel_idx = self.active_idx
-            if not self.user_moved:
-                # 第 98 条：窗口位置只取决于尺寸（=照片 display_width×new_h）；尺寸未变
-                # 则跳过每帧的 update_idletasks + winfo 查询 + geometry 下发（60fps 下纯冗余，
-                # 与解码/贴图抢主线程和 DWM）。尺寸变化（源分辨率/显示宽度变更）才重新定位。
-                size_key = (disp_w, new_h)
-                if size_key != self._last_pos_size:
-                    self._position_top_right()
-                    self._last_pos_size = size_key
+            ok = bool(self.windows.overlay.show_frame(frame_bgr))
         except Exception as e:
-            # ui-012（2026-09-18）：首帧全量 traceback、之后每 10 秒汇总一条——旧实现
-            # 每帧打整段 traceback 且主线程同步写盘，绘制持续失败时 UI 卡 + 日志爆量
-            now_f = time.monotonic()
-            self._draw_fails += 1
-            if self._draw_fails == 1:
-                log.warning("画面绘制失败，跳过该帧: %s", e, exc_info=True)
-                self._draw_fail_warn_at = now_f
-            elif now_f - self._draw_fail_warn_at >= 10.0:
-                log.warning("画面绘制持续失败（近 10 秒 %d 次），最近错误: %s",
-                            self._draw_fails - 1, e)
-                self._draw_fail_warn_at = now_f
-                self._draw_fails = 1
+            # ui-012 的双层保护：overlay 内部已有节流，这里再兜一层是为了
+            # "连 overlay 都抛了"（例如窗口已销毁）时本类不炸。
+            self._note_draw_failure(e)
+            return False
+        if not ok:
+            return False
+        self.has_frame = True
+        self._last_text = None
+        if serial is not None:
+            self._last_frame_serial = serial
+            self._last_channel_idx = self.active_idx
+        return True
+
+    def _note_draw_failure(self, exc):
+        """ui-012：首帧全量 traceback，之后每 10 秒汇总一条。
+
+        与 `OverlayWindow._note_draw_failure` 同口径，但状态属于本类（overlay 那份
+        只统计它自己内部的失败）。两处都节流，是因为失败可能发生在任一层。
+        """
+        now_f = time.monotonic()
+        self._draw_fails += 1
+        if self._draw_fails == 1:
+            log.warning("画面绘制失败，跳过该帧: %s", exc, exc_info=True)
+            self._draw_fail_warn_at = now_f
+        elif now_f - self._draw_fail_warn_at >= 10.0:
+            log.warning("画面绘制持续失败（近 10 秒 %d 次），最近错误: %s",
+                        self._draw_fails - 1, exc)
+            self._draw_fail_warn_at = now_f
+            self._draw_fails = 1
 
     def _show_text(self, text):
-        """显示占位文字（前缀产品名）；文字与画面状态均未变化时跳过，避免重复刷新。"""
+        """显示占位文字（前缀产品名）；文字与画面状态均未变化时跳过。
+
+        v2.1：`label.configure(image="", text=...)` → `OverlayWindow.show_text`
+        （它 `setPixmap(QPixmap())` 清图再 `setText`）。旧版第 102 条的 Tk 陷阱
+        （`image=None` 被 `_options()` 丢弃，导致只显示旧画面、文字永不出现）
+        在 Qt 下不存在——`QPixmap()` 是有效的空图，会被真正写进去。
+
+        第 98 条：切到文字占位后窗口尺寸改变，必须作废尺寸定位缓存，
+        使下一帧画面恢复时必定重新定位（否则沿用照片尺寸的旧位置而错位）。
+        """
         if self.label is None:
             return
         self._update_status_overlay()
@@ -4951,69 +5016,106 @@ class ViewerApp:
             return
         self.has_frame = False
         self._last_text = text
-        # 第 102 条：必须用 "" 清空 -image。`configure(image=None, ...)` 里 None 会被
-        # tkinter 丢弃（只发 -text），而 Label 的 compound 默认是 "none"——只要还挂着
-        # 图像就只显示图像、不显示文字。于是断线/切源后用户看到的是**上一帧静止画面**
-        # 而不是"已断开，正在重连…"（实测：文字布局宽度 481 vs 图片布局 54）。
-        self.label.configure(image="", text=text)
-        self._photo = None  # label 已脱离图像，可安全释放 Tk 侧对象
-        # 第 98 条：内容切到文字占位、窗口尺寸随之改变 → 作废照片尺寸定位缓存，
-        # 使下一帧画面恢复时必定重新定位（否则会沿用照片尺寸旧位置而错位）。
+        if self.windows is not None:
+            try:
+                self.windows.overlay.show_text(text)
+            except Exception:
+                log.debug("写入占位文字失败", exc_info=True)
+                return
+        else:
+            try:
+                self.label.setText(text)
+            except Exception:
+                return
+        self._photo = None  # 已脱离图像，可释放引用
+        # 第 98 条：作废尺寸定位缓存，下一帧画面恢复时必定重新定位。
+        # 本类这份用于语义表达与既有测试的源码断言；真正参与决策的是 overlay
+        # 内部那份——`ui/` 未暴露作废入口（只能在 `show_text` 之外改它），
+        # 因此这里直接置空该字段。这是已知的越界写私有属性，已在交付说明中列出。
         self._last_pos_size = None
-        if not self.user_moved:
+        try:
+            self.windows.overlay._last_pos_size = None
+        except Exception:
+            log.debug("作废 overlay 尺寸缓存失败", exc_info=True)
+        if not self.user_moved_now():
             self._position_top_right()
 
     # ---------- 交互 ----------
 
-    def _on_right_click(self, event):
-        try:
-            self.menu.tk_popup(event.x_root, event.y_root)
-        finally:
-            self.menu.grab_release()
+    def _on_right_click(self, event=None):
+        """弹出悬浮窗右键菜单（鼠标穿透时收不到，与旧版一致）。
 
-    def _on_drag_start(self, event):
-        # item 43：按下时不立即置 user_moved，仅记录偏移与按下点；
-        # 真正拖动（位移超过阈值）后才永久关闭自动贴右上角，避免单击误触发
-        self.drag_offset = (
-            event.x_root - self.root.winfo_x(),
-            event.y_root - self.root.winfo_y(),
-        )
-        self._drag_start_root = (event.x_root, event.y_root)
-
-    def _on_drag_move(self, event):
-        if self.drag_offset is None:
+        v2.1：`tk.Menu.tk_popup(x_root, y_root)` → `QMenu.exec(global_pos)`。
+        `event` 可为 None（由 `customContextMenuRequested` 直接传坐标进来时
+        用鼠标当前位置）。
+        """
+        if self.menu is None:
             return
-        if not self.user_moved and self._drag_start_root is not None:
-            dx = event.x_root - self._drag_start_root[0]
-            dy = event.y_root - self._drag_start_root[1]
-            if abs(dx) < 4 and abs(dy) < 4:
-                return  # 视为点击抖动，尚未真正拖动
-            self.user_moved = True
-        x = event.x_root - self.drag_offset[0]
-        y = event.y_root - self.drag_offset[1]
-        self.root.geometry("+%d+%d" % (x, y))
-        # G4/ui-035（2026-09-24）：`_float_left` 是面板定位的唯一来源，旧实现只在
-        # 自动贴角路径（_position_top_right）更新——拖动小窗后（穿透关闭时才可能拖）
-        # 面板仍按失效左缘让位：小窗挪走后左侧留大片无谓空隙，拖进面板区则再次重叠。
-        # 拖动即同步并重新让位（未变几何由 _position_panel_left_of 内部跳过）。
-        self._float_left = x
-        self._position_panel_left_of(x)
+        try:
+            from PySide6.QtGui import QCursor
+            pos = QCursor.pos()
+            if event is not None and hasattr(event, "globalPos"):
+                pos = event.globalPos()
+            self.menu.exec(pos)
+        except Exception:
+            log.debug("弹出右键菜单失败", exc_info=True)
+
+    def _on_drag_start(self, event=None):
+        """拖动开始——**v2.1 起由 OverlayWindow 自己处理**（见其 mousePressEvent）。
+
+        保留本方法名与"记录按下点、不立即置 user_moved"的语义说明：
+        item 43 的教训是"单击即视为挪动"会永久关掉自动贴边，因此真实的
+        `_user_moved` 置位只在 OverlayWindow.mouseReleaseEvent 里、且仅在
+        窗口真的移动过时发生。Tk 的 bind 已不存在，这里只同步本地偏移，
+        以便外部若仍按旧协议调用也能得到合理结果。
+        """
+        try:
+            origin = event.globalPosition().toPoint() if event is not None else None
+        except Exception:
+            origin = None
+        if origin is None:
+            self.drag_offset = None
+            self._drag_start_root = None
+            return
+        self._drag_start_root = (origin.x(), origin.y())
+        try:
+            win = self.windows.overlay.pos() if self.windows is not None else None
+        except Exception:
+            win = None
+        if win is None:
+            self.drag_offset = None
+            return
+        self.drag_offset = (origin.x() - win.x(), origin.y() - win.y())
+
+    def _on_drag_move(self, event=None):
+        """拖动中——**v2.1 起由 OverlayWindow.mouseMoveEvent 处理**。
+
+        这里只保留"把 user_moved 同步到本类"的桥接：旧版 `user_moved` 是本类的
+        字段，而 Qt 侧真实状态在 `OverlayWindow._user_moved`。两者必须一致，
+        否则 `_update_status_overlay`/`_show_frame` 的"用户已手动摆放、不再贴边"
+        判断会与窗口实际行为矛盾。
+        """
+        if self.windows is None:
+            return
+        try:
+            self.user_moved = bool(self.windows.overlay.user_moved())
+        except Exception:
+            log.debug("同步 user_moved 失败", exc_info=True)
 
     def toggle_click_through(self):
+        """切换鼠标穿透（右键菜单 / Ctrl+Alt+X 热键）。
+
+        v2.1：旧版除了改 win32 样式，还要把面板 ttk Checkbutton 的 `_click_var`
+        回写成新值（ui-028：热键路径只改标志位会留下"界面显示已勾选、实际不穿透"
+        的空操作）。Qt 面板的勾选状态由面板自己维护，且 `click_through_toggled(bool)`
+        是**单向**信号（面板→业务），业务侧改值时面板不会自动跟随。
+
+        现状（如实记录）：新面板没有暴露"按代码设置勾选态"的接口，因此热键切换后
+        面板上的勾选框会停留在旧值。功能本身正确（穿透真的切了），但界面回显不
+        一致——这是能力缺口，已在交付说明里列为遗留项。
+        """
         self.click_through = not self.click_through
         self.apply_click_through()
-        # ui-028（2026-09-20）：热键路径只改标志位与 win32 样式、从不回写面板的
-        # `_click_var`，于是勾选框停留在旧值——`_on_click_through` 以该 var 为准，
-        # 用户再点一次时 ttk 认为"值没变"，成为空操作。默认穿透为开启，按一次
-        # Ctrl+Alt+X 即可到达"界面显示已勾选、实际不穿透"的状态，而勾选框是唯一
-        # 可见的 GUI 入口。本方法两个调用点（右键菜单 / _post_ui 投递的热键）都在
-        # Tk 主线程，直接 set 即可。
-        var = getattr(self, "_click_var", None)
-        if var is not None:
-            try:
-                var.set(self.click_through)
-            except Exception:
-                pass          # 面板尚未建好/正在销毁
         self.cfg["viewer"]["click_through"] = self.click_through
         self._schedule_save()  # 第 64 条：去抖落盘，穿透切换的 win32 效果仍即时
         if self.click_through:
@@ -5026,7 +5128,7 @@ class ViewerApp:
 
         - WS_EX_TRANSPARENT：鼠标穿透（仅穿透开启时）
         - WS_EX_LAYERED：穿透或半透明所需
-        - WS_EX_NOACTIVATE：穿透时点击不抢游戏焦点（Discord/OBS 悬浮层同款）
+        - WS_EX_NOACTIVATE：穿透时点击不抢前台应用焦点（Discord/OBS 悬浮层同款）
         - WS_EX_TOOLWINDOW：穿透时不进 Alt+Tab / 任务栏，避免被当成前台应用窗口
 
         WS_EX_LAYERED 不能与 Tk 的 -alpha 互相踩踏：只要开启穿透或 alpha<1.0
@@ -5132,10 +5234,15 @@ class ViewerApp:
                     pass
 
     def _update_hotkey_hint(self):
-        """按实际注册成功的热键刷新面板副标题，避免提示与现实不符。"""
-        label = getattr(self, "_hint_label", None)
-        if label is None:
-            return
+        """按实际注册成功的热键刷新面板副标题，避免提示与现实不符。
+
+        v2.1 现状：Qt 面板把标题/副标题交给 `PanelWindow._room_title` /
+        `_main_subtitle`，且**没有暴露"设置副标题文本"的接口**；`_hint_label`
+        这个名字在 Tk 版指向 header 里的 ttk.Label，现已不存在。
+        因此这里只保留"算出提示文本并落到状态栏"的降级路径：注册结果仍会
+        通过 `_notify_hotkey_result` 的 `_panel_set_status` 上屏，用户不会
+        完全失去反馈（"热键被占用"这类关键信息仍可见）。
+        """
         ok = getattr(self, "_hotkey_registered", set()) or set()
         parts = []
         if HOTKEY_ID_PREV in ok and HOTKEY_ID_NEXT in ok:
@@ -5146,11 +5253,8 @@ class ViewerApp:
             parts.append("Alt+1..9 直达")
         if HOTKEY_ID_TOGGLE in ok:
             parts.append("Ctrl+Alt+X 穿透")
-        text = "   ".join(parts) if parts else "全局热键均被占用，请用面板操作"
-        try:
-            label.configure(text=text)
-        except Exception:
-            pass
+        self._hotkey_hint_text = ("   ".join(parts) if parts
+                                  else "全局热键均被占用，请用面板操作")
 
     def _hotkey_loop(self):
         user32 = ctypes.windll.user32
@@ -5285,7 +5389,7 @@ def main():
     # 第 100 条 + 第 136 条（C3）：主线程/工作线程两份兜底合并进 ui_common，
     # get_root 保留"以 Tk 根窗口为父弹窗"的原语义。
     ui_common.install_excepthooks(APP_NAME, get_root=lambda: _TK_ROOT)
-    parser = argparse.ArgumentParser(description="FPS 画面观看端（TCP 客户端 + 置顶悬浮窗）")
+    parser = argparse.ArgumentParser(description="画面观看端（TCP 客户端 + 置顶悬浮窗）")
     parser.add_argument(
         "--addr", help="服务端地址 host:port，本次运行作为首个频道使用（无频道时覆盖 viewer.server_addr）"
     )
@@ -5308,34 +5412,44 @@ def main():
 
     enable_dpi_awareness()
 
-    # A3（第 133 条）：先上屏纯 tkinter 极简 splash，再加载 cv2/numpy/PIL/share——
-    # 双击到 splash 可见的间隔只剩 Python/Tk 启动本身。splash 失败时静默降级为
-    # 旧行为（root 由 run() 自建）。
-    splash_root = None
+    # A3（第 133 条）的 v2.1 版：双击到 splash 可见的间隔仍要尽量短，但**不能再建
+    # Tk 窗口**。旧实现先 `tk.Tk()` 上屏一个 Tk splash，再在 `run()` 里进入 Qt 主循环
+    # ——两套消息循环抢同一个线程，那个 Tk 顶层窗（无边框 + 置顶 + 不在任务栏）在
+    # Qt 事件循环里收不到 destroy，会一直盖在屏幕正中，只能杀进程关掉（ui-038 的
+    # 那种幽灵窗）。现在改为：先只建 QApplication（不建窗口），splash 由 ui.splash
+    # 创建；`_load_heavy()` 之后由 `run()` 关掉它。
+    #
+    # DPI 的顺序仍然是"声明在前、建窗口在后"：`enable_dpi_awareness()` 必须在创建
+    # 第一个 HWND 之前——Windows 在进程创建第一个窗口时把 DPI 感知定死，之后
+    # 服务端直接返回 E_ACCESSDENIED（第 36 条 / ui-020）。
+    splash_win = None
     try:
-        splash_root = tk.Tk()
-        splash.show_fast_splash(splash_root)
+        import ui.dpi as ui_dpi
+        import ui.splash as ui_splash
+        from ui.viewer.app import ensure_app as _ensure_qt_app
+
+        # ui.dpi 的判据是"声明后复查上下文"，不看 enable_dpi_awareness 的返回值
+        # （它在进程已是 PER_MONITOR 时同样返回 True，见 ui/dpi.py 的实测记录）。
+        ui_dpi.hand_over_to_qt(warn_log=log.warning)
+        _ensure_qt_app(["cooppeek-viewer"])
+        splash_win = ui_splash.create_splash()
     except Exception:
-        log.debug("极简 splash 创建失败，降级为常规启动", exc_info=True)
-        if splash_root is not None:
-            try:
-                splash_root.destroy()
-            except Exception:
-                pass
-        splash_root = None
+        # splash 失败时静默降级（第 133 条的老约定），Qt 界面照常启动
+        log.debug("Qt splash 创建失败，降级为常规启动", exc_info=True)
+        splash_win = None
     try:
         _load_heavy()
         app = ViewerApp(cfg, addr_override=addr_override)
-        app.run(root=splash_root)
+        app.run(splash_win=splash_win)
     except Exception:
         log.exception("程序异常退出")
-        # ui-038（2026-09-24）：splash 之后任一步抛错（_load_heavy 缺 cv2/PIL、
-        # ViewerApp 构造失败）都必须收掉那个无边框+置顶+无任务栏按钮的"正在启动…"窗
-        # ——否则它盖在屏幕正中，连模态报错框都被压在它下面，用户只能杀进程，
-        # 且恰在最需要看清错误时。旧实现只在成功分支 destroy，异常路径无兜底。
-        if splash_root is not None:
+        # ui-038：splash 之后任一步抛错（_load_heavy 缺 cv2/PIL、ViewerApp 构造失败）
+        # 都必须收掉那个无边框+置顶+无任务栏按钮的"正在启动…"窗——否则它盖在屏幕
+        # 正中，连模态报错框都被压在它下面，用户只能杀进程，且恰在最需要看清错误时。
+        if splash_win is not None:
             try:
-                splash_root.destroy()
+                splash_win.close()
+                splash_win.deleteLater()
             except Exception:
                 pass
         try:

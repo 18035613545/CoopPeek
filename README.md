@@ -1,8 +1,8 @@
 <div align="center">
 
-# 队友视野 TeamVision
+# 联机一眼 CoopPeek
 
-**FPS 队友实时画面传输工具 · 让你的队友「看见你所见」**
+**联机队友的实时画面共享小工具 · 让你的队友「看见你所见」**
 
 采集屏幕 → H.264 / HEVC 硬件编码 → TCP 广播 → 悬浮窗实时观看
 
@@ -16,7 +16,7 @@
 
 ## 这是什么
 
-**队友视野（TeamVision）** 是一款面向 FPS 玩家的实时画面共享工具：共享端把自己的游戏画面采集、编码后通过网络发送给队友，队友端用一个置顶、鼠标穿透的悬浮窗实时观看，做到「边打边看队友视角」。
+**联机一眼（CoopPeek）** 是一款给联机队友用的实时画面共享小工具：共享端把自己屏幕上的一段画面采集、编码后通过网络发送给队友，队友端用一个置顶、鼠标穿透的悬浮窗实时观看——不必再靠描述去猜对方那边是什么情况。
 
 - 低延迟：DXGI 硬件采集 + NVENC 硬件编码，默认 30 FPS、码率自适应。
 - 跨网络：同一局域网直连，或通过樱花内网穿透（SakuraFrp）跨公网连接。
@@ -30,7 +30,7 @@
 ```
 ┌──────────────┐    TCP 直连（同一局域网）     ┌──────────────┐
 │   共享端      │◄──────────────────────────────│   观看端      │
-│ fps-host.exe │  host 默认监听 127.0.0.1:5700 │ fps-viewer   │
+│ cooppeek-host.exe │  host 默认监听 127.0.0.1:5700 │ cooppeek-viewer   │
 └──────┬───────┘  （局域网直连需改 0.0.0.0）    └──────────────┘
        │ frpc 隧道（跨公网）
        ▼
@@ -41,12 +41,12 @@
        ▲
 ┌──────┴───────┐
 │   观看端      │   server_addr = 节点IP/域名:远端端口
-│ fps-viewer   │
+│ cooppeek-viewer   │
 └──────────────┘
 ```
 
-- **共享端（fps-host.exe）**：采集屏幕 → H.264/H.265(HEVC) 编码（NVENC 硬件优先，软件 x264 / JPEG 自动回退）→ TCP 广播给所有观看端，默认监听 `127.0.0.1:5700`（仅本机与 frp 隧道可连；回环地址会**同时监听 IPv4 `127.0.0.1` 与 IPv6 `[::1]`**，因此樱花 frpc 以 `localhost` 回连也能连通）。
-- **观看端（fps-viewer.exe）**：连接 `server_addr`，按流内 codec 标记自动选择 H.264/HEVC 解码，悬浮显示画面；默认需要注册/登录（账户准入）。
+- **共享端（cooppeek-host.exe）**：采集屏幕 → H.264/H.265(HEVC) 编码（NVENC 硬件优先，软件 x264 / JPEG 自动回退）→ TCP 广播给所有观看端，默认监听 `127.0.0.1:5700`（仅本机与 frp 隧道可连；回环地址会**同时监听 IPv4 `127.0.0.1` 与 IPv6 `[::1]`**，因此樱花 frpc 以 `localhost` 回连也能连通）。
+- **观看端（cooppeek-viewer.exe）**：连接 `server_addr`，按流内 codec 标记自动选择 H.264/HEVC 解码，悬浮显示画面；默认需要注册/登录（账户准入）。
 
 ---
 
@@ -62,7 +62,7 @@
 | 屏幕采集 | DXGI 硬件采集（低延迟、可解决独占全屏黑屏），不可用时自动回退 mss(GDI) |
 | 带宽自适应 (ABR) | 网络差时自动下调质量 / 缩放 / 码率，码率上下限可配 |
 | 多人观看 | 每客户端独立发送线程 + 最新帧队列，慢客户端只丢自己的帧 |
-| 悬浮窗 | 置顶、鼠标穿透、不透明度可调、显示宽度可调，不挡游戏操作 |
+| 悬浮窗 | 置顶、鼠标穿透、不透明度可调、显示宽度可调，不挡你手头的操作 |
 | 多画面源 (MultiView) | 观看组内多人互看，热键循环切换画面源 |
 | 全局热键 | 见下方「快捷键」 |
 | 内网穿透 | 内置 frpc 管理，一键启动樱花隧道；自动识别已安装的 SakuraFrp |
@@ -102,7 +102,7 @@
 - **布局预设**：观看端「设置」区一键切换「大宽屏 / 标准 / 小地图」，同时改显示宽度与透明度（窄屏上自动夹到屏幕可用宽度）。
 - **分辨率档位切换免卡顿**：显示分辨率或缩放档位变化时，编码器改为"锁外重建 + 失败退避"，
   不再每帧同步拆装一次硬件编码器；切换失败期间按编码器实际尺寸出帧，画幅与码流始终一致。
-- **卸载更安全**：卸载安装包不再删除两端共用的 `%LOCALAPPDATA%\TeamVision`，
+- **卸载更安全**：卸载安装包不再删除两端共用的 `%LOCALAPPDATA%\CoopPeek`，
   账户与配置原样保留。
 
 </details>
@@ -121,25 +121,23 @@
 
 ### 方式一：安装包（推荐）
 
-[下载 TeamVision-Setup-1.5.0.exe](https://github.com/18035613545/TeamVision/releases/tag/v1.5.0) —— 安装后自动放置共享端与观看端两个程序目录。
-
-> 仓库当前源码版本是 **v1.6.0（开发中，未发布）**；已发布的最新安装包仍是 1.5.0
-> （[Releases 列表](https://github.com/18035613545/TeamVision/releases) 始终是最准的）。
+> 仓库当前源码版本是 **v2.0.0（开发中，未发布）**。新仓库 `CoopPeek` 尚未发布安装包，
+> 以 [Releases 列表](https://github.com/18035613545/CoopPeek/releases) 为准。
 >
-> 安装包为**用户级安装**（默认装到 `%LOCALAPPDATA%\Programs\TeamVision`，不需要管理员权限）。
+> 安装包为**用户级安装**（默认装到 `%LOCALAPPDATA%\Programs\CoopPeek`，不需要管理员权限）。
 > 程序为 **onedir** 形态，各自带 `_internal` 运行库目录：
-> `%LOCALAPPDATA%\Programs\TeamVision\fps-host\fps-host.exe`（共享端）与
-> `...\fps-viewer\fps-viewer.exe`（观看端）；`frpc.exe` 放在安装根目录，两端都能找到。
-> `config.json`、`accounts.json` 与 `logs\` 统一写在 `%LOCALAPPDATA%\TeamVision\`（安装目录不可写时
-> 也不会失败），并从旧版本的 exe 同目录自动迁移已有配置。
+> `%LOCALAPPDATA%\Programs\CoopPeek\cooppeek-host\cooppeek-host.exe`（共享端）与
+> `...\cooppeek-viewer\cooppeek-viewer.exe`（观看端）；`frpc.exe` 放在安装根目录，两端都能找到。
+> `config.json`、`accounts.json` 与 `logs\` 统一写在 `%LOCALAPPDATA%\CoopPeek\`（安装目录不可写时
+> 也不会失败）。从「绿色版」（exe 同目录带配置）迁到安装版时，程序会自动把配置复制进数据目录。
 >
-> 自行构建时（`build_exe.bat` → `build_installer.bat`）产物在 `dist\`：`fps-host\`、`fps-viewer\`、
-> `frpc.exe`（构建前若把 frpc.exe 放在仓库根，脚本会自动复制进 `dist\`）、`TeamVision-Setup-1.6.0.exe`。
+> 自行构建时（`build_exe.bat` → `build_installer.bat`）产物在 `dist\`：`cooppeek-host\`、`cooppeek-viewer\`、
+> `frpc.exe`（构建前若把 frpc.exe 放在仓库根，脚本会自动复制进 `dist\`）、`CoopPeek-Setup-2.0.0.exe`。
 
 ### 方式二：绿色版
 
-把 `dist\fps-host\` 与 `dist\fps-viewer\` 两个目录（以及可选的 `frpc.exe`）放到同一处即可运行；
-`config.json` 首次运行自动生成到 `%LOCALAPPDATA%\TeamVision\`。
+把 `dist\cooppeek-host\` 与 `dist\cooppeek-viewer\` 两个目录（以及可选的 `frpc.exe`）放到同一处即可运行；
+`config.json` 首次运行自动生成到 `%LOCALAPPDATA%\CoopPeek\`。
 
 > 如需跨公网使用，还要把 `frpc.exe` 放到两个目录的**上一级**（共享端同处）；
 > 若该位置已有随包提供的 `frpc.exe`，则无需自行下载。
@@ -154,9 +152,9 @@
 > 改成 `0.0.0.0`：打开共享端控制台 →「传输参数」→ 监听地址填 `0.0.0.0` →「应用传输设置」→
 > **重启共享端**（监听 socket 只在启动时绑定一次）。
 
-1. 共享端双击 `fps-host\fps-host.exe`，按上面的说明把监听地址改为 `0.0.0.0` 并重启，等待出现「服务已启动，监听 0.0.0.0:5700」。
+1. 共享端双击 `cooppeek-host\cooppeek-host.exe`，按上面的说明把监听地址改为 `0.0.0.0` 并重启，等待出现「服务已启动，监听 0.0.0.0:5700」。
 2. 确认共享端内网 IP：`ipconfig` 查看 IPv4 地址（如 `192.168.1.100`）。
-3. 观看端双击 `fps-viewer\fps-viewer.exe`，在频道管理中把地址改为 `192.168.1.100:5700` 并连接。
+3. 观看端双击 `cooppeek-viewer\cooppeek-viewer.exe`，在频道管理中把地址改为 `192.168.1.100:5700` 并连接。
 4. 首次连接需要在弹框中注册/登录（默认开启账户准入）；约 1~2 秒后看到悬浮画面。
 
 > **本机自测（最省事的验证方式）**：共享端保持运行，观看端加一个 `127.0.0.1:5700` 频道即可
@@ -203,7 +201,7 @@
 
 ## 配置参考（config.json）
 
-配置文件统一放在 `%LOCALAPPDATA%\TeamVision\`（源码运行时放在项目目录），缺失时自动生成，
+配置文件统一放在 `%LOCALAPPDATA%\CoopPeek\`（源码运行时放在项目目录），缺失时自动生成，
 旧配置升级时自动补全新字段（不覆盖已有值）。`accounts.json` 与 `logs\` 同此规则。
 
 ### 共享端 `host`
@@ -264,7 +262,7 @@
   （`配置已升级到 v2（更安全的默认值）：…`）；迁移时若 `auth_timeout` 偏小会一并抬高。
   想恢复旧行为，按提示在控制台改回去即可。
 - 启动时会检查暴露面：监听 `0.0.0.0` 且准入关闭、或准入开启但允许自助注册，都会写一条
-  WARNING 到日志（`%LOCALAPPDATA%\TeamVision\logs\`，共享端控制台的「运行日志」区实时可见），
+  WARNING 到日志（`%LOCALAPPDATA%\CoopPeek\logs\`，共享端控制台的「运行日志」区实时可见），
   不会静默放过。
 
 ### 观看端 `viewer`
@@ -301,7 +299,7 @@ setup.bat
 # 2. 生成图标与启动画面（assets/app.ico、assets/splash.png）
 python gen_assets.py
 
-# 3. 打包 exe（PyInstaller onedir，输出到 dist\fps-host\ 与 dist\fps-viewer\）
+# 3. 打包 exe（PyInstaller onedir，输出到 dist\cooppeek-host\ 与 dist\cooppeek-viewer\）
 build_exe.bat
 
 # 4. 生成安装包（需先安装 Inno Setup 6）
@@ -318,11 +316,12 @@ run_tests.bat
   [`docs/install.md`](docs/install.md) §6.2/§6.3 手工装入。程序在延迟导入 `dxcam`
   前会**自动把 `vendor\` 接入 `sys.path`**，所以源码运行时"独占全屏黑屏 → 把 `capture.backend`
   设为 `dxgi`"这条排障建议同样有效（若日志出现 `dxgi 后端不可用，回退 mss`，先确认 `vendor\dxcam` 存在）。
-- **打包产物**：`dist\fps-host\`、`dist\fps-viewer\`（各自含 `_internal\`）、`dist\frpc.exe`
-  （构建前把 `frpc.exe` 放在仓库根，脚本会自动复制）、`dist\TeamVision-Setup-1.6.0.exe`。
-  `build_exe.bat` 末尾会调用 `sign_exe.ps1` 做 Authenticode 签名：脚本**签名后会复核文件本身**，
-  若时间戳签名导致哈希不符会自动去掉时间戳重签（大安装包上实测会触发）。**签名前请先退出
-  正在运行的 fps-host / fps-viewer**，否则 exe 被占用会签名失败。
+- **打包产物**：`dist\cooppeek-host\`、`dist\cooppeek-viewer\`（各自含 `_internal\`）、`dist\frpc.exe`
+  （构建前把 `frpc.exe` 放在仓库根，脚本会自动复制）、`dist\CoopPeek-Setup-2.0.0.exe`。
+  `build_exe.bat` 末尾会调用 `sign_exe.ps1`：**只有配置了 `TEAMVIEW_PFX` 才会签名**，
+  未配置时直接跳过并在输出里说明「产物未签名」（退出码仍为 0，不阻断打包）。
+  签名时会**复核文件本身**，若时间戳导致哈希不符会自动去掉时间戳重签（大安装包实测会触发）。
+  **签名前请先退出正在运行的 cooppeek-host / cooppeek-viewer**，否则 exe 被占用会签名失败。
 
 主要依赖（见 `requirements.txt`）：`mss`、`opencv-python-headless`、`numpy`、`pillow`、`pywin32`、`av`。
 
@@ -356,14 +355,15 @@ run_tests.bat
 ## 说明与免责声明
 
 - **禁止商业用途**：本项目及其所有产物（含 exe、安装包、源码）仅限个人学习与非商业使用，未经作者书面许可，不得用于任何商业用途、二次分发牟利或集成到收费产品中。完整条款见 [`LICENSE`](LICENSE)。
-- **使用边界（重要）**：本工具把一方的实时画面共享给其他人。在竞技类 FPS 中，向队友提供额外信息属于
-  "获得不公平优势"，多数游戏的用户协议（CS2 / VALORANT / PUBG / 三角洲行动等）都禁止这类第三方工具。
-  被判定违规通常来自人工复核与举报，而**不是**反作弊程序自动检测——也就是说"反作弊没报"不等于"允许使用"。
-  请自行确认目标游戏的服务条款；仅在允许的场合（例如合作/PvE 玩法、赛事允许的观战、非竞技娱乐）使用。
+- **使用边界（重要）**：本工具把一方的实时画面共享给其他人。**在竞技类多人对战里，向队友提供额外
+  信息属于"获得不公平优势"**，多数游戏的用户协议都禁止这类第三方工具。被判定违规通常来自人工复核
+  与举报，而**不是**反作弊程序自动检测——也就是说"反作弊没报"不等于"允许使用"。
+  请自行确认目标游戏/平台的服务条款；仅在允许的场合（合作/PvE 玩法、赛事允许的观战、非竞技娱乐、
+  或本来就允许共享画面的联机场景）使用。
 - **反作弊 / 安全软件误报**：本项目不读写游戏进程内存、不注入、不加驱动、不挂全局键鼠钩子，也不做输入
   注入，因此不具备外挂特征。为降低被杀软/反作弊启发式误报，打包已关闭 UPX，并从 1.3.x 起由 onefile 改为
   **onedir**（去掉"解压到临时目录再执行"的经典误报链）；对外分发请用 **CA 签发的代码签名证书**
-  （`sign_exe.ps1 -Release`）——自签证书只能让本机验签通过，对白名单没有帮助。
+  （`sign_exe.ps1 -Release`）。未配置证书时产物是**未签名**的，本机可用，但对外分发会显示「未知发布者」。
 - **默认安全边界**：默认只监听 `127.0.0.1` 且开启账户准入；一旦改成监听 `0.0.0.0`、或关闭准入、
   或把注册策略设为 `open`，就等于把画面暴露给能连上该端口的所有人，启动日志会有对应的 WARNING。
 - `frpc.exe` 属第三方（樱花内网穿透）程序，本项目源码不附带；自行构建时若把本机樱花客户端自带的
@@ -376,7 +376,7 @@ run_tests.bat
 
 <div align="center">
 
-**队友视野 TeamVision** · `by 西琳` · Copyright © 2026 TeamVision Team
+**联机一眼 CoopPeek** · `by 西琳` · Copyright © 2026 CoopPeek Team
 
 仅限个人学习与非商业使用 · 禁止用于任何商业用途
 
