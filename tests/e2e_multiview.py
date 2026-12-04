@@ -71,10 +71,10 @@ def physical_scale():
 
 
 def to_phys(box):
-    """逻辑 (l,t,r,b) → 物理像素盒（乘以屏幕缩放）。"""
+    """逻辑 (left,t,r,b) → 物理像素盒（乘以屏幕缩放）。"""
     sx, sy = physical_scale()
-    l, t, r, b = box
-    return (int(l * sx), int(t * sy), int(r * sx), int(b * sy))
+    left, t, r, b = box
+    return (int(left * sx), int(t * sy), int(r * sx), int(b * sy))
 
 
 def enum_windows(top_only=True):
@@ -412,8 +412,8 @@ class Viewer:
         for h in kids:
             if win_class(h) != "TkChild":
                 continue
-            l, t, r, b = win_rect(h)
-            w, hh = r - l, b - t
+            left, t, r, b = win_rect(h)
+            w, hh = r - left, b - t
             if w > 350 and 100 < hh < 240:
                 cands.append((h, t, b, hh))
         cands.sort(key=lambda x: (x[1], x[3]))
@@ -444,13 +444,13 @@ class Viewer:
         for h in enum_children(self.panel):
             if win_class(h) != "TkChild":
                 continue
-            l, t, r, b = win_rect(h)
-            w = r - l
+            left, t, r, b = win_rect(h)
+            w = r - left
             if w <= 40 or w > 220:
                 continue  # 排除容器帧（全宽）与窄装饰
             cy = (t + b) / 2.0
             if tb < cy < st:
-                cands.append((h, l, t, r, b))
+                cands.append((h, left, t, r, b))
         if not cands:
             raise AssertionError(
                 "viewer %s 未找到操作行按钮（ch_bottom=%d src_top=%d）" % (
@@ -459,18 +459,18 @@ class Viewer:
         self.share_btn = cands[-1][0]
 
     def float_video_box(self):
-        l, t, r, b = win_rect(self.float)
-        return (l + 6, t + 6, r - 6, b - 40)  # 底部留出状态叠加条
+        left, t, r, b = win_rect(self.float)
+        return (left + 6, t + 6, r - 6, b - 40)  # 底部留出状态叠加条
 
     def float_center_rgb(self):
-        l, t, r, b = self.float_video_box()
-        cx, cy = (l + r) // 2, (t + b) // 2
+        left, t, r, b = self.float_video_box()
+        cx, cy = (left + r) // 2, (t + b) // 2
         return region_mean((cx - 30, cy - 30, cx + 30, cy + 30))
 
     def _dblclick_tree_row(self, tree_hwnd, row):
         """物理双击树行：行高 24、列头 ~31（实测 7/4 行树高 199/127 反推一致）。"""
-        l, t, r, b = win_rect(tree_hwnd)
-        x = l + 120
+        left, t, r, b = win_rect(tree_hwnd)
+        x = left + 120
         y = t + 31 + row * 24 + 12
         phys_click_at(x, y, double=True)
         time.sleep(0.5)
@@ -492,8 +492,8 @@ class Viewer:
     def click_share(self):
         self.activate_panel()
         try:
-            l, t, r, b = win_rect(self.share_btn)
-            phys_click_at((l + r) // 2, (t + b) // 2)
+            left, t, r, b = win_rect(self.share_btn)
+            phys_click_at((left + r) // 2, (t + b) // 2)
             time.sleep(0.6)  # 等 UI 响应（按钮文本/配色/日志）
         finally:
             self.deactivate_panel()
@@ -501,16 +501,16 @@ class Viewer:
     def share_btn_rgb(self):
         self.activate_panel()
         try:
-            l, t, r, b = win_rect(self.share_btn)
-            return region_mean((l + 6, t + 4, r - 6, b - 4))
+            left, t, r, b = win_rect(self.share_btn)
+            return region_mean((left + 6, t + 4, r - 6, b - 4))
         finally:
             self.deactivate_panel()
 
     def src_tree_img(self):
         self.activate_panel()
         try:
-            l, t, r, b = win_rect(self.src_tree)
-            return grab((l + 4, t + 4, r - 4, b - 4))
+            left, t, r, b = win_rect(self.src_tree)
+            return grab((left + 4, t + 4, r - 4, b - 4))
         finally:
             self.deactivate_panel()
 
@@ -519,8 +519,8 @@ class Viewer:
         阻止 _position_top_right 每帧吸回右上角），再 SetWindowPos 移动。"""
         raise_top(self.float)
         time.sleep(0.3)
-        l, t, r, b = win_rect(self.float)
-        phys_click_at((l + r) // 2, (t + b) // 2)
+        left, t, r, b = win_rect(self.float)
+        phys_click_at((left + r) // 2, (t + b) // 2)
         time.sleep(0.3)
         set_win_pos(self.float, x, y)
         time.sleep(0.5)

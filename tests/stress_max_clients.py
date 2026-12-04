@@ -28,7 +28,7 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-import common  # noqa: E402  （源码运行，取 MAGIC 常量，避免硬编码协议魔数）
+from cooppeek.core.constants import MAGIC_CLIENT, MAGIC_SERVER  # noqa: E402
 
 CONFIG = os.path.join(ROOT, "config.json")
 PY = os.environ.get("E2E_PYTHON", r"F:/conda/envs/fps-screen/python.exe")
@@ -99,9 +99,9 @@ def probe_handshake(timeout=3.0):
     s = None
     try:
         s = socket.create_connection(("127.0.0.1", PORT), timeout=timeout)
-        s.sendall(common.MAGIC_CLIENT)
-        data = s.recv(len(common.MAGIC_SERVER))
-        return "ok" if data == common.MAGIC_SERVER else "rejected"
+        s.sendall(MAGIC_CLIENT)
+        data = s.recv(len(MAGIC_SERVER))
+        return "ok" if data == MAGIC_SERVER else "rejected"
     except OSError:
         return "rejected"
     finally:

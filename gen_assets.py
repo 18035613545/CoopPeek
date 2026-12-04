@@ -14,7 +14,7 @@ import sys
 
 from PIL import Image, ImageDraw, ImageFont
 
-import common
+from cooppeek.core import constants as C
 
 #: 输出目录（本脚本所在目录下的 assets）
 ASSETS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
@@ -59,7 +59,7 @@ def _load_brand_font(size, bold=True):
     print("警告：在 %s 未找到任何中文字体（尝试过 %s），回退 Pillow 默认字体——"
           "splash.png 中的「%s」等中文会渲染为方框（豆腐块）。"
           "请安装微软雅黑/中文字体后重新运行本脚本。"
-          % (font_dir, "、".join(candidates), common.APP_NAME), file=sys.stderr)
+          % (font_dir, "、".join(candidates), C.APP_NAME), file=sys.stderr)
     return ImageFont.load_default()
 
 
@@ -158,13 +158,13 @@ def gen_splash():
         x = (w - tw) / 2 - bbox[0]
         draw.text((x, y), text, font=font, fill=fill)
 
-    # 主标题：APP_NAME（白色，约 48px 粗体）。取常量而非硬编码，改名时只动 common。
-    _center_text(170, common.APP_NAME, _load_brand_font(48), WHITE)
-    # 副标题：APP_NAME_EN v{版本}（浅紫，约 20px，版本取自 common.APP_VERSION）
-    _center_text(235, "%s v%s" % (common.APP_NAME_EN, common.APP_VERSION),
+    # 主标题：APP_NAME（白色，约 48px 粗体）。取常量而非硬编码，改名时只动 constants。
+    _center_text(170, C.APP_NAME, _load_brand_font(48), WHITE)
+    # 副标题：APP_NAME_EN v{版本}（浅紫，约 20px，版本取自 C.APP_VERSION）
+    _center_text(235, "%s v%s" % (C.APP_NAME_EN, C.APP_VERSION),
                  _load_brand_font(20, bold=False), TEXT_PURPLE)
-    # 作者署名：底部居中（暗灰，约 15px，取自 common.APP_AUTHOR）
-    author = getattr(common, "APP_AUTHOR", "by 西琳")
+    # 作者署名：底部居中（暗灰，约 15px，取自 C.APP_AUTHOR）
+    author = getattr(C, "APP_AUTHOR", "by 西琳")
     if author:
         _center_text(266, author, _load_brand_font(15, bold=False), TEXT_DIM)
 
