@@ -1,0 +1,334 @@
+# -*- coding: utf-8 -*-
+"""观看端悬浮窗：自绘零分配 VideoCanvas、convergent ui-043 限高、鼠标穿透与 HUD 状态条。"""
+
+from __future__ import annotations
+
+import ctypes
+import sys
+import time
+from collections.abc import Callable
+
+from PySide6.QtCore import QPoint, QRect, Qt
+from PySide6.QtGui import QEnterEvent, QGuiApplication, QMouseEvent
+from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from cooppeek.core.logging import get_logger
+from cooppeek.media.capture import FrameBGR
+from cooppeek.ui import tokens as T
+from cooppeek.ui.widgets import PillBadge, VideoCanvas
+
+#: 贴边余量（px）
+EDGE_MARGIN = 12
+#: 画面总高上限相对屏高预留（ui-043：任务栏 + 边距）
+SCREEN_H_RESERVE = 80
+#: 绘制失败节流窗口（ui-012）
+DRAW_FAIL_WARN_INTERVAL_S = 10.0
+
+_GWL_EXSTYLE = -20
+_WS_EX_TRANSPARENT = 0x00000020
+_WS_EX_TOOLWINDOW = 0x00000080
+_WS_EX_NOACTIVATE = 0x08000000
+
+
+def _apply_win32_overlay_exstyle(hwnd: int, click_through: bool) -> None:
+    """在 Windows 上同步 WS_EX_TOOLWINDOW / WS_EX_NOACTIVATE / WS_EX_TRANSPARENT。"""
+    if sys.platform != "win32" or hwnd <= 0:
+        return
+    try:
+        user32 = ctypes.windll.user32
+        get_fn = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
+        set_fn = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
+        get_fn.restype = ctypes.c_ssize_t
+        style = int(get_fn(ctypes.c_void_p(hwnd), _GWL_EXSTYLE))
+        style |= _WS_EX_TOOLWINDOW | _WS_EX_NOACTIVATE
+        if click_through:
+            style |= _WS_EX_TRANSPARENT
+        else:
+            style &= ~_WS_EX_TRANSPARENT
+        set_fn(ctypes.c_void_p(hwnd), _GWL_EXSTYLE, ctypes.c_ssize_t(style))
+    except Exception:
+        get_logger().debug("同步 Win32 悬浮窗扩展样式失败", exc_info=True)
+
+
+class OverlayWindow(QWidget):
+    """无边框置顶实时画面悬浮窗：使用复用 QImage 的 VideoCanvas 避免每帧 QPixmap 拷贝。"""
+
+    def __init__(
+        self,
+        title: str = "等待画面…",
+        *,
+        on_toggle_panel: Callable[[], None] | None = None,
+        on_next_source: Callable[[], None] | None = None,
+        on_toggle_click_through: Callable[[], None] | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setStyleSheet(
+            f"background-color: {T.BG_DEEP}; border: 1px solid {T.BORDER_SUBTLE};"
+        )
+
+        self._display_width = 480
+        self._alpha = 0.9
+        self._click_through = False
+        self._user_moved = False
+        self._drag_origin: QPoint | None = None
+        self._drag_win_pos: QPoint | None = None
+
+        self._draw_fails = 0
+        self._draw_fail_warn_at = 0.0
+        self._last_pos_size: tuple[int, int] | None = None
+        self._last_text: str | None = None
+        self._last_status_text: str | None = None
+        self.has_frame = False
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        self.canvas = VideoCanvas(placeholder=title, keep_aspect=False, rounded=False, parent=self)
+        self.canvas.setMinimumSize(160, 90)
+        root.addWidget(self.canvas, 1)
+
+        # 底部紧凑 HUD 状态条
+        self.hud_bar = QFrame(self)
+        self.hud_bar.setFixedHeight(26)
+        self.hud_bar.setStyleSheet(
+            f"background-color: {T.BG_DEEP}; border-top: 1px solid {T.DIVIDER}; border-left: none; border-right: none; border-bottom: none;"
+        )
+        hud_lay = QHBoxLayout(self.hud_bar)
+        hud_lay.setContentsMargins(8, 2, 8, 2)
+        hud_lay.setSpacing(6)
+
+        self.status_label = QLabel("—", self.hud_bar)
+        self.status_label.setProperty("role", "mono")
+        self.status_label.setStyleSheet(
+            f"color: {T.FG_PRIMARY}; font-size: {T.FS_SMALL}px; border: none; background: transparent;"
+        )
+        hud_lay.addWidget(self.status_label, 1)
+
+        self.codec_badge = PillBadge("—", tone="neutral", parent=self.hud_bar)
+        hud_lay.addWidget(self.codec_badge)
+
+        # 非穿透模式下悬停才浮现的快捷工具条
+        self._quick_box = QWidget(self.hud_bar)
+        self._quick_box.setStyleSheet("background: transparent; border: none;")
+        qb_lay = QHBoxLayout(self._quick_box)
+        qb_lay.setContentsMargins(0, 0, 0, 0)
+        qb_lay.setSpacing(4)
+        for text, cb in (
+            ("切源", on_next_source),
+            ("面板", on_toggle_panel),
+            ("穿透", on_toggle_click_through),
+        ):
+            if cb is None:
+                continue
+            b = QPushButton(text, self._quick_box)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setStyleSheet(
+                f"background-color: {T.BG_HOVER}; color: {T.FG_PRIMARY}; border: none; "
+                f"border-radius: 4px; padding: 1px 6px; font-size: {T.FS_TINY}px;"
+            )
+            b.clicked.connect(cb)
+            qb_lay.addWidget(b)
+        self._quick_box.setVisible(False)
+        hud_lay.addWidget(self._quick_box)
+
+        root.addWidget(self.hud_bar)
+
+        self.set_display_width(self._display_width)
+        self.set_alpha(self._alpha)
+
+    # ------------------------- 外观参数 -------------------------
+
+    def set_display_width(self, value: int) -> None:
+        self._display_width = max(160, int(value))
+        self.setMinimumWidth(self._display_width)
+
+    def display_width(self) -> int:
+        return self._display_width
+
+    def set_alpha(self, value: float) -> None:
+        self._alpha = max(0.30, min(1.0, float(value)))
+        self.setWindowOpacity(self._alpha)
+
+    def alpha(self) -> float:
+        return self._alpha
+
+    def set_click_through(self, enabled: bool) -> None:
+        """切换鼠标穿透：重建 HWND 后显式恢复窗口位置，防止跳回原点。"""
+        flag = bool(enabled)
+        if flag == self._click_through:
+            return
+        self._click_through = flag
+        if flag:
+            self._quick_box.setVisible(False)
+        was_visible = self.isVisible()
+        pos = self.pos()
+        self.setWindowFlag(Qt.WindowType.WindowTransparentForInput, flag)
+        if was_visible:
+            self.show()
+            self.move(pos)
+        _apply_win32_overlay_exstyle(int(self.winId()), flag)
+
+    def click_through(self) -> bool:
+        return self._click_through
+
+    def reset_position(self) -> None:
+        """清除用户拖拽锁并贴回右上角。"""
+        self._user_moved = False
+        self._last_pos_size = None
+        self.position_top_right()
+
+    # ------------------------- 多屏与限高 -------------------------
+
+    def _screen_geometry(self) -> QRect | None:
+        screen = QGuiApplication.screenAt(self.pos()) or QGuiApplication.primaryScreen()
+        return screen.availableGeometry() if screen is not None else None
+
+    def float_max_height(self) -> int:
+        geo = self._screen_geometry()
+        if geo is None:
+            return 10000
+        return max(120, geo.height() - SCREEN_H_RESERVE)
+
+    def position_top_right(self) -> None:
+        geo = self._screen_geometry()
+        if geo is None:
+            return
+        w = max(self.width(), self._display_width, self.hud_bar.sizeHint().width())
+        x = geo.right() - w - EDGE_MARGIN
+        y = geo.top() + EDGE_MARGIN
+        self.move(int(x), int(y))
+        self._last_pos_size = None
+
+    def float_rect(self) -> tuple[int, int, int, int] | None:
+        g = self.geometry()
+        if g.width() <= 0 or g.height() <= 0:
+            return None
+        return g.left(), g.top(), g.right(), g.bottom()
+
+    # ------------------------- 绘制与状态 -------------------------
+
+    def show_frame(self, frame_bgr: FrameBGR) -> bool:
+        """将新 BGR 帧写入复用画布，并执行 ui-043 循环收敛限高与按需重定位。"""
+        try:
+            h, w = int(frame_bgr.shape[0]), int(frame_bgr.shape[1])
+            if w <= 0 or h <= 0:
+                return False
+
+            hud_h = self.hud_bar.height()
+            max_canvas_h = max(90, self.float_max_height() - hud_h)
+            disp_w = int(self._display_width)
+            new_h = max(1, int(round(h * disp_w / float(w))))
+
+            if new_h > max_canvas_h:
+                fit = max_canvas_h / float(new_h)
+                disp_w = max(64, int(disp_w * fit))
+                new_h = max(1, int(round(h * disp_w / float(w))))
+                while new_h > max_canvas_h and disp_w > 1:
+                    disp_w = max(1, int(disp_w * 0.95))
+                    new_h = max(1, int(round(h * disp_w / float(w))))
+
+            if not self.canvas.set_frame(frame_bgr):
+                return False
+
+            self.has_frame = True
+            self._last_text = None
+            want_w = max(64, int(disp_w))
+            want_h = int(new_h) + hud_h
+            if (want_w, want_h) != (self.width(), self.height()):
+                self.setMinimumWidth(want_w)
+                self.resize(want_w, want_h)
+
+            if not self._user_moved:
+                size_key = (want_w, want_h)
+                if size_key != self._last_pos_size:
+                    self.position_top_right()
+                    self._last_pos_size = size_key
+            return True
+        except Exception as exc:
+            self._note_draw_failure(exc)
+            return False
+
+    def _note_draw_failure(self, exc: Exception) -> None:
+        now = time.monotonic()
+        self._draw_fails += 1
+        if self._draw_fails == 1:
+            get_logger().warning("悬浮窗画面绘制失败，跳过该帧: %s", exc, exc_info=True)
+            self._draw_fail_warn_at = now
+        elif now - self._draw_fail_warn_at >= DRAW_FAIL_WARN_INTERVAL_S:
+            get_logger().warning(
+                "悬浮窗画面绘制持续失败（近 10 秒 %d 次），最近错误: %s",
+                self._draw_fails - 1,
+                exc,
+            )
+            self._draw_fail_warn_at = now
+            self._draw_fails = 1
+
+    def show_text(self, text: str) -> None:
+        """清空视频帧并显示提示文字，同时作废定位缓存以便恢复画面后重新贴边。"""
+        if text == self._last_text and not self.has_frame:
+            return
+        self._last_text = text
+        self.has_frame = False
+        self._last_pos_size = None
+        self.canvas.set_placeholder(text)
+
+    def update_status(self, text: str, codec: str = "—", *, warn: bool = False) -> None:
+        if text != self._last_status_text:
+            self._last_status_text = text
+            self.status_label.setText(text)
+        self.codec_badge.setText(codec or "—")
+        if warn:
+            self.codec_badge.set_tone("busy")
+        elif codec and codec != "—":
+            self.codec_badge.set_tone("online")
+        else:
+            self.codec_badge.set_tone("neutral")
+
+    # ------------------------- 悬停与拖拽 -------------------------
+
+    def enterEvent(self, event: QEnterEvent) -> None:
+        if not self._click_through:
+            self._quick_box.setVisible(True)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: object) -> None:
+        self._quick_box.setVisible(False)
+        super().leaveEvent(event)  # type: ignore[arg-type]
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if not self._click_through and event.button() == Qt.MouseButton.LeftButton:
+            self._drag_origin = event.globalPosition().toPoint()
+            self._drag_win_pos = self.pos()
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if (
+            not self._click_through
+            and self._drag_origin is not None
+            and self._drag_win_pos is not None
+        ):
+            delta = event.globalPosition().toPoint() - self._drag_origin
+            self.move(self._drag_win_pos + delta)
+            self._user_moved = True
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        self._drag_origin = None
+        self._drag_win_pos = None
+        super().mouseReleaseEvent(event)

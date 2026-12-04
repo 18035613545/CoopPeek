@@ -1,0 +1,829 @@
+# -*- coding: utf-8 -*-
+"""共享端 PySide6 控制台：直接绑定 HostRuntime，零 Tkinter 适配层，支持实时遥测与邀请码复制。"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QCloseEvent, QGuiApplication
+from PySide6.QtWidgets import (
+    QComboBox,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPlainTextEdit,
+    QPushButton,
+    QScrollArea,
+    QSpinBox,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from cooppeek.core.config import cfg_section, register_policy, safe_float, safe_int, save_config
+from cooppeek.core.constants import APP_NAME, APP_VERSION
+from cooppeek.core.diag import build_report_text, build_report_zip
+from cooppeek.core.logging import BoundedLogQueueHandler, get_logger
+from cooppeek.core.paths import logs_dir
+from cooppeek.core.update import extract_url, hint_headline, open_url, start_background_check
+from cooppeek.host.runtime import HostRuntime
+from cooppeek.media.capture import list_monitor_rects
+from cooppeek.protocol.invite import InviteError, make_invite
+from cooppeek.ui import tokens as T
+from cooppeek.ui.dialogs import AboutDialog, AccountsDialog
+from cooppeek.ui.splash import SplashWindow
+from cooppeek.ui.viewer_app import ensure_qt_app
+from cooppeek.ui.widgets import ClientMetricRow, PillBadge, SectionCard, StatusDot, ToggleSwitch
+
+_MAX_LOG_LINES = 400
+_LOG_FMT = logging.Formatter("%(asctime)s %(levelname)-5s %(message)s", "%H:%M:%S")
+
+
+def _format_uptime(seconds: float) -> str:
+    sec = max(0, int(seconds))
+    if sec < 60:
+        return "%ds" % sec
+    if sec < 3600:
+        return "%dm" % (sec // 60)
+    return "%dh%dm" % (sec // 3600, (sec % 3600) // 60)
+
+
+def _format_rate(kbps: float) -> str:
+    if kbps >= 1024.0:
+        return "%.1f MB/s" % (kbps / 1024.0)
+    return "%.0f KB/s" % kbps
+
+
+def _format_mb(mb: float) -> str:
+    if mb >= 1024.0:
+        return "%.2f GB" % (mb / 1024.0)
+    return "%.1f MB" % mb
+
+
+class HostConsoleWindow(QWidget):
+    """KOOK/Discord 风格共享端控制台（五页导航 + 顶部遥测栏 + 底部有界日志）。"""
+
+    def __init__(
+        self,
+        runtime: HostRuntime | None = None,
+        *,
+        monitors: list[str] | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.runtime = runtime
+        self.setWindowTitle("%s 共享端 · v%s" % (APP_NAME, APP_VERSION))
+        self.setMinimumSize(860, 600)
+        self.resize(960, 680)
+
+        self._update_url = ""
+        self._nav_buttons: list[QPushButton] = []
+        self._client_rows: list[ClientMetricRow] = []
+        self._log_handler: BoundedLogQueueHandler | None = None
+        self._monitors = monitors if monitors is not None else self._probe_monitors()
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        # ==================== 顶部遥测与快捷操作栏 ====================
+        topbar = QFrame(self)
+        topbar.setProperty("role", "topbar")
+        tb_lay = QHBoxLayout(topbar)
+        tb_lay.setContentsMargins(16, 10, 16, 10)
+        tb_lay.setSpacing(10)
+
+        self._srv_dot = StatusDot("busy", size=8, parent=topbar)
+        self._srv_lbl = QLabel("共享端初始化中…", topbar)
+        self._srv_lbl.setProperty("role", "heading")
+        tb_lay.addWidget(self._srv_dot)
+        tb_lay.addWidget(self._srv_lbl)
+
+        self._perf_pill = PillBadge("0 fps · 0 KB/s", tone="neutral", parent=topbar)
+        self._net_pill = PillBadge("未自检", tone="neutral", parent=topbar)
+        self._frp_pill = PillBadge("隧道未启动", tone="neutral", parent=topbar)
+        tb_lay.addWidget(self._perf_pill)
+        tb_lay.addWidget(self._net_pill)
+        tb_lay.addWidget(self._frp_pill)
+        tb_lay.addStretch(1)
+
+        self._update_btn = QPushButton("新版本", topbar)
+        self._update_btn.setProperty("variant", "pill")
+        self._update_btn.setVisible(False)
+        self._update_btn.clicked.connect(self._on_open_update)
+        tb_lay.addWidget(self._update_btn)
+
+        copy_inv_btn = QPushButton("复制 CP3 邀请码", topbar)
+        copy_inv_btn.setProperty("variant", "primary")
+        copy_inv_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        copy_inv_btn.clicked.connect(self._on_copy_invite)
+        tb_lay.addWidget(copy_inv_btn)
+        root.addWidget(topbar)
+
+        # ==================== 主体：左导航 + 右页面栈 ====================
+        body = QHBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(0)
+        root.addLayout(body, 1)
+
+        nav = QFrame(self)
+        nav.setProperty("role", "sidebar")
+        nav.setFixedWidth(T.HOST_SIDEBAR_W)
+        nav_lay = QVBoxLayout(nav)
+        nav_lay.setContentsMargins(10, 14, 10, 12)
+        nav_lay.setSpacing(4)
+
+        nav_cap = QLabel("控制台", nav)
+        nav_cap.setProperty("role", "section-cap")
+        nav_cap.setContentsMargins(8, 0, 0, 4)
+        nav_lay.addWidget(nav_cap)
+
+        for idx, label in enumerate(("概览与房间", "画质与编码", "采集源", "内网穿透", "账户准入")):
+            btn = QPushButton(label, nav)
+            btn.setProperty("variant", "nav")
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(self._make_nav_handler(idx))
+            self._nav_buttons.append(btn)
+            nav_lay.addWidget(btn)
+
+        nav_lay.addStretch(1)
+
+        diag_btn = QPushButton("导出诊断包", nav)
+        diag_btn.setProperty("variant", "ghost")
+        diag_btn.clicked.connect(self._on_export_diag)
+        nav_lay.addWidget(diag_btn)
+
+        about_btn = QPushButton("关于 CoopPeek", nav)
+        about_btn.setProperty("variant", "ghost")
+        about_btn.clicked.connect(self._on_open_about)
+        nav_lay.addWidget(about_btn)
+
+        body.addWidget(nav)
+
+        right_col = QVBoxLayout()
+        right_col.setContentsMargins(0, 0, 0, 0)
+        right_col.setSpacing(0)
+        body.addLayout(right_col, 1)
+
+        self._stack = QStackedWidget(self)
+        self._stack.addWidget(self._build_overview_page())
+        self._stack.addWidget(self._build_video_page())
+        self._stack.addWidget(self._build_capture_page())
+        self._stack.addWidget(self._build_frp_page())
+        self._stack.addWidget(self._build_auth_page())
+        right_col.addWidget(self._stack, 1)
+
+        # ==================== 底部运行日志抽屉 ====================
+        log_frame = QFrame(self)
+        log_frame.setStyleSheet(
+            f"background-color: {T.BG_SIDEBAR}; border-top: 1px solid {T.DIVIDER};"
+        )
+        lf_lay = QVBoxLayout(log_frame)
+        lf_lay.setContentsMargins(14, 8, 14, 10)
+        lf_lay.setSpacing(6)
+
+        lh = QHBoxLayout()
+        ltitle = QLabel("实时日志", log_frame)
+        ltitle.setProperty("role", "section-cap")
+        lh.addWidget(ltitle)
+        lh.addStretch(1)
+        copy_log_btn = QPushButton("复制日志", log_frame)
+        copy_log_btn.setProperty("variant", "ghost")
+        copy_log_btn.clicked.connect(self._on_copy_logs)
+        lh.addWidget(copy_log_btn)
+        lf_lay.addLayout(lh)
+
+        self._log_view = QPlainTextEdit(log_frame)
+        self._log_view.setProperty("role", "log")
+        self._log_view.setReadOnly(True)
+        self._log_view.setMaximumBlockCount(_MAX_LOG_LINES)
+        self._log_view.setFixedHeight(136)
+        lf_lay.addWidget(self._log_view)
+        right_col.addWidget(log_frame)
+
+        # 底部状态条
+        sbar = QFrame(self)
+        sbar.setProperty("role", "statusbar")
+        sbar.setFixedHeight(28)
+        sb_lay = QHBoxLayout(sbar)
+        sb_lay.setContentsMargins(14, 0, 14, 0)
+        self._status_lbl = QLabel("就绪", sbar)
+        self._status_lbl.setProperty("role", "muted")
+        sb_lay.addWidget(self._status_lbl, 1)
+        root.addWidget(sbar)
+
+        self._select_page(0)
+        self._load_config_into_forms()
+
+        self._poll_timer = QTimer(self)
+        self._poll_timer.setInterval(500)
+        self._poll_timer.timeout.connect(self._on_poll)
+        if self.runtime is not None:
+            self._log_handler = BoundedLogQueueHandler()
+            get_logger().addHandler(self._log_handler)
+            self._poll_timer.start()
+
+    def _make_nav_handler(self, idx: int) -> Any:
+        def _handler() -> None:
+            self._select_page(idx)
+        return _handler
+
+    def _on_open_update(self) -> None:
+        if self._update_url:
+            open_url(self._update_url)
+
+    # ------------------------- 页面构建 -------------------------
+
+    @staticmethod
+    def _wrap_scroll(inner: QWidget) -> QScrollArea:
+        sc = QScrollArea()
+        sc.setWidgetResizable(True)
+        sc.setWidget(inner)
+        return sc
+
+    def _build_overview_page(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(18, 16, 18, 16)
+        lay.setSpacing(14)
+
+        room_card = SectionCard("房间与外网地址", "填写公网隧道地址后即可一键生成 CP3 邀请码", parent=page)
+        row1 = QHBoxLayout()
+        row1.setSpacing(10)
+        self._room_name_in = QLineEdit(room_card)
+        self._room_name_in.setPlaceholderText("房间名（如：周末开黑小队）")
+        self._public_addr_in = QLineEdit(room_card)
+        self._public_addr_in.setPlaceholderText("公网或局域网地址（如 frp.example.com:20001）")
+        save_room_btn = QPushButton("保存并同步", room_card)
+        save_room_btn.clicked.connect(self._on_save_room_info)
+        probe_btn = QPushButton("连通性自检", room_card)
+        probe_btn.clicked.connect(self._on_probe_tunnel)
+        row1.addWidget(self._room_name_in, 1)
+        row1.addWidget(self._public_addr_in, 2)
+        row1.addWidget(save_room_btn)
+        row1.addWidget(probe_btn)
+        room_card.body.addLayout(row1)
+        lay.addWidget(room_card)
+
+        cli_card = SectionCard("在线观看者", "实时查看每个队友的码率与健康度", parent=page)
+        self._clients_count_pill = PillBadge("0 人在线", tone="neutral", parent=cli_card)
+        cli_card.header_row.addWidget(self._clients_count_pill)
+        self._clients_box = QVBoxLayout()
+        self._clients_box.setSpacing(4)
+        self._empty_clients_lbl = QLabel("暂无队友连接，点击右上角「复制 CP3 邀请码」发给好友即可加入。", cli_card)
+        self._empty_clients_lbl.setProperty("role", "muted")
+        self._clients_box.addWidget(self._empty_clients_lbl)
+        cli_card.body.addLayout(self._clients_box)
+        lay.addWidget(cli_card)
+        lay.addStretch(1)
+        return self._wrap_scroll(page)
+
+    def _build_video_page(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(18, 16, 18, 16)
+        lay.setSpacing(14)
+
+        card = SectionCard("编码与自适应码率", "修改后保存并热应用至配置（分辨率/编码器重启或重连生效）", parent=page)
+
+        r1 = QHBoxLayout()
+        r1.addWidget(QLabel("目标帧率 (FPS)", card))
+        self._fps_spin = QSpinBox(card)
+        self._fps_spin.setRange(5, 120)
+        self._fps_spin.setValue(30)
+        r1.addWidget(self._fps_spin)
+        r1.addSpacing(16)
+        r1.addWidget(QLabel("画面缩放比例", card))
+        self._scale_spin = QDoubleSpinBox(card)
+        self._scale_spin.setRange(0.25, 1.0)
+        self._scale_spin.setSingleStep(0.05)
+        self._scale_spin.setValue(0.75)
+        r1.addWidget(self._scale_spin)
+        r1.addStretch(1)
+        card.body.addLayout(r1)
+
+        r2 = QHBoxLayout()
+        r2.addWidget(QLabel("编码器偏好", card))
+        self._enc_combo = QComboBox(card)
+        for item in ("auto", "h264_nvenc", "hevc_nvenc", "h264_qsv", "h264_amf", "libx264", "jpeg"):
+            self._enc_combo.addItem(item)
+        r2.addWidget(self._enc_combo)
+        r2.addSpacing(16)
+        r2.addWidget(QLabel("目标码率 (kbps)", card))
+        self._br_spin = QSpinBox(card)
+        self._br_spin.setRange(300, 12000)
+        self._br_spin.setSingleStep(200)
+        self._br_spin.setValue(2000)
+        r2.addWidget(self._br_spin)
+        r2.addStretch(1)
+        card.body.addLayout(r2)
+
+        self._abr_chk = ToggleSwitch("开启自适应降档/恢复（ABR：网络或解码吃紧时自动调节）", card)
+        self._abr_chk.setChecked(True)
+        card.body.addWidget(self._abr_chk)
+
+        save_btn = QPushButton("保存画质设置", card)
+        save_btn.setProperty("variant", "primary")
+        save_btn.clicked.connect(self._on_save_video)
+        card.body.addWidget(save_btn, alignment=Qt.AlignmentFlag.AlignLeft)
+        lay.addWidget(card)
+        lay.addStretch(1)
+        return self._wrap_scroll(page)
+
+    def _build_capture_page(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(18, 16, 18, 16)
+        lay.setSpacing(14)
+
+        card = SectionCard("屏幕采集源", "支持热切换显示器、采集后端与局部裁剪区域", parent=page)
+
+        r1 = QHBoxLayout()
+        r1.addWidget(QLabel("目标显示器", card))
+        self._mon_combo = QComboBox(card)
+        for label in self._monitors:
+            self._mon_combo.addItem(label)
+        r1.addWidget(self._mon_combo, 1)
+        r1.addSpacing(12)
+        r1.addWidget(QLabel("采集后端", card))
+        self._backend_combo = QComboBox(card)
+        self._backend_combo.addItems(["dxgi", "mss"])
+        r1.addWidget(self._backend_combo)
+        card.body.addLayout(r1)
+
+        r2 = QHBoxLayout()
+        self._reg_x = QSpinBox(card)
+        self._reg_y = QSpinBox(card)
+        self._reg_w = QSpinBox(card)
+        self._reg_h = QSpinBox(card)
+        for sp in (self._reg_x, self._reg_y, self._reg_w, self._reg_h):
+            sp.setRange(0, 8192)
+        r2.addWidget(QLabel("左:", card))
+        r2.addWidget(self._reg_x)
+        r2.addWidget(QLabel("上:", card))
+        r2.addWidget(self._reg_y)
+        r2.addWidget(QLabel("宽:", card))
+        r2.addWidget(self._reg_w)
+        r2.addWidget(QLabel("高:", card))
+        r2.addWidget(self._reg_h)
+        card.body.addLayout(r2)
+
+        hint = QLabel("宽高为 0 表示采集整个显示器；填入具体像素后仅推送局部区域。", card)
+        hint.setProperty("role", "hint")
+        card.body.addWidget(hint)
+
+        btn_row = QHBoxLayout()
+        apply_btn = QPushButton("立即热切换采集源", card)
+        apply_btn.setProperty("variant", "primary")
+        apply_btn.clicked.connect(self._on_apply_capture)
+        reset_btn = QPushButton("恢复整屏采集", card)
+        reset_btn.clicked.connect(self._on_reset_region)
+        btn_row.addWidget(apply_btn)
+        btn_row.addWidget(reset_btn)
+        btn_row.addStretch(1)
+        card.body.addLayout(btn_row)
+
+        lay.addWidget(card)
+        lay.addStretch(1)
+        return self._wrap_scroll(page)
+
+    def _build_frp_page(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(18, 16, 18, 16)
+        lay.setSpacing(14)
+
+        card = SectionCard("SakuraFrp 内网穿透", "配置访问密钥与隧道 ID，可一键启停内置 frpc", parent=page)
+
+        self._frp_token_in = QLineEdit(card)
+        self._frp_token_in.setEchoMode(QLineEdit.EchoMode.Password)
+        self._frp_token_in.setPlaceholderText("SakuraFrp 访问密钥（token）")
+        self._frp_tunnels_in = QLineEdit(card)
+        self._frp_tunnels_in.setPlaceholderText("隧道 ID（多个用逗号分隔，如 123456）")
+        self._frp_path_in = QLineEdit(card)
+        self._frp_path_in.setPlaceholderText("frpc.exe 路径（留空自动查找同目录或樱花启动器）")
+        self._frp_auto_chk = ToggleSwitch("启动共享端时自动拉起 frpc", card)
+
+        card.body.addWidget(QLabel("访问密钥（Token）", card))
+        card.body.addWidget(self._frp_token_in)
+        card.body.addWidget(QLabel("隧道 ID", card))
+        card.body.addWidget(self._frp_tunnels_in)
+        card.body.addWidget(QLabel("frpc 程序路径", card))
+        card.body.addWidget(self._frp_path_in)
+        card.body.addWidget(self._frp_auto_chk)
+
+        brow = QHBoxLayout()
+        save_frp = QPushButton("保存隧道配置", card)
+        save_frp.clicked.connect(self._on_save_frp)
+        self._frp_toggle_btn = QPushButton("启动隧道", card)
+        self._frp_toggle_btn.setProperty("variant", "primary")
+        self._frp_toggle_btn.clicked.connect(self._on_toggle_frp)
+        brow.addWidget(save_frp)
+        brow.addWidget(self._frp_toggle_btn)
+        brow.addStretch(1)
+        card.body.addLayout(brow)
+
+        lay.addWidget(card)
+        lay.addStretch(1)
+        return self._wrap_scroll(page)
+
+    def _build_auth_page(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(18, 16, 18, 16)
+        lay.setSpacing(14)
+
+        card = SectionCard("账户准入与挑战-应答认证", "v3.0 全程采用 PBKDF2 + HMAC-SHA256 挑战应答，口令不走明文", parent=page)
+        self._auth_en_chk = ToggleSwitch("开启连接认证（公网映射强烈建议开启）", card)
+        card.body.addWidget(self._auth_en_chk)
+
+        prow = QHBoxLayout()
+        prow.addWidget(QLabel("自助注册策略", card))
+        self._reg_policy_combo = QComboBox(card)
+        self._reg_policy_combo.addItem("closed（仅房主手动添加）", "closed")
+        self._reg_policy_combo.addItem("bootstrap（首个账号自动注册后关闭）", "bootstrap")
+        self._reg_policy_combo.addItem("open（允许任意队友自助注册）", "open")
+        prow.addWidget(self._reg_policy_combo, 1)
+        card.body.addLayout(prow)
+
+        brow = QHBoxLayout()
+        save_auth = QPushButton("保存准入策略", card)
+        save_auth.setProperty("variant", "primary")
+        save_auth.clicked.connect(self._on_save_auth)
+        manage_btn = QPushButton("管理授权账号…", card)
+        manage_btn.clicked.connect(self._on_manage_accounts)
+        brow.addWidget(save_auth)
+        brow.addWidget(manage_btn)
+        brow.addStretch(1)
+        card.body.addLayout(brow)
+
+        lay.addWidget(card)
+        lay.addStretch(1)
+        return self._wrap_scroll(page)
+
+    # ------------------------- 辅助与状态刷新 -------------------------
+
+    @staticmethod
+    def _probe_monitors() -> list[str]:
+        try:
+            rects = list_monitor_rects()
+        except Exception:
+            rects = []
+        if not rects:
+            return ["0: 全部屏幕", "1: 主显示器"]
+        out: list[str] = []
+        for idx, rect in enumerate(rects):
+            left = int(rect.get("left", 0))
+            top = int(rect.get("top", 0))
+            w = int(rect.get("width", 0))
+            h = int(rect.get("height", 0))
+            name = "全部屏幕" if idx == 0 else ("显示器 %d" % idx)
+            out.append("%d: %s (%dx%d @%d,%d)" % (idx, name, w, h, left, top))
+        return out
+
+    def _select_page(self, index: int) -> None:
+        self._stack.setCurrentIndex(index)
+        for i, btn in enumerate(self._nav_buttons):
+            btn.setProperty("active", "true" if i == index else "false")
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+
+    def _load_config_into_forms(self) -> None:
+        if self.runtime is None:
+            return
+        host = cfg_section(self.runtime.cfg, "host")
+        frp = cfg_section(host, "frp")
+        cap = cfg_section(host, "capture")
+        codec = cfg_section(host, "codec")
+        perf = cfg_section(host, "perf")
+        auth = cfg_section(host, "auth")
+
+        self._room_name_in.setText(str(host.get("room_name", "") or ""))
+        self._public_addr_in.setText(str(frp.get("public_addr", "") or ""))
+
+        self._fps_spin.setValue(safe_int(host.get("fps", 30), 30, 5, 120, warn=False))
+        self._scale_spin.setValue(safe_float(host.get("scale", 0.75), 0.75, 0.25, 1.0, warn=False))
+        enc = str(codec.get("encoder", "auto") or "auto")
+        eidx = self._enc_combo.findText(enc)
+        if eidx >= 0:
+            self._enc_combo.setCurrentIndex(eidx)
+        self._br_spin.setValue(safe_int(codec.get("bitrate_kbps", 2000), 2000, 300, 12000, warn=False))
+        self._abr_chk.setChecked(bool(perf.get("adaptive", True)))
+
+        mon = safe_int(cap.get("monitor", 1), 1, 0, max(0, self._mon_combo.count() - 1), warn=False)
+        if 0 <= mon < self._mon_combo.count():
+            self._mon_combo.setCurrentIndex(mon)
+        bidx = self._backend_combo.findText(str(cap.get("backend", "dxgi") or "dxgi"))
+        if bidx >= 0:
+            self._backend_combo.setCurrentIndex(bidx)
+        reg = cap.get("region")
+        if isinstance(reg, dict):
+            self._reg_x.setValue(safe_int(reg.get("left", 0), 0, 0, 8192, warn=False))
+            self._reg_y.setValue(safe_int(reg.get("top", 0), 0, 0, 8192, warn=False))
+            self._reg_w.setValue(safe_int(reg.get("width", 0), 0, 0, 8192, warn=False))
+            self._reg_h.setValue(safe_int(reg.get("height", 0), 0, 0, 8192, warn=False))
+
+        self._frp_token_in.setText(str(frp.get("token", "") or ""))
+        self._frp_tunnels_in.setText(str(frp.get("tunnel_ids", "") or ""))
+        self._frp_path_in.setText(str(frp.get("frpc_path", "frpc.exe") or ""))
+        self._frp_auto_chk.setChecked(bool(frp.get("auto_start", False)))
+
+        self._auth_en_chk.setChecked(bool(auth.get("enabled", True)))
+        pol = register_policy(auth)
+        pidx = self._reg_policy_combo.findData(pol)
+        if pidx >= 0:
+            self._reg_policy_combo.setCurrentIndex(pidx)
+
+    # ------------------------- 公开更新方法（也供截图脚本直接调用） -------------------------
+
+    def set_server_status(self, text: str, state: str = "ok") -> None:
+        self._srv_lbl.setText(text)
+        self._srv_dot.set_state(state)
+
+    def set_perf_text(self, text: str, tone: str = "online") -> None:
+        self._perf_pill.setText(text)
+        self._perf_pill.set_tone(tone)
+
+    def set_net_status(self, text: str, state: str = "neutral") -> None:
+        self._net_pill.setText(text)
+        tone = {"ok": "online", "busy": "busy", "error": "error"}.get(state, "neutral")
+        self._net_pill.set_tone(tone)
+
+    def set_frp_status(self, running: bool) -> None:
+        self._frp_pill.setText("隧道运行中" if running else "隧道未启动")
+        self._frp_pill.set_tone("online" if running else "neutral")
+        self._frp_toggle_btn.setText("停止隧道" if running else "启动隧道")
+        self._frp_toggle_btn.setProperty("variant", "danger" if running else "primary")
+        self._frp_toggle_btn.style().unpolish(self._frp_toggle_btn)
+        self._frp_toggle_btn.style().polish(self._frp_toggle_btn)
+
+    def set_room_fields(self, room_name: str, public_addr: str) -> None:
+        self._room_name_in.setText(room_name)
+        self._public_addr_in.setText(public_addr)
+
+    def set_clients(self, rows: list[tuple[str, str, str, str, str, str, bool]]) -> None:
+        self._clients_count_pill.setText("%d 人在线" % len(rows))
+        self._clients_count_pill.set_tone("online" if rows else "neutral")
+        self._empty_clients_lbl.setVisible(not rows)
+
+        while len(self._client_rows) < len(rows):
+            row = ClientMetricRow(self)
+            self._clients_box.addWidget(row)
+            self._client_rows.append(row)
+        for idx, widget in enumerate(self._client_rows):
+            if idx < len(rows):
+                widget.update_data(*rows[idx])
+                widget.setVisible(True)
+            else:
+                widget.setVisible(False)
+
+    def append_log(self, line: str) -> None:
+        self._log_view.appendPlainText(line)
+
+    def set_status(self, msg: str, *, error: bool = False) -> None:
+        self._status_lbl.setText(msg)
+        self._status_lbl.setStyleSheet(
+            f"color: {T.STATUS_ERROR if error else T.FG_SECONDARY}; "
+            f"font-size: {T.FS_SMALL}px; background: transparent;"
+        )
+
+    # ------------------------- 定时同步 HostRuntime -------------------------
+
+    def _on_poll(self) -> None:
+        if self._log_handler is not None:
+            for rec in self._log_handler.drain(40):
+                self.append_log(_LOG_FMT.format(rec))
+        if self.runtime is None:
+            return
+        snap = self.runtime.get_snapshot()
+        err = snap.get("startup_error")
+        if err:
+            self.set_server_status("启动失败 · %s" % err, "error")
+        elif snap.get("server_up"):
+            self.set_server_status("运行中 · %s:%s" % (snap["bound_addr"], snap["port"]), "ok")
+        else:
+            self.set_server_status("正在启动监听…", "busy")
+
+        perf: dict[str, Any] = snap.get("perf", {})
+        fps = float(perf.get("send_fps", 0.0))
+        kbps = float(perf.get("egress_bps", 0)) / 8192.0
+        codec_name = str(perf.get("codec_name") or "待机")
+        self.set_perf_text(
+            "%.0ffps · %s · %s" % (fps, _format_rate(kbps), codec_name),
+            "online" if fps > 0 else "neutral",
+        )
+
+        net = snap.get("net_status", {})
+        net_state = str(net.get("state", "unknown"))
+        net_detail = str(net.get("detail", "未自检"))
+        self.set_net_status(
+            net_detail[:22],
+            "ok" if net_state == "ok" else ("error" if net_state == "error" else "busy"),
+        )
+
+        self.set_frp_status(bool(snap.get("frp_running", False)))
+
+        rows: list[tuple[str, str, str, str, str, str, bool]] = []
+        for cli in snap.get("clients", []):
+            name = str(cli.get("username") or "匿名")
+            addr = str(cli.get("addr") or "")
+            up = _format_uptime(float(cli.get("uptime_s", 0.0)))
+            rate = _format_rate(float(cli.get("rate_kbps", 0.0)))
+            total = _format_mb(float(cli.get("total_mb", 0.0)))
+            drops = int(cli.get("dropped", 0))
+            ok = drops == 0
+            qual = "正常" if ok else ("丢帧 %d" % drops)
+            rows.append((name, addr, up, rate, total, qual, ok))
+        self.set_clients(rows)
+
+    # ------------------------- 表单交互动作 -------------------------
+
+    def _on_copy_invite(self) -> None:
+        addr = self._public_addr_in.text().strip()
+        if not addr and self.runtime is not None:
+            port = cfg_section(self.runtime.cfg, "host").get("port", 5700)
+            addr = "127.0.0.1:%s" % port
+        room = self._room_name_in.text().strip()
+        try:
+            code = make_invite(addr, room_name=room)
+        except InviteError as exc:
+            self.set_status("无法生成邀请码：%s" % exc, error=True)
+            return
+        cb = QGuiApplication.clipboard()
+        if cb is not None:
+            cb.setText(code)
+            self.set_status("已复制 CP3 邀请码（目标 %s）" % addr)
+
+    def _on_save_room_info(self) -> None:
+        if self.runtime is None:
+            return
+        host = cfg_section(self.runtime.cfg, "host")
+        frp = cfg_section(host, "frp")
+        host["room_name"] = self._room_name_in.text().strip()
+        frp["public_addr"] = self._public_addr_in.text().strip()
+        host["frp"] = frp
+        self.runtime.cfg["host"] = host
+        ok = save_config(self.runtime.cfg, "host")
+        self.runtime.broadcast_room_state()
+        self.set_status("房间信息已保存" if ok else "保存配置失败（请查看日志）", error=not ok)
+
+    def _on_probe_tunnel(self) -> None:
+        if self.runtime is None:
+            return
+        self._on_save_room_info()
+        self.runtime.ensure_tunnel_selfcheck()
+        self.set_status("已发起外网连通性自检…")
+
+    def _on_save_video(self) -> None:
+        if self.runtime is None:
+            return
+        host = cfg_section(self.runtime.cfg, "host")
+        codec = cfg_section(host, "codec")
+        perf = cfg_section(host, "perf")
+        host["fps"] = int(self._fps_spin.value())
+        host["scale"] = round(float(self._scale_spin.value()), 2)
+        codec["encoder"] = self._enc_combo.currentText()
+        codec["bitrate_kbps"] = int(self._br_spin.value())
+        perf["adaptive"] = bool(self._abr_chk.isChecked())
+        host["codec"] = codec
+        host["perf"] = perf
+        self.runtime.cfg["host"] = host
+        ok = save_config(self.runtime.cfg, "host")
+        with self.runtime.slot_lock:
+            self.runtime.slot["fps"] = host["fps"]
+            self.runtime.slot["scale"] = host["scale"]
+        self.set_status("画质与编码配置已保存" if ok else "画质配置写盘失败", error=not ok)
+
+    def _on_apply_capture(self) -> None:
+        if self.runtime is None:
+            return
+        mon = self._mon_combo.currentIndex()
+        backend = self._backend_combo.currentText()
+        w, h = int(self._reg_w.value()), int(self._reg_h.value())
+        region = (
+            {"left": int(self._reg_x.value()), "top": int(self._reg_y.value()), "width": w, "height": h}
+            if w > 0 and h > 0
+            else None
+        )
+        ok = self.runtime.update_capture(monitor=mon, region=region, backend=backend)
+        self.set_status("采集源已热切换" if ok else "采集源已生效但配置未能写盘", error=not ok)
+
+    def _on_reset_region(self) -> None:
+        self._reg_x.setValue(0)
+        self._reg_y.setValue(0)
+        self._reg_w.setValue(0)
+        self._reg_h.setValue(0)
+        self._on_apply_capture()
+
+    def _on_save_frp(self) -> None:
+        if self.runtime is None:
+            return
+        host = cfg_section(self.runtime.cfg, "host")
+        frp = cfg_section(host, "frp")
+        frp["token"] = self._frp_token_in.text().strip()
+        frp["tunnel_ids"] = self._frp_tunnels_in.text().strip()
+        frp["frpc_path"] = self._frp_path_in.text().strip() or "frpc.exe"
+        frp["auto_start"] = bool(self._frp_auto_chk.isChecked())
+        host["frp"] = frp
+        self.runtime.cfg["host"] = host
+        ok = save_config(self.runtime.cfg, "host")
+        self.set_status("隧道配置已保存" if ok else "隧道配置写盘失败", error=not ok)
+
+    def _on_toggle_frp(self) -> None:
+        if self.runtime is None:
+            return
+        self._on_save_frp()
+        if self.runtime.frp.is_running():
+            msg = self.runtime.frp.stop()
+            self.set_status(msg)
+            self.set_frp_status(self.runtime.frp.is_running())
+        else:
+            ok, msg = self.runtime.frp.start()
+            self.set_status(msg, error=not ok)
+            self.set_frp_status(ok)
+
+    def _on_save_auth(self) -> None:
+        if self.runtime is None:
+            return
+        host = cfg_section(self.runtime.cfg, "host")
+        auth = cfg_section(host, "auth")
+        auth["enabled"] = bool(self._auth_en_chk.isChecked())
+        auth["allow_register"] = str(self._reg_policy_combo.currentData() or "closed")
+        host["auth"] = auth
+        self.runtime.cfg["host"] = host
+        ok = save_config(self.runtime.cfg, "host")
+        self.set_status("账户准入策略已保存" if ok else "策略写盘失败", error=not ok)
+
+    def _on_manage_accounts(self) -> None:
+        if self.runtime is None:
+            return
+        dlg = AccountsDialog(self.runtime.accounts, parent=self)
+        dlg.exec()
+
+    def _on_copy_logs(self) -> None:
+        cb = QGuiApplication.clipboard()
+        if cb is not None:
+            cb.setText(self._log_view.toPlainText())
+            self.set_status("实时日志已复制到剪贴板")
+
+    def _on_export_diag(self) -> None:
+        dest = QFileDialog.getExistingDirectory(self, "选择诊断包保存目录")
+        if not dest:
+            return
+        cfg = self.runtime.cfg if self.runtime is not None else None
+        extra = ""
+        if self.runtime is not None:
+            snap = self.runtime.get_snapshot()
+            extra = "在线客户端数: %d\n" % len(snap.get("clients", []))
+        try:
+            out = build_report_zip(dest, config=cfg, logs_dir=logs_dir(), extra_text=extra)
+            self.set_status("诊断包已导出：%s" % out.name)
+        except Exception as exc:
+            text = build_report_text(cfg, extra_text=extra)
+            cb = QGuiApplication.clipboard()
+            if cb is not None:
+                cb.setText(text)
+            self.set_status("打包失败（已复制文本诊断）：%s" % exc, error=True)
+
+    def _on_open_about(self) -> None:
+        dlg = AboutDialog(
+            version=APP_VERSION,
+            links=[("GitHub 发布页", "https://github.com/dly2303/teamview/releases")],
+            parent=self,
+        )
+        dlg.exec()
+
+    def _on_update_hint(self, msg: str) -> None:
+        self._update_url = extract_url(msg) or ""
+        head = hint_headline(msg)
+        self._update_btn.setText(head.replace("有新版 ", "").split(" ")[0] if head else "新版本")
+        self._update_btn.setVisible(True)
+        self.set_status(head or msg)
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        self._poll_timer.stop()
+        if self._log_handler is not None:
+            get_logger().removeHandler(self._log_handler)
+            self._log_handler = None
+        super().closeEvent(event)
+
+
+def run_host_gui(runtime: HostRuntime, splash: SplashWindow | None = None) -> int:
+    """启动共享端 Qt 主循环并在退出时优雅关闭服务与 frpc。"""
+    app = ensure_qt_app()
+    win = HostConsoleWindow(runtime)
+    app.aboutToQuit.connect(runtime.shutdown)
+    win.show()
+    if splash is not None:
+        splash.finish()
+
+    def _post_update(msg: str) -> None:
+        QTimer.singleShot(0, lambda: win._on_update_hint(msg))
+
+    start_background_check(runtime.cfg, post_msg=_post_update, role="host")
+    return int(app.exec())

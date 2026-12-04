@@ -1,0 +1,600 @@
+# -*- coding: utf-8 -*-
+"""观看端控制台（KOOK/Discord 精修三栏）：左频道轨 + 中间小队与源列表 + 右侧实时舞台与布局控制。"""
+
+from __future__ import annotations
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QScrollArea,
+    QSlider,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from cooppeek.core.constants import APP_NAME
+from cooppeek.media.capture import FrameBGR
+from cooppeek.protocol.messages import RoomMember
+from cooppeek.ui import tokens as T
+from cooppeek.ui.widgets import (
+    ChannelRailButton,
+    EmptyStateCard,
+    MemberRow,
+    PillBadge,
+    SectionCard,
+    SourceRow,
+    ToggleSwitch,
+    VideoCanvas,
+)
+from cooppeek.viewer.channel import ChannelSnapshot
+from cooppeek.viewer.controller import ALPHA_MAX, ALPHA_MIN, LAYOUT_PRESETS, WIDTH_MAX, WIDTH_MIN
+
+
+def _clear_layout(lay: QVBoxLayout) -> None:
+    while lay.count():
+        item = lay.takeAt(0)
+        if item is None:
+            continue
+        w = item.widget()
+        if w is not None:
+            w.deleteLater()
+
+
+class ViewerPanelWindow(QWidget):
+    """三栏式观看端控制台，纯信号驱动、零阻塞 I/O。"""
+
+    sig_select_channel = Signal(int)
+    sig_add_channel = Signal()
+    sig_remove_channel = Signal(int)
+    sig_select_source = Signal(str)
+    sig_request_member_share = Signal(str)
+    sig_toggle_share = Signal(bool)
+    sig_width_changed = Signal(int)
+    sig_alpha_changed = Signal(float)
+    sig_preset_clicked = Signal(str)
+    sig_click_through_toggled = Signal(bool)
+    sig_panel_topmost_toggled = Signal(bool)
+    sig_reset_overlay_pos = Signal()
+    sig_open_about = Signal()
+    sig_copy_diag = Signal()
+    sig_open_update = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(APP_NAME)
+        self.setMinimumSize(820, 540)
+        self.resize(940, 610)
+
+        self._active_idx = 0
+        self._channel_count = 0
+        self._share_enabled = False
+        self._preset_buttons: dict[str, QPushButton] = {}
+        self._rail_buttons: list[ChannelRailButton] = []
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        body = QHBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(0)
+        root.addLayout(body, 1)
+
+        # ==================== 1. 最左频道图标轨 ====================
+        rail = QFrame(self)
+        rail.setProperty("role", "rail")
+        rail.setFixedWidth(T.ICON_RAIL_W)
+        rail_lay = QVBoxLayout(rail)
+        rail_lay.setContentsMargins(0, 12, 0, 12)
+        rail_lay.setSpacing(8)
+
+        brand = QLabel("CP", rail)
+        brand.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        brand.setFixedSize(38, 38)
+        brand.setStyleSheet(
+            f"background-color: {T.ACCENT_MUTED}; color: {T.ACCENT_TEXT}; "
+            f"border: 1px solid {T.BORDER_FOCUS}; border-radius: 12px; "
+            f"font-weight: 800; font-size: {T.FS_HEADING}px;"
+        )
+        rail_lay.addWidget(brand, alignment=Qt.AlignmentFlag.AlignHCenter)
+
+        div_top = QFrame(rail)
+        div_top.setProperty("role", "divider")
+        div_top.setFixedWidth(28)
+        rail_lay.addWidget(div_top, alignment=Qt.AlignmentFlag.AlignHCenter)
+
+        rail_scroll = QScrollArea(rail)
+        rail_scroll.setWidgetResizable(True)
+        rail_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        rail_container = QWidget(rail_scroll)
+        rail_container.setProperty("role", "transparent")
+        self._rail_box = QVBoxLayout(rail_container)
+        self._rail_box.setContentsMargins(0, 2, 0, 2)
+        self._rail_box.setSpacing(6)
+        self._rail_box.addStretch(1)
+        rail_scroll.setWidget(rail_container)
+        rail_lay.addWidget(rail_scroll, 1)
+
+        add_btn = QPushButton("+", rail)
+        add_btn.setProperty("variant", "rail-icon")
+        add_btn.setFixedSize(38, 38)
+        add_btn.setToolTip("加入房间 / 添加频道")
+        add_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        add_btn.clicked.connect(self.sig_add_channel.emit)
+        rail_lay.addWidget(add_btn, alignment=Qt.AlignmentFlag.AlignHCenter)
+
+        about_btn = QPushButton("?", rail)
+        about_btn.setProperty("variant", "ghost")
+        about_btn.setFixedSize(34, 30)
+        about_btn.setToolTip("关于 CoopPeek")
+        about_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        about_btn.clicked.connect(self.sig_open_about.emit)
+        rail_lay.addWidget(about_btn, alignment=Qt.AlignmentFlag.AlignHCenter)
+
+        body.addWidget(rail)
+
+        # ==================== 2. 中间小队与源侧栏 ====================
+        sidebar = QFrame(self)
+        sidebar.setProperty("role", "sidebar")
+        sidebar.setFixedWidth(T.SIDEBAR_W)
+        sb_lay = QVBoxLayout(sidebar)
+        sb_lay.setContentsMargins(0, 0, 0, 0)
+        sb_lay.setSpacing(0)
+
+        sb_hdr = QFrame(sidebar)
+        sb_hdr.setProperty("role", "topbar")
+        sb_hdr_lay = QHBoxLayout(sb_hdr)
+        sb_hdr_lay.setContentsMargins(14, 12, 10, 12)
+        sb_hdr_lay.setSpacing(6)
+        self._room_title = QLabel("未加入房间", sb_hdr)
+        self._room_title.setProperty("role", "heading")
+        sb_hdr_lay.addWidget(self._room_title, 1)
+        self._remove_btn = QPushButton("移除", sb_hdr)
+        self._remove_btn.setProperty("variant", "ghost")
+        self._remove_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._remove_btn.setToolTip("删除当前选中的频道")
+        self._remove_btn.clicked.connect(lambda: self.sig_remove_channel.emit(self._active_idx))
+        sb_hdr_lay.addWidget(self._remove_btn)
+        sb_lay.addWidget(sb_hdr)
+
+        sb_scroll = QScrollArea(sidebar)
+        sb_scroll.setWidgetResizable(True)
+        sb_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        sb_inner = QWidget(sb_scroll)
+        sb_inner.setProperty("role", "transparent")
+        sb_inner_lay = QVBoxLayout(sb_inner)
+        sb_inner_lay.setContentsMargins(10, 12, 10, 12)
+        sb_inner_lay.setSpacing(10)
+
+        src_cap = QLabel("画面源", sb_inner)
+        src_cap.setProperty("role", "section-cap")
+        sb_inner_lay.addWidget(src_cap)
+        self._sources_box = QVBoxLayout()
+        self._sources_box.setSpacing(4)
+        sb_inner_lay.addLayout(self._sources_box)
+
+        mem_cap = QLabel("房间成员", sb_inner)
+        mem_cap.setProperty("role", "section-cap")
+        sb_inner_lay.addWidget(mem_cap)
+        self._members_box = QVBoxLayout()
+        self._members_box.setSpacing(4)
+        sb_inner_lay.addLayout(self._members_box)
+        sb_inner_lay.addStretch(1)
+        sb_scroll.setWidget(sb_inner)
+        sb_lay.addWidget(sb_scroll, 1)
+
+        # 底部常驻「共享我的屏幕」控制坞
+        dock = QFrame(sidebar)
+        dock.setProperty("role", "dock")
+        dock_lay = QVBoxLayout(dock)
+        dock_lay.setContentsMargins(12, 10, 12, 10)
+        dock_lay.setSpacing(6)
+        self._share_btn = QPushButton("共享我的屏幕", dock)
+        self._share_btn.setProperty("variant", "primary")
+        self._share_btn.setMinimumHeight(34)
+        self._share_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._share_btn.clicked.connect(self._on_share_clicked)
+        dock_lay.addWidget(self._share_btn)
+        self._share_hint = QLabel("开启后房间内队友可直接切到你的视角", dock)
+        self._share_hint.setProperty("role", "hint")
+        self._share_hint.setWordWrap(True)
+        dock_lay.addWidget(self._share_hint)
+        sb_lay.addWidget(dock)
+
+        body.addWidget(sidebar)
+
+        # ==================== 3. 右侧主内容舞台 ====================
+        self._stage_stack = QStackedWidget(self)
+        body.addWidget(self._stage_stack, 1)
+
+        # 3A: 空态引导页
+        empty_page = QWidget(self)
+        el = QVBoxLayout(empty_page)
+        el.setContentsMargins(36, 36, 36, 36)
+        el.addStretch(1)
+        el.addWidget(
+            EmptyStateCard(
+                "还没有加入任何开黑频道",
+                "让房主点击「复制 CP3 邀请码」，粘贴邀请码或输入地址即可在游戏里同屏看到队友视角。",
+                "粘贴邀请码 / 加入房间",
+                self.sig_add_channel.emit,
+                secondary_text="查看关于与快捷键",
+                on_secondary=self.sig_open_about.emit,
+                parent=empty_page,
+            ),
+            alignment=Qt.AlignmentFlag.AlignHCenter,
+        )
+        el.addStretch(1)
+        self._stage_stack.addWidget(empty_page)
+
+        # 3B: 活跃频道主舞台
+        stage_page = QWidget(self)
+        st_lay = QVBoxLayout(stage_page)
+        st_lay.setContentsMargins(0, 0, 0, 0)
+        st_lay.setSpacing(0)
+
+        topbar = QFrame(stage_page)
+        topbar.setProperty("role", "topbar")
+        tb_lay = QHBoxLayout(topbar)
+        tb_lay.setContentsMargins(18, 10, 16, 10)
+        tb_lay.setSpacing(10)
+
+        title_col = QVBoxLayout()
+        title_col.setSpacing(2)
+        self._chan_title = QLabel("频道", topbar)
+        self._chan_title.setProperty("role", "title")
+        self._chan_addr = QLabel("—", topbar)
+        self._chan_addr.setProperty("role", "mono")
+        title_col.addWidget(self._chan_title)
+        title_col.addWidget(self._chan_addr)
+        tb_lay.addLayout(title_col, 1)
+
+        self._badge_status = PillBadge("未连接", tone="neutral", parent=topbar)
+        self._badge_metrics = PillBadge("— fps · — ms", tone="neutral", parent=topbar)
+        self._badge_codec = PillBadge("—", tone="neutral", parent=topbar)
+        tb_lay.addWidget(self._badge_status)
+        tb_lay.addWidget(self._badge_metrics)
+        tb_lay.addWidget(self._badge_codec)
+
+        self._update_btn = QPushButton("发现新版本", topbar)
+        self._update_btn.setProperty("variant", "pill")
+        self._update_btn.setVisible(False)
+        self._update_btn.clicked.connect(self.sig_open_update.emit)
+        tb_lay.addWidget(self._update_btn)
+
+        diag_btn = QPushButton("复制诊断", topbar)
+        diag_btn.setProperty("variant", "ghost")
+        diag_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        diag_btn.clicked.connect(self.sig_copy_diag.emit)
+        tb_lay.addWidget(diag_btn)
+        st_lay.addWidget(topbar)
+
+        content_scroll = QScrollArea(stage_page)
+        content_scroll.setWidgetResizable(True)
+        content_inner = QWidget(content_scroll)
+        ci_lay = QVBoxLayout(content_inner)
+        ci_lay.setContentsMargins(18, 16, 18, 16)
+        ci_lay.setSpacing(14)
+
+        # 实时画面预览卡片
+        preview_card = SectionCard("当前视角预览", "与右上角悬浮窗保持实时同步", parent=content_inner)
+        self.preview_canvas = VideoCanvas(
+            placeholder="连接成功后此处实时预览队友画面",
+            keep_aspect=True,
+            rounded=True,
+            parent=preview_card,
+        )
+        self.preview_canvas.setMinimumHeight(210)
+        self.preview_canvas.setMaximumHeight(280)
+        preview_card.body.addWidget(self.preview_canvas)
+        ci_lay.addWidget(preview_card)
+
+        # 控制卡片两列网格
+        grid = QHBoxLayout()
+        grid.setSpacing(14)
+
+        # 左卡：悬浮窗尺寸与透明度
+        layout_card = SectionCard("悬浮窗外观", "一键套用常用布局或精细调节", parent=content_inner)
+        preset_row = QHBoxLayout()
+        preset_row.setSpacing(6)
+        for key, (label, width, _alpha) in LAYOUT_PRESETS.items():
+            btn = QPushButton("%s %d" % (label, width), layout_card)
+            btn.setProperty("variant", "pill")
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda _c=False, k=key: self.sig_preset_clicked.emit(k))
+            self._preset_buttons[key] = btn
+            preset_row.addWidget(btn, 1)
+        layout_card.body.addLayout(preset_row)
+
+        w_row = QHBoxLayout()
+        w_row.addWidget(QLabel("显示宽度", layout_card))
+        self._width_val = QLabel("480 px", layout_card)
+        self._width_val.setProperty("role", "mono")
+        w_row.addStretch(1)
+        w_row.addWidget(self._width_val)
+        layout_card.body.addLayout(w_row)
+
+        self._width_slider = QSlider(Qt.Orientation.Horizontal, layout_card)
+        self._width_slider.setRange(WIDTH_MIN, WIDTH_MAX)
+        self._width_slider.setValue(480)
+        self._width_slider.valueChanged.connect(self._on_width_slider)
+        layout_card.body.addWidget(self._width_slider)
+
+        a_row = QHBoxLayout()
+        a_row.addWidget(QLabel("不透明度", layout_card))
+        self._alpha_val = QLabel("90%", layout_card)
+        self._alpha_val.setProperty("role", "mono")
+        a_row.addStretch(1)
+        a_row.addWidget(self._alpha_val)
+        layout_card.body.addLayout(a_row)
+
+        self._alpha_slider = QSlider(Qt.Orientation.Horizontal, layout_card)
+        self._alpha_slider.setRange(int(round(ALPHA_MIN * 100)), int(round(ALPHA_MAX * 100)))
+        self._alpha_slider.setValue(90)
+        self._alpha_slider.valueChanged.connect(self._on_alpha_slider)
+        layout_card.body.addWidget(self._alpha_slider)
+        grid.addWidget(layout_card, 1)
+
+        # 右卡：交互与热键
+        inter_card = SectionCard("窗口与交互", "游戏内推荐开启鼠标穿透防误触", parent=content_inner)
+        self._chk_ct = ToggleSwitch("悬浮窗鼠标穿透（Ctrl+Alt+X）", inter_card)
+        self._chk_ct.setChecked(True)
+        self._chk_ct.toggled.connect(self.sig_click_through_toggled.emit)
+        inter_card.body.addWidget(self._chk_ct)
+
+        self._chk_top = ToggleSwitch("控制台窗口置顶", inter_card)
+        self._chk_top.setChecked(True)
+        self._chk_top.toggled.connect(self.sig_panel_topmost_toggled.emit)
+        inter_card.body.addWidget(self._chk_top)
+
+        reset_btn = QPushButton("重置悬浮窗到右上角", inter_card)
+        reset_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        reset_btn.clicked.connect(self.sig_reset_overlay_pos.emit)
+        inter_card.body.addWidget(reset_btn)
+
+        hk_hint = QLabel(
+            "全局热键：Ctrl+Alt+←/→ 切频道 · ↑/↓ 切视角 · X 切换穿透 · P 显隐面板",
+            inter_card,
+        )
+        hk_hint.setProperty("role", "hint")
+        hk_hint.setWordWrap(True)
+        inter_card.body.addWidget(hk_hint)
+        inter_card.body.addStretch(1)
+        grid.addWidget(inter_card, 1)
+
+        ci_lay.addLayout(grid)
+        ci_lay.addStretch(1)
+        content_scroll.setWidget(content_inner)
+        st_lay.addWidget(content_scroll, 1)
+        self._stage_stack.addWidget(stage_page)
+
+        # ==================== 底部状态栏 ====================
+        sbar = QFrame(self)
+        sbar.setProperty("role", "statusbar")
+        sbar.setFixedHeight(30)
+        sb_foot = QHBoxLayout(sbar)
+        sb_foot.setContentsMargins(14, 0, 14, 0)
+        self._status_bar_label = QLabel("就绪", sbar)
+        self._status_bar_label.setProperty("role", "muted")
+        sb_foot.addWidget(self._status_bar_label, 1)
+        root.addWidget(sbar)
+
+        self.set_channels([], 0)
+
+    # ------------------------- 内部控件事件 -------------------------
+
+    def _on_share_clicked(self) -> None:
+        self.sig_toggle_share.emit(not self._share_enabled)
+
+    def _on_width_slider(self, value: int) -> None:
+        self._width_val.setText("%d px" % value)
+        self._highlight_preset(value)
+        self.sig_width_changed.emit(value)
+
+    def _on_alpha_slider(self, value: int) -> None:
+        self._alpha_val.setText("%d%%" % value)
+        self.sig_alpha_changed.emit(value / 100.0)
+
+    def _highlight_preset(self, width: int) -> None:
+        for key, btn in self._preset_buttons.items():
+            target_w = LAYOUT_PRESETS[key][1]
+            active = abs(width - target_w) <= 6
+            btn.setProperty("active", "true" if active else "false")
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+
+    # ------------------------- 外部数据绑定 -------------------------
+
+    def set_channels(self, snapshots: list[ChannelSnapshot], active_idx: int) -> None:
+        self._channel_count = len(snapshots)
+        self._active_idx = max(0, min(active_idx, max(0, len(snapshots) - 1)))
+
+        _clear_layout(self._rail_box)
+        self._rail_buttons.clear()
+        for i, snap in enumerate(snapshots):
+            tip = "%s\n%s · %s" % (snap.name, snap.addr, snap.status)
+            btn = ChannelRailButton(
+                snap.name,
+                tooltip=tip,
+                status=snap.status,
+                active=(i == self._active_idx),
+                parent=self,
+            )
+            btn.clicked.connect(lambda idx=i: self.sig_select_channel.emit(idx))
+            self._rail_box.addWidget(btn, alignment=Qt.AlignmentFlag.AlignHCenter)
+            self._rail_buttons.append(btn)
+        self._rail_box.addStretch(1)
+
+        has_any = bool(snapshots)
+        self._stage_stack.setCurrentIndex(1 if has_any else 0)
+        self._remove_btn.setEnabled(has_any)
+        self._share_btn.setEnabled(has_any)
+        if not has_any:
+            self._room_title.setText("未加入房间")
+            _clear_layout(self._sources_box)
+            _clear_layout(self._members_box)
+            return
+
+        cur = snapshots[self._active_idx]
+        self._chan_title.setText(cur.name)
+        self._chan_addr.setText(cur.addr)
+        status_map = {
+            "receiving": ("在线接收中", "online"),
+            "connecting": ("正在连接", "busy"),
+            "disconnected": ("已断开", "offline"),
+        }
+        st_txt, st_tone = status_map.get(cur.status, (cur.status, "neutral"))
+        if cur.auth_msg:
+            st_txt = cur.auth_msg
+            st_tone = "error"
+        self._badge_status.setText(st_txt)
+        self._badge_status.set_tone(st_tone)
+
+        if cur.fps > 0:
+            lat_s = "%.0fms" % cur.latency_ms if cur.latency_ms > 0 else "—"
+            p95_s = " (P95 %.0f)" % cur.latency_p95 if cur.latency_p95 > 0 else ""
+            self._badge_metrics.setText("%.0f fps · %s%s" % (cur.fps, lat_s, p95_s))
+            self._badge_metrics.set_tone("busy" if cur.backlog_ms >= 200 else "online")
+        else:
+            self._badge_metrics.setText("等待画面")
+            self._badge_metrics.set_tone("neutral")
+
+        self._badge_codec.setText(cur.codec_name or "—")
+        self._badge_codec.set_tone("accent" if cur.codec_name and cur.codec_name != "—" else "neutral")
+        self.set_share_state(cur.sharing)
+
+    def set_room(
+        self,
+        room_name: str,
+        members: list[RoomMember],
+        watch_source: str,
+        *,
+        host_label: str = "房主画面",
+    ) -> None:
+        self._room_title.setText(room_name or "小队房间")
+
+        _clear_layout(self._sources_box)
+        local_row = SourceRow(
+            "local",
+            host_label,
+            "默认主视角",
+            active=(watch_source == "local"),
+            live=True,
+            parent=self,
+        )
+        local_row.selected.connect(self.sig_select_source.emit)
+        self._sources_box.addWidget(local_row)
+
+        for m in members:
+            if m.sharing and not m.is_self:
+                detail = "画面静默" if m.stale else "实时共享中"
+                row = SourceRow(
+                    m.id,
+                    m.name or m.id,
+                    detail,
+                    active=(watch_source == m.id),
+                    live=not m.stale,
+                    parent=self,
+                )
+                row.selected.connect(self.sig_select_source.emit)
+                self._sources_box.addWidget(row)
+
+        _clear_layout(self._members_box)
+        if not members:
+            empty_m = QLabel("房间暂无其他在线队友", self)
+            empty_m.setProperty("role", "hint")
+            empty_m.setContentsMargins(8, 4, 8, 4)
+            self._members_box.addWidget(empty_m)
+            return
+
+        name_map = {m.id: (m.name or m.addr or m.id) for m in members}
+        for m in members:
+            raw_name = m.name or m.addr or m.id
+            tag = "（我）" if (m.is_self and raw_name != "我") else ""
+            if m.sharing:
+                state = "busy" if m.stale else "online"
+                sub = "共享中 · 画面静默" if m.stale else "正在共享屏幕"
+            else:
+                state = "online"
+                watch_label = "房主" if m.watching == "local" else name_map.get(m.watching, m.watching)
+                sub = "观看 %s" % watch_label
+            action_text = ""
+            on_action = None
+            if not m.is_self:
+                if m.sharing:
+                    action_text = "观看"
+                    on_action = self.sig_select_source.emit
+                else:
+                    action_text = "请他共享"
+                    on_action = self.sig_request_member_share.emit
+            mrow = MemberRow(
+                m.id,
+                "%s%s" % (raw_name, tag),
+                state,
+                sub,
+                action_text=action_text,
+                on_action=on_action,
+                parent=self,
+            )
+            self._members_box.addWidget(mrow)
+
+    def set_share_state(self, enabled: bool) -> None:
+        self._share_enabled = bool(enabled)
+        if self._share_enabled:
+            self._share_btn.setText("停止共享我的屏幕")
+            self._share_btn.setProperty("variant", "danger")
+            self._share_hint.setText("正在向当前房间推送你的桌面画面")
+        else:
+            self._share_btn.setText("共享我的屏幕")
+            self._share_btn.setProperty("variant", "primary")
+            self._share_hint.setText("开启后房间内队友可直接切到你的视角")
+        self._share_btn.style().unpolish(self._share_btn)
+        self._share_btn.style().polish(self._share_btn)
+
+    def set_preview_frame(self, frame_bgr: FrameBGR | None, placeholder: str = "") -> None:
+        if frame_bgr is not None:
+            self.preview_canvas.set_frame(frame_bgr)
+        elif placeholder:
+            self.preview_canvas.set_placeholder(placeholder)
+
+    def set_width_value(self, width: int) -> None:
+        self._width_slider.blockSignals(True)
+        self._width_slider.setValue(max(WIDTH_MIN, min(WIDTH_MAX, int(width))))
+        self._width_slider.blockSignals(False)
+        self._width_val.setText("%d px" % width)
+        self._highlight_preset(width)
+
+    def set_alpha_value(self, alpha: float) -> None:
+        pct = max(int(round(ALPHA_MIN * 100)), min(int(round(ALPHA_MAX * 100)), int(round(alpha * 100))))
+        self._alpha_slider.blockSignals(True)
+        self._alpha_slider.setValue(pct)
+        self._alpha_slider.blockSignals(False)
+        self._alpha_val.setText("%d%%" % pct)
+
+    def set_click_through_value(self, enabled: bool) -> None:
+        self._chk_ct.blockSignals(True)
+        self._chk_ct.setChecked(bool(enabled))
+        self._chk_ct.blockSignals(False)
+
+    def set_panel_topmost_value(self, enabled: bool) -> None:
+        self._chk_top.blockSignals(True)
+        self._chk_top.setChecked(bool(enabled))
+        self._chk_top.blockSignals(False)
+
+    def set_status(self, msg: str, *, error: bool = False) -> None:
+        self._status_bar_label.setText(msg)
+        self._status_bar_label.setStyleSheet(
+            f"color: {T.STATUS_ERROR if error else T.FG_SECONDARY}; "
+            f"font-size: {T.FS_SMALL}px; background: transparent;"
+        )
+
+    def set_update_available(self, version: str) -> None:
+        if version:
+            self._update_btn.setText("新版本 v%s" % version)
+            self._update_btn.setVisible(True)
+        else:
+            self._update_btn.setVisible(False)

@@ -1,0 +1,555 @@
+# -*- coding: utf-8 -*-
+"""可复用高级 UI 组件：状态圆点、语义徽章、自绘零分配 VideoCanvas 与 KOOK 风格列表行。"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Any
+
+import numpy as np
+from PySide6.QtCore import QPoint, QRect, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QImage, QMouseEvent, QPainter, QPaintEvent, QPen
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QSizePolicy,
+    QVBoxLayout,
+    QWidget,
+)
+
+from cooppeek.media.capture import FrameBGR
+from cooppeek.ui import tokens as T
+
+_STATUS_COLOR: dict[str, str] = {
+    "online": T.STATUS_ONLINE,
+    "ok": T.STATUS_ONLINE,
+    "receiving": T.STATUS_ONLINE,
+    "busy": T.STATUS_BUSY,
+    "connecting": T.STATUS_BUSY,
+    "warn": T.STATUS_BUSY,
+    "error": T.STATUS_ERROR,
+    "offline": T.STATUS_OFFLINE,
+    "disconnected": T.STATUS_OFFLINE,
+}
+
+_PILL_STYLE: dict[str, tuple[str, str]] = {
+    "neutral": (T.TONE_NEUTRAL_BG, T.FG_SECONDARY),
+    "accent": (T.ACCENT_MUTED, T.ACCENT_TEXT),
+    "online": (T.TONE_ONLINE_BG, T.STATUS_ONLINE),
+    "busy": (T.TONE_BUSY_BG, T.STATUS_BUSY),
+    "error": (T.TONE_ERROR_BG, T.STATUS_ERROR),
+}
+
+
+class StatusDot(QWidget):
+    """抗锯齿状态圆点，用于频道轨、成员在线态与服务指示。"""
+
+    def __init__(self, state: str = "offline", size: int = T.STATUS_DOT, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._color = QColor(_STATUS_COLOR.get(state, T.STATUS_OFFLINE))
+        self._size = max(5, int(size))
+        self.setFixedSize(self._size + 2, self._size + 2)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+
+    def set_state(self, state: str) -> None:
+        col = QColor(_STATUS_COLOR.get(state, T.STATUS_OFFLINE))
+        if col != self._color:
+            self._color = col
+            self.update()
+
+    def paintEvent(self, _event: QPaintEvent) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(self._color)
+        offset = (self.width() - self._size) / 2.0
+        p.drawEllipse(int(offset), int(offset), self._size, self._size)
+
+
+class PillBadge(QLabel):
+    """圆角紧凑状态徽章（编码/FPS/延迟/成员角色）。"""
+
+    def __init__(self, text: str = "", tone: str = "neutral", parent: QWidget | None = None) -> None:
+        super().__init__(text, parent)
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._tone = ""
+        self.set_tone(tone)
+
+    def set_tone(self, tone: str) -> None:
+        if tone == self._tone:
+            return
+        self._tone = tone
+        bg, fg = _PILL_STYLE.get(tone, _PILL_STYLE["neutral"])
+        self.setStyleSheet(
+            f"background-color: {bg}; color: {fg}; "
+            f"border-radius: {T.RADIUS_XS}px; padding: 2px 7px; "
+            f"font-size: {T.FS_SMALL}px; font-weight: 600;"
+        )
+
+
+class SectionCard(QFrame):
+    """带标题与右侧附加区的高质感卡片容器。"""
+
+    def __init__(
+        self,
+        title: str,
+        subtitle: str = "",
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setProperty("role", "card")
+        self._root = QVBoxLayout(self)
+        self._root.setContentsMargins(T.SP_L, T.SP_M, T.SP_L, T.SP_L)
+        self._root.setSpacing(T.SP_M)
+
+        self.header_row = QHBoxLayout()
+        self.header_row.setSpacing(T.SP_S)
+        title_box = QVBoxLayout()
+        title_box.setSpacing(2)
+        self.title_label = QLabel(title, self)
+        self.title_label.setProperty("role", "heading")
+        title_box.addWidget(self.title_label)
+        self.subtitle_label: QLabel | None = None
+        if subtitle:
+            sub = QLabel(subtitle, self)
+            sub.setProperty("role", "hint")
+            sub.setWordWrap(True)
+            title_box.addWidget(sub)
+            self.subtitle_label = sub
+        self.header_row.addLayout(title_box, 1)
+        self._root.addLayout(self.header_row)
+
+        self.body = QVBoxLayout()
+        self.body.setContentsMargins(0, 0, 0, 0)
+        self.body.setSpacing(T.SP_S)
+        self._root.addLayout(self.body)
+
+
+class ChannelRailButton(QWidget):
+    """左侧 KOOK/Discord 频道图标轨单槽（含左侧激活条与右下在线圆点）。"""
+
+    clicked = Signal()
+
+    def __init__(
+        self,
+        label: str,
+        tooltip: str = "",
+        status: str = "offline",
+        active: bool = False,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setFixedSize(T.ICON_RAIL_W - 2, 46)
+        self.setToolTip(tooltip)
+
+        self._active = active
+        self._indicator = QFrame(self)
+        self._indicator.setFixedSize(3, 24 if active else 0)
+        self._indicator.move(0, 11)
+        self._indicator.setStyleSheet(
+            f"background-color: {T.ACCENT_TEXT}; border-radius: 2px;"
+        )
+
+        monogram = (label.strip()[:2] or "?").upper()
+        self._btn = QPushButton(monogram, self)
+        self._btn.setProperty("variant", "rail-icon")
+        self._btn.setProperty("active", "true" if active else "false")
+        self._btn.setFixedSize(38, 38)
+        self._btn.move(10, 4)
+        self._btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn.setToolTip(tooltip)
+        self._btn.clicked.connect(self.clicked.emit)
+
+        self._dot = StatusDot(status, size=8, parent=self)
+        self._dot.move(39, 32)
+        self._dot.raise_()
+
+    def set_state(self, status: str, active: bool, tooltip: str = "") -> None:
+        self._active = active
+        self._indicator.setFixedHeight(24 if active else 0)
+        self._btn.setProperty("active", "true" if active else "false")
+        self._btn.style().unpolish(self._btn)
+        self._btn.style().polish(self._btn)
+        self._dot.set_state(status)
+        if tooltip:
+            self.setToolTip(tooltip)
+            self._btn.setToolTip(tooltip)
+
+
+class SourceRow(QFrame):
+    """画面源切换行（房主画面 / 队友共享流）。"""
+
+    selected = Signal(str)
+
+    def __init__(
+        self,
+        source_id: str,
+        title: str,
+        detail: str,
+        active: bool = False,
+        live: bool = True,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.source_id = source_id
+        self.setProperty("role", "row")
+        self.setProperty("selected", "true" if active else "false")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(10, 7, 10, 7)
+        lay.setSpacing(8)
+
+        dot = StatusDot("online" if live else "offline", size=7, parent=self)
+        lay.addWidget(dot)
+
+        text_col = QVBoxLayout()
+        text_col.setSpacing(1)
+        t_lbl = QLabel(title, self)
+        t_lbl.setStyleSheet(
+            f"color: {T.ACCENT_TEXT if active else T.FG_PRIMARY}; "
+            f"font-weight: {'600' if active else '500'}; background: transparent;"
+        )
+        d_lbl = QLabel(detail, self)
+        d_lbl.setProperty("role", "hint")
+        text_col.addWidget(t_lbl)
+        text_col.addWidget(d_lbl)
+        lay.addLayout(text_col, 1)
+
+        if active:
+            badge = PillBadge("当前", tone="accent", parent=self)
+            lay.addWidget(badge)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.selected.emit(self.source_id)
+        super().mousePressEvent(event)
+
+
+class MemberRow(QFrame):
+    """小队成员行：显示共享/观看状态，并提供一键「观看」或「邀请共享」按钮。"""
+
+    def __init__(
+        self,
+        member_id: str,
+        name: str,
+        state: str,
+        subtitle: str,
+        *,
+        action_text: str = "",
+        on_action: Callable[[str], None] | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.member_id = member_id
+        self.setProperty("role", "row")
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(10, 6, 8, 6)
+        lay.setSpacing(8)
+
+        dot = StatusDot(state, size=7, parent=self)
+        lay.addWidget(dot)
+
+        col = QVBoxLayout()
+        col.setSpacing(1)
+        name_lbl = QLabel(name, self)
+        name_lbl.setStyleSheet(f"color: {T.FG_PRIMARY}; font-weight: 500; background: transparent;")
+        sub_lbl = QLabel(subtitle, self)
+        sub_lbl.setProperty("role", "hint")
+        col.addWidget(name_lbl)
+        col.addWidget(sub_lbl)
+        lay.addLayout(col, 1)
+
+        if action_text and on_action is not None:
+            btn = QPushButton(action_text, self)
+            btn.setProperty("variant", "ghost")
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setStyleSheet(
+                f"color: {T.ACCENT_TEXT}; font-size: {T.FS_SMALL}px; "
+                f"padding: 3px 8px; border-radius: {T.RADIUS_XS}px;"
+            )
+            btn.clicked.connect(lambda: on_action(member_id))
+            lay.addWidget(btn)
+
+
+class ToggleSwitch(QCheckBox):
+    """KOOK/Discord 风格胶囊开关，兼容 QCheckBox 的 checked / toggled 接口。"""
+
+    def __init__(self, text: str = "", parent: QWidget | None = None) -> None:
+        super().__init__(text, parent)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setMinimumHeight(26)
+
+    def sizeHint(self) -> QSize:
+        fm = self.fontMetrics()
+        text_w = fm.horizontalAdvance(self.text()) if self.text() else 0
+        return QSize(42 + (10 + text_w if text_w else 0), max(26, fm.height() + 8))
+
+    def hitButton(self, pos: QPoint) -> bool:
+        return self.rect().contains(pos)
+
+    def paintEvent(self, _event: QPaintEvent) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        tw, th = 36, 20
+        ty = (self.height() - th) // 2
+        checked = self.isChecked()
+        enabled = self.isEnabled()
+
+        track_color = QColor(T.ACCENT if checked else T.BORDER_INPUT)
+        if not enabled:
+            track_color = QColor(T.BG_RAISED)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(track_color)
+        p.drawRoundedRect(0, ty, tw, th, th / 2.0, th / 2.0)
+
+        knob = 14
+        kx = (tw - knob - 3) if checked else 3
+        ky = ty + (th - knob) // 2
+        p.setBrush(QColor(T.FG_ON_ACCENT if enabled else T.FG_DISABLED))
+        p.drawEllipse(kx, ky, knob, knob)
+
+        if self.text():
+            p.setPen(QColor(T.FG_PRIMARY if enabled else T.FG_DISABLED))
+            text_rect = QRect(tw + 10, 0, max(0, self.width() - tw - 10), self.height())
+            p.drawText(text_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, self.text())
+
+
+class EmptyStateCard(QFrame):
+    """无频道时的首屏引导卡：一眼看懂怎么粘贴邀请码或输入地址加入房间。"""
+
+    def __init__(
+        self,
+        title: str,
+        description: str,
+        cta_text: str,
+        on_cta: Callable[[], None],
+        secondary_text: str = "",
+        on_secondary: Callable[[], None] | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setProperty("role", "empty-card")
+        self.setMinimumWidth(440)
+        self.setMaximumWidth(540)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(T.SP_XL, T.SP_XL, T.SP_XL, T.SP_XL)
+        lay.setSpacing(T.SP_M)
+
+        badge = PillBadge("快速开黑同屏", tone="accent", parent=self)
+        lay.addWidget(badge, alignment=Qt.AlignmentFlag.AlignHCenter)
+
+        t = QLabel(title, self)
+        t.setProperty("role", "display")
+        t.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lay.addWidget(t)
+
+        desc = QLabel(description, self)
+        desc.setProperty("role", "muted")
+        desc.setWordWrap(True)
+        desc.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        desc.setMinimumHeight(42)
+        lay.addWidget(desc)
+
+        lay.addSpacing(4)
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(T.SP_M)
+        btn_row.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        cta = QPushButton(cta_text, self)
+        cta.setProperty("variant", "primary")
+        cta.setMinimumHeight(34)
+        cta.setCursor(Qt.CursorShape.PointingHandCursor)
+        cta.clicked.connect(on_cta)
+        btn_row.addWidget(cta)
+
+        if secondary_text and on_secondary is not None:
+            sec = QPushButton(secondary_text, self)
+            sec.setMinimumHeight(34)
+            sec.setCursor(Qt.CursorShape.PointingHandCursor)
+            sec.clicked.connect(on_secondary)
+            btn_row.addWidget(sec)
+        lay.addLayout(btn_row)
+
+
+class ClientMetricRow(QFrame):
+    """共享端在线观看者遥测行。"""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setProperty("role", "row")
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(10, 7, 10, 7)
+        lay.setSpacing(10)
+
+        self._dot = StatusDot("online", size=7, parent=self)
+        lay.addWidget(self._dot)
+
+        self._name = QLabel("", self)
+        self._name.setStyleSheet(f"color: {T.FG_PRIMARY}; font-weight: 600; background: transparent;")
+        self._name.setMinimumWidth(84)
+        lay.addWidget(self._name)
+
+        self._addr = QLabel("", self)
+        self._addr.setProperty("role", "mono")
+        lay.addWidget(self._addr, 1)
+
+        self._uptime = QLabel("", self)
+        self._uptime.setProperty("role", "mono")
+        lay.addWidget(self._uptime)
+
+        self._rate = QLabel("", self)
+        self._rate.setProperty("role", "mono")
+        self._rate.setMinimumWidth(78)
+        self._rate.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        lay.addWidget(self._rate)
+
+        self._total = QLabel("", self)
+        self._total.setProperty("role", "mono")
+        self._total.setMinimumWidth(68)
+        self._total.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        lay.addWidget(self._total)
+
+        self._badge = PillBadge("正常", tone="online", parent=self)
+        lay.addWidget(self._badge)
+
+    def update_data(
+        self,
+        name: str,
+        addr: str,
+        uptime: str,
+        rate: str,
+        total: str,
+        quality: str,
+        quality_ok: bool = True,
+    ) -> None:
+        self._name.setText(name)
+        self._addr.setText(addr)
+        self._uptime.setText(uptime)
+        self._rate.setText(rate)
+        self._total.setText(total)
+        self._badge.setText(quality)
+        if quality_ok:
+            self._dot.set_state("online")
+            self._badge.set_tone("online")
+        else:
+            self._dot.set_state("busy")
+            self._badge.set_tone("busy")
+
+
+class VideoCanvas(QWidget):
+    """高性能自绘视频画布：复用自有 QImage 缓冲 + 直接 QPainter 缩放，零每帧 QPixmap 分配。
+
+    正确性保障：
+    1. 始终使用自有 `QImage(w, h, Format_BGR888)`，杜绝 PySide6 裸指针悬空崩溃；
+    2. 按 `bytesPerLine()` 逐行写入（w*3 非 4 字节对齐如 854x480 时不错位、不越界）；
+    3. 对非 C 连续的 PyAV 视图自动 `np.ascontiguousarray`；
+    4. 帧尺寸未变时原地复用 `self._image`，60fps 零堆分配抖动。
+    """
+
+    def __init__(
+        self,
+        placeholder: str = "",
+        *,
+        keep_aspect: bool = False,
+        rounded: bool = False,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._image: QImage | None = None
+        self._img_shape: tuple[int, int] = (0, 0)
+        self._placeholder = placeholder
+        self._keep_aspect = keep_aspect
+        self._rounded = rounded
+        self.has_frame = False
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, not rounded)
+
+    def set_frame(self, frame_bgr: FrameBGR) -> bool:
+        """将 (h, w, 3) uint8 BGR 帧安全写入复用 QImage 并触发重绘。"""
+        if frame_bgr.ndim != 3 or frame_bgr.shape[2] != 3:
+            return False
+        h, w = int(frame_bgr.shape[0]), int(frame_bgr.shape[1])
+        if w <= 0 or h <= 0:
+            return False
+
+        if self._image is None or self._img_shape != (w, h):
+            img = QImage(w, h, QImage.Format.Format_BGR888)
+            if img.isNull():
+                return False
+            self._image = img
+            self._img_shape = (w, h)
+        else:
+            img = self._image
+
+        bpl = int(img.bytesPerLine())
+        row_bytes = w * 3
+        contig = frame_bgr if frame_bgr.flags.c_contiguous else np.ascontiguousarray(frame_bgr)
+        plane = contig.reshape(h, row_bytes)
+        dst = np.frombuffer(img.bits(), dtype=np.uint8)
+        if bpl == row_bytes:
+            dst[: row_bytes * h] = plane.reshape(-1)
+        else:
+            dst.reshape(h, bpl)[:, :row_bytes] = plane
+        del dst, plane
+
+        self.has_frame = True
+        self.update()
+        return True
+
+    def set_placeholder(self, text: str) -> None:
+        """清空视频帧并显示居中提示文字。"""
+        changed = self.has_frame or text != self._placeholder
+        self.has_frame = False
+        self._placeholder = text
+        if changed:
+            self.update()
+
+    def current_image(self) -> QImage | None:
+        """返回当前复用缓冲中的 QImage（无画面时返回 None，便于单测像素校验）。"""
+        return self._image if self.has_frame else None
+
+    def paintEvent(self, _event: QPaintEvent) -> None:
+        p = QPainter(self)
+        rect = self.rect()
+        p.fillRect(rect, QColor(T.BG_DEEP))
+
+        if self.has_frame and self._image is not None and not self._image.isNull():
+            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            if self._keep_aspect:
+                iw, ih = self._image.width(), self._image.height()
+                if iw > 0 and ih > 0 and rect.width() > 0 and rect.height() > 0:
+                    scale = min(rect.width() / float(iw), rect.height() / float(ih))
+                    dw = max(1, int(round(iw * scale)))
+                    dh = max(1, int(round(ih * scale)))
+                    dx = (rect.width() - dw) // 2
+                    dy = (rect.height() - dh) // 2
+                    target = QRect(dx, dy, dw, dh)
+                else:
+                    target = rect
+            else:
+                target = rect
+            p.drawImage(target, self._image)
+        else:
+            p.setPen(QColor(T.FG_SECONDARY))
+            p.drawText(
+                rect.adjusted(12, 8, -12, -8),
+                Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
+                self._placeholder,
+            )
+
+        if self._rounded:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            p.setPen(QPen(QColor(T.BORDER_SUBTLE), 1))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(rect.adjusted(0, 0, -1, -1), T.RADIUS_SM, T.RADIUS_SM)
+
+    def debug_state(self) -> dict[str, Any]:
+        return {
+            "has_frame": self.has_frame,
+            "img_shape": self._img_shape,
+            "placeholder": self._placeholder,
+        }

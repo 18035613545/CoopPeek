@@ -1,0 +1,475 @@
+# -*- coding: utf-8 -*-
+"""全局 QSS 主题拼装与字体回退链（全部色值来自 tokens.py）。"""
+
+from __future__ import annotations
+
+from PySide6.QtGui import QFont, QFontDatabase
+from PySide6.QtWidgets import QApplication
+
+from cooppeek.ui import tokens as T
+
+
+def pick_ui_font_family() -> str:
+    """从候选字体链里挑选系统已安装的第一个无衬线中文字体。"""
+    try:
+        available = set(QFontDatabase.families())
+    except Exception:
+        available = set()
+    for fam in T.FONT_FAMILIES:
+        if fam in available:
+            return fam
+    return T.FONT_FAMILIES[0]
+
+
+def pick_mono_font_family() -> str:
+    """挑选系统已安装的第一个等宽字体。"""
+    try:
+        available = set(QFontDatabase.families())
+    except Exception:
+        available = set()
+    for fam in T.FONT_MONO_FAMILIES:
+        if fam in available:
+            return fam
+    return T.FONT_MONO_FAMILIES[0]
+
+
+def build_qss() -> str:
+    """从设计令牌拼装完整 QSS 样式表。"""
+    mono = pick_mono_font_family()
+    return f"""
+QWidget {{
+    background-color: {T.BG_BASE};
+    color: {T.FG_PRIMARY};
+    font-size: {T.FS_BODY}px;
+}}
+
+QDialog {{
+    background-color: {T.BG_BASE};
+    color: {T.FG_PRIMARY};
+}}
+
+QLabel {{
+    background: transparent;
+    color: {T.FG_PRIMARY};
+}}
+
+QLabel[role="title"] {{
+    font-size: {T.FS_TITLE}px;
+    font-weight: 700;
+    color: {T.FG_PRIMARY};
+}}
+
+QLabel[role="display"] {{
+    font-size: {T.FS_DISPLAY}px;
+    font-weight: 700;
+    color: {T.FG_PRIMARY};
+}}
+
+QLabel[role="heading"] {{
+    font-size: {T.FS_HEADING}px;
+    font-weight: 600;
+    color: {T.FG_PRIMARY};
+}}
+
+QLabel[role="section-cap"] {{
+    font-size: {T.FS_SMALL}px;
+    font-weight: 700;
+    color: {T.FG_TERTIARY};
+}}
+
+QLabel[role="muted"] {{
+    font-size: {T.FS_SMALL}px;
+    color: {T.FG_SECONDARY};
+}}
+
+QLabel[role="hint"] {{
+    font-size: {T.FS_SMALL}px;
+    color: {T.FG_TERTIARY};
+}}
+
+QLabel[role="mono"] {{
+    font-family: "{mono}";
+    font-size: {T.FS_SMALL}px;
+    color: {T.FG_SECONDARY};
+}}
+
+QLabel[role="accent"] {{
+    color: {T.ACCENT_TEXT};
+    font-weight: 600;
+}}
+
+QFrame[role="rail"] {{
+    background-color: {T.BG_DEEP};
+    border-right: 1px solid {T.DIVIDER};
+}}
+
+QFrame[role="sidebar"] {{
+    background-color: {T.BG_SIDEBAR};
+    border-right: 1px solid {T.DIVIDER};
+}}
+
+QFrame[role="topbar"] {{
+    background-color: {T.BG_SIDEBAR};
+    border-bottom: 1px solid {T.DIVIDER};
+}}
+
+QFrame[role="statusbar"] {{
+    background-color: {T.BG_DEEP};
+    border-top: 1px solid {T.DIVIDER};
+}}
+
+QFrame[role="dock"] {{
+    background-color: {T.BG_DEEP};
+    border-top: 1px solid {T.DIVIDER};
+}}
+
+QWidget[role="transparent"] {{
+    background: transparent;
+}}
+
+QFrame[role="card"] {{
+    background-color: {T.BG_RAISED};
+    border: 1px solid {T.BORDER_SUBTLE};
+    border-radius: {T.RADIUS_MD}px;
+}}
+
+QFrame[role="empty-card"] {{
+    background-color: {T.BG_RAISED};
+    border: 1px solid {T.BORDER_SUBTLE};
+    border-radius: {T.RADIUS_LG}px;
+}}
+
+QFrame[role="row"] {{
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: {T.RADIUS_SM}px;
+}}
+
+QFrame[role="row"]:hover {{
+    background-color: {T.BG_HOVER};
+}}
+
+QFrame[role="row"][selected="true"] {{
+    background-color: {T.ACCENT_MUTED};
+    border: 1px solid {T.BORDER_FOCUS};
+}}
+
+QFrame[role="divider"] {{
+    background-color: {T.DIVIDER};
+    max-height: 1px;
+    min-height: 1px;
+}}
+
+QPushButton {{
+    background-color: {T.BG_HOVER};
+    color: {T.FG_PRIMARY};
+    border: 1px solid {T.BORDER_SUBTLE};
+    border-radius: {T.RADIUS_SM}px;
+    padding: 6px 12px;
+    font-weight: 500;
+}}
+
+QPushButton:hover {{
+    background-color: {T.BG_ACTIVE};
+    border-color: {T.BORDER_INPUT};
+}}
+
+QPushButton:pressed {{
+    background-color: {T.BG_RAISED};
+}}
+
+QPushButton:disabled {{
+    background-color: {T.BG_RAISED};
+    color: {T.FG_DISABLED};
+    border-color: {T.DIVIDER};
+}}
+
+QPushButton[variant="primary"] {{
+    background-color: {T.ACCENT};
+    color: {T.FG_ON_ACCENT};
+    border: 1px solid {T.ACCENT};
+    font-weight: 600;
+}}
+
+QPushButton[variant="primary"]:hover {{
+    background-color: {T.ACCENT_HOVER};
+    border-color: {T.ACCENT_HOVER};
+}}
+
+QPushButton[variant="primary"]:pressed {{
+    background-color: {T.ACCENT_PRESSED};
+}}
+
+QPushButton[variant="primary"]:disabled, QPushButton[variant="danger"]:disabled {{
+    background-color: {T.BG_RAISED};
+    color: {T.FG_DISABLED};
+    border: 1px solid {T.DIVIDER};
+}}
+
+QPushButton[variant="danger"] {{
+    background-color: {T.DANGER};
+    color: {T.FG_ON_ACCENT};
+    border: 1px solid {T.DANGER};
+    font-weight: 600;
+}}
+
+QPushButton[variant="danger"]:hover {{
+    background-color: {T.DANGER_HOVER};
+}}
+
+QPushButton[variant="danger"]:pressed {{
+    background-color: {T.DANGER_PRESSED};
+}}
+
+QPushButton[variant="ghost"] {{
+    background-color: transparent;
+    color: {T.FG_SECONDARY};
+    border: 1px solid transparent;
+    padding: 4px 8px;
+}}
+
+QPushButton[variant="ghost"]:hover {{
+    background-color: {T.BG_HOVER};
+    color: {T.FG_PRIMARY};
+}}
+
+QPushButton[variant="pill"] {{
+    background-color: {T.BG_INPUT};
+    color: {T.FG_SECONDARY};
+    border: 1px solid {T.BORDER_SUBTLE};
+    border-radius: {T.RADIUS_SM}px;
+    padding: 5px 10px;
+}}
+
+QPushButton[variant="pill"]:hover {{
+    background-color: {T.BG_HOVER};
+    color: {T.FG_PRIMARY};
+}}
+
+QPushButton[variant="pill"][active="true"] {{
+    background-color: {T.ACCENT_MUTED};
+    color: {T.ACCENT_TEXT};
+    border: 1px solid {T.BORDER_FOCUS};
+    font-weight: 600;
+}}
+
+QPushButton[variant="nav"] {{
+    background-color: transparent;
+    color: {T.FG_SECONDARY};
+    border: 1px solid transparent;
+    border-radius: {T.RADIUS_SM}px;
+    padding: 8px 12px;
+    text-align: left;
+    font-weight: 500;
+}}
+
+QPushButton[variant="nav"]:hover {{
+    background-color: {T.BG_HOVER};
+    color: {T.FG_PRIMARY};
+}}
+
+QPushButton[variant="nav"][active="true"] {{
+    background-color: {T.ACCENT_MUTED};
+    color: {T.ACCENT_TEXT};
+    border: 1px solid {T.BORDER_FOCUS};
+    font-weight: 600;
+}}
+
+QPushButton[variant="rail-icon"] {{
+    background-color: {T.BG_RAISED};
+    color: {T.FG_SECONDARY};
+    border: 1px solid {T.BORDER_SUBTLE};
+    border-radius: 18px;
+    font-weight: 700;
+    font-size: {T.FS_HEADING}px;
+    padding: 0px;
+}}
+
+QPushButton[variant="rail-icon"]:hover {{
+    background-color: {T.BG_ACTIVE};
+    color: {T.FG_PRIMARY};
+    border-radius: 12px;
+}}
+
+QPushButton[variant="rail-icon"][active="true"] {{
+    background-color: {T.ACCENT};
+    color: {T.FG_ON_ACCENT};
+    border: 1px solid {T.ACCENT_TEXT};
+    border-radius: 12px;
+}}
+
+QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox, QPlainTextEdit {{
+    background-color: {T.BG_INPUT};
+    color: {T.FG_PRIMARY};
+    border: 1px solid {T.BORDER_INPUT};
+    border-radius: {T.RADIUS_SM}px;
+    padding: 6px 10px;
+    selection-background-color: {T.ACCENT};
+    selection-color: {T.FG_ON_ACCENT};
+}}
+
+QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus, QPlainTextEdit:focus {{
+    border: 1px solid {T.BORDER_FOCUS};
+}}
+
+QLineEdit:disabled, QSpinBox:disabled, QComboBox:disabled {{
+    color: {T.FG_DISABLED};
+    background-color: {T.BG_DEEP};
+    border-color: {T.DIVIDER};
+}}
+
+QPlainTextEdit[role="log"] {{
+    font-family: "{mono}";
+    font-size: {T.FS_SMALL}px;
+    background-color: {T.BG_DEEP};
+    color: {T.FG_SECONDARY};
+    border: 1px solid {T.DIVIDER};
+    border-radius: {T.RADIUS_SM}px;
+    padding: 6px 8px;
+}}
+
+QComboBox::drop-down {{
+    border: none;
+    width: 24px;
+}}
+
+QComboBox QAbstractItemView {{
+    background-color: {T.BG_RAISED};
+    color: {T.FG_PRIMARY};
+    border: 1px solid {T.BORDER_INPUT};
+    selection-background-color: {T.ACCENT_MUTED};
+    selection-color: {T.ACCENT_TEXT};
+    outline: none;
+}}
+
+QCheckBox {{
+    spacing: 8px;
+    color: {T.FG_PRIMARY};
+    background: transparent;
+}}
+
+QCheckBox::indicator {{
+    width: 16px;
+    height: 16px;
+    border-radius: 4px;
+    border: 1px solid {T.BORDER_INPUT};
+    background-color: {T.BG_INPUT};
+}}
+
+QCheckBox::indicator:hover {{
+    border-color: {T.ACCENT_TEXT};
+}}
+
+QCheckBox::indicator:checked {{
+    background-color: {T.ACCENT};
+    border-color: {T.ACCENT};
+}}
+
+QSlider::groove:horizontal {{
+    height: 4px;
+    background-color: {T.BORDER_INPUT};
+    border-radius: 2px;
+}}
+
+QSlider::sub-page:horizontal {{
+    background-color: {T.ACCENT};
+    border-radius: 2px;
+}}
+
+QSlider::handle:horizontal {{
+    background-color: {T.FG_PRIMARY};
+    border: 2px solid {T.ACCENT};
+    width: 14px;
+    height: 14px;
+    margin: -6px 0;
+    border-radius: 8px;
+}}
+
+QSlider::handle:horizontal:hover {{
+    background-color: {T.FG_ON_ACCENT};
+    border-color: {T.ACCENT_TEXT};
+}}
+
+QScrollArea {{
+    border: none;
+    background: transparent;
+}}
+
+QScrollBar:vertical {{
+    background: transparent;
+    width: 7px;
+    margin: 2px 1px;
+}}
+
+QScrollBar::handle:vertical {{
+    background-color: {T.BORDER_INPUT};
+    border-radius: 3px;
+    min-height: 24px;
+}}
+
+QScrollBar::handle:vertical:hover {{
+    background-color: {T.FG_TERTIARY};
+}}
+
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
+    background: transparent;
+    height: 0px;
+}}
+
+QScrollBar:horizontal {{
+    background: transparent;
+    height: 7px;
+}}
+
+QScrollBar::handle:horizontal {{
+    background-color: {T.BORDER_INPUT};
+    border-radius: 3px;
+    min-width: 24px;
+}}
+
+QTabWidget::pane {{
+    border: 1px solid {T.BORDER_SUBTLE};
+    border-radius: {T.RADIUS_SM}px;
+    background-color: {T.BG_RAISED};
+}}
+
+QTabWidget QWidget[role="tab-body"] {{
+    background-color: {T.BG_RAISED};
+}}
+
+QTabBar::tab {{
+    background-color: {T.BG_INPUT};
+    color: {T.FG_SECONDARY};
+    border: 1px solid {T.BORDER_SUBTLE};
+    border-bottom: none;
+    border-top-left-radius: {T.RADIUS_SM}px;
+    border-top-right-radius: {T.RADIUS_SM}px;
+    padding: 6px 16px;
+    margin-right: 4px;
+}}
+
+QTabBar::tab:selected {{
+    background-color: {T.BG_RAISED};
+    color: {T.ACCENT_TEXT};
+    font-weight: 600;
+}}
+
+QToolTip {{
+    background-color: {T.BG_DEEP};
+    color: {T.FG_PRIMARY};
+    border: 1px solid {T.BORDER_INPUT};
+    border-radius: {T.RADIUS_XS}px;
+    padding: 4px 8px;
+    font-size: {T.FS_SMALL}px;
+}}
+"""
+
+
+def apply_theme(app: QApplication) -> None:
+    """为 QApplication 应用字体回退链与完整 QSS。"""
+    fam = pick_ui_font_family()
+    font = QFont(fam)
+    font.setPixelSize(T.FS_BODY)
+    app.setFont(font)
+    app.setStyleSheet(build_qss())

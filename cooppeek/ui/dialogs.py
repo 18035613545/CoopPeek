@@ -1,0 +1,472 @@
+# -*- coding: utf-8 -*-
+"""对话框与不抢焦点悬浮通知：登录注册、邀请码快加、账号管理、关于页与共享邀请条。"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QGuiApplication
+from PySide6.QtWidgets import (
+    QDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QPushButton,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from cooppeek.core.constants import APP_NAME, APP_VERSION, PROTOCOL_VERSION
+from cooppeek.core.update import open_url
+from cooppeek.protocol.auth import AccountStore
+from cooppeek.protocol.invite import InviteError, parse_invite
+from cooppeek.ui import tokens as T
+from cooppeek.ui.widgets import PillBadge
+
+
+class LoginDialog(QDialog):
+    """v3.0 登录 / 注册模态框：内联校验与错误提示条，无多级弹窗打扰。"""
+
+    def __init__(
+        self,
+        channel_name: str,
+        addr: str,
+        *,
+        initial_user: str = "",
+        error_text: str = "",
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("频道认证 · %s" % channel_name)
+        self.setMinimumWidth(380)
+        self.result_creds: tuple[str, str, str] | None = None
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 18, 20, 18)
+        lay.setSpacing(12)
+
+        hdr = QLabel("连接到 %s" % channel_name, self)
+        hdr.setProperty("role", "title")
+        lay.addWidget(hdr)
+
+        sub = QLabel(addr, self)
+        sub.setProperty("role", "mono")
+        lay.addWidget(sub)
+
+        self._err = QLabel(error_text, self)
+        self._err.setWordWrap(True)
+        self._err.setStyleSheet(
+            f"background-color: {T.TONE_ERROR_BG}; color: {T.STATUS_ERROR}; "
+            f"border-radius: {T.RADIUS_SM}px; padding: 8px 10px; font-size: {T.FS_SMALL}px;"
+        )
+        self._err.setVisible(bool(error_text))
+        lay.addWidget(self._err)
+
+        self._tabs = QTabWidget(self)
+        self._login_user = QLineEdit(initial_user, self)
+        self._login_user.setPlaceholderText("输入用户名")
+        self._login_pwd = QLineEdit(self)
+        self._login_pwd.setEchoMode(QLineEdit.EchoMode.Password)
+        self._login_pwd.setPlaceholderText("输入密码")
+
+        login_tab = QWidget(self)
+        login_tab.setProperty("role", "tab-body")
+        ll = QVBoxLayout(login_tab)
+        ll.setContentsMargins(14, 14, 14, 14)
+        ll.setSpacing(8)
+        ll.addWidget(QLabel("用户名", login_tab))
+        ll.addWidget(self._login_user)
+        ll.addWidget(QLabel("密码", login_tab))
+        ll.addWidget(self._login_pwd)
+        self._tabs.addTab(login_tab, "登录")
+
+        self._reg_user = QLineEdit(initial_user, self)
+        self._reg_user.setPlaceholderText("设置新用户名（1~32 字符）")
+        self._reg_pwd = QLineEdit(self)
+        self._reg_pwd.setEchoMode(QLineEdit.EchoMode.Password)
+        self._reg_pwd.setPlaceholderText("设置密码")
+        self._reg_pwd2 = QLineEdit(self)
+        self._reg_pwd2.setEchoMode(QLineEdit.EchoMode.Password)
+        self._reg_pwd2.setPlaceholderText("再次确认密码")
+
+        reg_tab = QWidget(self)
+        reg_tab.setProperty("role", "tab-body")
+        rl = QVBoxLayout(reg_tab)
+        rl.setContentsMargins(14, 14, 14, 14)
+        rl.setSpacing(8)
+        rl.addWidget(QLabel("用户名", reg_tab))
+        rl.addWidget(self._reg_user)
+        rl.addWidget(QLabel("密码", reg_tab))
+        rl.addWidget(self._reg_pwd)
+        rl.addWidget(QLabel("确认密码", reg_tab))
+        rl.addWidget(self._reg_pwd2)
+        self._tabs.addTab(reg_tab, "注册新账号")
+        lay.addWidget(self._tabs)
+
+        btns = QHBoxLayout()
+        btns.addStretch(1)
+        cancel = QPushButton("取消", self)
+        cancel.clicked.connect(self.reject)
+        ok = QPushButton("继续连接", self)
+        ok.setProperty("variant", "primary")
+        ok.setDefault(True)
+        ok.clicked.connect(self._on_submit)
+        btns.addWidget(cancel)
+        btns.addWidget(ok)
+        lay.addLayout(btns)
+
+    def _show_error(self, msg: str) -> None:
+        self._err.setText(msg)
+        self._err.setVisible(True)
+
+    def _on_submit(self) -> None:
+        if self._tabs.currentIndex() == 0:
+            user = self._login_user.text().strip()
+            pwd = self._login_pwd.text()
+            if not user or not pwd:
+                self._show_error("请输入用户名和密码")
+                return
+            self.result_creds = ("login", user, pwd)
+            self.accept()
+            return
+
+        user = self._reg_user.text().strip()
+        pwd = self._reg_pwd.text()
+        pwd2 = self._reg_pwd2.text()
+        if not user or not pwd:
+            self._show_error("请完整填写用户名和密码")
+            return
+        if pwd != pwd2:
+            self._show_error("两次输入的密码不一致")
+            return
+        self.result_creds = ("register", user, pwd)
+        self.accept()
+
+
+class QuickJoinDialog(QDialog):
+    """快速加入房间弹窗：支持粘贴 `CP3:` 邀请码即时解析，也支持直接输入 `主机:端口`。"""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("加入房间 / 添加频道")
+        self.setMinimumWidth(440)
+        self.result_channel: tuple[str, str] | None = None
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 18, 20, 18)
+        lay.setSpacing(12)
+
+        title = QLabel("加入队友房间", self)
+        title.setProperty("role", "title")
+        lay.addWidget(title)
+
+        hint = QLabel("粘贴房主分享的 CP3: 邀请码，或直接填写服务器地址（如 frp.example.com:20001）。", self)
+        hint.setProperty("role", "muted")
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+
+        lay.addWidget(QLabel("邀请码或地址", self))
+        self._input = QLineEdit(self)
+        self._input.setPlaceholderText("粘贴 CP3:xxxx 或输入 host:port")
+        self._input.textChanged.connect(self._on_input_changed)
+        lay.addWidget(self._input)
+
+        self._preview = QLabel("", self)
+        self._preview.setProperty("role", "mono")
+        self._preview.setVisible(False)
+        lay.addWidget(self._preview)
+
+        lay.addWidget(QLabel("频道备注名（可选）", self))
+        self._name = QLineEdit(self)
+        self._name.setPlaceholderText("如：周末开黑小队")
+        lay.addWidget(self._name)
+
+        self._err = QLabel("", self)
+        self._err.setStyleSheet(
+            f"background-color: {T.TONE_ERROR_BG}; color: {T.STATUS_ERROR}; "
+            f"border-radius: {T.RADIUS_SM}px; padding: 7px 10px; font-size: {T.FS_SMALL}px;"
+        )
+        self._err.setVisible(False)
+        lay.addWidget(self._err)
+
+        row = QHBoxLayout()
+        paste_btn = QPushButton("从剪贴板粘贴", self)
+        paste_btn.clicked.connect(self._paste_clipboard)
+        row.addWidget(paste_btn)
+        row.addStretch(1)
+        cancel = QPushButton("取消", self)
+        cancel.clicked.connect(self.reject)
+        ok = QPushButton("加入频道", self)
+        ok.setProperty("variant", "primary")
+        ok.setDefault(True)
+        ok.clicked.connect(self._on_submit)
+        row.addWidget(cancel)
+        row.addWidget(ok)
+        lay.addLayout(row)
+
+    def _paste_clipboard(self) -> None:
+        cb = QGuiApplication.clipboard()
+        if cb is not None:
+            txt = (cb.text() or "").strip()
+            if txt:
+                self._input.setText(txt)
+
+    def _on_input_changed(self, text: str) -> None:
+        self._err.setVisible(False)
+        raw = text.strip()
+        if not raw:
+            self._preview.setVisible(False)
+            return
+        if raw.upper().startswith("CP3:"):
+            try:
+                info = parse_invite(raw)
+            except InviteError as exc:
+                self._preview.setText("邀请码格式待核对：%s" % exc)
+                self._preview.setVisible(True)
+                return
+            room_hint = info.room_name or info.display_name
+            self._preview.setText(
+                "已解析邀请码 → 地址 %s%s" % (info.addr, (" · 房间 " + room_hint) if room_hint else "")
+            )
+            self._preview.setVisible(True)
+            if room_hint and not self._name.text().strip():
+                self._name.setText(room_hint)
+        else:
+            self._preview.setVisible(False)
+
+    def _on_submit(self) -> None:
+        raw = self._input.text().strip()
+        if not raw:
+            self._err.setText("请粘贴邀请码或填写服务器地址")
+            self._err.setVisible(True)
+            return
+        addr = raw
+        room = ""
+        if raw.upper().startswith("CP3:"):
+            try:
+                info = parse_invite(raw)
+            except InviteError as exc:
+                self._err.setText("邀请码无效：%s" % exc)
+                self._err.setVisible(True)
+                return
+            addr = info.addr
+            room = info.room_name or info.display_name
+        name = self._name.text().strip() or room or addr
+        self.result_channel = (name, addr)
+        self.accept()
+
+
+class AccountsDialog(QDialog):
+    """共享端账户准入管理弹窗（直接操作 AccountStore）。"""
+
+    def __init__(self, store: AccountStore, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._store = store
+        self.setWindowTitle("账户管理")
+        self.setMinimumSize(460, 380)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 18, 20, 18)
+        lay.setSpacing(10)
+
+        hdr = QLabel("已授权观看账号", self)
+        hdr.setProperty("role", "title")
+        lay.addWidget(hdr)
+
+        self._list = QListWidget(self)
+        lay.addWidget(self._list, 1)
+
+        add_row = QHBoxLayout()
+        add_row.setSpacing(8)
+        self._user_in = QLineEdit(self)
+        self._user_in.setPlaceholderText("用户名")
+        self._pwd_in = QLineEdit(self)
+        self._pwd_in.setEchoMode(QLineEdit.EchoMode.Password)
+        self._pwd_in.setPlaceholderText("密码")
+        add_btn = QPushButton("添加", self)
+        add_btn.setProperty("variant", "primary")
+        add_btn.clicked.connect(self._on_add)
+        add_row.addWidget(self._user_in, 1)
+        add_row.addWidget(self._pwd_in, 1)
+        add_row.addWidget(add_btn)
+        lay.addLayout(add_row)
+
+        self._msg = QLabel("", self)
+        self._msg.setProperty("role", "muted")
+        lay.addWidget(self._msg)
+
+        foot = QHBoxLayout()
+        del_btn = QPushButton("删除选中账号", self)
+        del_btn.setProperty("variant", "danger")
+        del_btn.clicked.connect(self._on_delete)
+        close_btn = QPushButton("完成", self)
+        close_btn.clicked.connect(self.accept)
+        foot.addWidget(del_btn)
+        foot.addStretch(1)
+        foot.addWidget(close_btn)
+        lay.addLayout(foot)
+
+        self.refresh()
+
+    def refresh(self) -> None:
+        self._list.clear()
+        for user, created, last_login in self._store.list_users():
+            sub = "创建 %s · 最近登录 %s" % (created or "-", last_login or "从未")
+            item = QListWidgetItem("%s   (%s)" % (user, sub))
+            item.setData(Qt.ItemDataRole.UserRole, user)
+            self._list.addItem(item)
+
+    def _on_add(self) -> None:
+        ok, msg = self._store.register(self._user_in.text().strip(), self._pwd_in.text())
+        self._msg.setText(msg)
+        if ok:
+            self._user_in.clear()
+            self._pwd_in.clear()
+            self.refresh()
+
+    def _on_delete(self) -> None:
+        item = self._list.currentItem()
+        if item is None:
+            self._msg.setText("请先选择要删除的账号")
+            return
+        user = str(item.data(Qt.ItemDataRole.UserRole) or "")
+        ok, msg = self._store.remove(user)
+        self._msg.setText(msg)
+        if ok:
+            self.refresh()
+
+
+class AboutDialog(QDialog):
+    """关于对话框：展示 v3.0 版本、协议号与受控外链。"""
+
+    def __init__(
+        self,
+        version: str = APP_VERSION,
+        links: list[tuple[str, str]] | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("关于 %s" % APP_NAME)
+        self.setMinimumWidth(400)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(24, 22, 24, 20)
+        lay.setSpacing(12)
+
+        top = QHBoxLayout()
+        title = QLabel(APP_NAME, self)
+        title.setProperty("role", "display")
+        ver = PillBadge("v%s" % version, tone="accent", parent=self)
+        top.addWidget(title)
+        top.addWidget(ver)
+        top.addStretch(1)
+        lay.addLayout(top)
+
+        desc = QLabel(
+            "面向局域网与联机开黑小队的超低延迟实时画面共享工具。"
+            "支持硬件编码 H.264/HEVC、多视角实时切换、鼠标穿透置顶悬浮窗与挑战-应答认证。",
+            self,
+        )
+        desc.setProperty("role", "muted")
+        desc.setWordWrap(True)
+        lay.addWidget(desc)
+
+        proto = QLabel(
+            "协议版本：CoopPeek v%d.%d（CP03 纯挑战应答 · 零拷贝中继）"
+            % (PROTOCOL_VERSION[0], PROTOCOL_VERSION[1]),
+            self,
+        )
+        proto.setProperty("role", "mono")
+        lay.addWidget(proto)
+
+        link_row = QHBoxLayout()
+        link_row.setSpacing(8)
+        for label, url in links or []:
+            btn = QPushButton(label, self)
+            btn.setProperty("variant", "pill")
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda _checked=False, u=url: open_url(u))
+            link_row.addWidget(btn)
+        link_row.addStretch(1)
+        lay.addLayout(link_row)
+
+        foot = QHBoxLayout()
+        foot.addStretch(1)
+        close_btn = QPushButton("关闭", self)
+        close_btn.setProperty("variant", "primary")
+        close_btn.clicked.connect(self.accept)
+        foot.addWidget(close_btn)
+        lay.addLayout(foot)
+
+
+class ShareInviteToast(QWidget):
+    """不抢游戏焦点的右上角共享邀请条（WA_ShowWithoutActivating）。"""
+
+    def __init__(
+        self,
+        requester: str,
+        channel_name: str,
+        on_accept: Callable[[], None],
+        on_decline: Callable[[], None],
+    ) -> None:
+        super().__init__(None)
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setFixedWidth(340)
+
+        card = QFrame(self)
+        card.setProperty("role", "card")
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(card)
+
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setSpacing(8)
+
+        hdr = QLabel("队友请求看你的画面", card)
+        hdr.setProperty("role", "heading")
+        lay.addWidget(hdr)
+
+        body = QLabel("%s 在频道「%s」中邀请你开启屏幕共享。" % (requester, channel_name), card)
+        body.setProperty("role", "muted")
+        body.setWordWrap(True)
+        lay.addWidget(body)
+
+        row = QHBoxLayout()
+        row.addStretch(1)
+
+        def _decline() -> None:
+            on_decline()
+            self.close()
+
+        def _accept() -> None:
+            on_accept()
+            self.close()
+
+        no_btn = QPushButton("暂不", card)
+        no_btn.clicked.connect(_decline)
+        yes_btn = QPushButton("开启共享", card)
+        yes_btn.setProperty("variant", "primary")
+        yes_btn.clicked.connect(_accept)
+        row.addWidget(no_btn)
+        row.addWidget(yes_btn)
+        lay.addLayout(row)
+
+    def show_corner(self) -> None:
+        self.adjustSize()
+        screen = QGuiApplication.primaryScreen()
+        if screen is not None:
+            geo = screen.availableGeometry()
+            self.move(geo.right() - self.width() - 16, geo.bottom() - self.height() - 16)
+        self.show()
