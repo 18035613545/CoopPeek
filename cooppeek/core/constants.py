@@ -1,0 +1,141 @@
+# -*- coding: utf-8 -*-
+"""集中维护品牌、线协议和默认值，避免两端各自演化。"""
+
+from typing import Any
+
+APP_NAME = "联机一眼"
+APP_NAME_EN = "CoopPeek"
+APP_ID = "CoopPeek"
+APP_VERSION = "3.0.0"
+APP_AUTHOR = "by 西琳"
+APP_COPYRIGHT = "Copyright © 2026 CoopPeek Team"
+
+MAGIC_CLIENT = b"CP03"
+MAGIC_SERVER = b"OK03"
+PROTOCOL_VERSION: tuple[int, int] = (3, 0)
+MSG_FRAME = 0x01
+MSG_CTRL = 0x02
+MSG_VIDEO = 0x03
+CODEC_H264 = 0x01
+CODEC_HEVC = 0x02
+VIDEO_FLAG_KEY = 0x01
+MAX_PAYLOAD = 32 * 1024 * 1024
+
+PBKDF2_ITERATIONS = 100_000
+KDF_ITER_MIN = 10_000
+KDF_ITER_MAX = 1_000_000
+KDF_SALT_HEX_LEN = 32
+AUTH_TIMEOUT_DEFAULT_S = 240
+AUTH_TIMEOUT_MIN_S = 240
+MAX_USERNAME_LEN = 32
+REGISTER_POLICIES = ("open", "bootstrap", "closed")
+
+ROOM_MEMBER_NAME_MAX = 64
+ROOM_MAX_MEMBERS = 1024
+FB_MAX_AGE_S = 10.0
+FB_STUCK_BACKLOG_MS = 800.0
+FB_STUCK_DROP_PCT = 5.0
+# 解码耗时达到源帧预算的八成即视为受限；不是固定毫秒数。
+FB_DECODE_BOUND_MS = 1_000.0
+FB_DECODE_BOUND_RATIO = 0.8
+FEEDBACK_FIELDS = {
+    "fps": (0.0, 240.0),
+    "src_fps": (0.0, 240.0),
+    "lat_ms": (0.0, 60_000.0),
+    "rtt_ms": (0.0, 60_000.0),
+    "backlog_ms": (0.0, 60_000.0),
+    "drop_pct": (0.0, 100.0),
+    "decode_ms": (0.0, 1_000.0),
+}
+
+CONFIG_VERSION = 3
+# 默认仅监听回环，并要求准入；联网检查和静止停发均须显式选择。
+DEFAULT_CONFIG: dict[str, Any] = {
+    "config_version": CONFIG_VERSION,
+    "logs": {
+        "level": "info"
+    },
+    "update_check": {
+        "enabled": False
+    },
+    "host": {
+        "listen_host": "127.0.0.1",
+        "port": 5700,
+        "room_name": "",
+        "fps": 30,
+        "jpeg_quality": 80,
+        "scale": 1.0,
+        "capture": {
+            "monitor": 1,
+            "region": None,
+            "backend": "dxgi"
+        },
+        "net": {
+            "sndbuf_kb": 1024,
+            "rcvbuf_kb": 2048,
+            "keepalive": True,
+            "keepalive_idle_s": 60,
+            "max_clients": 32,
+            "msg_timeout_s": 15.0,
+            "upstream_max_kbps": 0,
+            "upstream_max_fps": 0
+        },
+        "perf": {
+            "adaptive": True,
+            "quality_min": 40,
+            "scale_min": 0.25,
+            "fps_min": 10,
+            "still": {
+                "enabled": False,
+                "probe_fps": 5,
+                "still_frames": 3,
+                "point_thr": 10,
+                "ratio_thr": 0.005
+            }
+        },
+        "codec": {
+            "encoder": "auto",
+            "bitrate_kbps": 2500,
+            "keyint": 60,
+            "min_bitrate_kbps": 400,
+            "max_bitrate_kbps": 6000,
+            "target_width": 854,
+            "preset": ""
+        },
+        "frp": {
+            "auto_start": False,
+            "frpc_path": "frpc.exe",
+            "token": "",
+            "tunnel_ids": "",
+            "public_addr": ""
+        },
+        "auth": {
+            "enabled": True,
+            "allow_register": "bootstrap",
+            "auth_timeout": AUTH_TIMEOUT_DEFAULT_S
+        }
+    },
+    "viewer": {
+        "server_addr": "127.0.0.1:5700",
+        "display_width": 480,
+        "alpha": 0.9,
+        "click_through": True,
+        "channels": [],
+        "wizard_done": False,
+        "panel_topmost": True,
+        "hotkeys": {
+            "direct": True
+        },
+        "net": {
+            "rcvbuf_kb": 4096,
+            "read_idle_s": 5.0
+        },
+        "ping_interval_s": 2.0,
+        "feedback_interval_s": 3.0,
+        "reconnect": {
+            "base_s": 1.0,
+            "max_s": 30.0,
+            "factor": 2.0
+        }
+    }
+}
