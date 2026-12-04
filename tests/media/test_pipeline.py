@@ -1,0 +1,120 @@
+# -*- coding: utf-8 -*-
+"""测试 cooppeek.media.pipeline：负缓存退避、编码异常护栏、采集自愈与参数解析。"""
+
+from __future__ import annotations
+
+import ast
+import inspect
+import unittest
+from typing import Any
+from unittest.mock import MagicMock, patch
+
+import numpy as np
+
+from cooppeek.media import codec, pipeline
+
+
+class PipelineTests(unittest.TestCase):
+    def test_all_encoder_encode_calls_inside_try(self) -> None:
+        """AST 结构断言：pipeline.py 内每处 .encode() 调用都必须位于 try 块中。"""
+        tree = ast.parse(inspect.getsource(pipeline))
+        parents: dict[ast.AST, ast.AST] = {}
+        for parent in ast.walk(tree):
+            for child in ast.iter_child_nodes(parent):
+                parents[child] = parent
+
+        encode_calls: list[ast.Call] = []
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "encode"
+                and isinstance(node.func.value, ast.Attribute)
+                and node.func.value.attr == "_encoder"
+            ):
+                encode_calls.append(node)
+        self.assertGreaterEqual(len(encode_calls), 2)
+        for call_node in encode_calls:
+            cur: ast.AST | None = call_node
+            inside_try = False
+            while cur is not None:
+                if isinstance(cur, ast.Try):
+                    inside_try = True
+                    break
+                cur = parents.get(cur)
+            self.assertTrue(inside_try, "发现未包裹在 try 内的 _encoder.encode 调用")
+
+    def test_frame_encoder_build_backoff_and_jpeg_fallback(self) -> None:
+        fe = pipeline.FrameEncoder(
+            fps=30, bitrate=1_000_000, keyint=60, encoder_sel="auto", target_width=320,
+        )
+        img = np.full((180, 320, 3), 80, dtype=np.uint8)
+        with patch.object(codec, "VideoEncoder", side_effect=RuntimeError("no gpu")) as ctor:
+            f1 = fe.encode(img, 1000)
+            self.assertIsNotNone(f1)
+            assert f1 is not None
+            self.assertFalse(f1.is_video)
+            self.assertEqual(fe.backoff, 2.0)
+            # 退避期内不再重建 VideoEncoder
+            f2 = fe.encode(img, 2000)
+            self.assertIsNotNone(f2)
+            self.assertEqual(ctor.call_count, 1)
+
+    def test_fps_backoff_isolated_from_build_backoff(self) -> None:
+        fake_enc = MagicMock()
+        fake_enc.available = True
+        fake_enc.set_fps.return_value = False
+        fake_enc.set_size.return_value = True
+        fake_enc.set_bitrate.return_value = False
+        fake_enc.encode.return_value = (b"\x00\x00\x00\x01\x65", True, 1.0, 1000)
+        fake_enc.codec_id = 1
+        fake_enc.bitrate = 1_000_000
+        fake_enc.keyframe_sent = 1
+
+        fe = pipeline.FrameEncoder(fps=30, bitrate=1_000_000, keyint=60, encoder_sel="auto")
+        img = np.zeros((160, 160, 3), dtype=np.uint8)
+        with patch.object(codec, "VideoEncoder", return_value=fake_enc):
+            ef1 = fe.encode(img, 1000, fps=30)
+            self.assertIsNotNone(ef1)
+            ef2 = fe.encode(img, 2000, fps=15)
+            self.assertIsNotNone(ef2)
+            self.assertEqual(fe.fps_backoff, 2.0)
+            self.assertEqual(fe.backoff, 1.0)
+            # 退避期内不再每帧重试 set_fps
+            fe.encode(img, 3000, fps=15)
+            self.assertEqual(fake_enc.set_fps.call_count, 1)
+
+    def test_capture_source_owned_false_never_rebuilds(self) -> None:
+        fake_cap = MagicMock()
+        fake_cap.working = True
+        fake_cap.consecutive_errors = 0
+        fake_cap.grab.side_effect = RuntimeError("fail")
+        src = pipeline.CaptureSource(
+            capture=fake_cap, owned=False, rebuild_on_errors=2, sleep_on_error=0.0,
+        )
+        with patch.object(pipeline, "CaptureManager") as cm:
+            self.assertIsNone(src.grab())
+            self.assertIsNone(src.grab())
+            cm.assert_not_called()
+        src.close()
+        fake_cap.close.assert_called_once()
+
+    def test_still_gate_edge_callback_and_pipeline_params(self) -> None:
+        edges: list[bool] = []
+        gate = pipeline.StillGate(point_thr=10, ratio_thr=0.005, quiet_s=0.0, on_edge=edges.append)
+        img = np.zeros((32, 32, 3), dtype=np.uint8)
+        self.assertTrue(gate.check(img))
+        self.assertFalse(gate.check(img))
+        self.assertFalse(gate.check(img))
+        self.assertEqual(edges, [True])
+
+        cfg: dict[str, Any] = {
+            "host": {
+                "fps": "bad",
+                "codec": {"min_bitrate_kbps": 5000, "max_bitrate_kbps": 1000},
+            }
+        }
+        params = pipeline.PipelineParams.from_config(cfg)
+        self.assertEqual(params.base_fps, 30)
+        self.assertEqual(params.min_bitrate, 1_000_000)
+        self.assertEqual(params.max_bitrate, 5_000_000)

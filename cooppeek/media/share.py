@@ -1,0 +1,337 @@
+# -*- coding: utf-8 -*-
+"""观看端共享上传会话：按需采集/暂停、质量反馈 ABR 与关键帧应答。"""
+
+from __future__ import annotations
+
+import threading
+import time
+from typing import Any
+
+from cooppeek.core.config import cfg_section, normalize_region, safe_float, safe_int
+from cooppeek.core.logging import get_logger
+from cooppeek.media.capture import FrameBGR, encode_bgr
+from cooppeek.media.codec import VideoEncoder
+from cooppeek.media.pipeline import CaptureSource, FrameEncoder, StillGate
+from cooppeek.protocol.framing import SeqCounter, pack_frame, pack_video
+from cooppeek.protocol.messages import QualityFeedback, feedback_is_stuck, parse_feedback
+
+_FB_DROP_COOLDOWN_S = 10.0
+_FB_RESTORE_S = 30.0
+_FB_RESTORE_STEP = 1.3
+_FB_DROP_STEP = 0.7
+
+
+class ScreenShareSession:
+    """成员端屏幕共享上传器：独立线程运行采集→静止门控→编码→发送。"""
+
+    def __init__(
+        self,
+        sock: Any,
+        tx_lock: threading.Lock,
+        cfg: dict[str, Any] | None,
+        name: str,
+        capture: Any = None,
+    ) -> None:
+        self._sock = sock
+        self._tx = tx_lock
+        self._name = name
+        self._stop = threading.Event()
+        self._key_evt = threading.Event()
+        # 默认置位：未收到 SHARE_DEMAND 暂停前照常上传，避免无人通知时永远黑屏。
+        self._demand = threading.Event()
+        self._demand.set()
+
+        host_cfg = cfg_section(cfg, "host")
+        capture_cfg = cfg_section(host_cfg, "capture")
+        codec_cfg = cfg_section(host_cfg, "codec")
+        perf_cfg = cfg_section(host_cfg, "perf")
+        still_cfg = cfg_section(perf_cfg, "still")
+
+        self._backend = str(capture_cfg.get("backend", "mss") or "mss")
+        self._monitor = safe_int(capture_cfg.get("monitor", 1), 1, 1)
+        self._region = normalize_region(capture_cfg.get("region"))
+        self._fps = safe_int(host_cfg.get("fps", 30), 30, 1, 240)
+        self._quality = safe_int(host_cfg.get("jpeg_quality", 80), 80, 1, 100)
+        self._target_width = safe_int(codec_cfg.get("target_width", 854) or 0, 854, 0)
+        self._encoder_sel = str(codec_cfg.get("encoder", "auto") or "auto")
+        self._bitrate = safe_int(codec_cfg.get("bitrate_kbps", 2500), 2500, 64) * 1000
+        self._cfg_bitrate = self._bitrate
+        self._min_bitrate = min(
+            self._cfg_bitrate,
+            safe_int(codec_cfg.get("min_bitrate_kbps", 400), 400, 64) * 1000,
+        )
+        self._fb_stuck_at = 0.0
+        self._fb_changed_at = 0.0
+        self._keyint = safe_int(codec_cfg.get("keyint", 60), 60, 1, 3600)
+        self._preset = str(codec_cfg.get("preset", "") or "")
+        self._still_enabled = bool(still_cfg.get("enabled", False))
+        probe_fps = safe_int(still_cfg.get("probe_fps", 5), 5, 1, 240)
+        self._probe_interval = 1.0 / probe_fps
+        still_frames = safe_int(still_cfg.get("still_frames", 3), 3, 1, 600)
+        self._quiet_s = still_frames * self._probe_interval
+        self._point_thr = safe_int(still_cfg.get("point_thr", 10), 10, 0, 255)
+        self._ratio_thr = safe_float(still_cfg.get("ratio_thr", 0.005), 0.005, 0.0, 1.0)
+
+        self._cap = capture
+        self._cap_owned = capture is None
+        self._src: CaptureSource | None = None
+        self._fe = FrameEncoder(
+            fps=self._fps,
+            bitrate=self._bitrate,
+            keyint=self._keyint,
+            encoder_sel=self._encoder_sel,
+            preset=self._preset,
+            target_width=self._target_width,
+            quality=self._quality,
+            name=name,
+            on_build=self._on_encoder_built,
+        )
+        self._thread: threading.Thread | None = None
+        self._seq = SeqCounter()
+        self.exit_reason: str | None = None
+
+    def start(self) -> ScreenShareSession:
+        if self._thread is not None and self._thread.is_alive():
+            return self
+        self._stop.clear()
+        self.exit_reason = None
+        self._thread = threading.Thread(target=self._run, name="share-upload", daemon=True)
+        self._thread.start()
+        return self
+
+    def signal_stop(self) -> None:
+        self._stop.set()
+
+    def stop(self) -> None:
+        self.signal_stop()
+        th = self._thread
+        if th is not None:
+            th.join(timeout=2.0)
+            if th.is_alive():
+                # 线程可能正阻塞在有界 sendall，资源交由线程 finally 释放，防止并发析构。
+                return
+        self._thread = None
+        self._close_resources()
+
+    def request_keyframe(self) -> None:
+        self._key_evt.set()
+
+    def set_demand(self, active: bool) -> None:
+        """按需共享开关：无人订阅时暂停采集与编码但保持连接和最后一帧缓存。"""
+        if active:
+            self._demand.set()
+        else:
+            self._demand.clear()
+
+    def apply_feedback(self, fb: QualityFeedback | dict[str, Any] | None) -> int | None:
+        """收到卡顿反馈时按冷却步进下调码率；返回新码率(Kbps)或 None。"""
+        parsed = fb if isinstance(fb, QualityFeedback) else parse_feedback(fb)
+        if not feedback_is_stuck(parsed):
+            return None
+        now = time.monotonic()
+        self._fb_stuck_at = now
+        if now - self._fb_changed_at < _FB_DROP_COOLDOWN_S:
+            return None
+        new_b = max(self._min_bitrate, int(self._bitrate * _FB_DROP_STEP))
+        if new_b >= self._bitrate:
+            return None
+        self._bitrate = new_b
+        self._fb_changed_at = now
+        get_logger().info("频道[%s] 观看端反馈卡顿，上行码率降至 %d Kbps", self._name, new_b // 1000)
+        return new_b // 1000
+
+    def _maybe_restore_bitrate(self, now: float | None = None) -> int | None:
+        cur = time.monotonic() if now is None else now
+        if not self._fb_stuck_at or (cur - self._fb_stuck_at) < _FB_RESTORE_S:
+            return None
+        if self._bitrate >= self._cfg_bitrate:
+            self._fb_stuck_at = 0.0
+            return None
+        new_b = min(self._cfg_bitrate, int(self._bitrate * _FB_RESTORE_STEP))
+        self._bitrate = new_b
+        self._fb_stuck_at = cur
+        get_logger().info("频道[%s] 观看端反馈已恢复，上行码率回升至 %d Kbps", self._name, new_b // 1000)
+        return new_b // 1000
+
+    @property
+    def alive(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def _run(self) -> None:
+        log = get_logger()
+        src = CaptureSource(
+            self._backend,
+            self._monitor,
+            self._region,
+            capture=self._cap,
+            owned=self._cap_owned,
+            name=self._name,
+            none_rebuild_s=5.0,
+            sleep_on_none=min(0.01, 1.0 / self._fps),
+        )
+        self._src = src
+        if not src.working():
+            log.error("频道[%s] 共享采集器无可用后端（dxgi/mss 均失败），已停止", self._name)
+            self.exit_reason = "采集后端不可用（dxgi/mss 均失败）"
+            self._close_resources()
+            return
+
+        interval = 1.0 / self._fps
+        gate = (
+            StillGate(self._point_thr, self._ratio_thr, self._quiet_s)
+            if self._still_enabled
+            else None
+        )
+        last_frame: FrameBGR | None = None
+        last_packed: bytes | None = None
+        last_is_video = False
+        try:
+            while not self._stop.is_set():
+                t0 = time.perf_counter()
+                if not self._demand.is_set():
+                    if self._key_evt.is_set() and last_packed is not None:
+                        if self._send_key_response(last_frame, last_packed, last_is_video):
+                            self._key_evt.clear()
+                    # 使用可中断等待，停止或有需求唤醒时零延迟退出。
+                    self._stop.wait(min(0.1, interval))
+                    continue
+                self._maybe_restore_bitrate()
+                ts_us = time.time_ns() // 1000
+                key_wanted = self._key_evt.is_set()
+                bgr = src.grab()
+                if bgr is None:
+                    if key_wanted and last_packed is not None:
+                        if self._send_key_response(last_frame, last_packed, last_is_video):
+                            self._key_evt.clear()
+                    continue
+                changed = gate.check(bgr) if gate is not None else True
+                if changed:
+                    res = self._encode_send(bgr, ts_us, force_key=key_wanted)
+                    if res is not None:
+                        last_frame, last_packed, last_is_video = res
+                        if key_wanted:
+                            self._key_evt.clear()
+                    remain = interval - (time.perf_counter() - t0)
+                    if remain > 0:
+                        self._stop.wait(remain)
+                    continue
+                if key_wanted and last_packed is not None:
+                    if self._send_key_response(last_frame, last_packed, last_is_video):
+                        self._key_evt.clear()
+                wait = self._probe_interval if (gate is not None and gate.in_still) else interval
+                remain = wait - (time.perf_counter() - t0)
+                if remain > 0:
+                    self._stop.wait(remain)
+        finally:
+            if self.exit_reason is None and not self._stop.is_set():
+                self.exit_reason = "上传线程意外结束（采集或编码链路失效）"
+            self._close_resources()
+
+    def _close_resources(self) -> None:
+        self._fe.close()
+        if self._src is not None:
+            self._src.close()
+            self._src = None
+            self._cap = None
+        elif self._cap is not None:
+            try:
+                self._cap.close()
+            except Exception:
+                pass
+            self._cap = None
+
+    def _on_encoder_built(self, enc: VideoEncoder, w: int, h: int, bitrate: int) -> None:
+        get_logger().info(
+            "频道[%s] 共享编码器: %s（%dx%d，%d Kbps）",
+            self._name, enc.name, w, h, bitrate // 1000,
+        )
+
+    def _encode_send(
+        self,
+        bgr: FrameBGR,
+        ts_us: int,
+        force_key: bool = False,
+    ) -> tuple[FrameBGR, bytes, bool] | None:
+        ef = self._fe.encode(
+            bgr,
+            ts_us,
+            force_key=force_key,
+            scale=1.0,
+            quality=self._quality,
+            fps=self._fps,
+            bitrate=self._bitrate,
+        )
+        if ef is None:
+            return None
+        if ef.is_video:
+            msg = pack_video(
+                ef.data,
+                ef.ts,
+                keyframe=ef.is_key,
+                codec=ef.codec_id,
+                seq=self._seq.next(),
+            )
+        else:
+            msg = pack_frame(ef.data, ts_us)
+        if not self._send_msg(msg):
+            return None
+        return ef.frame, msg, ef.is_video
+
+    def _send_key_response(
+        self,
+        last_frame: FrameBGR | None,
+        last_packed: bytes | None,
+        last_is_video: bool,
+    ) -> bool:
+        if last_packed is None:
+            return False
+        if last_is_video and last_frame is not None:
+            res, err = self._fe.force_idr(last_frame)
+            if err is not None:
+                get_logger().warning("频道[%s] 静止期强制 IDR 失败: %s", self._name, err)
+                return False
+            if res is None:
+                # 编码器不可用或 pre-roll 未出包：仅走自包含 JPEG 兜底，不误发无参考 P 帧。
+                return self._send_jpeg_cached(last_frame)
+            nal, is_key, _ms, out_ts = res
+            if not is_key or self._fe.encoder is None:
+                return False
+            pkt = pack_video(
+                nal,
+                out_ts,
+                keyframe=True,
+                codec=self._fe.encoder.codec_id,
+                seq=self._seq.next(),
+            )
+            if self._send_msg(pkt):
+                get_logger().info("频道[%s] 静止期响应关键帧请求（%d 字节）", self._name, len(nal))
+                return True
+            return False
+        return self._send_msg(last_packed)
+
+    def _send_jpeg_cached(self, frame: FrameBGR | None) -> bool:
+        if frame is None:
+            return False
+        try:
+            jpeg, _ms = encode_bgr(frame, 1.0, self._quality, 0)
+        except Exception as exc:
+            get_logger().warning("频道[%s] 缓存帧 JPEG 回退编码失败: %s", self._name, exc)
+            return False
+        return self._send_msg(pack_frame(jpeg, time.time_ns() // 1000))
+
+    def _send_msg(self, msg: bytes) -> bool:
+        """在写锁内临时收紧发送超时，并在 finally 还原接收循环的阻塞基线。"""
+        try:
+            with self._tx:
+                prev = self._sock.gettimeout()
+                try:
+                    self._sock.settimeout(5.0)
+                    self._sock.sendall(msg)
+                finally:
+                    self._sock.settimeout(prev)
+            return True
+        except OSError as exc:
+            get_logger().warning("频道[%s] 共享发送失败，已停止: %s", self._name, exc)
+            self.exit_reason = "发送失败（连接已断）: %s" % exc
+            self._stop.set()
+            return False
