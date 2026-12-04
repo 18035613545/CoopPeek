@@ -1,87 +1,51 @@
 # AGENTS.md
 
-联机一眼 CoopPeek —— Windows 平台的联机队友实时画面共享小工具（队友端采集并做 H.264/HEVC 编码，主控端解码播放）。v2.0.0（开发中；曾以「队友视野 TeamVision」为名发布 v1.5.0）。
+联机一眼 CoopPeek —— Windows 平台的联机队友实时画面共享小工具（队友端采集并做 H.264/HEVC 编码，主控端解码播放）。v3.0.0（分层包架构 + 纯 PySide6 界面 + CP03 纯挑战应答协议）。
 
 ## 环境与命令
 
-- 安装依赖: `setup.bat`(建 conda 环境 `fps-screen` / Python 3.10 + `pip install -r requirements.txt`);国内镜像用 `setup.bat --mirror`
-- 运行: `python host.py`(共享端,默认监听 127.0.0.1:5700)/ `python viewer.py`(主控端)
-- 打包: `build_exe.bat` → `build_installer.bat` → `sign_exe.ps1`(可选;仅当配置 `TEAMVIEW_PFX` 时签名,否则跳过并说明"产物未签名")
+- 安装依赖: `setup.bat`（建 conda 环境 `fps-screen` / Python 3.10 + `pip install -r requirements.txt`）；国内镜像用 `setup.bat --mirror`
+- 运行: `python host.py`（共享端，默认监听 127.0.0.1:5700；加 `--console` 无界面运行）/ `python viewer.py`（主控端；可带 `--addr host:port`）
+- 打包: `build_exe.bat` → `build_installer.bat` → `sign_exe.ps1`（可选；仅当配置 `TEAMVIEW_PFX` 时签名，否则跳过）
 - 测试: `run_tests.bat`
-- Lint: `ruff check *.py tests ui`(口径**只在 CI 的调用清单里**,本地照抄它;范围与豁免理由见 `pyproject.toml` 顶部)
-- 类型检查: `python -m mypy`(覆盖 `pyproject.toml` 的 `files = ["common.py","codec.py","pipeline.py","ui_common.py"]`,另把 `screen.py` 作为 codec 的依赖做符号解析)
-  **注意实际保护面**:这 5 个模块的 143 个 `def` **没有一个带返回注解**(本轮实测:common 55 / codec 29 / pipeline 25 / ui_common 7 / screen 27),mypy 默认不开 `--check-untyped-defs`,未注解的函数体**不进类型检查**——即当前查的是模块级语句与少量注解位置,"检查 4 个模块"的保护面比它听起来小得多。
+- Lint: `ruff check host.py viewer.py gen_assets.py cooppeek scripts tests`（与 CI 保持一致，无历史 `per-file-ignores` 豁免）
+- 类型检查: `python -m mypy`（覆盖 `cooppeek/` 全包及根入口 `host.py`、`viewer.py`，启用 `check_untyped_defs = true` 与 `disallow_untyped_defs = true`）
+- 界面预览截图: `python scripts/ui_shots.py`（输出至 `docs/ui-preview/rendered/`，使用原生字体 + `WA_DontShowOnScreen`）
 
-## 目录
+## 目录结构（v3.0）
 
-- `tests/` —— 73 个 `test*.py` 单测;另有 4 个不进 CI 的重负载脚本(`e2e_multiview.py`、`e2e_signalwin.py`、`soak_viewer_8h.py`、`stress_max_clients.py`)
-- `docs/` —— 中文文档;`docs/audit/` 是按模块(auth / capture / cfg / codec / dist / doc / net / test / ui)分列的审计记录
-- `assets/` —— 图标与启动图(`splash.png`),由 `gen_assets.py` 生成
-- `ui/` —— **PySide6 UI 包**(v2.1 起)。`tokens.py` 设计令牌(色/字号/间距/圆角)、`theme.py` 拼 QSS 与字体、`widgets.py` 基础控件、`dialogs.py` 对话框、`splash.py` 启动画面、`dpi.py` DPI 交接;`ui/viewer/`(悬浮窗 `overlay.py` / 控制台 `panel.py` / 装配 `app.py` / UI 端口 `port.py`)与 `ui/host/`(控制台 `console.py`)分列两端。**UI 只能在主线程操作**,工作线程一律经 `port.ViewerPort.post_ui` 入队由主线程 `QTimer` 排空
-- 根目录平铺模块,**不是 Python 包**(无 `__init__.py`):`common.py` 公共库、`host.py` 共享端、`viewer.py` 主控端、`screen.py` 采集、`codec.py` 编解码、`pipeline.py` 传输,另有 `share.py` / `logger.py` / `update_check.py` / `ui_common.py`
-- `*.spec` 是 PyInstaller 配置,`installer.iss` 是 Inno Setup 安装包脚本
+- `cooppeek/` —— 核心分层 Python 包（全部模块 100% PEP 484 严格类型注解，零 Tkinter 依赖）：
+  - `cooppeek/core/` —— `constants.py`、`paths.py`、`logging.py`、`config.py`、`win32.py`、`diag.py`、`update.py`
+  - `cooppeek/protocol/` —— `messages.py`（`Act` 枚举、统一 `RoomState`、`QualityFeedback`）、`framing.py`（游标压缩 `RecvBuffer`、v3 `CP03/OK03` 握手与消息泵）、`auth.py`（PBKDF2 + HMAC-SHA256 挑战应答与 `AccountStore`）、`invite.py`（`CP3:` 邀请码编解码与 frpc 配置解析）
+  - `cooppeek/media/` —— `capture.py`（DXGI + mss 采集与几何追踪）、`codec.py`（低延迟切片线程解码 + NVENC/QSV/AMF/x264 编码）、`pipeline.py`（四阶段流水线 + 静止门控）、`share.py`（队友按需上行共享会话）
+  - `cooppeek/host/` —— `client.py`（令牌桶限速与慢客户端独立发送）、`frp.py`（SakuraFrp 生命周期与存活性复位）、`runtime.py`（并发状态、单发送者合并房间广播）、`server.py`（TCP 服务端、v3 认证、零拷贝路由、ABR）
+  - `cooppeek/viewer/` —— `port.py`（UI 端口协议）、`channel.py`（事件驱动接收/解码/延迟 P50-P95/反馈）、`hotkeys.py`（Win32 全局热键）、`controller.py`（无头频道/布局/去抖落盘控制器）
+  - `cooppeek/ui/` —— KOOK/Discord 精修暗色 PySide6 界面：`tokens.py`（WCAG 对比度锁）、`theme.py`、`dpi.py`、`splash.py`、`widgets.py`（含自绘零分配 `VideoCanvas` 与 `ToggleSwitch`）、`dialogs.py`（含 `WA_ShowWithoutActivating` 邀请条）、`overlay.py`、`viewer_panel.py`、`viewer_app.py`、`host_console.py`
+- 根目录极薄入口: `host.py`、`viewer.py`、`gen_assets.py`、`cooppeek-host.spec`、`cooppeek-viewer.spec`、`installer.iss`、`version_info.txt`
+- `tests/` —— 按领域组织的单元测试包（`core/`、`protocol/`、`media/`、`host/`、`viewer/`、`ui/`、`dist/`），以及 4 个不进 CI 的手工压测脚本（`e2e_multiview.py`、`e2e_signalwin.py`、`soak_viewer_8h.py`、`stress_max_clients.py`）
+- `assets/` —— `app.ico` 与 `splash.png`，由 `gen_assets.py` 生成并内嵌进可执行产物
 
-## 测试约定(踩过坑,别改)
+## 测试约定
 
-- **只能** `python -m unittest discover -s tests -p "test*.py"`,且工作目录必须是仓库根。
-  `tests/` 直接 `import common` / `import host`,没有 `conftest.py`、`pytest.ini`、`__init__.py`。
-  因此 `pytest tests\` 会 `ModuleNotFoundError: common`;`python tests\test_x.py` 会静默收集 0 条测试却返回成功。
-- 单条: `python -m unittest tests.test_item57_buffer`
-- `run_tests.bat` 里的 `TV_CI_NO_CONDA=1` 让它在没有 `fps-screen` 环境时退回当前 python(CI 专用);本机不要定义它。
-- `run_tests.bat` 是测试口径的**唯一来源**,CI 直接调它,不要在别处再复制一份命令。
-
-## CI 的实际覆盖范围(比看上去窄)
-
-`.github/workflows/test.yml` 名为 `tests`。触发条件:push 到 `main`、开 PR、**手动 `workflow_dispatch`**、
-以及打 `v*` tag(第 12 轮补的 `workflow_dispatch` 与 tag 触发)。
-`unit` job 只做四件事:装依赖 → `ruff check *.py tests ui` → `python -m mypy` → `cmd /c run_tests.bat`。
-
-另有 `package` job(第 12 轮新增):**只**在 `workflow_dispatch` 或 `v*` tag 时跑,不挂 PR
-(一次完整打包约 10 分钟)。它把 PyInstaller → Inno Setup 这条链拉进 CI:
-装依赖 → 补 `vendor/`(dxcam 钉在 DXcam 的 `v0.3.0` tag)→ 出两个 exe →
-校验产物(av 的 FFmpeg DLL 必须在)→ ISCC 编安装包 → 校验产物。
-**不含签名**(需要证书)与 `frpc.exe`(第三方产物)。
-
-由此推出两条容易踩的推论:
-
-1. 改了 lint/类型检查清单之外的目录,那道门不会替你查。`tests/` 曾在清单外待了很久,
-   实测积了 89 处违规(含 `F821` 未定义名),2026-10-10 才纳入 `ruff`,**纳入前它一直是盲区**。
-2. 打包链现在有了一道 CI 门,但**签名与产物内容的人工核验仍在 CI 之外**——
-   `package` job 验的是"能编出来",不是"编出来的东西对"(第 9 轮我往 `installer.iss`
-   写进一条 Inno 不存在的指令,单测与 lint 全绿,直到真正编译安装包才炸;
-   那条链当时连一道自动化的门都没有,现在至少有一道)。
+- 统一使用 `python -m unittest discover -s tests -p "test*.py"`（工作目录为仓库根），`tests/` 下每个领域子目录必须保留 `__init__.py`。
+- `run_tests.bat` 是测试口径唯一来源，CI 通过 `TV_CI_NO_CONDA=1` 直接调用它。
+- 单模块测试示例: `python -m unittest tests.host.test_server`
 
 ## 环境陷阱
 
-- **`time.monotonic()` 在 Windows 返回的是开机以来的秒数**,不是墙钟。任何构造"距上次收包 N 秒"的对象(`host.ClientInfo.last_rx_at`)的测试,都必须显式把该时间戳钉到确定值,否则本机 uptime 一长就永远绿、CI 那台刚开机的机器必挂。
-  真实案例:`tests/test_bugfix_20260920_t02_recvloop.py::TestAccountingCallbacks::test_msg_timeout_floor_is_honoured` —— 开机不足约 16 分钟的机器上必失败。
-- 依赖 Tk 的用例自带 `SkipTest`,headless / CI 上跳过、本机会跑。本机全量通过 ≠ CI 全量通过。
-- **Qt 控件只能在主线程操作**(v2.1)。Tk 时代工作线程碰控件只是"未定义行为",Qt 下是**随机崩溃**,且常在退出时崩、被误当成别的问题。工作线程只 `ViewerPort.post_ui` 入队,由主线程 `QTimer` 排空。
-- **DPI 声明的返回值不可信**(v2.1 实测):`common.enable_dpi_awareness()` 返回 `True` 并不等于进程升到了 PerMonitorV2——它的第二级回退 `SetProcessDpiAwareness(2)` 在进程**已经是 PER_MONITOR** 时同样返回 S_OK。唯一可信判据是复查上下文等级(见 `ui/dpi.py` 的 `declared_per_monitor_v2`)。
-  若宿主程序(如 Windows Terminal)已把子进程锁在非 V2 等级,`SetProcessDpiAwarenessContext(-4)` 与 Qt 的声明**都会失败**,调换顺序救不回来——那不是代码缺陷,不要为此反复改调用顺序。
-- `requirements.txt` 全部钉死 `>=下界,<上界`,并逐条注释了原因(尤其 opencv-python-headless 需要 numpy2 才有可用 wheel)。**不要随手升级或去掉上下界。**
+- **`time.monotonic()` 在 Windows 返回开机秒数**：测试中构造历史时间戳时必须显式传入确定时间戳或 mock，不可依赖宿主机长 uptime。
+- **Qt 控件只能在主线程操作**：工作线程一律经 `ViewerPort` / Qt `QueuedConnection` 信号回投主线程。
+- **`QImage` 缓冲所有权与 4 字节行对齐**：严禁直接传 numpy 裸指针给 `QImage(...)`（非 4 字节对齐宽度如 `854*3=2562` 会直接触发 `0xC0000409` 访问冲突）。统一通过 `cooppeek/ui/widgets.py` 的 `VideoCanvas` 复用自有 `QImage(w, h, Format_BGR888)` 按 `bytesPerLine()` 写入。
+- **DPI 感知复查**：以 `cooppeek/ui/dpi.py` 的 `declared_per_monitor_v2()` 复查实际上下文为准，不可仅凭 `enable_dpi_awareness()` 返回 `True` 下结论。
+- **`requirements.txt` 版本上下界**：保持既有上下界约束，不随意移除。
 
-## 编码
+## 编码与风格
 
-- `*.bat` 是 **ANSI / GBK(cp936)** —— 脚本头 `chcp 936`,必须保持这样。改成 UTF-8 + `chcp 65001` 会在中文版 cmd 上乱码。读写 `.bat` 一律按 cp936。
-- 其余全部文件(`*.py` / `*.md` / `*.yml` / `*.toml`)是 **UTF-8 无 BOM**。
-- 每个 `.py` 首行保留 `# -*- coding: utf-8 -*-`(仓库既有约定,ruff `UP009` 已就此豁免)。
+- `*.bat` 必须保持 **ANSI / GBK（cp936）** 与 `chcp 936`。
+- 其余文本文件均为 **UTF-8 无 BOM**；所有 `.py` 首行保留 `# -*- coding: utf-8 -*-`。
+- 注释与文档字符串使用中文并写明原因；日志与异常消息统一使用 `%` 风格并经 `cooppeek.core.logging.get_logger()` 输出。
 
-## 代码风格
+## 安全与提交
 
-- 注释和文档字符串一律中文,写清"为什么"而不是"做了什么";改动沿用同文件既有风格。
-- ruff 配置在 `pyproject.toml`:target py310、line-length 100、`select = [E, F, W, I, UP, B]`。
-  `E501`(行宽)和 `UP031`(`%` → f-string)是**有意豁免**:中文注释普遍超长,全仓统一用 `%` 风格写日志和异常消息。
-- 日志统一走 `logger.py`。
-
-## 安全
-
-- 以下含明文 frp token / 口令哈希 / 私钥,已被 `.gitignore` 挡住,**任何情况下不要提交**:`config.json*`、`accounts.json*`、`certs/`、`logs/`、`vendor/`、`.workbuddy/`、`frpc.exe`、`*.e2e_bak`。
-- 本仓库是 **PUBLIC**。提交前确认不含真实内网地址、个人邮箱、本机路径。
-- 签名证书私钥**不入库**:通过 `TEAMVIEW_PFX` / `TEAMVIEW_PWD` 环境变量提供,由 `sign_exe.ps1` 在本地消费。脚本**已不生成自签证书**(自签只在本机有效,对外分发等于未签名);`certs/` 仍被 `.gitignore` 挡住,可放证书但不要提交。
-
-## 提交与分支
-
-- 默认分支是 `main`。CI 在 push 到 `main` 和开 PR 时都会触发,走 PR 更稳妥 —— 推送前就能看到结果。
-- 提交信息用 conventional commits(`feat:` / `fix:` / `docs:` / `refactor:` / `chore:`),与现有历史保持一致。
-- 推送前本地跑一次 `run_tests.bat`;推送后用 `gh run list` 看结果、`gh run view <id> --log-failed` 抓报错原文。
+- 敏感与本地产物（`config.json*`、`accounts.json*`、`certs/`、`logs/`、`vendor/`、`dist/`、`frpc.exe`）已被 `.gitignore` 忽略，任何情况下不入库。
+- 推送前运行 `ruff`、`python -m mypy` 与 `run_tests.bat`；提交信息沿用 conventional commits。

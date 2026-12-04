@@ -41,11 +41,11 @@ jobs:
           cache-dependency-path: requirements.txt
       - name: Install deps
         run: pip install -r requirements.txt
-      - name: Lint (全仓根模块 + tests + ui；范围见 pyproject.toml 顶部裁决)
+      - name: Lint (全仓源码、脚本与测试目录；配置见 pyproject.toml)
         run: |
           pip install ruff==0.16.8
-          ruff check *.py tests ui
-      - name: Type check (mypy：4 个模块的符号面；函数体未注解故不在检查范围)
+          ruff check host.py viewer.py gen_assets.py cooppeek scripts tests
+      - name: Type check (mypy 严格检查 cooppeek 全包及根入口)
         run: |
           pip install mypy==1.17.1
           python -m mypy

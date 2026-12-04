@@ -1,12 +1,12 @@
-; 联机一眼 CoopPeek v2.0.0 安装脚本 (Inno Setup 6)
+; 联机一眼 CoopPeek v3.0.0 安装脚本 (Inno Setup 6)
 ; 使用方法: 运行 build_installer.bat，或手动执行 ISCC.exe installer.iss
 
 [Setup]
 AppId={{A7D3F9E1-5B2C-4E8A-9D1F-6C4B0A2E8F11}
 AppName=联机一眼 CoopPeek
-AppVersion=2.0.0
-; 版本真源是 common.APP_VERSION：改版本时本文件的文件头注释 / AppVersion /
-; OutputBaseFilename 三处必须同步（tests/test_round9_installer.py 会逐条比对）。
+AppVersion=3.0.0
+; 版本真源是 cooppeek.core.constants.APP_VERSION：改版本时文件头注释 / AppVersion /
+; OutputBaseFilename 三处必须同步（tests/dist/test_packaging.py 会逐条比对）。
 AppPublisher=CoopPeek Team
 ; 第 102 条：默认改为**用户级安装**（{localappdata}\Programs，无需管理员）。
 ; 原来装到 {autopf}（= C:\Program Files）时，非管理员运行时既写不了 config.json
@@ -18,7 +18,7 @@ DefaultDirName={localappdata}\Programs\CoopPeek
 PrivilegesRequired=lowest
 DefaultGroupName=联机一眼
 OutputDir=dist
-OutputBaseFilename=CoopPeek-Setup-2.0.0
+OutputBaseFilename=CoopPeek-Setup-3.0.0
 SetupIconFile=assets\app.ico
 UninstallDisplayIcon={app}\cooppeek-viewer\cooppeek-viewer.exe
 Compression=lzma2
