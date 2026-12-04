@@ -1,7 +1,34 @@
 # 更新日志（Changelog）
 
 > 本文件自 2026-09-18 起维护；更早版本的"逐条"细节见
-> [`audit/`](audit/) 各模块文件与冻结对照表。版本号真源：`common.py` 的 `APP_VERSION`。
+> [`audit/`](audit/) 各模块文件与冻结对照表。版本号真源：`cooppeek/core/constants.py` 的 `APP_VERSION`。
+
+## [3.0.0] - 2026-12-04
+
+> **重大架构重构（不兼容 1.x / 2.x 旧线协议）**：本项目完成全仓分层包化、纯 PySide6 界面重写、协议纯化与打包瘦身。
+> 完整重构报告、量化对比与排坑记录见 [`v3.0-优化重构总结.md`](v3.0-优化重构总结.md)。
+
+**架构与工程化**
+
+- **六层包架构 `cooppeek/`**：将原 4,600～5,400 行的 `host.py`/`viewer.py` 及 12 个平铺根模块重构为 `cooppeek/{core,protocol,media,host,viewer,ui}`（40 个模块），根目录仅保留 70～85 行极薄启动入口；全仓净减 30,000+ 行冗余与历史垫片。
+- **零 Tkinter 残留**：彻底移除 `splash.py`、`ui_common.py`、`host_ui.py` 与测试脚本中的 Tkinter 依赖，启动屏与全部对话框统一由 PySide6 实现，并由 `tests/dist/test_packaging.py` 锁定零引用。
+- **全量严格静态门禁**：`mypy` 覆盖 `cooppeek/` 全包与 `host.py`/`viewer.py`（开启 `check_untyped_defs` 与 `disallow_untyped_defs`）；`ruff` 移除全部历史 `per-file-ignores` 豁免。
+- **领域化测试集**：原 84 个扁平测试重组为 `tests/{core,protocol,media,host,viewer,ui,dist}/`（27 模块、162 项测试），全量运行约 1.4 秒。
+
+**协议与引擎优化**
+
+- **CP03 纯挑战应答协议（v3.0）**：握手魔数升级为 `CP03`/`OK03`，邀请码前缀为 `CP3:`；移除 1.x 明文认证与 `peers`+`members` 双份冗余，统一使用 `Act.ROOM_STATE`；放开 `SHARE_REQUEST` 支持向尚未共享的 `viewer:<n>` 队友发起共享邀请；共享者下线时服务端立即将订阅观众回切 `local` 并请求关键帧。
+- **低延迟与低开销传输**：`RecvBuffer` 改为读游标压缩避免 `O(n)` 切片搬运；解码器启用 `SLICE` 切片线程；中继路由保持整包零拷贝转发。
+
+**界面与渲染优化**
+
+- **KOOK / Discord 精修暗色界面**：重构三栏观看端控制台、空态首启引导页、五页共享端控制台与自绘胶囊开关 `ToggleSwitch`；全色板由 WCAG 对比度单测锁定；共享邀请条采用 `WA_ShowWithoutActivating` 绝不抢占游戏焦点。
+- **零每帧分配 `VideoCanvas` + 事件驱动**：悬浮窗复用自有 `QImage(Format_BGR888)` 并以 `QPainter` 直绘缩放，消除 60fps 下每帧 `QPixmap` 堆分配与 CPU 缩放，安全处理非 4 字节对齐宽度及非 C 连续 PyAV 帧；网络/解码事件通过 Qt `QueuedConnection` 信号即时唤醒主线程。
+
+**打包瘦身与修复**
+
+- **PySide6 精准瘦身**：移除 `collect_all('PySide6')`，排除 WebEngine/QML/3D/Multimedia/Tk 等重模块，双端目录分别压缩至 ~240 MB（较全量收集双端合计省 700+ MB），保留 `platforms\qwindows.dll`、`av*.dll`、`dxcam`/`comtypes` 硬校验。
+- **修复 Conda ICU 遮蔽崩溃**：打包剔除 Conda 的 `icuuc.dll`/`icudt73.dll`（33 MB），解决其遮蔽 `System32\icuuc.dll` 导致冻结版 `Qt6Core` 报 `WinError 127` 无法启动的问题；两份冻结 exe 均已通过隔离 `LOCALAPPDATA` 实机冒烟测试。
 
 ## [2.0.0] - 未发布
 
