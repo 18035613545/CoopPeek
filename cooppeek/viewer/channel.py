@@ -1,0 +1,1100 @@
+# -*- coding: utf-8 -*-
+"""单频道连接、v3.0 挑战-应答认证、视频批解码、质量反馈与房间状态管理。"""
+
+from __future__ import annotations
+
+import json
+import math
+import secrets
+import socket
+import struct
+import threading
+import time
+from collections import deque
+from dataclasses import dataclass
+from typing import Any
+
+import cv2
+import numpy as np
+
+from cooppeek.core.config import cfg_section, safe_float, safe_int
+from cooppeek.core.constants import (
+    CODEC_H264,
+    CODEC_HEVC,
+    KDF_SALT_HEX_LEN,
+    MSG_FRAME,
+    MSG_VIDEO,
+    PBKDF2_ITERATIONS,
+    PROTOCOL_VERSION,
+    VIDEO_FLAG_KEY,
+)
+from cooppeek.core.logging import get_logger
+from cooppeek.core.win32 import dpapi_decrypt, dpapi_encrypt, parse_addr
+from cooppeek.media.capture import FrameBGR
+from cooppeek.media.codec import VideoDecoder
+from cooppeek.media.share import ScreenShareSession
+from cooppeek.protocol.auth import b64d, b64e, challenge_mac, derive_dk, is_hex_str
+from cooppeek.protocol.framing import (
+    RecvBuffer,
+    VideoPacket,
+    client_handshake,
+    message_pump,
+    recv_msg,
+    send_msg,
+    tune_socket,
+)
+from cooppeek.protocol.messages import (
+    Act,
+    QualityFeedback,
+    RoomMember,
+    RoomState,
+    feedback_to_dict,
+    parse_feedback,
+    parse_room_state,
+)
+from cooppeek.viewer.port import CredResult, ViewerPort
+
+_LATENCY_RING_MAX = 1800
+_GAP_WARN_THRESHOLD = 30
+_BACKLOG_LAG_MS = 600.0
+_BACKLOG_BATCH_THRESHOLD = 12
+_BACKLOG_RESYNC_GIVEUP_S = 5.0
+_KEY_REQUEST_COOLDOWN_S = 0.5
+
+
+@dataclass(slots=True)
+class ChannelSnapshot:
+    """单频道用于面板/悬浮窗展示的线程安全快照。"""
+
+    name: str
+    addr: str
+    status: str
+    auth_msg: str
+    fps: float
+    latency_ms: float
+    latency_p50: float
+    latency_p95: float
+    video_mode: bool
+    codec_name: str
+    watch_source: str
+    sharing: bool
+    backlog_ms: float
+    drop_pct: float
+    room_name: str
+    member_count: int
+
+
+class Channel:
+    """单个联机频道：独立接收/解码线程 + 零轮询事件通知 + 按需共享会话。"""
+
+    def __init__(
+        self,
+        name: str,
+        addr: str,
+        *,
+        auth: dict[str, Any] | None = None,
+        owner: ViewerPort | None = None,
+        ephemeral: bool = False,
+        auto_start: bool = True,
+    ) -> None:
+        self.name = name
+        self.addr = addr
+        self.auth: dict[str, Any] = dict(auth) if isinstance(auth, dict) else {}
+        self.owner = owner
+        self.ephemeral = bool(ephemeral)
+
+        self.username = str(self.auth.get("username", "") or "")
+        self.auth_msg = ""
+        self._auth_error_text = ""
+        self._last_auth_user = ""
+        self._password: str | None = None
+        self._prompt_blocked_until = 0.0
+        self._anon_ok = False
+        self._cred_timeout = False
+        self._cred_evicted = False
+
+        viewer_cfg = cfg_section(owner.cfg if owner is not None else {}, "viewer")
+        net_cfg = cfg_section(viewer_cfg, "net")
+        rc_cfg = cfg_section(viewer_cfg, "reconnect")
+        self._rcvbuf = safe_int(net_cfg.get("rcvbuf_kb", 4096), 4096, 0) * 1024
+        self._read_idle_s = safe_float(net_cfg.get("read_idle_s", 5.0), 5.0, 0.5, 600.0)
+        self._ping_interval = safe_float(viewer_cfg.get("ping_interval_s", 2.0), 2.0, 0.2, 600.0)
+        self._fb_interval = safe_float(viewer_cfg.get("feedback_interval_s", 3.0), 3.0, 0.0, 600.0)
+        self._backoff_base = safe_float(rc_cfg.get("base_s", 1.0), 1.0, 0.1, 600.0)
+        self._backoff_max = safe_float(rc_cfg.get("max_s", 30.0), 30.0, 0.5, 3600.0)
+        self._backoff_factor = safe_float(rc_cfg.get("factor", 2.0), 2.0, 1.0, 10.0)
+        self._retry_delay = 0.0
+
+        self._decoder = VideoDecoder()
+        self._dec_lock = threading.Lock()
+        self._got_key = False
+        self._resync = False
+        self._resync_at = 0.0
+        self._gen = 0
+        self._video_unavailable_warned = False
+        self._key_requested_at = 0.0
+
+        self.video_mode = False
+        self.cur_codec = CODEC_H264
+        self.status = "connecting"
+        self.fps = 0.0
+        self.latency_ms = 0.0
+        self.round_trip_ms = 0.0
+        self.last_frame: FrameBGR | None = None
+        self.frame_serial = 0
+        self.lock = threading.Lock()
+
+        self._tx_lock = threading.Lock()
+        self._share_lock = threading.RLock()
+        self.multiview = False
+        self._cap_event = threading.Event()
+        self.room_state: RoomState | None = None
+        self.watch_source = "local"
+        self.share_enabled = False
+        self._share: ScreenShareSession | None = None
+
+        self._running = True
+        self._stop_evt = threading.Event()
+        self._active_sock: socket.socket | None = None
+        self._share_sync_timer: threading.Timer | None = None
+        self._recv_thread: threading.Thread | None = None
+
+        self._ping_lock = threading.Lock()
+        self._ping_sent: dict[int, float] = {}
+        self._fps_times: deque[float] = deque()
+        self._latency_samples: deque[int] = deque(maxlen=5)
+        self._latency_ring: deque[tuple[float, int]] = deque(maxlen=_LATENCY_RING_MAX)
+        self._p_stats_cache: tuple[float, float, float, int] | None = None
+
+        self._lag_base_d: float | None = None
+        self._last_video_seq: int | None = None
+        self._video_seq_gaps = 0
+        self._gap_warned = False
+        self._fb_gaps = 0
+        self._fb_frames_seen = 0
+        self._fb_backlog_ms = 0.0
+        self._fb_decode_avg_ms = 0.0
+        self._fb_drop_pct = 0.0
+        self._fb_src_fps = 0.0
+        self._src_ts_samples: deque[tuple[float, int]] = deque()
+        self._fb_sent_at = 0.0
+
+        if auto_start:
+            self.start()
+
+    def start(self) -> None:
+        if self._recv_thread is not None and self._recv_thread.is_alive():
+            return
+        self._running = True
+        self._stop_evt.clear()
+        self._recv_thread = threading.Thread(
+            target=self._receiver_loop, name="channel-recv-%s" % self.name, daemon=True,
+        )
+        self._recv_thread.start()
+
+    def request_stop(self) -> None:
+        """非阻塞第一阶段停止：置位退出事件、取消定时器和共享上传。"""
+        self._running = False
+        self._stop_evt.set()
+        if self._share_sync_timer is not None:
+            self._share_sync_timer.cancel()
+        with self._share_lock:
+            if self._share is not None:
+                self._share.signal_stop()
+        sock = self._active_sock
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def stop(self) -> None:
+        """完整停止频道并回收解码器与共享会话资源。"""
+        self.request_stop()
+        self._stop_share()
+        th = self._recv_thread
+        if th is not None and th is not threading.current_thread():
+            th.join(timeout=2.0)
+        with self._dec_lock:
+            self._decoder.close()
+
+    # ---------- 对外状态与控制 ----------
+
+    @property
+    def codec_label(self) -> str:
+        if not self.video_mode:
+            return "JPEG" if self.fps > 0 else "—"
+        return "HEVC" if self.cur_codec == CODEC_HEVC else "H.264"
+
+    @property
+    def room_members(self) -> list[RoomMember]:
+        with self.lock:
+            return list(self.room_state.members) if self.room_state is not None else []
+
+    @property
+    def room_name(self) -> str:
+        with self.lock:
+            return self.room_state.room_name if self.room_state is not None else ""
+
+    @property
+    def sharer_members(self) -> list[RoomMember]:
+        return [m for m in self.room_members if m.sharing]
+
+    def effective_latency_ms(self) -> float:
+        if self.round_trip_ms > 0.0:
+            return self.round_trip_ms / 2.0
+        return self.latency_ms
+
+    def get_frame(self) -> tuple[int, FrameBGR | None]:
+        with self.lock:
+            return self.frame_serial, self.last_frame
+
+    def snapshot(self) -> ChannelSnapshot:
+        p50, p95, _ = self.latency_percentiles()
+        with self.lock:
+            fps = self.fps
+            lat = self.effective_latency_ms()
+            status = self.status
+            auth_msg = self.auth_msg
+            watch_src = self.watch_source
+            rname = self.room_state.room_name if self.room_state else ""
+            mcount = len(self.room_state.members) if self.room_state else 0
+        return ChannelSnapshot(
+            name=self.name,
+            addr=self.addr,
+            status=status,
+            auth_msg=auth_msg,
+            fps=fps,
+            latency_ms=lat,
+            latency_p50=p50,
+            latency_p95=p95,
+            video_mode=self.video_mode,
+            codec_name=self.codec_label,
+            watch_source=watch_src,
+            sharing=self.share_enabled and self.share_alive,
+            backlog_ms=self._fb_backlog_ms,
+            drop_pct=self._fb_drop_pct,
+            room_name=rname,
+            member_count=mcount,
+        )
+
+    @property
+    def share_alive(self) -> bool:
+        sess = self._share
+        return sess is not None and sess.alive
+
+    def check_share_health(self) -> str | None:
+        """巡检共享会话是否意外退出；若已终止则同步发 UNSHARE 并返回原因。"""
+        with self._share_lock:
+            sess = self._share
+            if not self.share_enabled or sess is None or sess.alive:
+                return None
+            reason = sess.exit_reason or "共享会话意外终止"
+            self._share = None
+            self.share_enabled = False
+        sock = self._active_sock
+        if sock is not None:
+            try:
+                self._send_locked(sock, {"action": Act.UNSHARE.value}, timeout=1.2)
+            except OSError:
+                pass
+        return reason
+
+    def switch_source(self, source: str) -> bool:
+        """切换当前订阅源（local / peer:<n>），异步请求关键帧并作废旧源帧。"""
+        source = source or "local"
+        with self.lock:
+            prev = self.watch_source
+            if source == prev:
+                return True
+            self.watch_source = source
+            self.frame_serial += 1
+            self.last_frame = None
+            self._reset_stats_locked()
+        self._got_key = False
+        self._resync = False
+        self._resync_at = 0.0
+        self._last_video_seq = None
+        self._video_seq_gaps = 0
+        self._gap_warned = False
+        self._gen += 1
+        with self._dec_lock:
+            self._decoder.reset()
+        sock = self._active_sock
+        if sock is not None:
+            try:
+                self._send_locked(sock, {"action": Act.WATCH.value, "source": source}, timeout=1.2)
+            except OSError:
+                with self.lock:
+                    self.watch_source = prev
+                return False
+            try:
+                self._send_locked(sock, {"action": Act.REQ_KEYFRAME.value, "t": time.time_ns()}, timeout=1.2)
+            except OSError:
+                pass
+        self._notify_status()
+        return True
+
+    def request_member_share(self, member_id: str) -> bool:
+        """向房间内指定成员发送"请开启屏幕共享"请求。"""
+        sock = self._active_sock
+        if sock is None or not member_id:
+            return False
+        try:
+            self._send_locked(
+                sock, {"action": Act.SHARE_REQUEST.value, "target": member_id}, timeout=1.2,
+            )
+            return True
+        except OSError:
+            return False
+
+    def set_share(self, enabled: bool) -> tuple[bool, str]:
+        """开启或停止本机向当前频道共享屏幕。"""
+        want = bool(enabled)
+        self.share_enabled = want
+        if not want:
+            self._stop_share()
+            sock = self._active_sock
+            if sock is not None:
+                try:
+                    self._send_locked(sock, {"action": Act.UNSHARE.value}, timeout=1.2)
+                except OSError:
+                    pass
+            return True, "已停止共享屏幕"
+        sock = self._active_sock
+        if sock is None:
+            return False, "尚未连接到共享端，连上后将自动开启共享"
+        if not self.multiview:
+            self._cap_event.wait(timeout=2.0)
+        if not self.multiview:
+            self.share_enabled = False
+            return False, "服务端未确认支持多人共享"
+        return self._start_share(sock)
+
+    def _start_share(self, sock: socket.socket) -> tuple[bool, str]:
+        with self._share_lock:
+            if self._share is not None and self._share.alive:
+                return True, "正在共享屏幕"
+            cfg = self.owner.cfg if self.owner is not None else {}
+            sess = ScreenShareSession(sock, self._tx_lock, cfg, self.name)
+            sess.start()
+            self._share = sess
+        return True, "已开始共享屏幕"
+
+    def _stop_share(self) -> None:
+        with self._share_lock:
+            old, self._share = self._share, None
+        if old is not None:
+            old.stop()
+
+    def _share_sync_after_connect(self, sock: socket.socket) -> None:
+        if not self._running or not self.share_enabled or self._active_sock is not sock:
+            return
+        if self.multiview:
+            self._start_share(sock)
+
+    def request_keyframe(self) -> None:
+        with self._share_lock:
+            sess = self._share
+        if sess is not None:
+            sess.request_keyframe()
+
+    # ---------- 内部通知 ----------
+
+    def _notify_frame(self) -> None:
+        if self.owner is not None:
+            try:
+                self.owner.notify_frame(self)
+            except Exception:
+                pass
+
+    def _notify_status(self) -> None:
+        if self.owner is not None:
+            try:
+                self.owner.notify_status(self)
+            except Exception:
+                pass
+
+    def _notify_room(self) -> None:
+        if self.owner is not None:
+            try:
+                self.owner.notify_room_changed(self)
+            except Exception:
+                pass
+
+    def _invalidate_media(self) -> None:
+        with self.lock:
+            self.frame_serial += 1
+            self.last_frame = None
+            self._reset_stats_locked()
+        self._last_video_seq = None
+        self._video_seq_gaps = 0
+        self._gap_warned = False
+        self._notify_status()
+
+    # ---------- 统计与反馈 ----------
+
+    def _note_no_media(self) -> None:
+        now = time.monotonic()
+        with self.lock:
+            cutoff = now - 1.0
+            while self._fps_times and self._fps_times[0] <= cutoff:
+                self._fps_times.popleft()
+            self.fps = float(len(self._fps_times))
+
+    def _reset_stats_locked(self) -> None:
+        self._lag_base_d = None
+        self.round_trip_ms = 0.0
+        self.latency_ms = 0.0
+        self.fps = 0.0
+        self._fps_times.clear()
+        self._latency_samples.clear()
+        self._latency_ring.clear()
+        self._p_stats_cache = None
+        self._src_ts_samples.clear()
+        self._fb_backlog_ms = 0.0
+        self._fb_drop_pct = 0.0
+        self._fb_src_fps = 0.0
+        self._fb_gaps = 0
+        self._fb_frames_seen = 0
+
+    def _store_frame(self, frame: FrameBGR, ts_us: int) -> None:
+        now = time.monotonic()
+        latency_us = time.time_ns() // 1000 - ts_us
+        fresh = 0 <= latency_us <= 10_000_000
+        with self.lock:
+            self._fps_times.append(now)
+            cutoff = now - 1.0
+            while self._fps_times and self._fps_times[0] <= cutoff:
+                self._fps_times.popleft()
+            if fresh:
+                self._latency_samples.append(latency_us)
+                self._latency_ring.append((now, latency_us))
+            self.frame_serial += 1
+            self.last_frame = frame
+            self.fps = float(len(self._fps_times))
+            self.latency_ms = (
+                sum(self._latency_samples) / len(self._latency_samples) / 1000.0
+                if self._latency_samples
+                else 0.0
+            )
+        self._notify_frame()
+
+    def latency_percentiles(self) -> tuple[float, float, int]:
+        with self.lock:
+            now = time.monotonic()
+            cache = self._p_stats_cache
+            if cache is not None and (now - cache[0]) < 5.0:
+                return cache[1], cache[2], cache[3]
+            vals = sorted(v for t, v in self._latency_ring if (now - t) <= 30.0)
+            n = len(vals)
+            if n < 10:
+                p50 = p95 = 0.0
+            else:
+                p50 = vals[min(n - 1, max(0, int(math.ceil(0.50 * n)) - 1))] / 1000.0
+                p95 = vals[min(n - 1, max(0, int(math.ceil(0.95 * n)) - 1))] / 1000.0
+            self._p_stats_cache = (now, p50, p95, n)
+            return p50, p95, n
+
+    def _note_video_seq(self, seq: int) -> None:
+        if self._last_video_seq is not None:
+            delta = (seq - self._last_video_seq) & 0xFFFFFFFF
+            if 1 < delta < 0x80000000:
+                gap = delta - 1
+                self._video_seq_gaps += gap
+                self._fb_gaps += gap
+                if not self._gap_warned and self._video_seq_gaps >= _GAP_WARN_THRESHOLD:
+                    self._gap_warned = True
+                    get_logger().warning(
+                        "频道[%s] 视频帧序号缺口累计 %d 帧", self.name, self._video_seq_gaps,
+                    )
+        self._last_video_seq = seq
+        self._fb_frames_seen += 1
+
+    def _note_src_fps(self, ts_us: int) -> None:
+        now = time.monotonic()
+        self._src_ts_samples.append((now, int(ts_us)))
+        cutoff = now - 1.0
+        while self._src_ts_samples and self._src_ts_samples[0][0] <= cutoff:
+            self._src_ts_samples.popleft()
+        if len(self._src_ts_samples) < 2:
+            return
+        span_us = self._src_ts_samples[-1][1] - self._src_ts_samples[0][1]
+        if span_us > 0:
+            self._fb_src_fps = (len(self._src_ts_samples) - 1) * 1_000_000.0 / float(span_us)
+
+    def _note_decode_ms(self, ms: float) -> None:
+        self._fb_decode_avg_ms = (
+            ms if self._fb_decode_avg_ms <= 0.0 else (0.8 * self._fb_decode_avg_ms + 0.2 * ms)
+        )
+
+    def _check_backlog(self, sock: socket.socket, batch: list[VideoPacket]) -> None:
+        now_us = time.time_ns() // 1000
+        oldest_d = float(now_us - batch[0].ts) / 1000.0
+        if self._lag_base_d is None or oldest_d < self._lag_base_d:
+            self._lag_base_d = oldest_d
+        else:
+            # 缓慢跟踪时钟漂移，避免长期运行后基线过旧。
+            self._lag_base_d = 0.995 * self._lag_base_d + 0.005 * oldest_d
+        backlog_ms = max(0.0, oldest_d - self._lag_base_d)
+        self._fb_backlog_ms = backlog_ms
+        if not self._resync and (backlog_ms >= _BACKLOG_LAG_MS or len(batch) >= _BACKLOG_BATCH_THRESHOLD):
+            self._resync = True
+            self._resync_at = time.monotonic()
+            with self._dec_lock:
+                self._decoder.reset()
+            self._got_key = False
+            self._request_keyframe(sock)
+            get_logger().warning(
+                "频道[%s] 检测到解码积压（%.0f ms / %d 帧），进入追新模式",
+                self.name, backlog_ms, len(batch),
+            )
+
+    def _maybe_send_feedback(self, sock: socket.socket) -> None:
+        if self._fb_interval <= 0.0:
+            return
+        now = time.monotonic()
+        if (now - self._fb_sent_at) < self._fb_interval:
+            return
+        self._fb_sent_at = now
+        seen = self._fb_frames_seen
+        gaps = self._fb_gaps
+        self._fb_frames_seen = 0
+        self._fb_gaps = 0
+        total = seen + gaps
+        drop_pct = (gaps * 100.0 / total) if total > 0 else 0.0
+        self._fb_drop_pct = drop_pct
+        fb = QualityFeedback(
+            fps=round(self.fps, 1),
+            src_fps=round(self._fb_src_fps, 1) if self._fb_src_fps > 0 else None,
+            lat_ms=round(self.effective_latency_ms(), 1),
+            rtt_ms=round(self.round_trip_ms, 1) if self.round_trip_ms > 0 else None,
+            backlog_ms=round(self._fb_backlog_ms, 1),
+            drop_pct=round(drop_pct, 2),
+            decode_ms=round(self._fb_decode_avg_ms, 2) if self._fb_decode_avg_ms > 0 else None,
+        )
+        payload: dict[str, Any] = {"action": Act.FEEDBACK.value}
+        payload.update(feedback_to_dict(fb))
+        try:
+            self._send_locked(sock, payload, timeout=1.5)
+        except OSError:
+            pass
+
+    # ---------- 认证、解码与接收循环 ----------
+
+    def _send_locked(self, sock: socket.socket, obj: dict[str, Any], timeout: float = 5.0) -> None:
+        with self._tx_lock:
+            prev: float | None = None
+            saved = False
+            try:
+                prev = sock.gettimeout()
+                sock.settimeout(timeout)
+                saved = True
+            except Exception:
+                saved = False
+            try:
+                send_msg(sock, obj)
+            finally:
+                if saved:
+                    try:
+                        sock.settimeout(prev)
+                    except Exception:
+                        pass
+
+    def _request_keyframe(self, sock: socket.socket) -> None:
+        now = time.monotonic()
+        if (now - self._key_requested_at) < _KEY_REQUEST_COOLDOWN_S:
+            return
+        self._key_requested_at = now
+        try:
+            self._send_locked(sock, {"action": Act.REQ_KEYFRAME.value, "t": time.time_ns()}, timeout=2.0)
+        except OSError:
+            pass
+
+    def _control_ping_loop(self, sock: socket.socket) -> None:
+        while self._running and self._active_sock is sock:
+            if self._stop_evt.wait(self._ping_interval):
+                return
+            if self._active_sock is not sock:
+                return
+            ts_ns = time.time_ns()
+            with self._ping_lock:
+                self._ping_sent[ts_ns] = time.monotonic()
+                if len(self._ping_sent) > 16:
+                    oldest = min(self._ping_sent)
+                    self._ping_sent.pop(oldest, None)
+            try:
+                self._send_locked(sock, {"action": Act.PING.value, "t": ts_ns}, timeout=2.0)
+            except OSError:
+                return
+            self._maybe_send_feedback(sock)
+
+    def _authenticate(self, sock: socket.socket) -> bool:
+        """纯 v3.0 挑战-应答认证流：PROBE → CHAL → AUTH_PROOF/REG_PROOF。"""
+        log = get_logger()
+        probed = False
+        for _ in range(3):
+            user = self.username
+            password = self._password
+            if (not user or not password) and self.auth:
+                enc = self.auth.get("password_enc")
+                if isinstance(enc, str) and enc:
+                    password = dpapi_decrypt(enc) or None
+
+            if not user or not password:
+                if self._anon_ok or not probed:
+                    probed = True
+                    try:
+                        sock.settimeout(5.0)
+                        send_msg(sock, {"action": Act.PROBE.value, "proto": list(PROTOCOL_VERSION)})
+                        reply = recv_msg(sock, deadline=time.monotonic() + 5.0)
+                    except Exception as exc:
+                        self.auth_msg = "认证通信失败: %s" % exc
+                        return False
+                    if reply.get("ok"):
+                        self._anon_ok = True
+                        self.auth_msg = ""
+                        self._auth_error_text = ""
+                        log.info("频道[%s] 匿名接入成功（准入关闭）", self.name)
+                        return True
+                    msg_text = str(reply.get("msg") or "")
+                    if msg_text == "需要登录":
+                        self._anon_ok = False
+                        self.auth_msg = msg_text
+                        continue
+                    self.auth_msg = msg_text or "服务端拒绝连接"
+                    return False
+
+                cred = self._ask_credentials()
+                if cred is None:
+                    if self._cred_evicted:
+                        self._cred_evicted = False
+                        self.auth_msg = "登录请求已被新请求替换，稍后重试"
+                        self._retry_delay = 0.0
+                        return False
+                    if self._cred_timeout:
+                        self._cred_timeout = False
+                        self.auth_msg = "登录等待超时，稍后重试"
+                        self._retry_delay = 0.0
+                        return False
+                    self._prompt_blocked_until = time.monotonic() + 30.0
+                    self.auth_msg = "用户取消登录"
+                    return False
+                mode, user, password = cred
+                self.username = user
+            else:
+                mode = "login"
+
+            self._last_auth_user = user
+            try:
+                reply = self._auth_via_challenge(sock, mode, user, password)
+            except Exception as exc:
+                self.auth_msg = "认证通信失败: %s" % exc
+                log.warning("频道[%s] 认证通信失败: %s", self.name, exc)
+                return False
+
+            if reply.get("ok"):
+                self._password = password
+                enc_pwd = dpapi_encrypt(password)
+                if enc_pwd:
+                    self.auth = {"username": user, "password_enc": enc_pwd}
+                    if self.owner is not None:
+                        try:
+                            self.owner.save_channels()
+                        except Exception as exc:
+                            log.warning("频道[%s] 凭据持久化失败: %s", self.name, exc)
+                self.auth_msg = ""
+                self._auth_error_text = ""
+                log.info("频道[%s] 以用户 %s 登录成功", self.name, user)
+                return True
+
+            err = str(reply.get("msg") or "认证失败")
+            if mode == "register":
+                self._auth_error_text = "注册失败：%s" % err
+                self.auth_msg = self._auth_error_text
+                self._retry_delay = 0.0
+                return False
+            if err in ("用户名或密码错误", "账号不存在"):
+                self._auth_error_text = "%s（用户名区分大小写）" % err
+                self.auth_msg = "认证失败：%s" % err
+                self._password = None
+                self.username = ""
+                self._retry_delay = 0.0
+                if self.auth:
+                    self.auth = {}
+                    if self.owner is not None:
+                        try:
+                            self.owner.save_channels()
+                        except Exception:
+                            pass
+                return False
+            self._auth_error_text = err
+            self.auth_msg = err
+            return False
+        return False
+
+    def _auth_via_challenge(
+        self,
+        sock: socket.socket,
+        mode: str,
+        user: str,
+        password: str,
+    ) -> dict[str, Any]:
+        sock.settimeout(10.0)
+        send_msg(
+            sock,
+            {"action": Act.CHAL.value, "mode": mode, "user": user, "proto": list(PROTOCOL_VERSION)},
+        )
+        chal = recv_msg(sock, deadline=time.monotonic() + 10.0)
+        if chal.get("action") != Act.CHAL:
+            return chal
+        try:
+            raw_nonce = chal.get("nonce")
+            if not isinstance(raw_nonce, str):
+                raise ValueError
+            nonce = b64d(raw_nonce)
+            iterations = int(chal.get("iter") or 0)
+        except (ValueError, TypeError, OverflowError):
+            return {"ok": False, "msg": "挑战消息格式非法"}
+        if iterations != PBKDF2_ITERATIONS:
+            return {"ok": False, "msg": "服务端挑战迭代参数异常，已拒绝登录"}
+        if len(nonce) < 16:
+            return {"ok": False, "msg": "服务端挑战 nonce 过短，已拒绝登录"}
+        salt = secrets.token_hex(KDF_SALT_HEX_LEN // 2) if mode == "register" else chal.get("salt")
+        if not is_hex_str(salt, KDF_SALT_HEX_LEN):
+            return {"ok": False, "msg": "挑战消息盐值格式非法"}
+        dk = derive_dk(password, salt, iterations)
+        proof = b64e(challenge_mac(dk, nonce, user))
+        if mode == "register":
+            body: dict[str, Any] = {
+                "action": Act.REG_PROOF.value,
+                "user": user,
+                "salt": salt,
+                "dk": dk.hex(),
+                "proof": proof,
+                "proto": list(PROTOCOL_VERSION),
+            }
+        else:
+            body = {
+                "action": Act.AUTH_PROOF.value,
+                "user": user,
+                "proof": proof,
+                "proto": list(PROTOCOL_VERSION),
+            }
+        send_msg(sock, body)
+        return recv_msg(sock, deadline=time.monotonic() + 10.0)
+
+    def _ask_credentials(self) -> CredResult | None:
+        if time.monotonic() < self._prompt_blocked_until:
+            return None
+        owner = self.owner
+        if owner is None:
+            return None
+        deadline = time.monotonic() + 60.0
+        while not owner.mainloop_ready.is_set():
+            if not self._running or self._stop_evt.is_set() or time.monotonic() >= deadline:
+                return None
+            if self._stop_evt.wait(0.1):
+                return None
+        box: dict[str, Any] = {}
+        done = threading.Event()
+        self._cred_timeout = False
+        self._cred_evicted = False
+        owner.enqueue_cred_request(self, done, box)
+        waited = 0.0
+        while not done.is_set():
+            if done.wait(0.5):
+                break
+            if not self._running or self._stop_evt.is_set() or waited >= 120.0:
+                self._cred_timeout = True
+                box["result"] = {"error": TimeoutError("登录等待超时")}
+                done.set()
+                return None
+            waited += 0.5
+        result = box.get("result")
+        if isinstance(result, dict) and "error" in result:
+            self._cred_evicted = True
+            return None
+        if isinstance(result, dict) and "value" in result:
+            val = result["value"]
+            if isinstance(val, tuple) and len(val) == 3:
+                return str(val[0]), str(val[1]), str(val[2])
+        return None
+
+    def _decode_video_batch(self, sock: socket.socket, batch: list[VideoPacket]) -> None:
+        if not self._decoder.available:
+            if not self._video_unavailable_warned:
+                self._video_unavailable_warned = True
+                get_logger().error("频道[%s] 视频解码器不可用（缺 PyAV）", self.name)
+            self.video_mode = False
+            self._got_key = False
+            return
+        last_frame: FrameBGR | None = None
+        last_ts = 0
+        gen = self._gen
+        for pkt in batch:
+            if gen != self._gen:
+                return
+            if pkt.codec != self.cur_codec:
+                with self._dec_lock:
+                    self._decoder.set_codec(pkt.codec)
+                self.cur_codec = pkt.codec
+                self._got_key = False
+                self._request_keyframe(sock)
+            if self._resync and not (pkt.flags & VIDEO_FLAG_KEY):
+                continue
+            if pkt.flags & VIDEO_FLAG_KEY:
+                self._got_key = True
+                self.video_mode = True
+                self._resync = False
+            with self._dec_lock:
+                t0 = time.perf_counter()
+                frames = self._decoder.decode(pkt.nal)
+                self._note_decode_ms((time.perf_counter() - t0) * 1000.0)
+                need_key = self._decoder.needs_keyframe
+                if need_key:
+                    self._decoder.clear_needs_keyframe()
+            if need_key:
+                self._got_key = False
+                self._request_keyframe(sock)
+                frames = []
+            if frames and self._got_key:
+                last_frame = frames[-1]
+                last_ts = pkt.ts
+            else:
+                self._request_keyframe(sock)
+        if last_frame is not None:
+            self._store_frame(last_frame, last_ts)
+            self._retry_delay = 0.0
+
+    def _handle_ctrl(self, payload: bytes | memoryview) -> None:
+        try:
+            raw = bytes(payload) if isinstance(payload, memoryview) else payload
+            msg = json.loads(raw.decode("utf-8"))
+        except Exception:
+            return
+        if not isinstance(msg, dict):
+            return
+        action = msg.get("action")
+        if action == Act.PONG:
+            t = msg.get("t")
+            if isinstance(t, int) and t > 0:
+                with self._ping_lock:
+                    t0 = self._ping_sent.pop(t, None)
+                rtt = (time.monotonic() - t0) * 1000.0 if t0 is not None else (time.time_ns() - t) / 1_000_000.0
+                if 0.0 < rtt < 60_000.0:
+                    self.round_trip_ms = rtt
+        elif action == Act.CAP:
+            if msg.get("multiview"):
+                self.multiview = True
+                self._cap_event.set()
+                if self.share_enabled and self._active_sock is not None:
+                    self._start_share(self._active_sock)
+        elif action == Act.ROOM_STATE:
+            state = parse_room_state(msg)
+            if state is not None:
+                with self.lock:
+                    self.multiview = True
+                    self.room_state = state
+                    live_sharers = {m.id for m in state.members if m.sharing}
+                    watching = self.watch_source
+                self._cap_event.set()
+                if watching != "local" and watching not in live_sharers:
+                    self.switch_source("local")
+                self._notify_room()
+        elif action == Act.REQ_KEYFRAME:
+            self.request_keyframe()
+        elif action == Act.SHARE_INVITE:
+            requester = str(msg.get("from") or msg.get("from_addr") or "队友")
+            invite_owner = self.owner
+            if invite_owner is not None:
+                def _ask_invite() -> None:
+                    invite_owner.ask_share_invite(self, requester)
+                invite_owner.post_ui(_ask_invite)
+        elif action == Act.SHARE_DEMAND:
+            active = bool(msg.get("active", True))
+            with self._share_lock:
+                sess = self._share
+            if sess is not None:
+                sess.set_demand(active)
+        elif action == Act.WATCH_REJECT:
+            rej = msg.get("source")
+            with self.lock:
+                watching = self.watch_source
+            if isinstance(rej, str) and rej == watching and watching != "local":
+                self.switch_source("local")
+                reject_owner = self.owner
+                if reject_owner is not None:
+                    def _show_reject() -> None:
+                        reject_owner.show_panel_status(
+                            "无法观看该队友，频道[%s]已切回本地画面" % self.name, error=True,
+                        )
+                    reject_owner.post_ui(_show_reject)
+        elif action == Act.FB_ADJUST:
+            fb = parse_feedback(msg)
+            with self._share_lock:
+                sess = self._share
+            if fb is not None and sess is not None:
+                sess.apply_feedback(fb)
+
+    def _receiver_loop(self) -> None:
+        log = get_logger()
+        from cooppeek.protocol.framing import parse_video
+
+        while self._running:
+            self.status = "connecting"
+            self._invalidate_media()
+            sock: socket.socket | None = None
+            try:
+                host, port = parse_addr(self.addr)
+                if self.owner is not None and not self.owner.mainloop_ready.is_set():
+                    self.owner.mainloop_ready.wait(timeout=60.0)
+                    if not self._running:
+                        break
+                log.info("频道[%s] 正在连接 %s:%d …", self.name, host, port)
+                sock = socket.create_connection((host, port), timeout=10.0)
+                tune_socket(sock, rcvbuf=self._rcvbuf, keepalive=True, keepalive_idle=60)
+                try:
+                    client_handshake(sock, deadline=time.monotonic() + 10.0)
+                except Exception as exc:
+                    raise ConnectionError(
+                        "%s · TCP 已通但握手未响应，请确认共享端已启动且隧道端口正确" % exc
+                    ) from exc
+
+                self.auth_msg = ""
+                if not self._authenticate(sock):
+                    self.status = "auth"
+                    self.auth_msg = self.auth_msg or "需要登录后观看"
+                    self._invalidate_media()
+                    raise ConnectionError("认证未通过")
+
+                sock.settimeout(None)
+                self._active_sock = sock
+                threading.Thread(
+                    target=self._control_ping_loop, args=(sock,), name="channel-ping", daemon=True,
+                ).start()
+
+                self.status = "receiving"
+                self.video_mode = False
+                self._got_key = False
+                self._resync = False
+                self._resync_at = 0.0
+                self._gen += 1
+                with self._dec_lock:
+                    self._decoder.set_codec(self.cur_codec)
+                    self._decoder.reset()
+                self.multiview = False
+                self._cap_event.clear()
+                try:
+                    self._send_locked(sock, {"action": Act.REQ_KEYFRAME.value, "t": time.time_ns()})
+                    self._send_locked(sock, {"action": Act.CAP_PROBE.value})
+                    if self.watch_source != "local":
+                        self._send_locked(sock, {"action": Act.WATCH.value, "source": self.watch_source})
+                except OSError:
+                    pass
+                if self._share_sync_timer is not None:
+                    self._share_sync_timer.cancel()
+                self._share_sync_timer = threading.Timer(2.0, self._share_sync_after_connect, args=(sock,))
+                self._share_sync_timer.daemon = True
+                self._share_sync_timer.start()
+                self._notify_status()
+
+                last_rx = time.monotonic()
+                last_media_rx = last_rx
+                latest_jpeg: tuple[int, bytes] | None = None
+                video_batch: list[VideoPacket] = []
+
+                def _on_idle(now: float, _buf: RecvBuffer) -> str | None:
+                    if self._resync and (now - self._resync_at) > _BACKLOG_RESYNC_GIVEUP_S:
+                        raise ConnectionError("追新超时未等到关键帧，重连恢复")
+                    if (now - last_media_rx) > 1.0:
+                        self._note_no_media()
+                    if self.status == "receiving" and (now - last_media_rx) > self._read_idle_s:
+                        self._request_keyframe(sock)
+                    if (now - last_rx) > self._read_idle_s:
+                        raise ConnectionError("%.0f 秒未收到数据，连接停滞" % self._read_idle_s)
+                    return None
+
+                def _on_buf(event: str, _buf: RecvBuffer, now: float, n_msgs: int) -> None:
+                    nonlocal last_rx
+                    if event == "post" and n_msgs > 0:
+                        last_rx = now
+
+                def _on_tick(now: float, _buf: RecvBuffer) -> str | None:
+                    if (now - last_rx) > self._read_idle_s:
+                        raise ConnectionError("%.0f 秒未收到完整消息，连接停滞" % self._read_idle_s)
+                    return None
+
+                def _on_eof() -> str | None:
+                    raise ConnectionError("连接关闭")
+
+                def _on_chunk() -> None:
+                    nonlocal latest_jpeg
+                    latest_jpeg = None
+                    video_batch.clear()
+
+                def _on_message(kind: int, payload: bytes | memoryview, _raw: bytes | None) -> str | None:
+                    nonlocal latest_jpeg
+                    if kind == MSG_VIDEO:
+                        try:
+                            pkt = parse_video(payload)
+                        except ValueError:
+                            return None
+                        self._note_video_seq(pkt.seq)
+                        self._note_src_fps(pkt.ts)
+                        video_batch.append(pkt)
+                    elif kind == MSG_FRAME:
+                        if len(payload) >= 8:
+                            (ts,) = struct.unpack_from(">Q", payload, 0)
+                            latest_jpeg = (ts, bytes(memoryview(payload)[8:]))
+                    else:
+                        self._handle_ctrl(payload)
+                    return None
+
+                def _on_batch(_buf: RecvBuffer) -> None:
+                    nonlocal last_media_rx
+                    if video_batch:
+                        last_media_rx = time.monotonic()
+                        self._check_backlog(sock, video_batch)
+                        self._decode_video_batch(sock, video_batch)
+                    elif latest_jpeg is not None:
+                        last_media_rx = time.monotonic()
+                        ts, data = latest_jpeg
+                        self.video_mode = False
+                        frame = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+                        if frame is not None:
+                            self._store_frame(frame, ts)  # type: ignore[arg-type]
+                            self._retry_delay = 0.0
+
+                message_pump(
+                    sock,
+                    should_stop=lambda: not self._running,
+                    on_idle=_on_idle,
+                    on_eof=_on_eof,
+                    on_buf=_on_buf,
+                    on_tick=_on_tick,
+                    on_chunk=_on_chunk,
+                    on_message=_on_message,
+                    on_batch=_on_batch,
+                )
+            except Exception as exc:
+                self._active_sock = None
+                log.warning("频道[%s] 连接断开: %s", self.name, exc)
+            finally:
+                if self.status != "auth":
+                    self.status = "disconnected"
+                self._active_sock = None
+                self._invalidate_media()
+                self._stop_share()
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+            if not self._running:
+                break
+            if self._retry_delay <= 0.0:
+                self._retry_delay = self._backoff_base
+            if self._stop_evt.wait(self._retry_delay):
+                break
+            self._retry_delay = min(self._retry_delay * self._backoff_factor, self._backoff_max)

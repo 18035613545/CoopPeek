@@ -1,0 +1,266 @@
+# -*- coding: utf-8 -*-
+"""共享端 TCP 服务、v3.0 挑战-应答认证、多源路由与 ABR 测试。"""
+
+import copy
+import os
+import socket
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+from cooppeek.core.constants import DEFAULT_CONFIG, PROTOCOL_VERSION
+from cooppeek.host.client import ClientInfo
+from cooppeek.host.runtime import HostRuntime
+from cooppeek.host.server import (
+    _dispatch_ctrl,
+    _perf_tick,
+    bind_listener,
+    handle_client,
+    listen_target,
+    route_frame,
+)
+from cooppeek.media.pipeline import PipelineParams
+from cooppeek.protocol.auth import AccountStore, b64d, b64e, challenge_mac, derive_dk
+from cooppeek.protocol.framing import (
+    client_handshake,
+    pack_video,
+    recv_msg,
+    send_msg,
+)
+from cooppeek.protocol.messages import Act, QualityFeedback
+
+
+class TestListenTarget(unittest.TestCase):
+    def test_default_loopback_and_fail_closed_blank(self) -> None:
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        self.assertEqual(listen_target(cfg), ("127.0.0.1", 5700, False))
+
+        # listen_host 为空字符串或非字符串时 fail-closed 回到 127.0.0.1
+        cfg["host"]["listen_host"] = "   "
+        self.assertEqual(listen_target(cfg), ("127.0.0.1", 5700, False))
+
+        cfg["host"]["listen_host"] = "0.0.0.0"
+        self.assertEqual(listen_target(cfg), ("0.0.0.0", 5700, True))
+
+    def test_out_of_range_port_falls_back_to_default_not_clamped(self) -> None:
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["host"]["port"] = 99999
+        self.assertEqual(listen_target(cfg), ("127.0.0.1", 5700, False))
+
+    def test_bind_listener_on_free_port(self) -> None:
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe.bind(("127.0.0.1", 0))
+        free_port = probe.getsockname()[1]
+        probe.close()
+
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["host"]["listen_host"] = "127.0.0.1"
+        cfg["host"]["port"] = free_port
+        rt = HostRuntime(cfg, accounts=None)
+        self.addCleanup(rt.shutdown)
+        servers = bind_listener(rt)
+        self.assertIsNotNone(servers)
+        assert servers is not None
+        for srv in servers:
+            self.addCleanup(srv.close)
+        self.assertGreaterEqual(len(servers), 1)
+        self.assertEqual(servers[0].getsockname()[1], free_port)
+
+
+class TestServerAuthAndRouting(unittest.TestCase):
+    def _start_single_handler(
+        self,
+        rt: HostRuntime,
+    ) -> tuple[socket.socket, threading.Thread]:
+        s_srv, s_cli = socket.socketpair()
+        self.addCleanup(s_srv.close)
+        self.addCleanup(s_cli.close)
+        s_cli.settimeout(3.0)
+        th = threading.Thread(
+            target=handle_client,
+            args=(s_srv, ("127.0.0.1", 40000), rt),
+            daemon=True,
+        )
+        th.start()
+        return s_cli, th
+
+    def test_v3_challenge_response_register_and_login(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = AccountStore(os.path.join(tmp.name, "accounts.json"))
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["host"]["auth"]["required"] = True
+        cfg["host"]["auth"]["allow_register"] = "bootstrap"
+        rt = HostRuntime(cfg, accounts=store)
+        self.addCleanup(rt.shutdown)
+
+        proto = list(PROTOCOL_VERSION)
+
+        # 1) 首个账号通过 CHAL(register) -> REG_PROOF 引导注册
+        cli1, th1 = self._start_single_handler(rt)
+        client_handshake(cli1)
+        send_msg(cli1, {"action": Act.CHAL.value, "mode": "register", "user": "captain", "proto": proto})
+        chal1 = recv_msg(cli1)
+        self.assertEqual(chal1["action"], Act.CHAL.value)
+        nonce1 = b64d(chal1["nonce"])
+        iters1 = int(chal1["iter"])
+        salt_hex = os.urandom(16).hex()
+        dk1 = derive_dk("pass1234", salt_hex, iters1)
+        proof1 = challenge_mac(dk1, nonce1, "captain")
+        send_msg(
+            cli1,
+            {
+                "action": Act.REG_PROOF.value,
+                "user": "captain",
+                "salt": salt_hex,
+                "dk": dk1.hex(),
+                "proof": b64e(proof1),
+                "proto": proto,
+            },
+        )
+        res1 = recv_msg(cli1)
+        self.assertEqual(res1["action"], Act.AUTH_RESULT.value)
+        self.assertTrue(res1["ok"], res1)
+        self.assertEqual(store.count(), 1)
+        cli1.close()
+        th1.join(timeout=2.0)
+
+        # 2) bootstrap 模式下已有账号后，新账号无法注册
+        cli2, th2 = self._start_single_handler(rt)
+        client_handshake(cli2)
+        send_msg(cli2, {"action": Act.CHAL.value, "mode": "register", "user": "intruder", "proto": proto})
+        res2 = recv_msg(cli2)
+        self.assertEqual(res2["action"], Act.AUTH_RESULT.value)
+        self.assertFalse(res2["ok"])
+        cli2.close()
+        th2.join(timeout=2.0)
+
+        # 3) 已注册账号通过 CHAL(login) -> AUTH_PROOF 正常登录并收到 room_state
+        cli3, th3 = self._start_single_handler(rt)
+        client_handshake(cli3)
+        send_msg(cli3, {"action": Act.CHAL.value, "mode": "login", "user": "captain", "proto": proto})
+        chal3 = recv_msg(cli3)
+        self.assertEqual(chal3["action"], Act.CHAL.value)
+        nonce3 = b64d(chal3["nonce"])
+        dk3 = derive_dk("pass1234", chal3["salt"], int(chal3["iter"]))
+        proof3 = challenge_mac(dk3, nonce3, "captain")
+        send_msg(
+            cli3,
+            {
+                "action": Act.AUTH_PROOF.value,
+                "user": "captain",
+                "proof": b64e(proof3),
+                "proto": proto,
+            },
+        )
+        res3 = recv_msg(cli3)
+        self.assertEqual(res3["action"], Act.AUTH_RESULT.value)
+        self.assertTrue(res3["ok"], res3)
+        rs3 = recv_msg(cli3)
+        self.assertEqual(rs3["action"], Act.ROOM_STATE.value)
+        cli3.close()
+        th3.join(timeout=2.0)
+
+    def test_watch_reject_and_share_request_to_viewer_id(self) -> None:
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["host"]["auth"]["required"] = False
+        rt = HostRuntime(cfg, accounts=None)
+        self.addCleanup(rt.shutdown)
+
+        s1, c1 = socket.socketpair()
+        s2, c2 = socket.socketpair()
+        for s in (s1, c1, s2, c2):
+            self.addCleanup(s.close)
+
+        info1 = ClientInfo(("127.0.0.1", 5101), username="alice")
+        info1.viewer_id = "viewer:1"
+        info2 = ClientInfo(("127.0.0.1", 5102), username="bob")
+        info2.viewer_id = "viewer:2"
+        with rt.clients_lock:
+            rt.clients[s1] = info1
+            rt.clients[s2] = info2
+
+        sent1: list[dict] = []
+        sent2: list[dict] = []
+        with (
+            patch.object(info1, "send_ctrl", side_effect=lambda _s, o, **_kw: sent1.append(o)),
+            patch.object(info2, "send_ctrl", side_effect=lambda _s, o, **_kw: sent2.append(o)),
+        ):
+            # 1) 观看不存在的源触发 WATCH_REJECT
+            _dispatch_ctrl(s1, info1, rt, {"action": Act.WATCH.value, "source": "peer:999"}, info1.addr, {})
+            self.assertTrue(any(m.get("action") == Act.WATCH_REJECT.value for m in sent1))
+
+            # 2) v3.0：对尚未共享的 viewer:2 发送 SHARE_REQUEST 应送达 SHARE_INVITE
+            _dispatch_ctrl(s1, info1, rt, {"action": Act.SHARE_REQUEST.value, "target": "viewer:2"}, info1.addr, {})
+            invites = [m for m in sent2 if m.get("action") == Act.SHARE_INVITE.value]
+            self.assertEqual(len(invites), 1)
+            self.assertEqual(invites[0]["from"], "alice")
+
+    def test_zero_copy_route_frame_only_delivers_to_matching_subscribers(self) -> None:
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["host"]["auth"]["required"] = False
+        rt = HostRuntime(cfg, accounts=None)
+        self.addCleanup(rt.shutdown)
+
+        s1, c1 = socket.socketpair()
+        s2, c2 = socket.socketpair()
+        for s in (s1, c1, s2, c2):
+            self.addCleanup(s.close)
+
+        info1 = ClientInfo(("127.0.0.1", 5201))
+        info1.watch_source = "peer:9"
+        info1.sender_active = True
+        info2 = ClientInfo(("127.0.0.1", 5202))
+        info2.watch_source = "local"
+        info2.sender_active = True
+        with rt.clients_lock:
+            rt.clients[s1] = info1
+            rt.clients[s2] = info2
+
+        raw = pack_video(b"nalu", keyframe=True, seq=1)
+        delivered = route_frame(rt, "peer:9", raw, is_key=True)
+        self.assertEqual(delivered, 1)
+        self.assertEqual(info1.send_queue.qsize(), 1)
+        self.assertEqual(info2.send_queue.qsize(), 0)
+
+    def test_perf_tick_prefers_scale_down_when_decode_bound(self) -> None:
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["host"]["auth"]["required"] = False
+        cfg["host"]["perf"]["adaptive"] = True
+        cfg["host"]["scale"] = 0.75
+        rt = HostRuntime(cfg, accounts=None)
+        self.addCleanup(rt.shutdown)
+        with rt.slot_lock:
+            rt.slot["scale"] = 0.75
+            rt.slot["bitrate"] = 2_000_000
+
+        s1, c1 = socket.socketpair()
+        self.addCleanup(s1.close)
+        self.addCleanup(c1.close)
+        info1 = ClientInfo(("127.0.0.1", 5301))
+        info1.watch_source = "local"
+        now = time.monotonic()
+        info1.note_feedback(
+            QualityFeedback(
+                fps=20.0,
+                src_fps=30.0,
+                decode_ms=42.0,
+                lat_ms=80.0,
+                drop_pct=20.0,
+                backlog_ms=400.0,
+            ),
+            now=now,
+        )
+        with rt.clients_lock:
+            rt.clients[s1] = info1
+
+        params = PipelineParams.from_config(cfg)
+        scale_before = float(rt.slot["scale"])
+        _perf_tick(rt, params)
+        self.assertLess(float(rt.slot["scale"]), scale_before)
+
+
+if __name__ == "__main__":
+    unittest.main()

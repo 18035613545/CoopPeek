@@ -1,0 +1,257 @@
+# -*- coding: utf-8 -*-
+"""单个观看端连接状态、速率/丢帧统计、限速桶与独立发送线程。"""
+
+from __future__ import annotations
+
+import queue
+import socket
+import threading
+import time
+from collections import deque
+from typing import Any
+
+from cooppeek.core.logging import get_logger
+from cooppeek.protocol.framing import send_msg
+from cooppeek.protocol.messages import QualityFeedback
+
+#: 速率滑动窗口历史保留时长（覆盖 3 秒 ABR 均速窗口）。
+_RATE_KEEP_S = 3.5
+#: 客户端发送耗时样本有效窗口（秒），防切源后陈旧高延迟永久毒化 ABR。
+SEND_MS_WINDOW_S = 3.0
+
+
+class ClientInfo:
+    """单个观看端连接的状态与隔离发送通道（容量 1，慢客户端不拖累其他观众）。"""
+
+    def __init__(self, addr: tuple[str, int] | str, username: str | None = None) -> None:
+        self.addr = addr
+        self.username = username
+        self.connected_at = time.monotonic()
+        self.bytes_sent = 0
+        self._window: deque[tuple[float, int]] = deque()
+        self._lock = threading.Lock()
+        self.last_rx_at = time.monotonic()
+        self.last_up_at = 0.0
+        self._fb_pair: tuple[QualityFeedback | None, float] = (None, 0.0)
+
+        self.send_queue: queue.Queue[bytes] = queue.Queue(maxsize=1)
+        self.dropped_frames = 0
+        self.last_drop_at = 0.0
+        self.last_send_ms = 0.0
+        self.last_send_at = 0.0
+        self._stop = threading.Event()
+        self.sender_active = False
+
+        self.watch_source = "local"
+        self.need_key = True
+        self.share_id: str | None = None
+        self.viewer_id: str | None = None
+        self.pending_unshare = False
+        self._write_lock = threading.Lock()
+
+        self._up_tokens = 0.0
+        self._up_frames = 0.0
+        self._up_at = 0.0
+        self._up_dropped = 0
+        self._up_warned_at = 0.0
+        self._ctrl_btimes: deque[float] = deque()
+        self._ctrl_bdropped = 0
+        self._ctrl_bwarn_at = 0.0
+
+    @property
+    def member_id(self) -> str:
+        """该连接在房间视图中的规范 ID（共享者优先 peer:<n>，否则 viewer:<n>）。"""
+        return self.share_id or self.viewer_id or ""
+
+    def allow_upstream(
+        self,
+        nbytes: int,
+        max_kbps: float,
+        max_fps: float,
+        now: float | None = None,
+    ) -> bool:
+        """成员上行令牌桶：速率=max_kbps×125 B/s，桶容=2 秒额度以容忍关键帧突发。"""
+        cur = time.monotonic() if now is None else now
+        rate_bytes_s = max(1.0, float(max_kbps) * 125.0)
+        burst_bytes = rate_bytes_s * 2.0
+        fps_cap = max(1.0, float(max_fps))
+        if self._up_at <= 0.0:
+            self._up_tokens = burst_bytes
+            self._up_frames = fps_cap
+        else:
+            elapsed = max(0.0, cur - self._up_at)
+            self._up_tokens = min(burst_bytes, self._up_tokens + elapsed * rate_bytes_s)
+            self._up_frames = min(fps_cap, self._up_frames + elapsed * fps_cap)
+        self._up_at = cur
+        if self._up_tokens < nbytes or self._up_frames < 1.0:
+            self._up_dropped += 1
+            return False
+        self._up_tokens -= nbytes
+        self._up_frames -= 1.0
+        return True
+
+    def allow_ctrl_broadcast(
+        self,
+        now: float | None = None,
+        burst: int = 3,
+        window: float = 10.0,
+    ) -> bool:
+        """限制触发全量广播的控制消息频率（默认 10 秒内最多 3 次）。"""
+        cur = time.monotonic() if now is None else now
+        cutoff = cur - window
+        while self._ctrl_btimes and self._ctrl_btimes[0] < cutoff:
+            self._ctrl_btimes.popleft()
+        if len(self._ctrl_btimes) >= burst:
+            self._ctrl_bdropped += 1
+            if cur - self._ctrl_bwarn_at >= 10.0:
+                self._ctrl_bwarn_at = cur
+                get_logger().warning(
+                    "客户端 %s 控制消息过于频繁（已丢弃 %d 条 watch/unshare）",
+                    self.addr,
+                    self._ctrl_bdropped,
+                )
+            return False
+        self._ctrl_btimes.append(cur)
+        return True
+
+    def note_feedback(self, fb: QualityFeedback, now: float | None = None) -> None:
+        self._fb_pair = (fb, time.monotonic() if now is None else now)
+
+    def latest_feedback(self) -> tuple[QualityFeedback | None, float]:
+        return self._fb_pair
+
+    def note_rx(self, now: float | None = None) -> None:
+        self.last_rx_at = time.monotonic() if now is None else now
+
+    def send_ctrl(
+        self,
+        sock: socket.socket,
+        obj: dict[str, Any],
+        send_timeout: float = 2.0,
+    ) -> None:
+        """在连接写锁内有界发送控制消息，并在 finally 还原 socket 超时基线。"""
+        with self._write_lock:
+            prev: float | None = None
+            saved = False
+            try:
+                prev = sock.gettimeout()
+                sock.settimeout(send_timeout)
+                saved = True
+            except Exception:
+                saved = False
+            try:
+                send_msg(sock, obj)
+            finally:
+                if saved:
+                    try:
+                        sock.settimeout(prev)
+                    except Exception:
+                        pass
+
+    def send_raw_sync(self, sock: socket.socket, frame: bytes, send_timeout: float = 2.0) -> None:
+        """同步发送路径（测试或未启用独立发送线程时使用），同样受写锁保护。"""
+        with self._write_lock:
+            prev: float | None = None
+            saved = False
+            try:
+                prev = sock.gettimeout()
+                sock.settimeout(send_timeout)
+                saved = True
+            except Exception:
+                saved = False
+            try:
+                sock.sendall(frame)
+            finally:
+                if saved:
+                    try:
+                        sock.settimeout(prev)
+                    except Exception:
+                        pass
+
+    def enqueue_frame(self, frame: bytes) -> bool:
+        """原子替换容量 1 发送队列中的最新帧；返回是否因队列满丢弃了旧帧。"""
+        with self._lock:
+            dropped = False
+            try:
+                self.send_queue.get_nowait()
+                self.dropped_frames += 1
+                self.last_drop_at = time.monotonic()
+                dropped = True
+            except queue.Empty:
+                pass
+            try:
+                self.send_queue.put_nowait(frame)
+            except queue.Full:
+                pass
+            return dropped
+
+    def record_sent(self, nbytes: int, now: float | None = None, send_ms: float = 0.0) -> None:
+        cur = time.monotonic() if now is None else now
+        with self._lock:
+            self.bytes_sent += nbytes
+            self._window.append((cur, nbytes))
+            cutoff = cur - _RATE_KEEP_S
+            while self._window and self._window[0][0] <= cutoff:
+                self._window.popleft()
+            if send_ms > 0.0:
+                self.last_send_ms = send_ms
+                self.last_send_at = cur
+
+    def total_sent_mb(self) -> float:
+        with self._lock:
+            return self.bytes_sent / (1024.0 * 1024.0)
+
+    def rate_kbps(self, now: float | None = None, window: float = 1.0) -> float:
+        """最近 window 秒的平均发送速率（KB/s）。"""
+        cur = time.monotonic() if now is None else now
+        win = max(0.1, float(window))
+        cutoff = cur - win
+        total = 0.0
+        with self._lock:
+            for ts, n in self._window:
+                if ts > cutoff:
+                    total += n
+        return total / (win * 1024.0)
+
+    def has_recent_drop(self, now: float | None = None) -> bool:
+        cur = time.monotonic() if now is None else now
+        with self._lock:
+            return self.last_drop_at > 0.0 and (cur - self.last_drop_at) < 1.0
+
+    def recent_send_ms(self, now: float | None = None, window: float = SEND_MS_WINDOW_S) -> float:
+        cur = time.monotonic() if now is None else now
+        with self._lock:
+            if self.last_send_at > 0.0 and (cur - self.last_send_at) <= window:
+                return self.last_send_ms
+            return 0.0
+
+    def stop_sender(self) -> None:
+        self._stop.set()
+
+    @property
+    def send_stop(self) -> threading.Event:
+        return self._stop
+
+
+def client_sender_loop(
+    sock: socket.socket,
+    info: ClientInfo,
+    runtime: Any,
+    send_timeout: float = 2.0,
+) -> None:
+    """单个客户端的独立发送线程：慢客户端只淘汰自己，不拖累其他观众。"""
+    try:
+        while not info.send_stop.is_set() and not runtime.stop_event.is_set():
+            try:
+                frame = info.send_queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            try:
+                start = time.perf_counter()
+                info.send_raw_sync(sock, frame, send_timeout=send_timeout)
+                info.record_sent(len(frame), send_ms=(time.perf_counter() - start) * 1000.0)
+            except OSError:
+                runtime.drop_client(sock, info, "发送失败")
+                return
+    finally:
+        info.sender_active = False
