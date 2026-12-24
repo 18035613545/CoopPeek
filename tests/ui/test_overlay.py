@@ -6,9 +6,11 @@ from unittest.mock import patch
 
 import numpy as np
 from PySide6.QtCore import QPoint, QRect, Qt
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QPushButton
 
+from cooppeek.ui import tokens as T
 from cooppeek.ui.overlay import OverlayWindow
+from cooppeek.ui.theme import build_qss
 
 
 def setUpModule() -> None:
@@ -76,6 +78,46 @@ class TestOverlayWindow(unittest.TestCase):
         ov.set_click_through(True)
         self.assertTrue(ov.click_through())
         self.assertEqual(ov.pos(), pos_before)
+
+    def test_quick_buttons_meet_min_target_size_and_fit_narrow_overlay(self) -> None:
+        ov = OverlayWindow(
+            "目标尺寸测试",
+            on_toggle_panel=lambda: None,
+            on_next_source=lambda: None,
+            on_toggle_click_through=lambda: None,
+        )
+        ov.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        ov.setStyleSheet(build_qss())
+        self.addCleanup(ov.close)
+
+        self.assertGreaterEqual(ov.hud_bar.height(), 32)
+        qb_lay = ov._quick_box.layout()
+        self.assertIsNotNone(qb_lay)
+        assert qb_lay is not None
+        self.assertGreaterEqual(qb_lay.spacing(), 6)
+
+        # 窄悬浮窗（160px 最小宽度）悬停展示快捷按钮时不得裁剪或水平重叠
+        ov.set_display_width(160)
+        ov.show_frame(np.zeros((90, 160, 3), dtype=np.uint8))
+        ov.update_status("很长的状态栏文本 · 60fps · 16ms P95:24", "H.264")
+        ov._quick_box.setVisible(True)
+        ov._sync_hud_compact_visibility()
+        ov.show()
+        QApplication.processEvents()
+
+        btns = ov._quick_box.findChildren(QPushButton)
+        self.assertEqual(len(btns), 3)
+        prev_right = -1
+        for btn in btns:
+            self.assertGreaterEqual(btn.minimumWidth(), T.MIN_TARGET_SIZE)
+            self.assertGreaterEqual(btn.minimumHeight(), T.MIN_TARGET_SIZE)
+            self.assertGreaterEqual(btn.width(), T.MIN_TARGET_SIZE)
+            self.assertGreaterEqual(btn.height(), T.MIN_TARGET_SIZE)
+            geo = btn.geometry()
+            self.assertGreater(geo.left(), prev_right, "窄悬浮窗下快捷按钮水平重叠: %r" % (geo,))
+            self.assertLessEqual(geo.bottom() + 1, ov._quick_box.height())
+            prev_right = geo.right()
+        self.assertLessEqual(ov._quick_box.geometry().right() + 1, ov.hud_bar.width())
 
 
 if __name__ == "__main__":
