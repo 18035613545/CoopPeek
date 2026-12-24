@@ -648,6 +648,10 @@ class ViewerPanelWindow(QWidget):
             )
             self._members_box.addWidget(mrow)
 
+    def set_share_busy(self, busy: bool) -> None:
+        """在共享启停后台执行期间禁用按钮，防止重复点击。"""
+        self._share_btn.setEnabled(not busy)
+
     def set_share_state(self, enabled: bool) -> None:
         enabled_flag = bool(enabled)
         if enabled_flag == self._last_share_state:

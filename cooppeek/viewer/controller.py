@@ -353,7 +353,8 @@ class ViewerController:
         get_logger().info("新增频道[%s] %s", label, cleaned_addr)
         return idx
 
-    def remove_channel(self, index: int) -> Channel | None:
+    def detach_channel(self, index: int) -> Channel | None:
+        """立即从频道列表摘除目标频道并请求停机，不做阻塞 join 或写盘。"""
         with self._channels_lock:
             if not self.channels:
                 return None
@@ -365,12 +366,24 @@ class ViewerController:
                 self.active_idx = len(self.channels) - 1
             elif self.active_idx > idx:
                 self.active_idx -= 1
-        # 激活态同步、stop() 与写盘在锁外执行，避免阻塞接收线程写凭据。
+        # 仅做非阻塞停用与停机信号，避免卡住 UI 主线程。
         removed.set_active(False)
+        removed.request_stop()
+        return removed
+
+    def finalize_removed_channel(self, removed: Channel) -> None:
+        """完成被摘除频道的激活态同步、线程回收与配置落盘（可在工作线程执行）。"""
         self._sync_active_channels()
         removed.stop()
         self.save_channels()
         get_logger().info("删除频道[%s] %s", removed.name, removed.addr)
+
+    def remove_channel(self, index: int) -> Channel | None:
+        removed = self.detach_channel(index)
+        if removed is None:
+            return None
+        # 激活态同步、stop() 与写盘在锁外执行，避免阻塞接收线程写凭据。
+        self.finalize_removed_channel(removed)
         return removed
 
     def get_snapshots(self) -> list[ChannelSnapshot]:
