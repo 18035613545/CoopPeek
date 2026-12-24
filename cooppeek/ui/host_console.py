@@ -30,7 +30,13 @@ from cooppeek.core.constants import APP_NAME, APP_VERSION
 from cooppeek.core.diag import build_report_text, build_report_zip
 from cooppeek.core.logging import BoundedLogQueueHandler, get_logger
 from cooppeek.core.paths import logs_dir
-from cooppeek.core.update import extract_url, hint_headline, open_url, start_background_check
+from cooppeek.core.update import (
+    RELEASES_URL,
+    extract_url,
+    hint_headline,
+    open_url,
+    start_background_check,
+)
 from cooppeek.host.runtime import HostRuntime
 from cooppeek.media.capture import list_monitor_rects
 from cooppeek.protocol.invite import InviteError, make_invite
@@ -1012,7 +1018,7 @@ class HostConsoleWindow(QWidget):
     def _on_open_about(self) -> None:
         dlg = AboutDialog(
             version=APP_VERSION,
-            links=[("GitHub 发布页", "https://github.com/dly2303/teamview/releases")],
+            links=[("GitHub 发布页", RELEASES_URL)],
             parent=self,
         )
         dlg.exec()

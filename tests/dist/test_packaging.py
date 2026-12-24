@@ -77,6 +77,20 @@ class TestPackagingContracts(unittest.TestCase):
             txt = path.read_text(encoding="utf-8")
             self.assertIsNone(pattern.search(txt), "生产代码中残留 tkinter 引用: %s" % path)
 
+    def test_zero_legacy_teamview_url_in_active_code(self) -> None:
+        targets = [ROOT / "scripts" / "ui_shots.py"]
+        for dirpath, _dirs, filenames in os.walk(ROOT / "cooppeek"):
+            for fn in filenames:
+                if fn.endswith(".py"):
+                    targets.append(Path(dirpath) / fn)
+        for path in targets:
+            txt = path.read_text(encoding="utf-8")
+            self.assertNotIn(
+                "dly2303/teamview",
+                txt,
+                "活跃源码或截图脚本中残留旧仓库发布页地址: %s" % path,
+            )
+
     def test_ci_test_workflow_is_read_only_and_free_of_release_packaging(self) -> None:
         wf = (ROOT / ".github" / "workflows" / "test.yml").read_text(encoding="utf-8")
         self.assertRegex(wf, r"(?m)^permissions:\s*\n\s+contents:\s*read\s*$")
