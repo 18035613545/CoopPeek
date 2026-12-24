@@ -66,6 +66,7 @@ from cooppeek.protocol.messages import (
 
 _LOOPBACK_ALIASES = frozenset({"127.0.0.1", "localhost", "::1"})
 _AUTH_MSG_TIMEOUT_S = 15.0
+_AUTH_RATE_LIMIT_MSG = "登录尝试过于频繁，请稍后再试"
 _PEER_KEY_COOLDOWN_S = 1.0
 _LOCAL_KEY_COOLDOWN_S = 0.5
 _SHARE_REQ_COOLDOWN_S = 10.0
@@ -246,6 +247,13 @@ def _auth_required_phase(
                     except OSError:
                         pass
                     continue
+            elif runtime.auth_limiter.is_blocked(addr, user):
+                log.warning("客户端 %s 登录用户 %s 触发频率限制，拒绝下发挑战", addr, user)
+                try:
+                    send_msg(sock, auth_result_body(False, _AUTH_RATE_LIMIT_MSG))
+                except OSError:
+                    pass
+                return False, None
             salt, iterations = runtime.accounts.challenge_for(user)
             nonce = secrets.token_bytes(32)
             pending_nonce = nonce
@@ -290,7 +298,18 @@ def _auth_required_phase(
                 except OSError:
                     return False, None
                 continue
+            if runtime.auth_limiter.is_blocked(addr, user):
+                log.warning("客户端 %s 登录用户 %s 触发频率限制，拒绝校验凭据", addr, user)
+                try:
+                    send_msg(sock, auth_result_body(False, _AUTH_RATE_LIMIT_MSG))
+                except OSError:
+                    pass
+                return False, None
             ok, text = runtime.accounts.verify_login_proof(user, nonce, proof)
+            if ok:
+                runtime.auth_limiter.record_success(addr, user)
+            else:
+                runtime.auth_limiter.record_failure(addr, user)
             try:
                 send_msg(sock, auth_result_body(ok, text))
             except OSError:
