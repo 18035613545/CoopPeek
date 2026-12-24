@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import logging
+import os
 from typing import Any
 
 from PySide6.QtCore import Qt, QTimer, Signal
@@ -1339,7 +1340,13 @@ class HostConsoleWindow(QWidget):
             snap = self.runtime.get_snapshot()
             extra = "在线客户端数: %d\n" % len(snap.get("clients", []))
         try:
-            out = build_report_zip(dest, config=cfg, logs_dir=logs_dir(), extra_text=extra)
+            out = build_report_zip(
+                dest,
+                config=cfg,
+                logs_dir=logs_dir(),
+                extra_text=extra,
+                pid=os.getpid(),
+            )
             self.set_status("诊断包已导出：%s" % out.name)
         except Exception as exc:
             text = build_report_text(cfg, extra_text=extra)
