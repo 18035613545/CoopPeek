@@ -171,6 +171,42 @@ class TestHostConsoleLanAndFrp(unittest.TestCase):
         mock_dlg.assert_called_once()
         self.assertEqual(win._frp_path_in.text(), "C:/SakuraFrp/frpc.exe")
 
+    def test_frp_token_loads_decrypted_and_saves_with_dpapi(self) -> None:
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["host"]["port"] = _free_port()
+        cfg["host"]["frp"]["token"] = ""
+        cfg["host"]["frp"]["token_enc"] = "INITIAL_ENC_BLOB"
+        rt = HostRuntime(cfg, accounts=None)
+        self.addCleanup(rt.shutdown)
+        self.assertIsNotNone(bind_listener(rt))
+
+        with (
+            patch("cooppeek.ui.host_console.detect_lan_ipv4", return_value="192.168.1.25"),
+            patch("cooppeek.core.config.dpapi_decrypt", return_value="decrypted-token-1"),
+        ):
+            win = HostConsoleWindow(runtime=rt, monitors=["0: 全部屏幕 (1920x1080)"])
+        win.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        self.addCleanup(win.close)
+
+        self.assertEqual(win._frp_token_in.text(), "decrypted-token-1")
+
+        win._frp_token_in.setText("new-secret-token-2")
+        with (
+            patch("cooppeek.core.config.dpapi_encrypt", return_value="NEW_ENC_BLOB"),
+            patch("cooppeek.ui.host_console.save_config", return_value=True) as mock_save,
+        ):
+            win._on_save_frp()
+        mock_save.assert_called_once()
+        self.assertEqual(rt.cfg["host"]["frp"]["token"], "")
+        self.assertEqual(rt.cfg["host"]["frp"]["token_enc"], "NEW_ENC_BLOB")
+
+        # 清空输入框保存时应同时清空 token 与 token_enc
+        win._frp_token_in.setText("")
+        with patch("cooppeek.ui.host_console.save_config", return_value=True):
+            win._on_save_frp()
+        self.assertEqual(rt.cfg["host"]["frp"]["token"], "")
+        self.assertEqual(rt.cfg["host"]["frp"]["token_enc"], "")
+
 
 if __name__ == "__main__":
     unittest.main()

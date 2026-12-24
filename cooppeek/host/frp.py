@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import Any
@@ -14,6 +15,7 @@ from typing import Any
 from cooppeek.core.config import cfg_section
 from cooppeek.core.logging import get_logger, mask_secret
 from cooppeek.core.paths import app_dirs, exe_dir
+from cooppeek.core.win32 import dpapi_decrypt, restrict_file_to_current_user
 
 
 def sanitize_secret(text: str, secret: str) -> str:
@@ -29,6 +31,7 @@ class FrpManager:
     def __init__(self, cfg: dict[str, Any]) -> None:
         self.cfg = cfg
         self._proc: subprocess.Popen[str] | None = None
+        self._temp_config_path: str | None = None
         self._external_running = False
         self._ext_probe_at = 0.0
         self._ext_probe_ok = False
@@ -101,8 +104,16 @@ class FrpManager:
             return False
 
     @staticmethod
-    def _resolve_sakura_credentials(frp_token: Any, frp_tunnels: Any) -> tuple[str, str]:
-        token = "" if frp_token is None else str(frp_token).strip()
+    def _resolve_sakura_credentials(
+        frp_token: Any,
+        frp_tunnels: Any,
+        frp_token_enc: Any = "",
+    ) -> tuple[str, str]:
+        token = ""
+        if isinstance(frp_token_enc, str) and frp_token_enc.strip():
+            token = dpapi_decrypt(frp_token_enc.strip()).strip()
+        if not token:
+            token = "" if frp_token is None else str(frp_token).strip()
         tunnel_ids = "" if frp_tunnels is None else str(frp_tunnels).strip()
         if token and tunnel_ids:
             return token, tunnel_ids
@@ -191,27 +202,85 @@ class FrpManager:
             return False
         return any(marker in lower for marker in cls._READY_MARKERS)
 
+    @staticmethod
+    def _write_temp_config(token: str, tunnel_ids: str) -> str:
+        """创建仅当前用户可读写的临时 frpc 配置文件，避免凭据出现在进程命令行参数中。"""
+        if any(ch in "\r\n" for ch in token) or any(ch in "\r\n" for ch in tunnel_ids):
+            raise ValueError("token 或 tunnel_ids 包含非法换行符")
+        fd, path = tempfile.mkstemp(prefix="cooppeek_frpc_", suffix=".ini")
+        try:
+            # 先收紧权限再写入凭据，消除 Windows 继承 ACL 下的短暂明文暴露窗口。
+            if not restrict_file_to_current_user(path):
+                os.close(fd)
+                fd = -1
+                raise OSError("无法设置仅当前用户可访问的临时配置权限")
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                fd = -1
+                stream.write("[common]\ntoken = %s\ntunnels = %s\n" % (token, tunnel_ids))
+                stream.flush()
+        except Exception:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            raise
+        return path
+
+    @staticmethod
+    def _unlink_temp_config(path: str | None) -> None:
+        if not path:
+            return
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            get_logger().warning("清理 frpc 临时配置文件失败 %s：%s", path, exc)
+
     def start(self) -> tuple[bool, str]:
+        stale_cfg: str | None = None
         with self._lock:
             if self._proc is not None and self._proc.poll() is None:
                 return True, "frpc 已在运行"
+            if self._temp_config_path:
+                stale_cfg = self._temp_config_path
+                self._temp_config_path = None
             if self._sakura_service_running():
                 self._external_running = True
                 self._ext_probe_at = time.monotonic()
                 self._ext_probe_ok = True
+                if stale_cfg:
+                    self._unlink_temp_config(stale_cfg)
                 return True, "已检测到 SakuraFrpService 正在运行，隧道由樱花启动器管理"
             frp = cfg_section(cfg_section(self.cfg, "host"), "frp")
             token, tunnel_ids = self._resolve_sakura_credentials(
-                frp.get("token", ""), frp.get("tunnel_ids", ""),
+                frp.get("token", ""),
+                frp.get("tunnel_ids", ""),
+                frp.get("token_enc", ""),
             )
             if not token or not tunnel_ids:
+                if stale_cfg:
+                    self._unlink_temp_config(stale_cfg)
                 return False, "host.frp 缺少 token 或 tunnel_ids，请先在隧道设置中填写"
             frpc_path = self._locate_frpc(str(frp.get("frpc_path", "frpc.exe") or "frpc.exe"))
             if not os.path.exists(frpc_path):
+                if stale_cfg:
+                    self._unlink_temp_config(stale_cfg)
                 return False, "未找到 frpc 程序: %s" % frpc_path
             try:
+                temp_cfg = self._write_temp_config(token, tunnel_ids)
+            except Exception as exc:
+                if stale_cfg:
+                    self._unlink_temp_config(stale_cfg)
+                return False, "创建 frpc 受限临时配置失败: %s" % sanitize_secret(str(exc), token)
+            try:
                 proc = subprocess.Popen(
-                    [frpc_path, "-f", "%s:%s" % (token, tunnel_ids)],
+                    [frpc_path, "-c", temp_cfg],
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     text=True,
@@ -219,11 +288,18 @@ class FrpManager:
                     errors="replace",
                 )
             except Exception as exc:
+                self._unlink_temp_config(temp_cfg)
+                if stale_cfg:
+                    self._unlink_temp_config(stale_cfg)
                 return False, "启动 frpc 失败: %s" % sanitize_secret(str(exc), token)
             # 自持有子进程与外部托管互斥，立即复位 latch 防孤儿进程无法停止。
             self._external_running = False
             self._last_frpc_line = ""
             self._proc = proc
+            self._temp_config_path = temp_cfg
+
+        if stale_cfg:
+            self._unlink_temp_config(stale_cfg)
 
         ready_evt = threading.Event()
         eof_evt = threading.Event()
@@ -257,10 +333,15 @@ class FrpManager:
 
         if proc.poll() is not None:
             reader.join(timeout=0.5)
+            failed_cfg: str | None = None
             with self._lock:
                 if self._proc is proc:
                     self._proc = None
-            detail = self._last_frpc_line or "详见日志（常见为 token 或隧道 ID 错误）"
+                    failed_cfg = self._temp_config_path
+                    self._temp_config_path = None
+            if failed_cfg:
+                self._unlink_temp_config(failed_cfg)
+            detail = self._last_frpc_line or "详见日志（常见为 token、隧道 ID 错误或当前 frpc 不支持 -c 配置文件）"
             return False, "frpc 启动后立即退出（rc=%s）：%s" % (proc.returncode, detail)
         return True, "frpc 已启动（隧道: %s）" % tunnel_ids
 
@@ -304,11 +385,22 @@ class FrpManager:
             log.info("SakuraFrpService 正在管理隧道，未停止外部樱花服务")
             return "樱花启动器正在托管隧道，未停止外部服务"
         if proc is None:
+            leftover_cfg: str | None = None
+            with self._lock:
+                leftover_cfg = self._temp_config_path
+                self._temp_config_path = None
+            if leftover_cfg:
+                self._unlink_temp_config(leftover_cfg)
             return "frpc 未在运行"
         if proc.poll() is not None:
+            exited_cfg: str | None = None
             with self._lock:
                 if self._proc is proc:
                     self._proc = None
+                    exited_cfg = self._temp_config_path
+                    self._temp_config_path = None
+            if exited_cfg:
+                self._unlink_temp_config(exited_cfg)
             log.info("frpc 已终止")
             return "frpc 已终止"
         try:
@@ -323,19 +415,43 @@ class FrpManager:
         if proc.poll() is None:
             log.warning("未能停止 frpc（PID %s），进程仍在运行", proc.pid)
             return "未能停止 frpc（PID %s）" % proc.pid
+        stopped_cfg: str | None = None
         with self._lock:
             if self._proc is proc:
                 self._proc = None
+                stopped_cfg = self._temp_config_path
+                self._temp_config_path = None
+        if stopped_cfg:
+            self._unlink_temp_config(stopped_cfg)
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
         log.info("frpc 已终止")
         return "frpc 已终止"
 
     def is_running(self) -> bool:
+        stale_cfg: str | None = None
         with self._lock:
             if not self._external_running:
-                return self._proc is not None and self._proc.poll() is None
-            now = time.monotonic()
-            if (now - self._ext_probe_at) < 2.0:
-                return self._ext_probe_ok
+                alive_proc = self._proc is not None and self._proc.poll() is None
+                if not alive_proc and self._temp_config_path:
+                    stale_cfg = self._temp_config_path
+                    self._temp_config_path = None
+                if alive_proc:
+                    return True
+                # 跳出锁外再清理已退出进程遗留的临时配置文件
+                external_mode = False
+            else:
+                external_mode = True
+                now = time.monotonic()
+                if (now - self._ext_probe_at) < 2.0:
+                    return self._ext_probe_ok
+        if stale_cfg:
+            self._unlink_temp_config(stale_cfg)
+        if not external_mode:
+            return False
         alive = self._sakura_service_running()
         with self._lock:
             self._ext_probe_at = time.monotonic()

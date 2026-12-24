@@ -13,6 +13,7 @@ from typing import Any
 from cooppeek.core.constants import CONFIG_VERSION, DEFAULT_CONFIG, REGISTER_POLICIES
 from cooppeek.core.logging import get_logger
 from cooppeek.core.paths import config_path
+from cooppeek.core.win32 import dpapi_decrypt, dpapi_encrypt
 
 if sys.platform == "win32":
     import msvcrt
@@ -254,6 +255,67 @@ def load_config(path: str | None = None) -> dict[str, Any]:
     return out
 
 
+def decrypt_frp_token(frp_cfg: Any) -> str:
+    """读取 host.frp 访问密钥：优先解密 DPAPI 密文 token_enc，兼容历史明文 token。"""
+    if not isinstance(frp_cfg, dict):
+        return ""
+    enc = frp_cfg.get("token_enc")
+    if isinstance(enc, str) and enc.strip():
+        plain = dpapi_decrypt(enc.strip()).strip()
+        if plain:
+            return plain
+    raw = frp_cfg.get("token")
+    return raw.strip() if isinstance(raw, str) else ""
+
+
+def store_frp_token(frp_cfg: dict[str, Any], token: str) -> bool:
+    """写入 host.frp 访问密钥：Windows 下使用 DPAPI 加密进 token_enc 并清空明文 token。
+
+    返回值表示凭据是否已安全就绪可供持久化（空串清空或 DPAPI 加密成功返回 True；
+    DPAPI 不可用时仅保留内存供本次运行使用并返回 False，落盘时绝不写明文）。
+    """
+    cleaned = token.strip()
+    if not cleaned:
+        frp_cfg["token"] = ""
+        frp_cfg["token_enc"] = ""
+        return True
+    enc = dpapi_encrypt(cleaned)
+    if enc:
+        frp_cfg["token_enc"] = enc
+        frp_cfg["token"] = ""
+        return True
+    frp_cfg["token"] = cleaned
+    frp_cfg["token_enc"] = ""
+    return False
+
+
+def _prepare_config_for_disk(out: dict[str, Any]) -> dict[str, Any]:
+    """写盘前确保 host.frp.token 永不以明文落盘；有 DPAPI 时自动迁移至 token_enc。"""
+    host = out.get("host")
+    if not isinstance(host, dict):
+        return out
+    frp = host.get("frp")
+    if not isinstance(frp, dict):
+        return out
+    raw_token = frp.get("token")
+    if not isinstance(raw_token, str) or not raw_token:
+        return out
+    disk_out = dict(out)
+    disk_host = dict(host)
+    disk_frp = dict(frp)
+    cleaned = raw_token.strip()
+    if cleaned:
+        enc = dpapi_encrypt(cleaned)
+        if enc:
+            disk_frp["token_enc"] = enc
+        else:
+            get_logger().warning("DPAPI 不可用，已阻止将 host.frp.token 以明文写入配置文件")
+    disk_frp["token"] = ""
+    disk_host["frp"] = disk_frp
+    disk_out["host"] = disk_host
+    return disk_out
+
+
 def save_config(cfg: dict[str, Any], section: str | None = None, path: str | None = None) -> bool:
     path = config_path() if path is None else path
     with _config_lock:
@@ -273,7 +335,7 @@ def save_config(cfg: dict[str, Any], section: str | None = None, path: str | Non
                     out = copy.deepcopy(DEFAULT_CONFIG)
                 out[section] = cfg[section]
             out["config_version"] = CONFIG_VERSION
-            _write_json_locked(path, out)
+            _write_json_locked(path, _prepare_config_for_disk(out))
             return True
         except (OSError, ValueError, TypeError, RecursionError) as exc:
             get_logger().warning("配置读基线或写入失败，未保存改动：%s", exc)
