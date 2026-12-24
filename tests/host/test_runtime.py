@@ -31,6 +31,31 @@ class TestHostRuntime(unittest.TestCase):
         self.assertEqual(rt.conn_count(), 1)
         self.assertTrue(rt.acquire_conn())
 
+    def test_acquire_pending_enforces_per_ip_and_global_limits(self) -> None:
+        rt = self._make_runtime()
+        rt.max_pending_auth = 4
+        rt.max_pending_auth_per_ip = 2
+
+        # 同一来源 IP（含 IPv4-mapped IPv6 形式）最多占 2 个未认证槽位
+        self.assertTrue(rt.acquire_pending(("10.0.0.1", 5001)))
+        self.assertTrue(rt.acquire_pending(("::ffff:10.0.0.1", 5002)))
+        self.assertFalse(rt.acquire_pending(("10.0.0.1", 5003)))
+        self.assertEqual(rt._pending_count, 2)
+        self.assertEqual(rt._pending_by_ip.get("10.0.0.1"), 2)
+
+        # 其他来源 IP 仍可正常占用剩余全局槽位，直到全局上限 4
+        self.assertTrue(rt.acquire_pending(("10.0.0.2", 5004)))
+        self.assertTrue(rt.acquire_pending(("10.0.0.2", 5005)))
+        self.assertFalse(rt.acquire_pending(("10.0.0.3", 5006)))
+        self.assertEqual(rt._pending_count, 4)
+
+        # 释放后按 IP 计数清零并可再次申请
+        rt.release_pending(("10.0.0.1", 5001))
+        rt.release_pending(("::ffff:10.0.0.1", 5002))
+        self.assertNotIn("10.0.0.1", rt._pending_by_ip)
+        self.assertTrue(rt.acquire_pending(("10.0.0.1", 5007)))
+        self.assertEqual(rt._pending_count, 3)
+
     def test_register_and_unregister_sharer_falls_back_watchers(self) -> None:
         rt = self._make_runtime()
         s1, c1 = socket.socketpair()

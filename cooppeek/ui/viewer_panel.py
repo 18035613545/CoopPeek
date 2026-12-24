@@ -9,7 +9,6 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
-    QLabel,
     QPushButton,
     QScrollArea,
     QSlider,
@@ -38,6 +37,7 @@ from cooppeek.ui.widgets import (
     VideoCanvas,
     bind_accessible_label,
     get_announcer,
+    plain_label,
 )
 from cooppeek.viewer.channel import ChannelSnapshot
 from cooppeek.viewer.controller import ALPHA_MAX, ALPHA_MIN, LAYOUT_PRESETS, WIDTH_MAX, WIDTH_MIN
@@ -109,7 +109,7 @@ class ViewerPanelWindow(QWidget):
         rail_lay.setContentsMargins(0, 12, 0, 12)
         rail_lay.setSpacing(8)
 
-        brand = QLabel("CP", rail)
+        brand = plain_label("CP", rail)
         brand.setAlignment(Qt.AlignmentFlag.AlignCenter)
         brand.setFixedSize(38, 38)
         brand.setStyleSheet(
@@ -171,8 +171,7 @@ class ViewerPanelWindow(QWidget):
         sb_hdr_lay = QHBoxLayout(sb_hdr)
         sb_hdr_lay.setContentsMargins(14, 12, 10, 12)
         sb_hdr_lay.setSpacing(6)
-        self._room_title = QLabel("未加入房间", sb_hdr)
-        self._room_title.setProperty("role", "heading")
+        self._room_title = plain_label("未加入房间", sb_hdr, role="heading")
         sb_hdr_lay.addWidget(self._room_title, 1)
         self._remove_btn = QPushButton("移除", sb_hdr)
         self._remove_btn.setProperty("variant", "ghost")
@@ -191,15 +190,13 @@ class ViewerPanelWindow(QWidget):
         sb_inner_lay.setContentsMargins(10, 12, 10, 12)
         sb_inner_lay.setSpacing(10)
 
-        src_cap = QLabel("画面源", sb_inner)
-        src_cap.setProperty("role", "section-cap")
+        src_cap = plain_label("画面源", sb_inner, role="section-cap")
         sb_inner_lay.addWidget(src_cap)
         self._sources_box = QVBoxLayout()
         self._sources_box.setSpacing(4)
         sb_inner_lay.addLayout(self._sources_box)
 
-        mem_cap = QLabel("房间成员", sb_inner)
-        mem_cap.setProperty("role", "section-cap")
+        mem_cap = plain_label("房间成员", sb_inner, role="section-cap")
         sb_inner_lay.addWidget(mem_cap)
         self._members_box = QVBoxLayout()
         self._members_box.setSpacing(4)
@@ -220,9 +217,12 @@ class ViewerPanelWindow(QWidget):
         self._share_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._share_btn.clicked.connect(self._on_share_clicked)
         dock_lay.addWidget(self._share_btn)
-        self._share_hint = QLabel("开启后房间内队友可直接切到你的视角", dock)
-        self._share_hint.setProperty("role", "hint")
-        self._share_hint.setWordWrap(True)
+        self._share_hint = plain_label(
+            "开启后房间内队友可直接切到你的视角",
+            dock,
+            role="hint",
+            word_wrap=True,
+        )
         dock_lay.addWidget(self._share_hint)
         sb_lay.addWidget(dock)
 
@@ -274,10 +274,8 @@ class ViewerPanelWindow(QWidget):
 
         title_col = QVBoxLayout()
         title_col.setSpacing(2)
-        self._chan_title = QLabel("频道", topbar)
-        self._chan_title.setProperty("role", "title")
-        self._chan_addr = QLabel("—", topbar)
-        self._chan_addr.setProperty("role", "mono")
+        self._chan_title = plain_label("频道", topbar, role="title")
+        self._chan_addr = plain_label("—", topbar, role="mono")
         title_col.addWidget(self._chan_title)
         title_col.addWidget(self._chan_addr)
         tb_lay.addLayout(title_col, 1)
@@ -366,8 +364,7 @@ class ViewerPanelWindow(QWidget):
                 parent=layout_card,
             )
         )
-        self._width_val = QLabel("480 px", layout_card)
-        self._width_val.setProperty("role", "mono")
+        self._width_val = plain_label("480 px", layout_card, role="mono")
         w_row.addStretch(1)
         w_row.addWidget(self._width_val)
         layout_card.body.addLayout(w_row)
@@ -387,8 +384,7 @@ class ViewerPanelWindow(QWidget):
                 parent=layout_card,
             )
         )
-        self._alpha_val = QLabel("90%", layout_card)
-        self._alpha_val.setProperty("role", "mono")
+        self._alpha_val = plain_label("90%", layout_card, role="mono")
         a_row.addStretch(1)
         a_row.addWidget(self._alpha_val)
         layout_card.body.addLayout(a_row)
@@ -455,12 +451,12 @@ class ViewerPanelWindow(QWidget):
         pos_row.addWidget(self._reset_pos_btn, 1)
         inter_card.body.addLayout(pos_row)
 
-        hk_hint = QLabel(
+        hk_hint = plain_label(
             "全局热键：Ctrl+Alt+←/→ 切频道 · ↑/↓ 切视角 · X 切换穿透 · P 显隐面板",
             inter_card,
+            role="hint",
+            word_wrap=True,
         )
-        hk_hint.setProperty("role", "hint")
-        hk_hint.setWordWrap(True)
         inter_card.body.addWidget(hk_hint)
         inter_card.body.addStretch(1)
         grid.addWidget(inter_card, 1)
@@ -661,8 +657,7 @@ class ViewerPanelWindow(QWidget):
 
         _clear_layout(self._members_box)
         if not members:
-            empty_m = QLabel("房间暂无其他在线队友", self)
-            empty_m.setProperty("role", "hint")
+            empty_m = plain_label("房间暂无其他在线队友", self, role="hint")
             empty_m.setContentsMargins(8, 4, 8, 4)
             self._members_box.addWidget(empty_m)
             return
@@ -697,6 +692,10 @@ class ViewerPanelWindow(QWidget):
                 parent=self,
             )
             self._members_box.addWidget(mrow)
+
+    def set_share_busy(self, busy: bool) -> None:
+        """在共享启停后台执行期间禁用按钮，防止重复点击。"""
+        self._share_btn.setEnabled(not busy)
 
     def set_share_state(self, enabled: bool) -> None:
         enabled_flag = bool(enabled)

@@ -38,7 +38,6 @@ class Act(str, Enum):
     FB_ADJUST = "fb_adjust"
     SHARE_REQUEST = "share_request"
     SHARE_INVITE = "share_invite"
-    SHARE_INVITE_REPLY = "share_invite_reply"
     SHARE_DEMAND = "share_demand"
 
 

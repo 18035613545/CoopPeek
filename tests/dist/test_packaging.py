@@ -77,6 +77,78 @@ class TestPackagingContracts(unittest.TestCase):
             txt = path.read_text(encoding="utf-8")
             self.assertIsNone(pattern.search(txt), "生产代码中残留 tkinter 引用: %s" % path)
 
+    def test_ci_test_workflow_is_read_only_and_free_of_release_packaging(self) -> None:
+        wf = (ROOT / ".github" / "workflows" / "test.yml").read_text(encoding="utf-8")
+        self.assertRegex(wf, r"(?m)^permissions:\s*\n\s+contents:\s*read\s*$")
+        self.assertNotIn('tags: ["v*"]', wf)
+        self.assertNotRegex(wf, r"(?m)^  package:\s*$")
+        self.assertIn("branches: [main]", wf)
+        self.assertIn("pull_request:", wf)
+        self.assertIn("workflow_dispatch:", wf)
+        self.assertIn("ruff check host.py viewer.py gen_assets.py cooppeek scripts tests", wf)
+        self.assertIn("python -m mypy", wf)
+        self.assertIn("cmd /c run_tests.bat", wf)
+
+    def test_release_workflow_permissions_attestation_and_draft_publish(self) -> None:
+        wf = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        # 顶层触发与只读权限
+        self.assertIn('tags: ["v*"]', wf)
+        self.assertIn("workflow_dispatch:", wf)
+        self.assertRegex(wf, r"(?m)^permissions:\s*\n\s+contents:\s*read\s*$")
+
+        # 拆分为 package 与 publish 两个 job，写权限仅出现在 publish 中
+        pkg_idx = wf.index("\n  package:\n")
+        pub_idx = wf.index("\n  publish:\n")
+        self.assertLess(pkg_idx, pub_idx)
+        pkg_section = wf[pkg_idx:pub_idx]
+        pub_section = wf[pub_idx:]
+
+        for write_perm in ("contents: write", "id-token: write", "attestations: write"):
+            self.assertNotIn(write_perm, pkg_section)
+            self.assertIn(write_perm, pub_section)
+
+        # package 阶段：tag 对齐校验、SHA256SUMS.txt、带 ref_name/run_id 的上传产物、无签名密钥
+        self.assertIn("APP_VERSION", pkg_section)
+        self.assertIn("SHA256SUMS.txt", pkg_section)
+        self.assertIn("actions/upload-artifact@", pkg_section)
+        self.assertIn("github.ref_name", pkg_section)
+        self.assertIn("github.run_id", pkg_section)
+        self.assertNotIn("TEAMVIEW_PFX", pkg_section)
+
+        # publish 阶段：依赖 package、仅 v* tag 运行、下载产物、溯源证明、草稿发布
+        self.assertIn("needs: [package]", pub_section)
+        self.assertIn("if: startsWith(github.ref, 'refs/tags/v')", pub_section)
+        self.assertIn("actions/download-artifact@", pub_section)
+        self.assertIn("actions/attest-build-provenance@", pub_section)
+        self.assertIn("--draft", pub_section)
+        self.assertIn("SHA256SUMS.txt", pub_section)
+
+        # 防止命令注入：run: 脚本块内不得直接插值 ${{ github.ref_name }}
+        in_run_block = False
+        run_indent = 0
+        for line in wf.splitlines():
+            stripped = line.lstrip()
+            indent = len(line) - len(stripped)
+            if in_run_block:
+                if stripped and indent <= run_indent:
+                    in_run_block = False
+                else:
+                    self.assertNotIn(
+                        "github.ref_name",
+                        line,
+                        "run 脚本块内禁止直接插值 github.ref_name: %s" % line,
+                    )
+                    continue
+            if re.match(r"^run:\s*\|", stripped):
+                in_run_block = True
+                run_indent = indent
+            elif stripped.startswith("run:"):
+                self.assertNotIn(
+                    "github.ref_name",
+                    stripped,
+                    "run 单行命令禁止直接插值 github.ref_name: %s" % line,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -256,23 +256,3 @@ class AccountStore:
             return True, "删除成功"
 
         return self._mutate(delete)
-
-    def set_password(self, user: str, password: str) -> Result:
-        user = user.strip()
-        if not _valid_user(user) or not password:
-            return False, "用户名或密码无效"
-        salt = secrets.token_hex(KDF_SALT_HEX_LEN // 2)
-        try:
-            dk = derive_dk(password, salt, PBKDF2_ITERATIONS).hex()
-        except ValueError:
-            return False, "密码格式无效"
-
-        def change(users: UserTable) -> Result:
-            if user not in users:
-                return False, "账号不存在"
-            record = users[user]
-            metadata = record if isinstance(record, dict) else {"created": _stamp()}
-            users[user] = dict(metadata, salt=salt, hash=dk, iter=PBKDF2_ITERATIONS)
-            return True, "修改成功"
-
-        return self._mutate(change)

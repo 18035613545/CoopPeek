@@ -128,6 +128,23 @@ def paint_focus_ring(
     painter.restore()
 
 
+def plain_label(
+    text: str = "",
+    parent: QWidget | None = None,
+    *,
+    role: str = "",
+    word_wrap: bool = False,
+) -> QLabel:
+    """创建强制 `Qt.TextFormat.PlainText` 模式的 QLabel，防止不可信文本触发 Qt 富文本解析。"""
+    lbl = QLabel(text, parent)
+    lbl.setTextFormat(Qt.TextFormat.PlainText)
+    if role:
+        lbl.setProperty("role", role)
+    if word_wrap:
+        lbl.setWordWrap(True)
+    return lbl
+
+
 def bind_accessible_label(
     label_text: str,
     widget: QWidget,
@@ -138,9 +155,11 @@ def bind_accessible_label(
     parent: QWidget | None = None,
 ) -> QLabel:
     """创建可见标签并绑定无障碍名称/说明（QLabel.setBuddy + setAccessibleName/Description）。"""
-    label = QLabel(label_text, parent if parent is not None else widget.parentWidget())
-    if role:
-        label.setProperty("role", role)
+    label = plain_label(
+        label_text,
+        parent if parent is not None else widget.parentWidget(),
+        role=role,
+    )
     label.setBuddy(widget)
     name = (accessible_name or label_text.rstrip(":：")).strip()
     if name:
@@ -322,13 +341,12 @@ class ValidationBanner(QFrame):
         lay.setContentsMargins(10, 7, 10, 7)
         lay.setSpacing(6)
 
-        self._icon_lbl = QLabel("", self)
+        self._icon_lbl = plain_label("", self)
         self._icon_lbl.setFixedWidth(14)
         self._icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lay.addWidget(self._icon_lbl, 0, Qt.AlignmentFlag.AlignTop)
 
-        self._text_lbl = QLabel("", self)
-        self._text_lbl.setWordWrap(True)
+        self._text_lbl = plain_label("", self, word_wrap=True)
         lay.addWidget(self._text_lbl, 1)
 
         self.setVisible(False)
@@ -446,12 +464,12 @@ class StatusBarMessage(QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(6)
 
-        self._icon_lbl = QLabel("", self)
+        self._icon_lbl = plain_label("", self)
         self._icon_lbl.setFixedWidth(12)
         self._icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lay.addWidget(self._icon_lbl)
 
-        self._text_lbl = QLabel("", self)
+        self._text_lbl = plain_label("", self)
         lay.addWidget(self._text_lbl, 1)
 
         self.set_message(initial_text, error=False, announce=False)
@@ -580,6 +598,7 @@ class PillBadge(QLabel):
         show_tone_marker: bool = False,
     ) -> None:
         super().__init__("", parent)
+        self.setTextFormat(Qt.TextFormat.PlainText)
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._raw_text = text
         self._tone = ""
@@ -642,14 +661,11 @@ class SectionCard(QFrame):
         self.header_row.setSpacing(T.SP_S)
         title_box = QVBoxLayout()
         title_box.setSpacing(2)
-        self.title_label = QLabel(title, self)
-        self.title_label.setProperty("role", "heading")
+        self.title_label = plain_label(title, self, role="heading")
         title_box.addWidget(self.title_label)
         self.subtitle_label: QLabel | None = None
         if subtitle:
-            sub = QLabel(subtitle, self)
-            sub.setProperty("role", "hint")
-            sub.setWordWrap(True)
+            sub = plain_label(subtitle, self, role="hint", word_wrap=True)
             title_box.addWidget(sub)
             self.subtitle_label = sub
         self.header_row.addLayout(title_box, 1)
@@ -705,7 +721,7 @@ class ChannelRailButton(QWidget):
         self._dot.move(39, 32)
         self._dot.raise_()
 
-        self._auth_badge = QLabel("!", self)
+        self._auth_badge = plain_label("!", self)
         self._auth_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._auth_badge.setFixedSize(16, 16)
         self._auth_badge.move(36, 2)
@@ -808,11 +824,9 @@ class SourceRow(QAbstractButton):
 
         text_col = QVBoxLayout()
         text_col.setSpacing(1)
-        self._title_lbl = QLabel(title, self)
-        self._title_lbl.setProperty("role", "accent" if active else "row-title")
+        self._title_lbl = plain_label(title, self, role="accent" if active else "row-title")
         self._title_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        d_lbl = QLabel(detail, self)
-        d_lbl.setProperty("role", "hint")
+        d_lbl = plain_label(detail, self, role="hint")
         d_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         text_col.addWidget(self._title_lbl)
         text_col.addWidget(d_lbl)
@@ -879,10 +893,9 @@ class MemberRow(QFrame):
 
         col = QVBoxLayout()
         col.setSpacing(1)
-        name_lbl = QLabel(name, self)
+        name_lbl = plain_label(name, self)
         name_lbl.setStyleSheet(f"color: {T.FG_PRIMARY}; font-weight: 500; background: transparent;")
-        sub_lbl = QLabel(subtitle, self)
-        sub_lbl.setProperty("role", "hint")
+        sub_lbl = plain_label(subtitle, self, role="hint")
         col.addWidget(name_lbl)
         col.addWidget(sub_lbl)
         lay.addLayout(col, 1)
@@ -982,11 +995,8 @@ class ShareInviteBanner(QFrame):
 
         text_col = QVBoxLayout()
         text_col.setSpacing(2)
-        self._title_lbl = QLabel("队友请求看你的画面", self)
-        self._title_lbl.setProperty("role", "heading")
-        self._body_lbl = QLabel("", self)
-        self._body_lbl.setProperty("role", "muted")
-        self._body_lbl.setWordWrap(True)
+        self._title_lbl = plain_label("队友请求看你的画面", self, role="heading")
+        self._body_lbl = plain_label("", self, role="muted", word_wrap=True)
         text_col.addWidget(self._title_lbl)
         text_col.addWidget(self._body_lbl)
         lay.addLayout(text_col, 1)
@@ -1087,11 +1097,8 @@ class AuthBanner(QFrame):
 
         text_col = QVBoxLayout()
         text_col.setSpacing(2)
-        self._title_lbl = QLabel("频道需要登录", self)
-        self._title_lbl.setProperty("role", "heading")
-        self._body_lbl = QLabel("", self)
-        self._body_lbl.setProperty("role", "muted")
-        self._body_lbl.setWordWrap(True)
+        self._title_lbl = plain_label("频道需要登录", self, role="heading")
+        self._body_lbl = plain_label("", self, role="muted", word_wrap=True)
         text_col.addWidget(self._title_lbl)
         text_col.addWidget(self._body_lbl)
         lay.addLayout(text_col, 1)
@@ -1170,14 +1177,11 @@ class EmptyStateCard(QFrame):
         badge = PillBadge("快速开黑同屏", tone="accent", parent=self)
         lay.addWidget(badge, alignment=Qt.AlignmentFlag.AlignHCenter)
 
-        t = QLabel(title, self)
-        t.setProperty("role", "display")
+        t = plain_label(title, self, role="display")
         t.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lay.addWidget(t)
 
-        desc = QLabel(description, self)
-        desc.setProperty("role", "muted")
-        desc.setWordWrap(True)
+        desc = plain_label(description, self, role="muted", word_wrap=True)
         desc.setAlignment(Qt.AlignmentFlag.AlignCenter)
         desc.setMinimumHeight(42)
         lay.addWidget(desc)
@@ -1215,27 +1219,23 @@ class ClientMetricRow(QFrame):
         self._dot = StatusDot("online", size=7, parent=self)
         lay.addWidget(self._dot)
 
-        self._name = QLabel("", self)
+        self._name = plain_label("", self)
         self._name.setStyleSheet(f"color: {T.FG_PRIMARY}; font-weight: 600; background: transparent;")
         self._name.setMinimumWidth(84)
         lay.addWidget(self._name)
 
-        self._addr = QLabel("", self)
-        self._addr.setProperty("role", "mono")
+        self._addr = plain_label("", self, role="mono")
         lay.addWidget(self._addr, 1)
 
-        self._uptime = QLabel("", self)
-        self._uptime.setProperty("role", "mono")
+        self._uptime = plain_label("", self, role="mono")
         lay.addWidget(self._uptime)
 
-        self._rate = QLabel("", self)
-        self._rate.setProperty("role", "mono")
+        self._rate = plain_label("", self, role="mono")
         self._rate.setMinimumWidth(78)
         self._rate.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         lay.addWidget(self._rate)
 
-        self._total = QLabel("", self)
-        self._total.setProperty("role", "mono")
+        self._total = plain_label("", self, role="mono")
         self._total.setMinimumWidth(68)
         self._total.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         lay.addWidget(self._total)

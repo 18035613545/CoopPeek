@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import copy
+import time
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -241,6 +242,12 @@ class TestTelemetryTickPerf(unittest.TestCase):
 
         # 健康时 check_share_health() 返回 None，不得覆写状态栏或关闭共享态
         vapp._on_telemetry_tick()
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            QApplication.processEvents()
+            if active.check_share_health.call_count >= 1 and "share_health" not in vapp._in_flight_actions:
+                break
+            time.sleep(0.005)
         self.assertEqual(vapp.panel._status_bar_label.text(), "正在观看主房")
         self.assertFalse(vapp.panel._status_bar_label.is_error())
         self.assertTrue(vapp.panel._share_enabled)
@@ -250,6 +257,12 @@ class TestTelemetryTickPerf(unittest.TestCase):
         snap_stopped = _make_snap("主房", "127.0.0.1:5701", sharing=False)
         vapp.controller.get_snapshots = MagicMock(return_value=[snap_stopped])  # type: ignore[method-assign]
         vapp._on_telemetry_tick()
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            QApplication.processEvents()
+            if vapp.panel._status_bar_label.is_error():
+                break
+            time.sleep(0.005)
         self.assertFalse(vapp.panel._share_enabled)
         self.assertTrue(vapp.panel._status_bar_label.is_error())
         self.assertIn("采集设备已断开", vapp.panel._status_bar_label.text())

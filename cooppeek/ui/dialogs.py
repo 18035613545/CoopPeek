@@ -11,7 +11,6 @@ from PySide6.QtWidgets import (
     QDialog,
     QFrame,
     QHBoxLayout,
-    QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
@@ -31,6 +30,7 @@ from cooppeek.ui.widgets import (
     ValidationBanner,
     bind_accessible_label,
     get_announcer,
+    plain_label,
 )
 
 
@@ -56,12 +56,10 @@ class LoginDialog(QDialog):
         lay.setContentsMargins(20, 18, 20, 18)
         lay.setSpacing(12)
 
-        hdr = QLabel("连接到 %s" % channel_name, self)
-        hdr.setProperty("role", "title")
+        hdr = plain_label("连接到 %s" % channel_name, self, role="title")
         lay.addWidget(hdr)
 
-        sub = QLabel(addr, self)
-        sub.setProperty("role", "mono")
+        sub = plain_label(addr, self, role="mono")
         lay.addWidget(sub)
 
         self._err = ValidationBanner(self)
@@ -213,13 +211,15 @@ class QuickJoinDialog(QDialog):
         lay.setContentsMargins(20, 18, 20, 18)
         lay.setSpacing(12)
 
-        title = QLabel("加入队友房间", self)
-        title.setProperty("role", "title")
+        title = plain_label("加入队友房间", self, role="title")
         lay.addWidget(title)
 
-        hint = QLabel("粘贴房主分享的 CP3: 邀请码，或直接填写服务器地址（如 frp.example.com:20001）。", self)
-        hint.setProperty("role", "muted")
-        hint.setWordWrap(True)
+        hint = plain_label(
+            "粘贴房主分享的 CP3: 邀请码，或直接填写服务器地址（如 frp.example.com:20001）。",
+            self,
+            role="muted",
+            word_wrap=True,
+        )
         lay.addWidget(hint)
 
         self._input = QLineEdit(self)
@@ -235,8 +235,7 @@ class QuickJoinDialog(QDialog):
         )
         lay.addWidget(self._input)
 
-        self._preview = QLabel("", self)
-        self._preview.setProperty("role", "mono")
+        self._preview = plain_label("", self, role="mono")
         self._preview.setAccessibleName("邀请码解析预览")
         self._preview.setVisible(False)
         lay.addWidget(self._preview)
@@ -457,29 +456,28 @@ class AboutDialog(QDialog):
         lay.setSpacing(12)
 
         top = QHBoxLayout()
-        title = QLabel(APP_NAME, self)
-        title.setProperty("role", "display")
+        title = plain_label(APP_NAME, self, role="display")
         ver = PillBadge("v%s" % version, tone="accent", parent=self)
         top.addWidget(title)
         top.addWidget(ver)
         top.addStretch(1)
         lay.addLayout(top)
 
-        desc = QLabel(
+        desc = plain_label(
             "面向局域网与联机开黑小队的超低延迟实时画面共享工具。"
             "支持硬件编码 H.264/HEVC、多视角实时切换、鼠标穿透置顶悬浮窗与挑战-应答认证。",
             self,
+            role="muted",
+            word_wrap=True,
         )
-        desc.setProperty("role", "muted")
-        desc.setWordWrap(True)
         lay.addWidget(desc)
 
-        proto = QLabel(
+        proto = plain_label(
             "协议版本：CoopPeek v%d.%d（CP03 纯挑战应答 · 零拷贝中继）"
             % (PROTOCOL_VERSION[0], PROTOCOL_VERSION[1]),
             self,
+            role="mono",
         )
-        proto.setProperty("role", "mono")
         lay.addWidget(proto)
 
         link_row = QHBoxLayout()
@@ -537,13 +535,15 @@ class ShareInviteToast(QWidget):
         lay.setContentsMargins(14, 12, 14, 12)
         lay.setSpacing(8)
 
-        hdr = QLabel("队友请求看你的画面", card)
-        hdr.setProperty("role", "heading")
+        hdr = plain_label("队友请求看你的画面", card, role="heading")
         lay.addWidget(hdr)
 
-        body = QLabel("%s 在频道「%s」中邀请你开启屏幕共享。" % (requester, channel_name), card)
-        body.setProperty("role", "muted")
-        body.setWordWrap(True)
+        body = plain_label(
+            "%s 在频道「%s」中邀请你开启屏幕共享。" % (requester, channel_name),
+            card,
+            role="muted",
+            word_wrap=True,
+        )
         lay.addWidget(body)
 
         row = QHBoxLayout()

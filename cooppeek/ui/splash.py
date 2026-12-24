@@ -54,6 +54,7 @@ class SplashWindow(QWidget):
         pix = QPixmap(img_path) if img_path else QPixmap()
         if not pix.isNull():
             img_lbl = QLabel(self)
+            img_lbl.setTextFormat(Qt.TextFormat.PlainText)
             img_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
             img_lbl.setPixmap(
                 pix.scaled(
@@ -74,11 +75,13 @@ class SplashWindow(QWidget):
             cl.setContentsMargins(20, 22, 20, 22)
             cl.setSpacing(6)
             title = QLabel(APP_NAME, card)
+            title.setTextFormat(Qt.TextFormat.PlainText)
             title.setAlignment(Qt.AlignmentFlag.AlignCenter)
             title.setStyleSheet(
                 f"color: {T.FG_PRIMARY}; font-size: {T.FS_DISPLAY}px; font-weight: 700; border: none;"
             )
             ver = QLabel("v%s · 低延迟队友同屏" % APP_VERSION, card)
+            ver.setTextFormat(Qt.TextFormat.PlainText)
             ver.setAlignment(Qt.AlignmentFlag.AlignCenter)
             ver.setStyleSheet(
                 f"color: {T.ACCENT_TEXT}; font-size: {T.FS_BODY}px; font-weight: 600; border: none;"
@@ -90,6 +93,7 @@ class SplashWindow(QWidget):
             lay.addWidget(card, 1)
 
         self._status = QLabel(subtitle, self)
+        self._status.setTextFormat(Qt.TextFormat.PlainText)
         self._status.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._status.setStyleSheet(
             f"color: {T.FG_SECONDARY}; font-size: {T.FS_SMALL}px; border: none;"
