@@ -16,8 +16,10 @@ BG_ACTIVE = "#2E3345"    # 按下 / 激活态
 BG_INPUT = "#0E1017"     # 输入框凹陷底色
 
 # ------------------------------- 边框与分隔 -------------------------------
-BORDER_SUBTLE = "#252938"
-BORDER_INPUT = "#2E3446"
+BORDER_SUBTLE = "#252938"         # 装饰性容器边框（卡片、面板、浮窗外框）
+BORDER_INPUT = "#6B738C"          # 输入框、复选框、滑块槽、滚动条与未开启开关轨道（>= 3.0:1）
+BORDER_CONTROL = "#6B738C"        # 交互按钮、胶囊按钮、频道图标与标签页边框（>= 3.0:1）
+BORDER_CONTROL_HOVER = "#757D99"  # 交互控件悬停边框（对 BG_ACTIVE 亦 >= 3.0:1）
 BORDER_FOCUS = "#7C6AF2"
 DIVIDER = "#202430"
 
@@ -162,3 +164,23 @@ STATUS_CONTRAST_RANGE: tuple[float, float] = (4.0, 7.5)
 
 #: 前景与状态色默认校验背景（卡片承载面）
 CONTRAST_BG = BG_RAISED
+
+#: 交互控件边界与图形部件对相邻表面的最低对比度（WCAG 2.2 SC 1.4.11，由 tests/ui/test_tokens.py 锁定）
+NON_TEXT_CONTRAST_REQUIREMENTS: dict[str, tuple[tuple[str, ...], float]] = {
+    "BORDER_INPUT": (
+        ("BG_DEEP", "BG_BASE", "BG_RAISED", "BG_INPUT", "BG_HOVER", "FG_ON_ACCENT"),
+        3.0,
+    ),
+    "BORDER_CONTROL": (
+        ("BG_DEEP", "BG_BASE", "BG_RAISED", "BG_INPUT", "BG_HOVER", "FG_ON_ACCENT"),
+        3.0,
+    ),
+    "BORDER_CONTROL_HOVER": (
+        ("BG_DEEP", "BG_BASE", "BG_RAISED", "BG_INPUT", "BG_HOVER", "BG_ACTIVE", "FG_ON_ACCENT"),
+        3.0,
+    ),
+    "BORDER_FOCUS": (
+        ("BG_DEEP", "BG_BASE", "BG_RAISED", "BG_INPUT", "BG_HOVER", "BG_ACTIVE", "FG_ON_ACCENT"),
+        3.0,
+    ),
+}

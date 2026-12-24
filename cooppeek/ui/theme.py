@@ -197,7 +197,7 @@ QFrame[role="divider"] {{
 QPushButton {{
     background-color: {T.BG_HOVER};
     color: {T.FG_PRIMARY};
-    border: 1px solid {T.BORDER_SUBTLE};
+    border: 1px solid {T.BORDER_CONTROL};
     border-radius: {T.RADIUS_SM}px;
     padding: 6px 12px;
     font-weight: 500;
@@ -207,7 +207,7 @@ QPushButton {{
 
 QPushButton:hover {{
     background-color: {T.BG_ACTIVE};
-    border-color: {T.BORDER_INPUT};
+    border-color: {T.BORDER_CONTROL_HOVER};
 }}
 
 QPushButton:pressed {{
@@ -323,7 +323,7 @@ QPushButton[variant="overlay-quick"] {{
 
 QPushButton[variant="overlay-quick"]:hover {{
     background-color: {T.BG_ACTIVE};
-    border-color: {T.BORDER_INPUT};
+    border-color: {T.BORDER_CONTROL_HOVER};
 }}
 
 QPushButton[variant="overlay-quick"]:focus {{
@@ -334,7 +334,7 @@ QPushButton[variant="overlay-quick"]:focus {{
 QPushButton[variant="pill"] {{
     background-color: {T.BG_INPUT};
     color: {T.FG_SECONDARY};
-    border: 1px solid {T.BORDER_SUBTLE};
+    border: 1px solid {T.BORDER_CONTROL};
     border-radius: {T.RADIUS_SM}px;
     padding: 5px 10px;
 }}
@@ -396,7 +396,7 @@ QPushButton[variant="nav"][active="true"]:focus {{
 QPushButton[variant="rail-icon"] {{
     background-color: {T.BG_RAISED};
     color: {T.FG_SECONDARY};
-    border: 1px solid {T.BORDER_SUBTLE};
+    border: 1px solid {T.BORDER_CONTROL};
     border-radius: 18px;
     font-weight: 700;
     font-size: {T.FS_HEADING}px;
@@ -634,7 +634,7 @@ QTabWidget QWidget[role="tab-body"] {{
 QTabBar::tab {{
     background-color: {T.BG_INPUT};
     color: {T.FG_SECONDARY};
-    border: 1px solid {T.BORDER_SUBTLE};
+    border: 1px solid {T.BORDER_CONTROL};
     border-bottom: none;
     border-top-left-radius: {T.RADIUS_SM}px;
     border-top-right-radius: {T.RADIUS_SM}px;
