@@ -34,7 +34,7 @@ param(
     ),
     [string]$PfxPath = $env:TEAMVIEW_PFX,
     [string]$PfxPassword = $env:TEAMVIEW_PWD,
-    [string]$TimestampServer = 'http://timestamp.digicert.com',
+    [string]$TimestampServer = 'https://timestamp.digicert.com',
     [switch]$SkipTimestamp,
     [switch]$Force,
     # 对外发布模式：必须是 CA 签发的证书，缺失即失败
@@ -47,8 +47,27 @@ Set-Location $root
 
 function Write-Step([string]$msg) { Write-Host "==> $msg" -ForegroundColor Cyan }
 
+function Assert-ReleaseTimestampConfig {
+    if (-not $Release) {
+        return
+    }
+    if ($SkipTimestamp) {
+        throw "-Release 模式禁止使用 -SkipTimestamp，正式发布产物必须包含 HTTPS 时间戳。"
+    }
+    if ([string]::IsNullOrWhiteSpace($TimestampServer)) {
+        throw "-Release 模式必须提供有效的 HTTPS 时间戳服务地址（TimestampServer 不能为空）。"
+    }
+    $uri = $null
+    if (-not [System.Uri]::TryCreate($TimestampServer, [System.UriKind]::Absolute, [ref]$uri) -or
+        $uri.Scheme -ne [System.Uri]::UriSchemeHttps -or
+        [string]::IsNullOrWhiteSpace($uri.Host)) {
+        throw "-Release 模式仅允许 HTTPS 时间戳服务地址，当前值无效: $TimestampServer"
+    }
+}
+
 function Get-CodeSigningCert {
-    # 返回可用于签名的证书；无可签证书时返回 $null（调用方据此跳过签名）。
+    # 返回证书上下文（Certificate / PfxPath / ImportedThumbprints / ImportedToStore）；
+    # 无可签证书时返回 $null（调用方据此跳过签名）。
     #
     # -Release 下没有证书是**错误**：对外分发的产物必须签名，这里不回退到任何
     # 本地自签路径（自签已移除，回退无所可回）。
@@ -63,16 +82,134 @@ function Get-CodeSigningCert {
         return $null
     }
 
-    if (-not (Test-Path $PfxPath)) {
+    if (-not (Test-Path -LiteralPath $PfxPath)) {
         throw "TEAMVIEW_PFX 指向的证书不存在: $PfxPath"
     }
-    Write-Step "从 PFX 导入证书: $PfxPath"
+    $resolvedPfx = (Resolve-Path -LiteralPath $PfxPath).ProviderPath
+    Write-Step "从 PFX 加载证书: $resolvedPfx"
     $secure = if ($PfxPassword) { ConvertTo-SecureString $PfxPassword -AsPlainText -Force } else { New-Object System.Security.SecureString }
-    $certs = Import-PfxCertificate -FilePath $PfxPath -CertStoreLocation Cert:\CurrentUser\My -Password $secure
-    return @($certs)[0]
+
+    # 优先使用 EphemeralKeySet 将私钥仅保留在内存中，避免把代码签名私钥持久化写入 Cert:\CurrentUser\My。
+    try {
+        $flags = [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::EphemeralKeySet
+        $ephemeralCert = New-Object -TypeName System.Security.Cryptography.X509Certificates.X509Certificate2 -ArgumentList @($resolvedPfx, $secure, $flags)
+        if ($ephemeralCert -and $ephemeralCert.HasPrivateKey) {
+            return [pscustomobject]@{
+                Certificate         = $ephemeralCert
+                PfxPath             = $resolvedPfx
+                ImportedThumbprints = @()
+                ImportedToStore     = $false
+            }
+        }
+        if ($ephemeralCert -is [System.IDisposable]) {
+            $ephemeralCert.Dispose()
+        }
+    } catch {
+        Write-Host "    内存加载证书（EphemeralKeySet）失败，回退到临时导入 Cert:\CurrentUser\My（退出时自动清理）: $($_.Exception.Message)" -ForegroundColor Yellow
+    }
+
+    # Windows PowerShell 5.1 / 旧版 CSP 回退路径：先记录现有指纹，仅在 finally 中删除本次导入的证书。
+    $existingThumbprints = @(
+        Get-ChildItem -Path 'Cert:\CurrentUser\My' -ErrorAction SilentlyContinue |
+            ForEach-Object { $_.Thumbprint }
+    )
+    $certs = Import-PfxCertificate -FilePath $resolvedPfx -CertStoreLocation 'Cert:\CurrentUser\My' -Password $secure
+    $cert = @($certs | Where-Object { $_ -and $_.HasPrivateKey })[0]
+    if (-not $cert) {
+        $cert = @($certs)[0]
+    }
+    $importedThumbprints = @(
+        @($certs) |
+            Where-Object { $_ -and $_.Thumbprint -and ($_.Thumbprint -notin $existingThumbprints) } |
+            ForEach-Object { $_.Thumbprint } |
+            Select-Object -Unique
+    )
+    return [pscustomobject]@{
+        Certificate         = $cert
+        PfxPath             = $resolvedPfx
+        ImportedThumbprints = $importedThumbprints
+        ImportedToStore     = ($importedThumbprints.Count -gt 0)
+    }
 }
 
-function Invoke-SignOne([string]$path, $cert) {
+function Remove-ImportedCodeSigningCert($certInfo) {
+    if ($null -eq $certInfo) {
+        return
+    }
+    foreach ($tp in @($certInfo.ImportedThumbprints)) {
+        if (-not $tp) { continue }
+        $storeItem = Join-Path 'Cert:\CurrentUser\My' $tp
+        if (Test-Path -LiteralPath $storeItem) {
+            try {
+                Remove-Item -LiteralPath $storeItem -DeleteKey -Force -ErrorAction Stop
+            } catch {
+                try {
+                    Remove-Item -LiteralPath $storeItem -Force -ErrorAction Stop
+                } catch {
+                    Write-Host "    [警告] 清理临时导入证书失败（$tp）: $($_.Exception.Message)" -ForegroundColor Yellow
+                }
+            }
+        }
+    }
+    if ($certInfo.Certificate -and ($certInfo.Certificate -is [System.IDisposable])) {
+        try {
+            $certInfo.Certificate.Dispose()
+        } catch {
+            # 忽略释放异常，避免掩盖主流程退出码
+        }
+    }
+}
+
+function Find-SignTool {
+    $cmd = Get-Command signtool.exe -ErrorAction SilentlyContinue
+    if ($cmd -and $cmd.Source) {
+        return $cmd.Source
+    }
+    $kitRoots = @()
+    if (${env:ProgramFiles(x86)}) {
+        $kitRoots += Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+    }
+    if ($env:ProgramFiles) {
+        $kitRoots += Join-Path $env:ProgramFiles 'Windows Kits\10\bin'
+    }
+    foreach ($kitRoot in $kitRoots) {
+        if (-not (Test-Path -LiteralPath $kitRoot)) { continue }
+        foreach ($pattern in @('*\x64\signtool.exe', 'x64\signtool.exe', '*\x86\signtool.exe', 'x86\signtool.exe')) {
+            $hit = Get-ChildItem -Path (Join-Path $kitRoot $pattern) -ErrorAction SilentlyContinue |
+                Sort-Object FullName -Descending |
+                Select-Object -First 1
+            if ($hit) {
+                return $hit.FullName
+            }
+        }
+    }
+    return $null
+}
+
+function Invoke-SignToolSign(
+    [string]$SignToolPath,
+    [string]$FilePath,
+    $CertInfo,
+    [string]$TimestampUrl
+) {
+    $stArgs = @('sign', '/fd', 'SHA256')
+    if ($CertInfo.ImportedToStore -and $CertInfo.Certificate -and $CertInfo.Certificate.Thumbprint) {
+        $stArgs += @('/sha1', $CertInfo.Certificate.Thumbprint)
+    } else {
+        $stArgs += @('/f', $CertInfo.PfxPath)
+        if ($PfxPassword) {
+            $stArgs += @('/p', $PfxPassword)
+        }
+    }
+    $stArgs += @('/tr', $TimestampUrl, '/td', 'SHA256', $FilePath)
+    & $SignToolPath @stArgs
+    if ($LASTEXITCODE -ne 0) {
+        throw "signtool.exe 签名失败（退出码 $LASTEXITCODE）"
+    }
+}
+
+function Invoke-SignOne([string]$path, $certInfo) {
+    $cert = $certInfo.Certificate
     if (-not (Test-Path $path)) {
         # dist-012（2026-09-20）：待签文件不存在**必须算失败**。旧实现只打一行 [跳过] 并
         # 返回 $null，主流程记 skip++ 而不计 fail，脚本最后仍以 exit 0 收尾——未签名的对外
@@ -84,18 +221,20 @@ function Invoke-SignOne([string]$path, $cert) {
 
     $current = Get-AuthenticodeSignature -FilePath $path
     if (-not $Force -and $current.Status -eq 'Valid' -and $current.SignerCertificate -and
-        $current.SignerCertificate.Thumbprint -eq $cert.Thumbprint) {
+        $current.SignerCertificate.Thumbprint -eq $cert.Thumbprint -and
+        (-not $Release -or $null -ne $current.TimeStamperCertificate)) {
         Write-Host "    [已是有效签名，跳过] $path"
         return $true
     }
 
     $splat = @{
-        FilePath         = $path
-        Certificate      = $cert
-        HashAlgorithm    = 'SHA256'
-        ErrorAction      = 'Stop'
+        FilePath      = $path
+        Certificate   = $cert
+        HashAlgorithm = 'SHA256'
+        ErrorAction   = 'Stop'
     }
-    if (-not $SkipTimestamp -and $TimestampServer) {
+    $useTimestamp = (-not $SkipTimestamp -and -not [string]::IsNullOrWhiteSpace($TimestampServer))
+    if ($useTimestamp) {
         $splat['TimestampServer'] = $TimestampServer
     }
 
@@ -105,100 +244,146 @@ function Invoke-SignOne([string]$path, $cert) {
     # 它意味着时间戳服务不可达、CRL/OCSP 拉不到，或签名块与文件哈希不符。
     # 把非 Valid 当成功，等于让验不过的签名带着 exit 0 出门。
     $okStatuses = @('Valid')
-    $result = Set-AuthenticodeSignature @splat
-    if ($result.Status -in $okStatuses) {
-        Write-Host "    Status=$($result.Status)  $($result.StatusMessage)"
-    } elseif ($result.Status -eq 'NotSigned') {
-        throw "签名失败（仍为 NotSigned）: $($result.StatusMessage)"
-    } else {
-        Write-Host "    Status=$($result.Status)  $($result.StatusMessage)" -ForegroundColor Yellow
+    $signErr = $null
+    try {
+        $result = Set-AuthenticodeSignature @splat
+        if ($result.Status -in $okStatuses) {
+            Write-Host "    Status=$($result.Status)  $($result.StatusMessage)"
+        } elseif ($result.Status -eq 'NotSigned') {
+            $signErr = "签名失败（仍为 NotSigned）: $($result.StatusMessage)"
+        } else {
+            Write-Host "    Status=$($result.Status)  $($result.StatusMessage)" -ForegroundColor Yellow
+        }
+    } catch {
+        $signErr = $_.Exception.Message
+        Write-Host "    Set-AuthenticodeSignature 失败: $signErr" -ForegroundColor Yellow
     }
 
     # 第 132 条（2026-09-11）：签名后必须**复核文件本身**，不能只看 Set-AuthenticodeSignature
-    # 的返回值。实测在 140MB 的安装包上带时间戳签名会得到 HashMismatch——签名块已写入，
-    # 但文件哈希与签名不符，而调用方按返回状态判为成功、静默收尾；用户拿到的是验签失败、
-    # 甚至会被 SmartScreen/杀软拦下的安装包。这里复核一次，失败则去掉时间戳重试。
+    # 的返回值。实测在 140MB 的安装包上带时间戳签名可能得到 HashMismatch 或不支持 RFC 3161：
+    # 优先改用 signtool.exe（/fd SHA256 /tr <https-url> /td SHA256）完成 RFC 3161 时间戳签名；
+    # -Release 下绝不去掉时间戳静默降级重签，失败即中止。
     $verify = Get-AuthenticodeSignature -FilePath $path
-    if ($verify.Status -ne 'Valid' -and $splat.ContainsKey('TimestampServer')) {
-        Write-Host "    复核结果为 $($verify.Status)，改为不带时间戳重签…" -ForegroundColor Yellow
+    $verifyOk = ($verify.Status -eq 'Valid') -and (-not $useTimestamp -or $null -ne $verify.TimeStamperCertificate)
+
+    if (-not $verifyOk -and $useTimestamp) {
+        $signTool = Find-SignTool
+        if ($signTool) {
+            Write-Host "    复核结果为 $($verify.Status)，优先改用 signtool.exe（RFC 3161 时间戳）重签…" -ForegroundColor Yellow
+            try {
+                Invoke-SignToolSign -SignToolPath $signTool -FilePath $path -CertInfo $certInfo -TimestampUrl $TimestampServer
+                $signErr = $null
+            } catch {
+                $signErr = $_.Exception.Message
+                Write-Host "    signtool.exe 签名失败: $signErr" -ForegroundColor Yellow
+            }
+            $verify = Get-AuthenticodeSignature -FilePath $path
+            $verifyOk = ($verify.Status -eq 'Valid') -and ($null -ne $verify.TimeStamperCertificate)
+        }
+    }
+
+    if (-not $verifyOk -and $useTimestamp) {
+        if ($Release) {
+            $detail = if ($signErr) { $signErr } else { $verify.StatusMessage }
+            throw "签名或时间戳复核失败（Status=$($verify.Status)）：-Release 模式禁止去掉时间戳降级重签。$detail"
+        }
+        Write-Host "    复核结果为 $($verify.Status)，非发布模式下改为不带时间戳重签…" -ForegroundColor Yellow
         $splat.Remove('TimestampServer')
         Set-AuthenticodeSignature @splat | Out-Null
+        $signErr = $null
         $verify = Get-AuthenticodeSignature -FilePath $path
     }
+
     if ($verify.Status -eq 'NotSigned') {
-        throw "签名复核失败（仍为 NotSigned）: $($verify.StatusMessage)"
+        $detail = if ($signErr) { $signErr } else { $verify.StatusMessage }
+        throw "签名复核失败（仍为 NotSigned）: $detail"
+    }
+    if ($Release -and $null -eq $verify.TimeStamperCertificate) {
+        throw "签名复核失败：-Release 模式要求有效的时间戳，但未检测到 TimeStamperCertificate。"
     }
     if ($verify.Status -in $okStatuses) {
         Write-Host "    复核 Status=$($verify.Status)  $($verify.StatusMessage)"
         return $true
+    }
+    if ($signErr) {
+        throw $signErr
     }
     Write-Host "    复核 Status=$($verify.Status)  $($verify.StatusMessage)" -ForegroundColor Red
     return $false
 }
 
 # ---------- main ----------
-$cert = Get-CodeSigningCert
+$certInfo = $null
+$exitCode = 0
+try {
+    Assert-ReleaseTimestampConfig
+    $certInfo = Get-CodeSigningCert
 
-if ($null -eq $cert) {
-    # 无证书：明确跳过，退出码必须为 0——build_exe.bat / build_installer.bat 都用
-    # `if errorlevel 1` 判失败，返回非 0 会直接中断整条打包链。跳过不等于失败。
-    Write-Host ""
-    Write-Host "未配置代码签名证书（TEAMVIEW_PFX），跳过代码签名。" -ForegroundColor Yellow
-    Write-Host "  产物为**未签名**状态：本机运行无影响；对外分发时用户会看到「未知发布者」。" -ForegroundColor Yellow
-    Write-Host '  需要签名时：$env:TEAMVIEW_PFX="codesign.pfx"; $env:TEAMVIEW_PWD="***"; .\sign_exe.ps1' -ForegroundColor Yellow
-    exit 0
-}
-
-Write-Host ""
-Write-Host "签名主体：$($cert.Subject)" -ForegroundColor Green
-
-$ok = 0
-$fail = 0
-$skip = 0
-foreach ($f in $Files) {
-    # dist-012：条目分两类——
-    #   含通配符（如 dist\CoopPeek-Setup-*.exe）：产物"本就可以还没构建"，展开后逐个签；
-    #     一条都没匹配上才算跳过。-Release 是对外发布，没匹配到安装包直接判失败。
-    #   显式路径（含调用方 -Files 传进来的）：不存在就是失败，见 Invoke-SignOne。
-    if ($f -match '[\*\?]') {
-        $hits = @(Get-ChildItem -Path (Join-Path $root $f) -ErrorAction SilentlyContinue |
-                  Sort-Object LastWriteTime -Descending)
-        if ($hits.Count -eq 0) {
-            if ($Release) {
-                Write-Host "    [错误] -Release 模式下通配条目未匹配到任何文件: $f" -ForegroundColor Red
-                $fail++
-            } else {
-                Write-Host "    [跳过] 通配未匹配到文件（该产物尚未构建）: $f" -ForegroundColor Yellow
-                $skip++
-            }
-            continue
-        }
-        if ($hits.Count -gt 1) {
-            Write-Host "    提示: $f 匹配到 $($hits.Count) 个文件，全部签名" -ForegroundColor Yellow
-        }
-        $targets = @($hits | ForEach-Object { $_.FullName })
+    if ($null -eq $certInfo) {
+        # 无证书：明确跳过，退出码必须为 0——build_exe.bat / build_installer.bat 都用
+        # `if errorlevel 1` 判失败，返回非 0 会直接中断整条打包链。跳过不等于失败。
+        Write-Host ""
+        Write-Host "未配置代码签名证书（TEAMVIEW_PFX），跳过代码签名。" -ForegroundColor Yellow
+        Write-Host "  产物为**未签名**状态：本机运行无影响；对外分发时用户会看到「未知发布者」。" -ForegroundColor Yellow
+        Write-Host '  需要签名时：$env:TEAMVIEW_PFX="codesign.pfx"; $env:TEAMVIEW_PWD="***"; .\sign_exe.ps1' -ForegroundColor Yellow
+        $exitCode = 0
     } else {
-        $targets = @(Join-Path $root $f)
-    }
-    foreach ($full in $targets) {
-        try {
-            $r = Invoke-SignOne $full $cert
-            if ($null -eq $r) { $skip++ }
-            elseif ($r) { $ok++ }
-            else { $fail++ }
-        } catch {
-            Write-Host "    [错误] $_" -ForegroundColor Red
-            $fail++
+        $cert = $certInfo.Certificate
+        Write-Host ""
+        Write-Host "签名主体：$($cert.Subject)" -ForegroundColor Green
+
+        $ok = 0
+        $fail = 0
+        $skip = 0
+        foreach ($f in $Files) {
+            # dist-012：条目分两类——
+            #   含通配符（如 dist\CoopPeek-Setup-*.exe）：产物"本就可以还没构建"，展开后逐个签；
+            #     一条都没匹配上才算跳过。-Release 是对外发布，没匹配到安装包直接判失败。
+            #   显式路径（含调用方 -Files 传进来的）：不存在就是失败，见 Invoke-SignOne。
+            if ($f -match '[\*\?]') {
+                $hits = @(Get-ChildItem -Path (Join-Path $root $f) -ErrorAction SilentlyContinue |
+                          Sort-Object LastWriteTime -Descending)
+                if ($hits.Count -eq 0) {
+                    if ($Release) {
+                        Write-Host "    [错误] -Release 模式下通配条目未匹配到任何文件: $f" -ForegroundColor Red
+                        $fail++
+                    } else {
+                        Write-Host "    [跳过] 通配未匹配到文件（该产物尚未构建）: $f" -ForegroundColor Yellow
+                        $skip++
+                    }
+                    continue
+                }
+                if ($hits.Count -gt 1) {
+                    Write-Host "    提示: $f 匹配到 $($hits.Count) 个文件，全部签名" -ForegroundColor Yellow
+                }
+                $targets = @($hits | ForEach-Object { $_.FullName })
+            } else {
+                $targets = @(Join-Path $root $f)
+            }
+            foreach ($full in $targets) {
+                try {
+                    $r = Invoke-SignOne $full $certInfo
+                    if ($null -eq $r) { $skip++ }
+                    elseif ($r) { $ok++ }
+                    else { $fail++ }
+                } catch {
+                    Write-Host "    [错误] $_" -ForegroundColor Red
+                    $fail++
+                }
+            }
         }
+
+        Write-Host ""
+        Write-Host "签名完成: 成功 $ok / 失败 $fail / 跳过（通配未匹配）$skip" -ForegroundColor Green
+        Get-ChildItem -Path $Files -ErrorAction SilentlyContinue | ForEach-Object {
+            $sig = Get-AuthenticodeSignature $_.FullName
+            Write-Host ("  {0,-40} {1}" -f $_.Name, $sig.Status)
+        }
+
+        if ($fail -gt 0) { $exitCode = 1 }
     }
+} finally {
+    Remove-ImportedCodeSigningCert $certInfo
 }
 
-Write-Host ""
-Write-Host "签名完成: 成功 $ok / 失败 $fail / 跳过（通配未匹配）$skip" -ForegroundColor Green
-Get-ChildItem -Path $Files -ErrorAction SilentlyContinue | ForEach-Object {
-    $sig = Get-AuthenticodeSignature $_.FullName
-    Write-Host ("  {0,-40} {1}" -f $_.Name, $sig.Status)
-}
-
-if ($fail -gt 0) { exit 1 }
-exit 0
+exit $exitCode

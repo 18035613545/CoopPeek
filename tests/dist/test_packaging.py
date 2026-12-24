@@ -202,6 +202,39 @@ class TestPackagingContracts(unittest.TestCase):
         self.assertIn('package-ecosystem: "github-actions"', dependabot)
         self.assertIn('interval: "weekly"', dependabot)
 
+    def test_sign_exe_enforces_https_timestamp_and_cert_cleanup(self) -> None:
+        raw = (ROOT / "sign_exe.ps1").read_bytes()
+        # Windows PowerShell 5.1 依赖 UTF-8 BOM 正确解析含中文的脚本
+        self.assertTrue(raw.startswith(b"\xef\xbb\xbf"), "sign_exe.ps1 必须保留 UTF-8 BOM")
+        text = raw.decode("utf-8-sig")
+
+        # 1) 默认时间戳服务器必须为 HTTPS，禁止残留明文 http://timestamp.digicert.com
+        self.assertIn("https://timestamp.digicert.com", text)
+        self.assertNotIn("http://timestamp.digicert.com", text)
+        self.assertIn("UriSchemeHttps", text)
+        self.assertIn("Assert-ReleaseTimestampConfig", text)
+
+        # 2) -Release 下禁止静默去掉时间戳重签，并优先支持 signtool.exe RFC 3161 时间戳
+        self.assertIn("signtool.exe", text)
+        self.assertIn("'/fd', 'SHA256'", text)
+        self.assertIn("'/tr', $TimestampUrl, '/td', 'SHA256'", text)
+        self.assertIn("TimeStamperCertificate", text)
+        self.assertRegex(
+            text,
+            r"if\s*\(\$Release\)\s*\{[^}]*throw\b",
+        )
+        # 去掉 TimestampServer 重签必须在 -Release 守卫之后
+        guard_idx = text.index("-Release 模式禁止去掉时间戳降级重签")
+        strip_idx = text.index("$splat.Remove('TimestampServer')")
+        self.assertLess(guard_idx, strip_idx)
+
+        # 3) PFX 私钥优先内存加载（EphemeralKeySet），回退导入时仅清理本次新增指纹
+        self.assertIn("X509KeyStorageFlags]::EphemeralKeySet", text)
+        self.assertIn("existingThumbprints", text)
+        self.assertIn("-notin $existingThumbprints", text)
+        self.assertIn("Remove-ImportedCodeSigningCert", text)
+        self.assertIn("} finally {", text)
+
 
 if __name__ == "__main__":
     unittest.main()
