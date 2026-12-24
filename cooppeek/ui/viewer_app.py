@@ -702,7 +702,6 @@ class ViewerApp(QObject):
         if panel_active:
             snaps = self.controller.get_snapshots()
             self.panel.set_channels(snaps, self.controller.active_idx)
-        self._sync_overlay_visibility()
         active = self.controller.active_channel
         if active is None:
             self.overlay.show_text("请先在控制面板加入一个房间")
@@ -902,6 +901,7 @@ class ViewerApp(QObject):
             return
         self._last_drawn_serial = (-1, -1)
         self._refresh_all_views()
+        self._sync_overlay_visibility()
         self.panel.set_status("已加入频道「%s」(%s)" % (name, addr))
 
     def _on_remove_channel(self, index: int) -> None:
@@ -918,6 +918,8 @@ class ViewerApp(QObject):
             self._source_gen.pop(ch_id, None)
         self._last_drawn_serial = (-1, -1)
         self._refresh_all_views()
+        if self.controller.active_channel is None:
+            self._sync_overlay_visibility()
         self.panel.set_status("已移除频道「%s」" % removed.name)
 
         def _work() -> None:

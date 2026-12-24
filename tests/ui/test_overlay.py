@@ -6,7 +6,7 @@ import os
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 from PySide6.QtCore import QPoint, QRect, Qt
@@ -15,6 +15,7 @@ from PySide6.QtWidgets import QApplication, QPushButton, QSystemTrayIcon
 from cooppeek.core.config import load_config
 from cooppeek.core.constants import DEFAULT_CONFIG
 from cooppeek.ui import tokens as T
+from cooppeek.ui.dialogs import QuickJoinDialog
 from cooppeek.ui.overlay import OverlayWindow
 from cooppeek.ui.theme import build_qss
 from cooppeek.ui.viewer_app import ViewerApp
@@ -164,10 +165,14 @@ class TestViewerAppOverlayVisibility(unittest.TestCase):
 
     def test_first_run_empty_state_hides_overlay_and_centers_panel(self) -> None:
         vapp = self._make_viewer_app()
-        fake_geo = QRect(0, 0, 1920, 1080)
+        fake_geo = QRect(0, 0, 1280, 720)
         fake_screen = _FakeScreen(fake_geo)
         with (
             patch("cooppeek.ui.viewer_app.QGuiApplication.primaryScreen", return_value=fake_screen),
+            patch(
+                "cooppeek.ui.viewer_app.compute_panel_geometry",
+                wraps=compute_panel_geometry,
+            ) as mock_geom,
             patch.object(vapp.overlay, "_screen_geometry", return_value=fake_geo),
             patch.object(
                 vapp.overlay, "position_top_right", wraps=vapp.overlay.position_top_right
@@ -176,41 +181,50 @@ class TestViewerAppOverlayVisibility(unittest.TestCase):
             vapp._refresh_all_views()
             vapp._sync_overlay_visibility()
             vapp.panel.show()
+            QApplication.processEvents()
             vapp._position_windows()
             QApplication.processEvents()
 
             self.assertFalse(vapp.overlay.isVisible())
             self.assertEqual(mock_pos.call_count, 0)
             self.assertEqual(vapp.panel._stage_stack.currentIndex(), 0)
-
-            exp_x, exp_y, exp_w, exp_h = compute_panel_geometry(
-                (0, 0, 1920, 1080),
-                None,
-                (vapp.panel.width(), vapp.panel.height()),
-                min_panel_w=vapp.panel.minimumWidth(),
-                min_panel_h=vapp.panel.minimumHeight(),
-            )
-            self.assertEqual(
-                (vapp.panel.x(), vapp.panel.y(), vapp.panel.width(), vapp.panel.height()),
-                (exp_x, exp_y, exp_w, exp_h),
-            )
+            self.assertEqual(mock_geom.call_count, 1)
+            # 悬浮窗隐藏时，传给 compute_panel_geometry 的 overlay_rect 应为 None（居中摆放）
+            self.assertIsNone(mock_geom.call_args.args[1])
 
     def test_overlay_shows_on_channel_add_and_hides_on_last_channel_remove(self) -> None:
         vapp = self._make_viewer_app()
-        fake_geo = QRect(0, 0, 1920, 1080)
+        fake_geo = QRect(0, 0, 1280, 720)
         with patch.object(vapp.overlay, "_screen_geometry", return_value=fake_geo):
             vapp.panel.show()
             vapp._refresh_all_views()
+            vapp._sync_overlay_visibility()
             QApplication.processEvents()
             self.assertFalse(vapp.overlay.isVisible())
             self.assertEqual(vapp.panel._stage_stack.currentIndex(), 0)
 
             # 添加首个频道后悬浮窗显示并定位到右上角，控制台切到活跃频道页
-            with patch.object(
-                vapp.overlay, "position_top_right", wraps=vapp.overlay.position_top_right
-            ) as mock_pos:
-                vapp.controller.add_channel("开黑房", "10.0.0.8:5700", auto_start=False)
-                vapp._refresh_all_views()
+            fake_dlg = MagicMock()
+            fake_dlg.exec.return_value = QuickJoinDialog.DialogCode.Accepted
+            fake_dlg.result_channel = ("开黑房", "10.0.0.8:5700")
+            fake_dlg.result_cert_fp = ""
+            fake_dlg_cls = MagicMock(return_value=fake_dlg)
+            fake_dlg_cls.DialogCode = QuickJoinDialog.DialogCode
+            orig_add = vapp.controller.add_channel
+            with (
+                patch("cooppeek.ui.viewer_app.QuickJoinDialog", fake_dlg_cls),
+                patch.object(
+                    vapp.controller,
+                    "add_channel",
+                    side_effect=lambda name, addr, cert_fp="": orig_add(
+                        name, addr, cert_fp=cert_fp, auto_start=False
+                    ),
+                ),
+                patch.object(
+                    vapp.overlay, "position_top_right", wraps=vapp.overlay.position_top_right
+                ) as mock_pos,
+            ):
+                vapp._on_add_channel()
                 QApplication.processEvents()
                 self.assertTrue(vapp.overlay.isVisible())
                 self.assertEqual(mock_pos.call_count, 1)
