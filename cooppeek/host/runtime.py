@@ -20,7 +20,7 @@ from cooppeek.host.frp import FrpManager
 from cooppeek.media.capture import MonitorRect
 from cooppeek.media.codec import VideoEncoder
 from cooppeek.protocol.auth import AccountStore
-from cooppeek.protocol.messages import RoomMember, build_room_state
+from cooppeek.protocol.messages import RoomMember, RoomStateBroadcaster
 from cooppeek.protocol.tls import build_server_ssl_context, ensure_host_certificate
 
 #: 区分"参数未传"与"显式传 None（清空局部区域回全屏）"的哨兵。
@@ -577,20 +577,21 @@ class HostRuntime:
                 failed: list[tuple[socket.socket, ClientInfo]] = []
                 with self.clients_lock:
                     snapshot = list(self.clients.items())
-                    members = self.build_members_locked()
-                rname = self.room_name()
-                for sock, info in snapshot:
-                    if info.send_stop.is_set():
-                        continue
-                    msg = build_room_state(rname, info.member_id, members)
-                    if info.sender_active:
-                        info.enqueue_room_state(msg)
-                        continue
-                    try:
-                        info.send_ctrl(sock, msg)
-                    except OSError as exc:
-                        get_logger().debug("向 %s 推送房间状态失败: %s", info.addr, exc)
-                        failed.append((sock, info))
+                    members = self.build_members_locked() if snapshot else []
+                active = [(sock, info) for sock, info in snapshot if not info.send_stop.is_set()]
+                if active:
+                    rname = self.room_name()
+                    broadcaster = RoomStateBroadcaster(rname, members)
+                    for sock, info in active:
+                        frame = broadcaster.pack_for(info.member_id)
+                        if info.sender_active:
+                            info.enqueue_room_state(frame)
+                            continue
+                        try:
+                            info.send_raw_sync(sock, frame)
+                        except OSError as exc:
+                            get_logger().debug("向 %s 推送房间状态失败: %s", info.addr, exc)
+                            failed.append((sock, info))
                 for sock, info in failed:
                     self.drop_client(sock, info, "控制消息写入失败")
                 with self._roster_lock:

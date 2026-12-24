@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """统一控制动作与结构化数据，避免两端对同一字段作出不同解释。"""
 
+import json
 import math
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass
@@ -17,6 +18,7 @@ from cooppeek.core.constants import (
     ROOM_MAX_MEMBERS,
     ROOM_MEMBER_NAME_MAX,
 )
+from cooppeek.protocol.framing import pack_raw_ctrl
 
 
 class Act(str, Enum):
@@ -79,15 +81,48 @@ def _clip(text: Any) -> str:
     return text.strip()[:ROOM_MEMBER_NAME_MAX] if isinstance(text, str) else ""
 
 
-def build_room_state(room_name: str, self_id: str, members: Iterable[RoomMember]) -> dict[str, Any]:
+def _encode_utf8_safe(text: str) -> bytes:
+    try:
+        return text.encode("utf-8")
+    except UnicodeEncodeError:
+        return text.encode("utf-8", "replace")
+
+
+def _build_member_rows(members: Iterable[RoomMember]) -> list[dict[str, Any]]:
     rows = []
     for member in islice(members, ROOM_MAX_MEMBERS):
         rows.append({"id": _clip(member.id), "name": _clip(member.name), "addr": _clip(member.addr),
                      "sharing": member.sharing is True, "watching": _clip(member.watching) or "local",
                      "stale": member.stale is True})
+    return rows
+
+
+def build_room_state(room_name: str, self_id: str, members: Iterable[RoomMember]) -> dict[str, Any]:
+    rows = _build_member_rows(members)
     # 成员表可在广播中共享；是否为自己只取收件人的 self_id，不信成员行的声明。
     return {"action": Act.ROOM_STATE.value, "room_name": _clip(room_name),
             "self_id": _clip(self_id), "members": rows}
+
+
+class RoomStateBroadcaster:
+    """单次广播内预序列化共享房间名与成员表，按收件人仅拼接 self_id 与控制帧头。"""
+
+    __slots__ = ("_prefix", "_suffix")
+
+    def __init__(self, room_name: str, members: Iterable[RoomMember]) -> None:
+        rows = _build_member_rows(members)
+        prefix_text = (
+            f'{{"action": {json.dumps(Act.ROOM_STATE.value, ensure_ascii=False)}, '
+            f'"room_name": {json.dumps(_clip(room_name), ensure_ascii=False)}, '
+            f'"self_id": '
+        )
+        suffix_text = f', "members": {json.dumps(rows, ensure_ascii=False)}}}'
+        self._prefix = _encode_utf8_safe(prefix_text)
+        self._suffix = _encode_utf8_safe(suffix_text)
+
+    def pack_for(self, self_id: str) -> bytes:
+        self_id_bytes = _encode_utf8_safe(json.dumps(_clip(self_id), ensure_ascii=False))
+        return pack_raw_ctrl(b"".join((self._prefix, self_id_bytes, self._suffix)))
 
 
 def parse_room_state(msg: Any) -> RoomState | None:

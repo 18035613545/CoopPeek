@@ -1,21 +1,27 @@
 # -*- coding: utf-8 -*-
 """检查控制消息、房间成员与质量反馈的结构约束。"""
 
+import json
 import unittest
 from collections.abc import Iterator
+from unittest.mock import patch
 
 from cooppeek.core.constants import (
     FB_STUCK_BACKLOG_MS,
     FB_STUCK_DROP_PCT,
     FEEDBACK_FIELDS,
+    MAX_CTRL_PAYLOAD,
+    MSG_CTRL,
     ROOM_MAX_MEMBERS,
     ROOM_MEMBER_NAME_MAX,
 )
+from cooppeek.protocol.framing import RecvBuffer, pack_msg, pack_raw_ctrl
 from cooppeek.protocol.messages import (
     Act,
     QualityFeedback,
     RoomMember,
     RoomState,
+    RoomStateBroadcaster,
     auth_result_body,
     build_room_state,
     feedback_is_decode_bound,
@@ -80,6 +86,69 @@ class TestMessages(unittest.TestCase):
         assert state is not None
         self.assertEqual(len(state.members), ROOM_MAX_MEMBERS)
         self.assertEqual(state.members[-1].id, str(ROOM_MAX_MEMBERS - 1))
+
+    def test_room_state_broadcaster_matches_pack_msg_byte_for_byte(self) -> None:
+        members = [
+            RoomMember("one", '队友 "A" \\ \n\t', "example.test:5700", True, "two", False, False),
+            RoomMember("two", "游离代理\ud800文本\udfff", "127.0.0.1:5701", False, " ", True, True),
+            RoomMember(" " + "x" * (ROOM_MEMBER_NAME_MAX + 10) + " ", "n" * (ROOM_MEMBER_NAME_MAX + 5)),
+        ]
+        room_names = [
+            " 晚间小队 ",
+            '  "Room" \\ \n\t\x00  ',
+            "代理房名\ud800测试\udfff",
+            "房" * (ROOM_MEMBER_NAME_MAX + 8),
+        ]
+        self_ids = [
+            " one ",
+            "two",
+            '  "id"\\x\n\t\x01  ',
+            "\ud800peer\udfff",
+            "",
+            "s" * (ROOM_MEMBER_NAME_MAX + 12),
+        ]
+        for room_name in room_names:
+            broadcaster = RoomStateBroadcaster(room_name, members)
+            for self_id in self_ids:
+                with self.subTest(room_name=room_name, self_id=self_id):
+                    actual = broadcaster.pack_for(self_id)
+                    expected = pack_msg(build_room_state(room_name, self_id, members))
+                    self.assertEqual(actual, expected)
+
+                    buf = RecvBuffer()
+                    buf.extend(actual)
+                    item = buf.pop()
+                    assert item is not None
+                    kind, payload, _raw = item
+                    self.assertEqual(kind, MSG_CTRL)
+                    self.assertEqual(len(buf), 0)
+                    decoded = json.loads(bytes(payload).decode("utf-8"))
+                    expected_decoded = json.loads(expected[5:].decode("utf-8"))
+                    self.assertEqual(parse_room_state(decoded), parse_room_state(expected_decoded))
+
+    def test_room_state_broadcaster_member_limit_and_payload_limit(self) -> None:
+        def members() -> Iterator[RoomMember]:
+            for idx in range(ROOM_MAX_MEMBERS):
+                yield RoomMember(str(idx))
+            self.fail("广播器不应继续消费超限的迭代器")
+
+        broadcaster = RoomStateBroadcaster("小队", members())
+        # 1024 个成员超过默认 64 KiB MAX_CTRL_PAYLOAD，必须被 _pack 拦截
+        with self.assertRaises(ValueError):
+            broadcaster.pack_for("0")
+        with patch("cooppeek.protocol.framing.MAX_CTRL_PAYLOAD", 256 * 1024):
+            actual = broadcaster.pack_for("0")
+            expected = pack_msg(build_room_state("小队", "0", (RoomMember(str(i)) for i in range(ROOM_MAX_MEMBERS))))
+            self.assertEqual(actual, expected)
+
+        with self.assertRaises(ValueError):
+            pack_raw_ctrl(b"")
+        with self.assertRaises(ValueError):
+            pack_raw_ctrl(b"x" * (MAX_CTRL_PAYLOAD + 1))
+        with patch("cooppeek.protocol.framing.MAX_CTRL_PAYLOAD", 64):
+            small_broadcaster = RoomStateBroadcaster("小队", [RoomMember("viewer:1", "alice")])
+            with self.assertRaises(ValueError):
+                small_broadcaster.pack_for("viewer:1")
 
     def test_feedback_filters_invalid_fields_and_clamps_numeric_values(self) -> None:
         for name, (lo, hi) in FEEDBACK_FIELDS.items():

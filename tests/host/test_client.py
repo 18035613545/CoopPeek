@@ -322,6 +322,49 @@ class TestClientInfo(unittest.TestCase):
         self.assertFalse(info.sender_active)
         self.assertEqual(dropped, [(s1, info, "控制消息写入失败")])
 
+    def test_sender_loop_sends_and_coalesces_prepacked_room_state_bytes(self) -> None:
+        s1, s2 = self._make_pair()
+        info = ClientInfo(("127.0.0.1", 10018))
+        info.sender_active = True
+        dropped: list[str] = []
+
+        class _StubRuntime:
+            stop_event = threading.Event()
+
+            def drop_client(self, _s: socket.socket, _i: ClientInfo, reason: str) -> bool:
+                dropped.append(reason)
+                return True
+
+        latest_state = {"action": Act.ROOM_STATE.value, "room_name": "v2", "self_id": "viewer:1", "members": []}
+        info.enqueue_room_state(pack_msg({"action": Act.ROOM_STATE.value, "room_name": "v1", "self_id": "viewer:1", "members": []}))
+        info.enqueue_room_state(pack_msg(latest_state))
+
+        th = threading.Thread(
+            target=client_sender_loop,
+            args=(s1, info, _StubRuntime()),
+            daemon=True,
+        )
+        th.start()
+        try:
+            buf = RecvBuffer()
+            deadline = time.monotonic() + 2.0
+            got: list[dict[str, object]] = []
+            while not got and time.monotonic() < deadline:
+                chunk = s2.recv(4096)
+                self.assertTrue(chunk)
+                buf.extend(chunk)
+                while (item := buf.pop()) is not None:
+                    kind, payload, _raw = item
+                    self.assertEqual(kind, MSG_CTRL)
+                    got.append(json.loads(bytes(payload).decode("utf-8")))
+            self.assertEqual(got, [latest_state])
+            self.assertEqual(info.bytes_sent, 0)
+            self.assertEqual(info.dropped_frames, 0)
+        finally:
+            info.stop_sender()
+            th.join(timeout=2.0)
+        self.assertEqual(dropped, [])
+
     def _make_tcp_pair(self) -> tuple[socket.socket, socket.socket]:
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

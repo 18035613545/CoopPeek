@@ -52,7 +52,7 @@ class ClientInfo:
         self._ctrl_queue: deque[bytes] = deque()
         self._ctrl_queue_max = max(1, int(ctrl_queue_max))
         self._ctrl_overflow = False
-        self._pending_room_state: dict[str, Any] | None = None
+        self._pending_room_state: bytes | dict[str, Any] | None = None
         self._pending_keyframe = False
         self.sender_active = False
         self._sender_thread: threading.Thread | None = None
@@ -182,7 +182,10 @@ class ClientInfo:
                         pass
 
     def send_raw_sync(self, sock: socket.socket, frame: bytes, send_timeout: float = 2.0) -> None:
-        """同步发送路径（测试或未启用独立发送线程时使用），同样受写锁保护。"""
+        """同步发送路径（测试或未启用独立发送线程时使用），同样受写锁保护；发送线程内直接写出。"""
+        if self.sender_active and threading.get_ident() == self._sender_tid:
+            sock.sendall(frame)
+            return
         with self._write_lock:
             prev: float | None = None
             saved = False
@@ -227,13 +230,13 @@ class ClientInfo:
             except queue.Empty:
                 return None
 
-    def enqueue_room_state(self, msg: dict[str, Any]) -> None:
+    def enqueue_room_state(self, msg: bytes | dict[str, Any]) -> None:
         """原子覆写待发房间状态最新快照并立即唤醒发送线程（不计入丢帧与 ABR 码率统计）。"""
         with self._send_cond:
             self._pending_room_state = msg
             self._send_cond.notify()
 
-    def consume_room_state(self) -> dict[str, Any] | None:
+    def consume_room_state(self) -> bytes | dict[str, Any] | None:
         """原子取出并清除待发房间状态快照。"""
         with self._lock:
             msg = self._pending_room_state
@@ -411,7 +414,10 @@ def client_sender_loop(
                 room_state = info.consume_room_state()
                 if room_state is not None:
                     try:
-                        info.send_ctrl(sock, room_state, send_timeout=send_timeout)
+                        if isinstance(room_state, bytes):
+                            info.send_raw_sync(sock, room_state, send_timeout=send_timeout)
+                        else:
+                            info.send_ctrl(sock, room_state, send_timeout=send_timeout)
                     except OSError as exc:
                         get_logger().debug("异步推送房间状态失败: %s", exc)
                         runtime.drop_client(sock, info, "控制消息写入失败")
