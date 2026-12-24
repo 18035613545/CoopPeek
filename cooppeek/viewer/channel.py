@@ -629,109 +629,143 @@ class Channel:
                 return
             self._maybe_send_feedback(sock)
 
-    def _authenticate(self, sock: socket.socket) -> bool:
-        """纯 v3.0 挑战-应答认证流：PROBE → CHAL → AUTH_PROOF/REG_PROOF。"""
-        log = get_logger()
-        probed = False
-        for _ in range(3):
-            user = self.username
-            password = self._password
-            if (not user or not password) and self.auth:
-                enc = self.auth.get("password_enc")
-                if isinstance(enc, str) and enc:
-                    password = dpapi_decrypt(enc) or None
+    def _close_sock(self, sock: socket.socket | None) -> None:
+        if sock is None:
+            return
+        try:
+            sock.close()
+        except OSError:
+            pass
 
-            if not user or not password:
-                if self._anon_ok or not probed:
-                    probed = True
-                    try:
-                        sock.settimeout(5.0)
-                        send_msg(sock, {"action": Act.PROBE.value, "proto": list(PROTOCOL_VERSION)})
-                        reply = recv_msg(sock, deadline=time.monotonic() + 5.0)
-                    except Exception as exc:
-                        self.auth_msg = "认证通信失败: %s" % exc
-                        return False
-                    if reply.get("ok"):
-                        self._anon_ok = True
-                        self.auth_msg = ""
-                        self._auth_error_text = ""
-                        log.info("频道[%s] 匿名接入成功（准入关闭）", self.name)
-                        return True
-                    msg_text = str(reply.get("msg") or "")
-                    if msg_text == "需要登录":
-                        self._anon_ok = False
-                        self.auth_msg = msg_text
-                        continue
-                    self.auth_msg = msg_text or "服务端拒绝连接"
-                    return False
-
-                cred = self._ask_credentials()
-                if cred is None:
-                    if self._cred_evicted:
-                        self._cred_evicted = False
-                        self.auth_msg = "登录请求已被新请求替换，稍后重试"
-                        self._retry_delay = 0.0
-                        return False
-                    if self._cred_timeout:
-                        self._cred_timeout = False
-                        self.auth_msg = "登录等待超时，稍后重试"
-                        self._retry_delay = 0.0
-                        return False
-                    self._prompt_blocked_until = time.monotonic() + 30.0
-                    self.auth_msg = "用户取消登录"
-                    return False
-                mode, user, password = cred
-                self.username = user
-            else:
-                mode = "login"
-
-            self._last_auth_user = user
+    def _open_and_handshake(self, host: str, port: int) -> socket.socket:
+        """建立 TCP 连接并完成 v3.0 握手，失败时自动关闭套接字。"""
+        sock = socket.create_connection((host, port), timeout=10.0)
+        try:
+            tune_socket(sock, rcvbuf=self._rcvbuf, keepalive=True, keepalive_idle=60)
             try:
-                reply = self._auth_via_challenge(sock, mode, user, password)
+                client_handshake(sock, deadline=time.monotonic() + 10.0)
+            except Exception as exc:
+                raise ConnectionError(
+                    "%s · TCP 已通但握手未响应，请确认共享端已启动且隧道端口正确" % exc
+                ) from exc
+            return sock
+        except BaseException:
+            self._close_sock(sock)
+            raise
+
+    def _authenticate(self, sock: socket.socket, host: str, port: int) -> socket.socket | None:
+        """纯 v3.0 挑战-应答认证流：PROBE 后先断开再离线弹窗，拿到凭据后重建连接走 CHAL/PROOF。"""
+        log = get_logger()
+        user = self.username
+        password = self._password
+        if (not user or not password) and self.auth:
+            enc = self.auth.get("password_enc")
+            if isinstance(enc, str) and enc:
+                password = dpapi_decrypt(enc) or None
+
+        auth_sock = sock
+        if not user or not password:
+            try:
+                sock.settimeout(5.0)
+                send_msg(sock, {"action": Act.PROBE.value, "proto": list(PROTOCOL_VERSION)})
+                reply = recv_msg(sock, deadline=time.monotonic() + 5.0)
             except Exception as exc:
                 self.auth_msg = "认证通信失败: %s" % exc
-                log.warning("频道[%s] 认证通信失败: %s", self.name, exc)
-                return False
-
+                return None
             if reply.get("ok"):
-                self._password = password
-                enc_pwd = dpapi_encrypt(password)
-                if enc_pwd:
-                    self.auth = {"username": user, "password_enc": enc_pwd}
-                    if self.owner is not None:
-                        try:
-                            self.owner.save_channels()
-                        except Exception as exc:
-                            log.warning("频道[%s] 凭据持久化失败: %s", self.name, exc)
+                self._anon_ok = True
                 self.auth_msg = ""
                 self._auth_error_text = ""
-                log.info("频道[%s] 以用户 %s 登录成功", self.name, user)
-                return True
+                log.info("频道[%s] 匿名接入成功（准入关闭）", self.name)
+                return sock
+            msg_text = str(reply.get("msg") or "")
+            if msg_text != "需要登录":
+                self.auth_msg = msg_text or "服务端拒绝连接"
+                return None
 
-            err = str(reply.get("msg") or "认证失败")
-            if mode == "register":
-                self._auth_error_text = "注册失败：%s" % err
-                self.auth_msg = self._auth_error_text
-                self._retry_delay = 0.0
-                return False
-            if err in ("用户名或密码错误", "账号不存在"):
-                self._auth_error_text = "%s（用户名区分大小写）" % err
-                self.auth_msg = "认证失败：%s" % err
-                self._password = None
-                self.username = ""
-                self._retry_delay = 0.0
-                if self.auth:
-                    self.auth = {}
-                    if self.owner is not None:
-                        try:
-                            self.owner.save_channels()
-                        except Exception:
-                            pass
-                return False
-            self._auth_error_text = err
-            self.auth_msg = err
-            return False
-        return False
+            # 释放探测连接后再弹出凭据对话框，避免用户输入期间占用服务端未认证槽位
+            self._anon_ok = False
+            self.auth_msg = msg_text
+            self._close_sock(sock)
+
+            cred = self._ask_credentials()
+            if cred is None:
+                if self._cred_evicted:
+                    self._cred_evicted = False
+                    self.auth_msg = "登录请求已被新请求替换，稍后重试"
+                    self._retry_delay = 0.0
+                    return None
+                if self._cred_timeout:
+                    self._cred_timeout = False
+                    self.auth_msg = "登录等待超时，稍后重试"
+                    self._retry_delay = 0.0
+                    return None
+                self._prompt_blocked_until = time.monotonic() + 30.0
+                self.auth_msg = "用户取消登录"
+                return None
+            if not self._running:
+                return None
+            mode, user, password = cred
+            self.username = user
+            try:
+                auth_sock = self._open_and_handshake(host, port)
+            except Exception as exc:
+                self.auth_msg = "认证通信失败: %s" % exc
+                log.warning("频道[%s] 重新连接认证失败: %s", self.name, exc)
+                return None
+        else:
+            mode = "login"
+
+        self._last_auth_user = user
+        try:
+            reply = self._auth_via_challenge(auth_sock, mode, user, password)
+        except Exception as exc:
+            self.auth_msg = "认证通信失败: %s" % exc
+            log.warning("频道[%s] 认证通信失败: %s", self.name, exc)
+            if auth_sock is not sock:
+                self._close_sock(auth_sock)
+            return None
+
+        if reply.get("ok"):
+            self._password = password
+            enc_pwd = dpapi_encrypt(password)
+            if enc_pwd:
+                self.auth = {"username": user, "password_enc": enc_pwd}
+                if self.owner is not None:
+                    try:
+                        self.owner.save_channels()
+                    except Exception as exc:
+                        log.warning("频道[%s] 凭据持久化失败: %s", self.name, exc)
+            self.auth_msg = ""
+            self._auth_error_text = ""
+            log.info("频道[%s] 以用户 %s 登录成功", self.name, user)
+            return auth_sock
+
+        if auth_sock is not sock:
+            self._close_sock(auth_sock)
+        err = str(reply.get("msg") or "认证失败")
+        if mode == "register":
+            self._auth_error_text = "注册失败：%s" % err
+            self.auth_msg = self._auth_error_text
+            self._retry_delay = 0.0
+            return None
+        if err in ("用户名或密码错误", "账号不存在"):
+            self._auth_error_text = "%s（用户名区分大小写）" % err
+            self.auth_msg = "认证失败：%s" % err
+            self._password = None
+            self.username = ""
+            self._retry_delay = 0.0
+            if self.auth:
+                self.auth = {}
+                if self.owner is not None:
+                    try:
+                        self.owner.save_channels()
+                    except Exception:
+                        pass
+            return None
+        self._auth_error_text = err
+        self.auth_msg = err
+        return None
 
     def _auth_via_challenge(
         self,
@@ -952,21 +986,16 @@ class Channel:
                     if not self._running:
                         break
                 log.info("频道[%s] 正在连接 %s:%d …", self.name, host, port)
-                sock = socket.create_connection((host, port), timeout=10.0)
-                tune_socket(sock, rcvbuf=self._rcvbuf, keepalive=True, keepalive_idle=60)
-                try:
-                    client_handshake(sock, deadline=time.monotonic() + 10.0)
-                except Exception as exc:
-                    raise ConnectionError(
-                        "%s · TCP 已通但握手未响应，请确认共享端已启动且隧道端口正确" % exc
-                    ) from exc
+                sock = self._open_and_handshake(host, port)
 
                 self.auth_msg = ""
-                if not self._authenticate(sock):
+                authed_sock = self._authenticate(sock, host, port)
+                if authed_sock is None:
                     self.status = "auth"
                     self.auth_msg = self.auth_msg or "需要登录后观看"
                     self._invalidate_media()
                     raise ConnectionError("认证未通过")
+                sock = authed_sock
 
                 sock.settimeout(None)
                 self._active_sock = sock
