@@ -45,6 +45,7 @@ _STATUS_COLOR: dict[str, str] = {
     "busy": T.STATUS_BUSY,
     "connecting": T.STATUS_BUSY,
     "warn": T.STATUS_BUSY,
+    "auth": T.STATUS_ERROR,
     "error": T.STATUS_ERROR,
     "offline": T.STATUS_OFFLINE,
     "disconnected": T.STATUS_OFFLINE,
@@ -57,6 +58,7 @@ _STATUS_A11Y_LABEL: dict[str, str] = {
     "busy": "状态：忙碌或连接中",
     "connecting": "状态：正在连接",
     "warn": "状态：警告",
+    "auth": "状态：需要登录",
     "error": "状态：错误",
     "offline": "状态：离线",
     "disconnected": "状态：已断开",
@@ -90,6 +92,7 @@ _CHANNEL_STATUS_TEXT: dict[str, str] = {
     "busy": "连接中",
     "connecting": "正在连接",
     "warn": "连接波动",
+    "auth": "需要登录",
     "error": "连接异常",
     "offline": "离线",
     "disconnected": "已断开",
@@ -571,7 +574,7 @@ class StatusDot(QWidget):
         p.drawEllipse(ox, oy, self._size, self._size)
 
         # 对错误/忙碌态叠加非颜色几何标记，降低色弱用户误判风险。
-        if self._state == "error" and self._size >= 7:
+        if self._state in ("error", "auth") and self._size >= 7:
             p.setPen(QPen(QColor(T.BG_DEEP), 1.2))
             pad = max(2, self._size // 4)
             p.drawLine(ox + pad, oy + pad, ox + self._size - pad, oy + self._size - pad)
@@ -685,6 +688,7 @@ class ChannelRailButton(QWidget):
         tooltip: str = "",
         status: str = "offline",
         active: bool = False,
+        auth_required: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -695,6 +699,7 @@ class ChannelRailButton(QWidget):
         self._label = label.strip() or "未命名频道"
         self._status = status
         self._active = bool(active)
+        self._auth_required = bool(auth_required) or status == "auth"
         self._indicator = QFrame(self)
         self._indicator.setFixedSize(3, 24 if self._active else 0)
         self._indicator.move(0, 11)
@@ -715,19 +720,46 @@ class ChannelRailButton(QWidget):
         self._dot = StatusDot(status, size=8, parent=self)
         self._dot.move(39, 32)
         self._dot.raise_()
+
+        self._auth_badge = plain_label("!", self)
+        self._auth_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._auth_badge.setFixedSize(16, 16)
+        self._auth_badge.move(36, 2)
+        self._auth_badge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._auth_badge.setStyleSheet(
+            f"background-color: {T.DANGER}; color: {T.FG_ON_ACCENT}; "
+            f"border: 1px solid {T.BG_DEEP}; border-radius: 8px; "
+            f"font-size: {T.FS_TINY}px; font-weight: 800;"
+        )
+        self._auth_badge.setVisible(self._auth_required)
+        self._auth_badge.raise_()
         self._refresh_accessible_name()
 
     def _refresh_accessible_name(self) -> None:
-        status_text = _CHANNEL_STATUS_TEXT.get(self._status, self._status or "未知状态")
+        if self._auth_required:
+            status_text = "需要登录"
+        else:
+            status_text = _CHANNEL_STATUS_TEXT.get(self._status, self._status or "未知状态")
         suffix = "（当前频道）" if self._active else ""
         acc_name = "%s · %s%s" % (self._label, status_text, suffix)
-        self.setAccessibleName(acc_name)
-        self._btn.setAccessibleName(acc_name)
+        if acc_name != self.accessibleName():
+            self.setAccessibleName(acc_name)
+        if acc_name != self._btn.accessibleName():
+            self._btn.setAccessibleName(acc_name)
+            get_announcer().notify_name_changed(self._btn)
 
-    def set_state(self, status: str, active: bool, tooltip: str = "") -> None:
+    def set_state(
+        self,
+        status: str,
+        active: bool,
+        tooltip: str = "",
+        auth_required: bool = False,
+    ) -> None:
         active_flag = bool(active)
+        auth_flag = bool(auth_required) or status == "auth"
         active_changed = active_flag != self._active
         status_changed = status != self._status
+        auth_changed = auth_flag != self._auth_required
 
         if active_changed:
             self._active = active_flag
@@ -740,12 +772,18 @@ class ChannelRailButton(QWidget):
             self._status = status
             self._dot.set_state(status)
 
+        if auth_changed:
+            self._auth_required = auth_flag
+            self._auth_badge.setVisible(auth_flag)
+            if auth_flag:
+                self._auth_badge.raise_()
+
         if tooltip and tooltip != self._tooltip:
             self._tooltip = tooltip
             self.setToolTip(tooltip)
             self._btn.setToolTip(tooltip)
 
-        if active_changed or status_changed:
+        if active_changed or status_changed or auth_changed:
             self._refresh_accessible_name()
 
 
@@ -1036,6 +1074,83 @@ class ShareInviteBanner(QFrame):
             event.accept()
             return
         super().keyPressEvent(event)
+
+
+class AuthBanner(QFrame):
+    """当前频道内联认证恢复横幅：提供「重新登录」与「切换账号」立即恢复入口。"""
+
+    retry_clicked = Signal()
+    switch_account_clicked = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setProperty("role", "auth-banner")
+        self.setAccessibleName("频道认证提示")
+        self._state_key: tuple[bool, str, str] = (False, "", "")
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(14, 10, 14, 10)
+        lay.setSpacing(10)
+
+        self._badge = PillBadge("需要认证", tone="error", show_tone_marker=True, parent=self)
+        lay.addWidget(self._badge)
+
+        text_col = QVBoxLayout()
+        text_col.setSpacing(2)
+        self._title_lbl = plain_label("频道需要登录", self, role="heading")
+        self._body_lbl = plain_label("", self, role="muted", word_wrap=True)
+        text_col.addWidget(self._title_lbl)
+        text_col.addWidget(self._body_lbl)
+        lay.addLayout(text_col, 1)
+
+        self.switch_btn = QPushButton("切换账号", self)
+        self.switch_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.switch_btn.setAutoDefault(True)
+        self.switch_btn.setAccessibleName("清除保存凭据并切换账号")
+        self.switch_btn.clicked.connect(self.switch_account_clicked.emit)
+        lay.addWidget(self.switch_btn)
+
+        self.retry_btn = QPushButton("重新登录", self)
+        self.retry_btn.setProperty("variant", "primary")
+        self.retry_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.retry_btn.setAutoDefault(True)
+        self.retry_btn.setAccessibleName("立即重新登录当前频道")
+        self.retry_btn.clicked.connect(self.retry_clicked.emit)
+        lay.addWidget(self.retry_btn)
+
+        self.setVisible(False)
+
+    def show_auth(self, channel_name: str, message: str) -> None:
+        clean_name = channel_name.strip() or "当前频道"
+        clean_msg = message.strip() or "需要登录后观看"
+        key = (True, clean_name, clean_msg)
+        if key == self._state_key:
+            return
+        self._state_key = key
+        self._title_lbl.setText("「%s」需要认证" % clean_name)
+        self._body_lbl.setText(clean_msg)
+        self.setAccessibleName("%s 需要认证：%s" % (clean_name, clean_msg))
+        self.setVisible(True)
+        get_announcer().announce(
+            self,
+            "%s 需要认证：%s" % (clean_name, clean_msg),
+            urgency="assertive",
+        )
+
+    def hide_banner(self) -> None:
+        if not self._state_key[0]:
+            return
+        prev_name = self._state_key[1]
+        self._state_key = (False, "", "")
+        self.setVisible(False)
+        get_announcer().announce(
+            self,
+            "频道「%s」认证提示已关闭" % prev_name if prev_name else "频道认证提示已关闭",
+            urgency="polite",
+        )
+
+    def message_text(self) -> str:
+        return self._body_lbl.text()
 
 
 class EmptyStateCard(QFrame):

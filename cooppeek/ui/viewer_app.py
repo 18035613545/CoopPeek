@@ -137,6 +137,8 @@ class ViewerApp(QObject):
         self.panel.sig_open_about.connect(self._on_open_about)
         self.panel.sig_copy_diag.connect(self._on_copy_diag)
         self.panel.sig_open_update.connect(self._on_open_update)
+        self.panel.sig_retry_auth.connect(self._on_retry_auth)
+        self.panel.sig_switch_account.connect(self._on_switch_account)
 
         # 低频遥测定时器（仅用于刷新 FPS/延迟/共享健康，非画面轮询）
         self._telemetry_timer = QTimer(self)
@@ -563,28 +565,38 @@ class ViewerApp(QObject):
     def _process_cred_requests(self) -> None:
         if self._cred_modal_open:
             return
-        try:
-            ch, done, box = self.controller.cred_requests.get_nowait()
-        except queue.Empty:
+        while True:
+            try:
+                ch, done, box = self.controller.cred_requests.get_nowait()
+            except queue.Empty:
+                return
+            if done.is_set():
+                continue
+            # 仅允许当前激活频道弹出模态认证框；后台频道进入待认证态并刷新图标徽章。
+            if ch is not self.controller.active_channel or not ch.is_active:
+                ch.mark_auth_pending()
+                box["result"] = {"deferred": True}
+                done.set()
+                self._refresh_channels_and_overlay_text()
+                continue
+            self._cred_modal_open = True
+            try:
+                dlg = LoginDialog(
+                    ch.name,
+                    ch.addr,
+                    initial_user=ch.username or ch._last_auth_user,
+                    error_text=ch._auth_error_text or ch.auth_msg,
+                    initial_mode=ch._last_auth_mode,
+                    parent=self.panel if self.panel.isVisible() else None,
+                )
+                if dlg.exec() == LoginDialog.DialogCode.Accepted and dlg.result_creds is not None:
+                    box["result"] = {"value": dlg.result_creds}
+                else:
+                    box["result"] = None
+            finally:
+                done.set()
+                self._cred_modal_open = False
             return
-        if done.is_set():
-            return
-        self._cred_modal_open = True
-        try:
-            dlg = LoginDialog(
-                ch.name,
-                ch.addr,
-                initial_user=ch.username,
-                error_text=ch.auth_msg,
-                parent=self.panel if self.panel.isVisible() else None,
-            )
-            if dlg.exec() == LoginDialog.DialogCode.Accepted and dlg.result_creds is not None:
-                box["result"] = {"value": dlg.result_creds}
-            else:
-                box["result"] = None
-        finally:
-            done.set()
-            self._cred_modal_open = False
 
     def _show_panel_status(self, msg: str, error: bool = False) -> None:
         self.panel.set_status(msg, error=error)
@@ -793,6 +805,23 @@ class ViewerApp(QObject):
     def _on_open_update(self) -> None:
         if self._update_url:
             open_url(self._update_url)
+
+    def _on_retry_auth(self) -> None:
+        active = self.controller.active_channel
+        if active is None:
+            return
+        active.retry_auth()
+        self._refresh_all_views()
+        self.panel.set_status("正在为频道「%s」重新发起登录…" % active.name)
+
+    def _on_switch_account(self) -> None:
+        active = self.controller.active_channel
+        if active is None:
+            return
+        active.switch_account()
+        self._last_drawn_serial = (-1, -1)
+        self._refresh_all_views()
+        self.panel.set_status("已清除频道「%s」登录凭据，请重新登录" % active.name)
 
     # ------------------------- 全局热键动作 -------------------------
 
