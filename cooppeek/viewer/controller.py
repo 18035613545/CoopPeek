@@ -48,6 +48,7 @@ def compute_panel_geometry(
     margin: int = 12,
     gap: int = 12,
     min_panel_w: int = 320,
+    min_panel_h: int = 200,
 ) -> tuple[int, int, int, int]:
     """计算不与悬浮窗重叠的控制台面板几何 (x, y, w, h)。
 
@@ -58,9 +59,9 @@ def compute_panel_geometry(
     4. 始终将 y 钳制在屏幕可见范围内。
     """
     sx, sy, sw, sh = screen_rect
-    pw, ph = max(min_panel_w, int(panel_size[0])), max(200, int(panel_size[1]))
+    pw, ph = max(min_panel_w, int(panel_size[0])), max(min_panel_h, int(panel_size[1]))
     pw = min(pw, max(min_panel_w, sw - 2 * margin))
-    ph = min(ph, max(200, sh - 2 * margin))
+    ph = min(ph, max(min_panel_h, sh - 2 * margin))
 
     if overlay_rect is None:
         x = sx + max(margin, (sw - pw) // 2)
@@ -93,7 +94,7 @@ def compute_panel_geometry(
 
     # 极端小屏：放下方并压缩高度贴底
     x = sx + margin
-    avail_h = max(200, (sy + sh - margin) - below_y)
+    avail_h = max(min_panel_h, (sy + sh - margin) - below_y)
     return x, min(below_y, sy + sh - avail_h - margin), pw, min(ph, avail_h)
 
 

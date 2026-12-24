@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import os
 import queue
 import sys
 import threading
@@ -11,12 +12,13 @@ from collections.abc import Callable
 from typing import Any
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
-from PySide6.QtGui import QGuiApplication
-from PySide6.QtWidgets import QApplication
+from PySide6.QtGui import QAction, QGuiApplication, QIcon
+from PySide6.QtWidgets import QApplication, QMenu, QStyle, QSystemTrayIcon
 
-from cooppeek.core.constants import APP_VERSION
+from cooppeek.core.constants import APP_NAME, APP_VERSION
 from cooppeek.core.diag import build_report_text
 from cooppeek.core.logging import get_logger
+from cooppeek.core.paths import exe_dir
 from cooppeek.core.update import extract_url, hint_headline, open_url, start_background_check
 from cooppeek.ui.dialogs import AboutDialog, LoginDialog, QuickJoinDialog, ShareInviteToast
 from cooppeek.ui.overlay import OverlayWindow
@@ -35,6 +37,34 @@ def ensure_qt_app(argv: list[str] | None = None) -> QApplication:
         app = QApplication(argv if argv is not None else sys.argv)
     apply_theme(app)
     return app
+
+
+def find_app_icon() -> str | None:
+    """按 _MEIPASS -> exe_dir -> 仓库根顺序查找 assets/app.ico。"""
+    candidates: list[str] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if isinstance(meipass, str) and meipass:
+        candidates.append(os.path.join(meipass, "assets", "app.ico"))
+    candidates.append(os.path.join(exe_dir(), "assets", "app.ico"))
+    pkg_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    candidates.append(os.path.join(pkg_root, "assets", "app.ico"))
+    for path in candidates:
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+def load_app_icon(app: QApplication | None = None) -> QIcon:
+    """加载 assets/app.ico；缺失或不可读时回退到 Qt 标准图标。"""
+    icon_path = find_app_icon()
+    if icon_path:
+        icon = QIcon(icon_path)
+        if not icon.isNull():
+            return icon
+    inst = app if app is not None else QApplication.instance()
+    if isinstance(inst, QApplication):
+        return inst.style().standardIcon(QStyle.StandardPixmap.SP_ComputerIcon)
+    return QIcon()
 
 
 class ViewerApp(QObject):
@@ -72,6 +102,14 @@ class ViewerApp(QObject):
         self._invite_seq = 0
         self._cred_modal_open = False
         self._shutting_down = False
+        self._quitting = False
+        self._tray_notice_shown = False
+        self._tray: QSystemTrayIcon | None = None
+        self._tray_menu: QMenu | None = None
+        self._act_toggle_panel: QAction | None = None
+        self._act_click_through: QAction | None = None
+        self._act_reset_overlay: QAction | None = None
+        self._act_quit: QAction | None = None
         self._io_lock = threading.Lock()
         self._in_flight_actions: set[Any] = set()
         self._source_gen: dict[int, int] = {}
@@ -139,6 +177,8 @@ class ViewerApp(QObject):
         self.panel.sig_open_update.connect(self._on_open_update)
         self.panel.sig_retry_auth.connect(self._on_retry_auth)
         self.panel.sig_switch_account.connect(self._on_switch_account)
+        self.panel.sig_hidden_to_tray.connect(self._on_panel_hidden_to_tray)
+        self.panel.sig_closing.connect(self._on_panel_closing)
 
         # 低频遥测定时器（仅用于刷新 FPS/延迟/共享健康，非画面轮询）
         self._telemetry_timer = QTimer(self)
@@ -152,6 +192,10 @@ class ViewerApp(QObject):
                 on_ready=self._on_hotkeys_ready,
             )
 
+        app_icon = load_app_icon()
+        if not app_icon.isNull():
+            self.panel.setWindowIcon(app_icon)
+        self._setup_tray(app_icon)
         self._apply_initial_appearance()
 
     def _post_hotkey(self, act: str) -> None:
@@ -169,6 +213,101 @@ class ViewerApp(QObject):
         self.panel.set_click_through_value(self.controller.click_through)
         self.panel.set_panel_topmost_value(self.controller.panel_topmost)
         self._apply_panel_topmost(self.controller.panel_topmost)
+        self._sync_tray_menu()
+
+    # ------------------------- 系统托盘与恢复入口 -------------------------
+
+    def _is_tray_available(self) -> bool:
+        return self._tray is not None and QSystemTrayIcon.isSystemTrayAvailable()
+
+    def _setup_tray(self, icon: QIcon) -> None:
+        """在系统托盘可用时创建托盘图标与右键菜单，避免隐藏面板或热键冲突后无法找回窗口。"""
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            self.panel.set_hide_to_tray(False)
+            return
+
+        tray = QSystemTrayIcon(icon, self)
+        tray.setToolTip(APP_NAME)
+        menu = QMenu()
+        menu.aboutToShow.connect(self._sync_tray_menu)
+
+        act_toggle = menu.addAction("隐藏控制面板")
+        act_toggle.triggered.connect(self.toggle_panel)
+
+        act_ct = menu.addAction("悬浮窗鼠标穿透")
+        act_ct.setCheckable(True)
+        act_ct.setChecked(self.controller.click_through)
+        act_ct.triggered.connect(self._on_tray_click_through)
+
+        act_reset = menu.addAction("重置悬浮窗位置")
+        act_reset.triggered.connect(self._on_reset_overlay_pos)
+
+        menu.addSeparator()
+
+        act_quit = menu.addAction("退出 CoopPeek")
+        act_quit.triggered.connect(self.quit_app)
+
+        tray.setContextMenu(menu)
+        tray.activated.connect(self._on_tray_activated)
+
+        self._tray = tray
+        self._tray_menu = menu
+        self._act_toggle_panel = act_toggle
+        self._act_click_through = act_ct
+        self._act_reset_overlay = act_reset
+        self._act_quit = act_quit
+        self.panel.set_hide_to_tray(True)
+
+    def _sync_tray_menu(self) -> None:
+        if self._act_toggle_panel is not None:
+            panel_shown = self.panel.isVisible() and not self.panel.isMinimized()
+            self._act_toggle_panel.setText("隐藏控制面板" if panel_shown else "显示控制面板")
+        if self._act_click_through is not None:
+            self._act_click_through.setChecked(bool(self.controller.click_through))
+
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason in (
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
+            self.show_panel()
+
+    def _on_tray_click_through(self, checked: bool) -> None:
+        self.panel.set_click_through_value(checked)
+        self._on_click_through_changed(checked)
+
+    def _notify_hidden_to_tray(self) -> None:
+        """首次隐藏至托盘时弹出一次性气泡提示，说明如何重新打开控制面板。"""
+        if self._tray_notice_shown or not self._is_tray_available():
+            return
+        assert self._tray is not None
+        self._tray_notice_shown = True
+        self._tray.showMessage(
+            APP_NAME,
+            "控制面板已隐藏到系统托盘，点击托盘图标或按 Ctrl+Alt+P 可重新打开。",
+            QSystemTrayIcon.MessageIcon.Information,
+            4000,
+        )
+
+    def _on_panel_hidden_to_tray(self) -> None:
+        self._notify_hidden_to_tray()
+        self._sync_tray_menu()
+
+    def _on_panel_closing(self) -> None:
+        self.quit_app()
+
+    def quit_app(self) -> None:
+        """干净退出 CoopPeek：放行控制面板关闭、隐藏托盘、关闭悬浮窗并退出事件循环。"""
+        if self._quitting:
+            return
+        self._quitting = True
+        self.panel.allow_close()
+        self.shutdown()
+        self.overlay.close()
+        self.panel.close()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
 
     def _apply_panel_topmost(self, enabled: bool) -> None:
         was_visible = self.panel.isVisible()
@@ -190,6 +329,8 @@ class ViewerApp(QObject):
             screen_rect,
             ov_rect,
             (self.panel.width(), self.panel.height()),
+            min_panel_w=self.panel.minimumWidth(),
+            min_panel_h=self.panel.minimumHeight(),
         )
         self.panel.resize(w, h)
         self.panel.move(x, y)
@@ -197,11 +338,16 @@ class ViewerApp(QObject):
     def run(self, splash: SplashWindow | None = None) -> int:
         app = ensure_qt_app()
         app.aboutToQuit.connect(self.shutdown)
+        if self._is_tray_available():
+            assert self._tray is not None
+            app.setQuitOnLastWindowClosed(False)
+            self._tray.show()
 
         self._refresh_all_views()
         self.overlay.show()
         self.panel.show()
         self._position_windows()
+        self._sync_tray_menu()
         if splash is not None:
             splash.finish()
 
@@ -217,6 +363,14 @@ class ViewerApp(QObject):
         return int(app.exec())
 
     def shutdown(self) -> None:
+        self.panel.allow_close()
+        if self._tray is not None:
+            try:
+                self._tray.hide()
+            except Exception:
+                pass
+        if self._shutting_down:
+            return
         self._shutting_down = True
         self._telemetry_timer.stop()
         if self._hotkeys is not None:
@@ -642,16 +796,23 @@ class ViewerApp(QObject):
         toast.show_corner()
 
     def _on_hotkeys_ready(self, registered: set[str], failed: list[str]) -> None:
-        if failed:
-            self.controller.post_ui(
-                lambda: self.panel.set_status(
-                    "部分热键被其他软件占用：%s" % "、".join(failed), error=True
-                )
-            )
+        failed_list = list(failed)
+        if failed_list:
+            self.controller.post_ui(lambda: self._apply_hotkey_conflicts(failed_list))
         else:
-            self.controller.post_ui(
-                lambda: self.panel.set_status("已就绪 · %d 组全局热键生效" % len(registered))
-            )
+            reg_count = len(registered)
+            self.controller.post_ui(lambda: self._apply_hotkey_ready(reg_count))
+
+    def _apply_hotkey_conflicts(self, failed: list[str]) -> None:
+        self.panel.set_hotkey_conflicts(failed)
+        self.panel.set_status(
+            "部分热键被其他软件占用：%s（可通过系统托盘操作）" % "、".join(failed),
+            error=True,
+        )
+
+    def _apply_hotkey_ready(self, registered_count: int) -> None:
+        self.panel.set_hotkey_conflicts([])
+        self.panel.set_status("已就绪 · %d 组全局热键生效" % registered_count)
 
     def _on_update_msg(self, msg: str) -> None:
         self._update_url = extract_url(msg) or ""
@@ -771,6 +932,7 @@ class ViewerApp(QObject):
     def _on_click_through_changed(self, enabled: bool) -> None:
         val = self.controller.set_click_through(enabled)
         self.overlay.set_click_through(val)
+        self._sync_tray_menu()
         self.panel.set_status("鼠标穿透已%s" % ("开启" if val else "关闭（可拖拽悬浮窗）"))
 
     def _on_panel_topmost_changed(self, enabled: bool) -> None:
@@ -836,14 +998,27 @@ class ViewerApp(QObject):
         self.panel.set_click_through_value(new_val)
         self._on_click_through_changed(new_val)
 
-    def toggle_panel(self) -> None:
-        if self.panel.isVisible():
-            self.panel.hide()
+    def show_panel(self) -> None:
+        """恢复并激活控制面板窗口（兼容隐藏与最小化两种状态）。"""
+        if self.panel.isMinimized():
+            self.panel.showNormal()
         else:
             self.panel.show()
-            self._refresh_all_views()
-            self.panel.raise_()
-            self.panel.activateWindow()
+        self._refresh_all_views()
+        self.panel.raise_()
+        self.panel.activateWindow()
+        self._sync_tray_menu()
+
+    def toggle_panel(self) -> None:
+        if self.panel.isVisible() and not self.panel.isMinimized():
+            if self._is_tray_available():
+                self.panel.hide()
+                self._notify_hidden_to_tray()
+            else:
+                self.panel.showMinimized()
+            self._sync_tray_menu()
+        else:
+            self.show_panel()
 
     def _dispatch_hotkey(self, action: str) -> None:
         if action == "prev_channel":

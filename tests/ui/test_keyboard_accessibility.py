@@ -271,11 +271,14 @@ class TestKeyboardAccessibility(unittest.TestCase):
             QTest.keyClick(vapp.panel._reset_pos_btn, Qt.Key.Key_Return)
             self.assertFalse(vapp.overlay._user_moved)
 
-        # 4. 键盘触发「隐藏面板」（对应 OverlayWindow._quick_box「面板」）
+        # 4. 键盘触发「隐藏面板」（对应 OverlayWindow._quick_box「面板」；无系统托盘时退化为最小化防失联）
         self.assertTrue(vapp.panel.isVisible())
         vapp.panel._toggle_panel_btn.setFocus()
         QTest.keyClick(vapp.panel._toggle_panel_btn, Qt.Key.Key_Return)
-        self.assertFalse(vapp.panel.isVisible())
+        if vapp._is_tray_available():
+            self.assertFalse(vapp.panel.isVisible())
+        else:
+            self.assertTrue(vapp.panel.isMinimized())
 
 
 if __name__ == "__main__":

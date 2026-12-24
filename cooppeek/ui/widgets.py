@@ -1153,6 +1153,55 @@ class AuthBanner(QFrame):
         return self._body_lbl.text()
 
 
+class HotkeyConflictBanner(QFrame):
+    """全局热键冲突常驻内联提示条：不被状态栏后续消息覆盖，并引导用户使用系统托盘。"""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setProperty("role", "warning-banner")
+        self.setAccessibleName("全局热键冲突提示")
+        self._failed: list[str] = []
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(14, 10, 14, 10)
+        lay.setSpacing(10)
+
+        self._badge = PillBadge("热键冲突", tone="busy", show_tone_marker=True, parent=self)
+        lay.addWidget(self._badge)
+
+        text_col = QVBoxLayout()
+        text_col.setSpacing(2)
+        self._title_lbl = plain_label("部分全局热键注册失败", self, role="heading")
+        self._body_lbl = plain_label("", self, role="muted", word_wrap=True)
+        text_col.addWidget(self._title_lbl)
+        text_col.addWidget(self._body_lbl)
+        lay.addLayout(text_col, 1)
+
+        self.setVisible(False)
+
+    def set_conflicts(self, failed: list[str]) -> None:
+        cleaned = [item.strip() for item in failed if item and item.strip()]
+        if cleaned == self._failed:
+            return
+        self._failed = cleaned
+        if not cleaned:
+            self._body_lbl.setText("")
+            self.setVisible(False)
+            return
+        joined = "、".join(cleaned)
+        msg = "热键 %s 已被其他软件占用；可通过系统托盘图标显隐控制面板、切换鼠标穿透或退出。" % joined
+        self._body_lbl.setText(msg)
+        self.setAccessibleName("部分全局热键注册失败：%s" % msg)
+        self.setVisible(True)
+        get_announcer().announce(self, "部分全局热键注册失败：%s" % msg, urgency="polite")
+
+    def failed_hotkeys(self) -> list[str]:
+        return list(self._failed)
+
+    def message_text(self) -> str:
+        return self._body_lbl.text()
+
+
 class EmptyStateCard(QFrame):
     """无频道时的首屏引导卡：一眼看懂怎么粘贴邀请码或输入地址加入房间。"""
 
@@ -1168,7 +1217,7 @@ class EmptyStateCard(QFrame):
     ) -> None:
         super().__init__(parent)
         self.setProperty("role", "empty-card")
-        self.setMinimumWidth(440)
+        self.setMinimumWidth(300)
         self.setMaximumWidth(540)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(T.SP_XL, T.SP_XL, T.SP_XL, T.SP_XL)
