@@ -713,16 +713,25 @@ class ViewerApp(QObject):
     def _render_active_frame(self, ch: Channel) -> None:
         serial, frame = ch.get_frame()
         key = (self.controller.active_idx, serial)
+        panel_active = self.panel.isVisible() and not self.panel.isMinimized()
         if frame is not None and key != self._last_drawn_serial:
             if self.overlay.show_frame(frame):
                 self._last_drawn_serial = key
-            if self.panel.isVisible():
+                if panel_active:
+                    shared_img = self.overlay.canvas.current_image()
+                    if shared_img is not None:
+                        self.panel.set_preview_image(shared_img)
+            elif panel_active:
                 self.panel.set_preview_frame(frame)
+        elif frame is not None and panel_active:
+            shared_img = self.overlay.canvas.current_image()
+            if shared_img is not None and self.panel.preview_canvas.current_image() is not shared_img:
+                self.panel.set_preview_image(shared_img)
         elif frame is None:
             hint = self._placeholder_for_channel(ch)
             self.overlay.show_text(hint)
-            if self.panel.isVisible():
-                self.panel.set_preview_frame(None, placeholder=hint)
+            if panel_active:
+                self.panel.set_preview_image(None, placeholder=hint)
 
     def _placeholder_for_channel(self, ch: Channel) -> str:
         if ch.auth_msg:
@@ -1083,6 +1092,7 @@ class ViewerApp(QObject):
             self.panel.showNormal()
         else:
             self.panel.show()
+        self._last_drawn_serial = (-1, -1)
         self._refresh_all_views()
         self.panel.raise_()
         self.panel.activateWindow()

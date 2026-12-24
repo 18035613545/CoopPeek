@@ -7,7 +7,7 @@ import time
 from collections.abc import Callable
 
 from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QCloseEvent, QResizeEvent
+from PySide6.QtGui import QCloseEvent, QImage, QResizeEvent
 from PySide6.QtWidgets import (
     QBoxLayout,
     QFrame,
@@ -877,6 +877,12 @@ class ViewerPanelWindow(QWidget):
     def set_preview_frame(self, frame_bgr: FrameBGR | None, placeholder: str = "") -> None:
         if frame_bgr is not None:
             self.preview_canvas.set_frame(frame_bgr)
+        elif placeholder:
+            self.preview_canvas.set_placeholder(placeholder)
+
+    def set_preview_image(self, image: QImage | None, placeholder: str = "") -> None:
+        if image is not None:
+            self.preview_canvas.set_image(image)
         elif placeholder:
             self.preview_canvas.set_placeholder(placeholder)
 

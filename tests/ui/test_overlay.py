@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 from PySide6.QtCore import QPoint, QRect, Qt
+from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QApplication, QPushButton, QSystemTrayIcon
 
 from cooppeek.core.config import load_config
@@ -19,6 +20,7 @@ from cooppeek.ui.dialogs import QuickJoinDialog
 from cooppeek.ui.overlay import OverlayWindow
 from cooppeek.ui.theme import build_qss
 from cooppeek.ui.viewer_app import ViewerApp
+from cooppeek.ui.widgets import VideoCanvas
 from cooppeek.viewer.controller import compute_panel_geometry
 
 
@@ -127,6 +129,46 @@ class TestOverlayWindow(unittest.TestCase):
             self.assertLessEqual(geo.bottom() + 1, ov._quick_box.height())
             prev_right = geo.right()
         self.assertLessEqual(ov._quick_box.geometry().right() + 1, ov.hud_bar.width())
+
+    def test_screen_at_cached_in_steady_state_and_invalidated_on_move_and_width_change(self) -> None:
+        ov = OverlayWindow("缓存测试")
+        ov.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        self.addCleanup(ov.close)
+        ov.show()
+        QApplication.processEvents()
+
+        fake_screen = _FakeScreen(QRect(0, 0, 1920, 1080))
+        frame = np.zeros((180, 320, 3), dtype=np.uint8)
+        with patch.object(QGuiApplication, "screenAt", return_value=fake_screen) as mock_screen_at:
+            # 首帧查询 1 次 screenAt
+            self.assertTrue(ov.show_frame(frame))
+            self.assertEqual(mock_screen_at.call_count, 1)
+
+            # 稳态连续帧 0 次 screenAt 查询
+            for _ in range(10):
+                self.assertTrue(ov.show_frame(frame))
+            self.assertEqual(mock_screen_at.call_count, 1)
+
+            # 窗口移动后缓存失效，下一帧重新查询 1 次，之后再次进入稳态
+            ov.move(QPoint(120, 90))
+            QApplication.processEvents()
+            self.assertTrue(ov.show_frame(frame))
+            self.assertEqual(mock_screen_at.call_count, 2)
+            self.assertTrue(ov.show_frame(frame))
+            self.assertEqual(mock_screen_at.call_count, 2)
+
+            # 修改显示宽度后缓存失效，下一帧重新查询 1 次，之后再次进入稳态
+            ov.set_display_width(640)
+            self.assertTrue(ov.show_frame(frame))
+            self.assertEqual(mock_screen_at.call_count, 3)
+            self.assertTrue(ov.show_frame(frame))
+            self.assertEqual(mock_screen_at.call_count, 3)
+
+            # reset_position 立即失效并重新定位
+            ov.reset_position()
+            self.assertEqual(mock_screen_at.call_count, 4)
+            self.assertTrue(ov.show_frame(frame))
+            self.assertEqual(mock_screen_at.call_count, 4)
 
 
 class _FakeScreen:
@@ -255,6 +297,76 @@ class TestViewerAppOverlayVisibility(unittest.TestCase):
             vapp._sync_overlay_visibility()
             QApplication.processEvents()
             self.assertTrue(vapp.overlay.isVisible())
+
+    def test_viewer_app_shares_qimage_and_skips_minimized_panel_preview(self) -> None:
+        vapp = self._make_viewer_app(addr_override="127.0.0.1:5799")
+        vapp.overlay.show()
+        vapp.panel.show()
+        QApplication.processEvents()
+
+        active = vapp.controller.active_channel
+        self.assertIsNotNone(active)
+        assert active is not None
+
+        frame1 = np.zeros((180, 320, 3), dtype=np.uint8)
+        frame1[0, 0] = (10, 80, 200)
+        frame2 = np.zeros((180, 320, 3), dtype=np.uint8)
+        frame2[0, 0] = (30, 140, 250)
+        frame3 = np.zeros((180, 320, 3), dtype=np.uint8)
+        frame3[0, 0] = (50, 200, 100)
+
+        orig_set_frame = VideoCanvas.set_frame
+        set_frame_targets: list[VideoCanvas] = []
+
+        def _spy_set_frame(canvas_self: VideoCanvas, frame: np.ndarray) -> bool:
+            set_frame_targets.append(canvas_self)
+            return orig_set_frame(canvas_self, frame)
+
+        with (
+            patch.object(VideoCanvas, "set_frame", new=_spy_set_frame),
+            patch.object(
+                vapp.panel.preview_canvas,
+                "set_image",
+                wraps=vapp.panel.preview_canvas.set_image,
+            ) as mock_preview_set_image,
+        ):
+            # 1. 首帧仅对 overlay.canvas 调用 1 次 set_frame，preview_canvas 复用同一 QImage 实例
+            active.get_frame = MagicMock(return_value=(1, frame1))  # type: ignore[method-assign]
+            vapp._render_active_frame(active)
+            self.assertEqual(set_frame_targets, [vapp.overlay.canvas])
+            self.assertEqual(mock_preview_set_image.call_count, 1)
+            img1 = vapp.overlay.canvas.current_image()
+            self.assertIsNotNone(img1)
+            self.assertIs(vapp.panel.preview_canvas.current_image(), img1)
+
+            # 2. 第二帧原地写入复用 QImage（不发生 detach，且两者像素同步更新）
+            set_frame_targets.clear()
+            active.get_frame = MagicMock(return_value=(2, frame2))  # type: ignore[method-assign]
+            vapp._render_active_frame(active)
+            self.assertEqual(set_frame_targets, [vapp.overlay.canvas])
+            self.assertEqual(mock_preview_set_image.call_count, 2)
+            img2 = vapp.overlay.canvas.current_image()
+            self.assertIs(img1, img2)
+            preview_img = vapp.panel.preview_canvas.current_image()
+            self.assertIs(preview_img, img2)
+            assert preview_img is not None
+            c = preview_img.pixelColor(0, 0)
+            self.assertEqual((c.red(), c.green(), c.blue()), (250, 140, 30))
+
+            # 3. 面板最小化时跳过 preview_canvas 更新，仅更新 overlay.canvas
+            set_frame_targets.clear()
+            mock_preview_set_image.reset_mock()
+            active.get_frame = MagicMock(return_value=(3, frame3))  # type: ignore[method-assign]
+            with patch.object(vapp.panel, "isMinimized", return_value=True):
+                vapp._render_active_frame(active)
+            self.assertEqual(set_frame_targets, [vapp.overlay.canvas])
+            self.assertEqual(mock_preview_set_image.call_count, 0)
+
+            # 4. 恢复面板（toggle_panel -> show_panel）作废 _last_drawn_serial 并立即刷新预览
+            vapp.panel.hide()
+            vapp.toggle_panel()
+            self.assertEqual(mock_preview_set_image.call_count, 1)
+            self.assertIs(vapp.panel.preview_canvas.current_image(), vapp.overlay.canvas.current_image())
 
 
 if __name__ == "__main__":
