@@ -591,9 +591,14 @@ def _dispatch_ctrl(
             ):
                 return "控制消息写入失败"
             return None
-        if src == "local" or src in _live_share_ids(runtime):
-            info.watch_source = src
-            info.need_key = True
+        accepted = False
+        with runtime.clients_lock:
+            if src == "local" or any(c.share_id == src for c in runtime.clients.values()):
+                info.watch_source = src
+                info.need_key = True
+                accepted = True
+        if accepted:
+            runtime.sync_local_demand()
             if src == "local":
                 _request_local_keyframe(runtime)
             else:
@@ -779,6 +784,7 @@ def _handle_client_inner(
             info.viewer_id = "viewer:%d" % runtime._next_viewer_id
             runtime.clients[sock] = info
             count = len(runtime.clients)
+        runtime.sync_local_demand()
         threading.Thread(
             target=client_sender_loop,
             args=(sock, info, runtime),
@@ -1068,8 +1074,24 @@ def _capture_loop(runtime: HostRuntime, params: PipelineParams) -> None:
             runtime.stats["still"] = in_still
 
     gate = StillGate(params.point_thr, params.ratio_thr, params.still_quiet_s, on_edge=_on_still_edge)
+    paused = False
     try:
         while not runtime.stop_event.is_set():
+            if not runtime.local_demand_evt.is_set():
+                if not paused:
+                    paused = True
+                    fps_window.clear()
+                    # 暂停期间重置静止门控，避免恢复后沿用旧参考帧误判静止而漏发首帧
+                    gate = StillGate(
+                        params.point_thr, params.ratio_thr, params.still_quiet_s, on_edge=_on_still_edge,
+                    )
+                    with runtime.stats_lock:
+                        runtime.stats["capture_fps"] = 0.0
+                        runtime.stats["still"] = False
+                runtime.local_demand_evt.wait(0.2)
+                continue
+            if paused:
+                paused = False
             with runtime.slot_lock:
                 backend = runtime.slot["backend"]
                 monitor = runtime.slot["monitor"]
@@ -1224,8 +1246,19 @@ def _encode_loop(runtime: HostRuntime, params: PipelineParams) -> None:
         on_build=_on_build,
         on_error=_on_error,
     )
+    paused = False
     try:
         while not runtime.stop_event.is_set():
+            if not runtime.local_demand_evt.is_set():
+                if not paused:
+                    paused = True
+                    enc_window.clear()
+                    with runtime.stats_lock:
+                        runtime.stats["encode_fps"] = 0.0
+                runtime.local_demand_evt.wait(0.2)
+                continue
+            if paused:
+                paused = False
             with runtime.slot_lock:
                 raw: FrameBGR | None = runtime.slot["raw"]
                 raw_ts = int(runtime.slot["raw_ts"])
@@ -1274,7 +1307,19 @@ def _send_loop(runtime: HostRuntime) -> None:
     last_jpeg_ts = -1
     local_seq = SeqCounter()
     send_window: deque[tuple[float, float]] = deque()
+    paused = False
     while not runtime.stop_event.is_set():
+        if not runtime.local_demand_evt.is_set():
+            if not paused:
+                paused = True
+                send_window.clear()
+                with runtime.stats_lock:
+                    runtime.stats["send_fps"] = 0.0
+                    runtime.stats["avg_send_ms"] = 0.0
+            runtime.local_demand_evt.wait(0.2)
+            continue
+        if paused:
+            paused = False
         delivered = 0
         with runtime.slot_lock:
             video = runtime.slot["video"]
@@ -1491,6 +1536,7 @@ def _perf_loop(runtime: HostRuntime, params: PipelineParams) -> None:
 
 
 def _demand_tick(runtime: HostRuntime) -> None:
+    runtime.sync_local_demand()
     with runtime.clients_lock:
         sharers = [(s, c) for s, c in runtime.clients.items() if c.share_id]
         counts: dict[str, int] = {}
@@ -1540,6 +1586,7 @@ def run_server(runtime: HostRuntime) -> None:
     log.info("服务已启动，监听 %s:%d（fps=%d 质量=%d）", runtime.bound_addr, port, params.base_fps, params.base_quality)
     start_tunnel_selfcheck(runtime, port)
 
+    runtime.sync_local_demand()
     threads = [
         threading.Thread(target=_accept_loop, args=(servers, runtime), name="host-accept", daemon=True),
         threading.Thread(target=_capture_loop, args=(runtime, params), name="host-capture", daemon=True),
@@ -1557,6 +1604,9 @@ def run_server(runtime: HostRuntime) -> None:
     except KeyboardInterrupt:
         runtime.stop_event.set()
     finally:
+        runtime.local_demand_evt.set()
+        runtime.raw_evt.set()
+        runtime.enc_evt.set()
         for srv in servers:
             try:
                 srv.close()
