@@ -350,32 +350,59 @@ class TestClientInfo(unittest.TestCase):
                 dropped.append(reason)
                 return True
 
-        # 构造足以填满内核 TCP 发送/接收缓冲区的超大视频帧，迫使 client_sender_loop 阻塞在 sendall
+        video_in_flight = threading.Event()
+        release_video = threading.Event()
+        self.addCleanup(release_video.set)
+
+        class _GateSock:
+            """在首次大视频帧 sendall 处确定性模拟 TCP 背压，放行后仍走真实 TCP socket。"""
+
+            def __init__(self, inner: socket.socket) -> None:
+                self._inner = inner
+                self._gated = False
+
+            def settimeout(self, t: float | None) -> None:
+                self._inner.settimeout(t)
+
+            def gettimeout(self) -> float | None:
+                return self._inner.gettimeout()
+
+            def sendall(self, data: bytes) -> None:
+                if not self._gated:
+                    self._gated = True
+                    video_in_flight.set()
+                    release_video.wait(timeout=3.0)
+                self._inner.sendall(data)
+
+            def close(self) -> None:
+                self._inner.close()
+
+        gate_sock = _GateSock(sender_sock)
+
+        # 构造 2 MiB 超大视频帧，在首次 sendall 处模拟背压阻塞（兼容 Windows 回环大缓冲）
         big_payload = bytes(range(256)) * 8192  # 2 MiB
         big_video = pack_video(big_payload, keyframe=True, seq=77)
         ctrl_obj = {"action": Act.PONG.value, "t": 987654321}
 
         th = threading.Thread(
             target=client_sender_loop,
-            args=(sender_sock, info, _StubRuntime(), 3.0),
+            args=(gate_sock, info, _StubRuntime(), 3.0),
             daemon=True,
         )
         info.attach_sender_thread(th)
         th.start()
         try:
             info.enqueue_frame(big_video)
-            # 等待发送线程进入阻塞 sendall（队列已被消费，但对端尚未读取）
-            deadline = time.monotonic() + 1.0
-            while not info.send_queue.empty() and time.monotonic() < deadline:
-                time.sleep(0.005)
-            time.sleep(0.03)
+            # 等待发送线程进入阻塞 sendall
+            self.assertTrue(video_in_flight.wait(timeout=2.0))
 
             t0 = time.perf_counter()
-            info.send_ctrl(sender_sock, ctrl_obj)
+            info.send_ctrl(gate_sock, ctrl_obj)  # type: ignore[arg-type]
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             self.assertLess(elapsed_ms, 50.0, "send_ctrl 在 TCP 背压下耗时 %.2f ms" % elapsed_ms)
 
-            # 对端开始读取，校验完整视频帧与完整控制帧均无损坏、无交错
+            # 放行视频帧并由对端排空真实 TCP 流，校验完整视频帧与完整控制帧均无损坏、无交错
+            release_video.set()
             buf = RecvBuffer()
             got: list[tuple[int, bytes]] = []
             read_deadline = time.monotonic() + 5.0
@@ -396,6 +423,7 @@ class TestClientInfo(unittest.TestCase):
             self.assertEqual(got[1][0], MSG_CTRL)
             self.assertEqual(json.loads(got[1][1].decode("utf-8")), ctrl_obj)
         finally:
+            release_video.set()
             info.stop_sender()
         self.assertFalse(th.is_alive())
         self.assertFalse(info.sender_active)

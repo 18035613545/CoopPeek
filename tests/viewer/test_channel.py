@@ -478,46 +478,73 @@ class TestChannelUnit(unittest.TestCase):
         self.addCleanup(cli.close)
         self.addCleanup(acc.close)
 
+        video_in_flight = threading.Event()
+        release_video = threading.Event()
+        self.addCleanup(release_video.set)
+
+        class _GateSock:
+            """在首次共享视频 sendall 处确定性模拟背压，同时统计超时调用并走真实 TCP socket。"""
+
+            def __init__(self, inner: socket.socket) -> None:
+                self._inner = inner
+                self._gated = False
+                self.get_calls = 0
+                self.set_calls = 0
+
+            def gettimeout(self) -> float | None:
+                self.get_calls += 1
+                return self._inner.gettimeout()
+
+            def settimeout(self, t: float | None) -> None:
+                self.set_calls += 1
+                self._inner.settimeout(t)
+
+            def sendall(self, data: bytes) -> None:
+                if not self._gated:
+                    self._gated = True
+                    video_in_flight.set()
+                    release_video.wait(timeout=3.0)
+                self._inner.sendall(data)
+
+            def close(self) -> None:
+                self._inner.close()
+
+        gate_sock = _GateSock(cli)
+
         ch = Channel("共享拥塞测试", "127.0.0.1:%d" % port, auto_start=False)
         self.addCleanup(ch.stop)
-        ch._active_sock = cli
-        ch._start_sender(cli, send_timeout=3.0)
+        ch._active_sock = gate_sock  # type: ignore[assignment]
+        ch._start_sender(gate_sock, send_timeout=3.0)  # type: ignore[arg-type]
         sender_th = ch._sender_thread
         self.assertIsNotNone(sender_th)
 
         sess = ScreenShareSession(
-            cli,
+            gate_sock,
             None,
             {},
             ch.name,
-            send_fn=lambda data: ch._enqueue_video(cli, data),
+            send_fn=lambda data: ch._enqueue_video(gate_sock, data),  # type: ignore[arg-type]
         )
 
-        # 用超大视频帧填满内核 TCP 发送缓冲，使 Channel._sender_loop 阻塞在 sendall
+        # 用 2 MiB 视频帧触发首次 sendall 阻塞，兼容 Windows 回环大缓冲
         big_payload = bytes(range(256)) * 8192  # 2 MiB
         big_video = pack_video(big_payload, keyframe=True, seq=55)
         self.assertTrue(sess._send_msg(big_video))
 
         # 等待发送线程取出视频帧并进入阻塞 sendall
-        deadline = time.monotonic() + 1.0
-        while time.monotonic() < deadline:
-            with ch._send_cond:
-                if ch._pending_video is None:
-                    break
-            time.sleep(0.005)
-        time.sleep(0.03)
+        self.assertTrue(video_in_flight.wait(timeout=2.0))
 
         # 拥塞期间发送 PING 与 REQ_KEYFRAME 必须立即入队返回（< 50ms），不等待视频 sendall
         ping_ts_ns = time.time_ns()
         t0 = time.perf_counter()
         ch._send_locked(
-            cli,
+            gate_sock,  # type: ignore[arg-type]
             {"action": Act.PING.value, "t": ping_ts_ns},
             timeout=2.0,
             ping_ts_ns=ping_ts_ns,
         )
         ch._send_locked(
-            cli,
+            gate_sock,  # type: ignore[arg-type]
             {"action": Act.REQ_KEYFRAME.value, "t": 1},
             timeout=2.0,
         )
@@ -528,7 +555,8 @@ class TestChannelUnit(unittest.TestCase):
         with ch._ping_lock:
             self.assertNotIn(ping_ts_ns, ch._ping_sent)
 
-        # 对端排空 TCP 流，校验大视频帧 + PING + REQ_KEYFRAME 全部完整无损坏
+        # 放行视频帧并由对端排空真实 TCP 流，校验大视频帧 + PING + REQ_KEYFRAME 全部完整无损坏
+        release_video.set()
         buf = RecvBuffer()
         got: list[tuple[int, bytes]] = []
         read_deadline = time.monotonic() + 5.0
@@ -551,12 +579,14 @@ class TestChannelUnit(unittest.TestCase):
         self.assertEqual(got[2][0], MSG_CTRL)
         self.assertEqual(json.loads(got[2][1].decode("utf-8")), {"action": Act.REQ_KEYFRAME.value, "t": 1})
 
-        # PING 写出后 _ping_sent 应已记录实际发包时间戳
+        # PING 写出后 _ping_sent 应已记录实际发包时间戳，且发送线程零每帧超时切换
         with ch._ping_lock:
             self.assertIn(ping_ts_ns, ch._ping_sent)
+        self.assertEqual(gate_sock.get_calls, 0)
+        self.assertEqual(gate_sock.set_calls, 1)
 
         # 断开清理应干净停止并 join 发送线程
-        ch._stop_sender(cli, join=True)
+        ch._stop_sender(gate_sock, join=True)  # type: ignore[arg-type]
         assert sender_th is not None
         self.assertFalse(sender_th.is_alive())
         self.assertFalse(ch._sender_active)
