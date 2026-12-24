@@ -454,6 +454,141 @@ class TestChannelUnit(unittest.TestCase):
         fb_msg = recv_msg(s_sock, deadline=time.monotonic() + 1.0)
         self.assertEqual(fb_msg.get("action"), Act.FEEDBACK)
 
+    def test_viewer_ctrl_does_not_block_behind_congested_share_video_and_records_ping_on_wire(
+        self,
+    ) -> None:
+        from cooppeek.core.constants import MSG_CTRL, MSG_VIDEO
+        from cooppeek.media.share import ScreenShareSession
+        from cooppeek.protocol.framing import RecvBuffer
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+        cli = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        cli.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        cli.connect(("127.0.0.1", port))
+        acc, _ = srv.accept()
+        srv.close()
+        acc.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        acc.settimeout(5.0)
+        self.addCleanup(cli.close)
+        self.addCleanup(acc.close)
+
+        video_in_flight = threading.Event()
+        release_video = threading.Event()
+        self.addCleanup(release_video.set)
+
+        class _GateSock:
+            """在首次共享视频 sendall 处确定性模拟背压，同时统计超时调用并走真实 TCP socket。"""
+
+            def __init__(self, inner: socket.socket) -> None:
+                self._inner = inner
+                self._gated = False
+                self.get_calls = 0
+                self.set_calls = 0
+
+            def gettimeout(self) -> float | None:
+                self.get_calls += 1
+                return self._inner.gettimeout()
+
+            def settimeout(self, t: float | None) -> None:
+                self.set_calls += 1
+                self._inner.settimeout(t)
+
+            def sendall(self, data: bytes) -> None:
+                if not self._gated:
+                    self._gated = True
+                    video_in_flight.set()
+                    release_video.wait(timeout=5.0)
+                self._inner.sendall(data)
+
+            def close(self) -> None:
+                self._inner.close()
+
+        gate_sock = _GateSock(cli)
+
+        ch = Channel("共享拥塞测试", "127.0.0.1:%d" % port, auto_start=False)
+        self.addCleanup(ch.stop)
+        ch._active_sock = gate_sock  # type: ignore[assignment]
+        ch._start_sender(gate_sock, send_timeout=5.0)  # type: ignore[arg-type]
+        sender_th = ch._sender_thread
+        self.assertIsNotNone(sender_th)
+
+        sess = ScreenShareSession(
+            gate_sock,
+            None,
+            {},
+            ch.name,
+            send_fn=lambda data: ch._enqueue_video(gate_sock, data),  # type: ignore[arg-type]
+        )
+
+        # 用 256 KiB 跨分片视频帧触发首次 sendall 阻塞（避免 Windows 小缓冲 Nagle+Delayed-ACK stalls）
+        big_payload = bytes(range(256)) * 1024  # 256 KiB
+        big_video = pack_video(big_payload, keyframe=True, seq=55)
+        self.assertTrue(sess._send_msg(big_video))
+
+        # 等待发送线程取出视频帧并进入阻塞 sendall
+        self.assertTrue(video_in_flight.wait(timeout=2.0))
+
+        # 拥塞期间发送 PING 与 REQ_KEYFRAME 必须立即入队返回（< 50ms），不等待视频 sendall
+        ping_ts_ns = time.time_ns()
+        t0 = time.perf_counter()
+        ch._send_locked(
+            gate_sock,  # type: ignore[arg-type]
+            {"action": Act.PING.value, "t": ping_ts_ns},
+            timeout=2.0,
+            ping_ts_ns=ping_ts_ns,
+        )
+        ch._send_locked(
+            gate_sock,  # type: ignore[arg-type]
+            {"action": Act.REQ_KEYFRAME.value, "t": 1},
+            timeout=2.0,
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertLess(elapsed_ms, 50.0, "观看端控制发送在共享视频背压下耗时 %.2f ms" % elapsed_ms)
+
+        # PING 尚在控制队列等待写出时，不应提前写入 _ping_sent，防止视频拥塞扭曲 RTT
+        with ch._ping_lock:
+            self.assertNotIn(ping_ts_ns, ch._ping_sent)
+
+        # 放行视频帧并由对端排空真实 TCP 流，校验大视频帧 + PING + REQ_KEYFRAME 全部完整无损坏
+        release_video.set()
+        buf = RecvBuffer()
+        got: list[tuple[int, bytes]] = []
+        read_deadline = time.monotonic() + 5.0
+        while len(got) < 3 and time.monotonic() < read_deadline:
+            chunk = acc.recv(65536)
+            self.assertTrue(chunk)
+            buf.extend(chunk)
+            while True:
+                item = buf.pop()
+                if item is None:
+                    break
+                kind, payload, _raw = item
+                got.append((kind, bytes(payload)))
+
+        self.assertEqual(len(got), 3)
+        self.assertEqual(got[0][0], MSG_VIDEO)
+        self.assertTrue(got[0][1].endswith(big_payload))
+        self.assertEqual(got[1][0], MSG_CTRL)
+        self.assertEqual(json.loads(got[1][1].decode("utf-8")), {"action": Act.PING.value, "t": ping_ts_ns})
+        self.assertEqual(got[2][0], MSG_CTRL)
+        self.assertEqual(json.loads(got[2][1].decode("utf-8")), {"action": Act.REQ_KEYFRAME.value, "t": 1})
+
+        # PING 写出后 _ping_sent 应已记录实际发包时间戳，且发送线程零每帧超时切换
+        with ch._ping_lock:
+            self.assertIn(ping_ts_ns, ch._ping_sent)
+        self.assertEqual(gate_sock.get_calls, 0)
+        self.assertEqual(gate_sock.set_calls, 1)
+
+        # 断开清理应干净停止并 join 发送线程
+        ch._stop_sender(gate_sock, join=True)  # type: ignore[arg-type]
+        assert sender_th is not None
+        self.assertFalse(sender_th.is_alive())
+        self.assertFalse(ch._sender_active)
+
     def test_share_invite_rate_limit_active_share_and_sanitization(self) -> None:
         owner = _FakeOwner()
         ch = Channel("节流测试", "127.0.0.1:5700", owner=owner, auto_start=False)

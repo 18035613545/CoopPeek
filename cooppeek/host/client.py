@@ -11,19 +11,27 @@ from collections import deque
 from typing import Any
 
 from cooppeek.core.logging import get_logger
-from cooppeek.protocol.framing import send_msg
+from cooppeek.protocol.framing import pack_msg, send_msg
 from cooppeek.protocol.messages import Act, QualityFeedback
 
 #: 速率滑动窗口历史保留时长（覆盖 3 秒 ABR 均速窗口）。
 _RATE_KEEP_S = 3.5
 #: 客户端发送耗时样本有效窗口（秒），防切源后陈旧高延迟永久毒化 ABR。
 SEND_MS_WINDOW_S = 3.0
+#: 单连接控制消息 FIFO 队列上限，防止彻底卡死的对端导致内存无限增长。
+_CTRL_QUEUE_MAX = 64
 
 
 class ClientInfo:
     """单个观看端连接的状态与隔离发送通道（容量 1，慢客户端不拖累其他观众）。"""
 
-    def __init__(self, addr: tuple[str, int] | str, username: str | None = None) -> None:
+    def __init__(
+        self,
+        addr: tuple[str, int] | str,
+        username: str | None = None,
+        *,
+        ctrl_queue_max: int = _CTRL_QUEUE_MAX,
+    ) -> None:
         self.addr = addr
         self.username = username
         self.connected_at = time.monotonic()
@@ -41,9 +49,14 @@ class ClientInfo:
         self.last_send_at = 0.0
         self._stop = threading.Event()
         self._send_cond = threading.Condition(self._lock)
+        self._ctrl_queue: deque[bytes] = deque()
+        self._ctrl_queue_max = max(1, int(ctrl_queue_max))
+        self._ctrl_overflow = False
         self._pending_room_state: dict[str, Any] | None = None
         self._pending_keyframe = False
         self.sender_active = False
+        self._sender_thread: threading.Thread | None = None
+        self._sender_tid: int | None = None
 
         self.watch_source = "local"
         self.need_key = True
@@ -132,7 +145,24 @@ class ClientInfo:
         obj: dict[str, Any],
         send_timeout: float = 2.0,
     ) -> None:
-        """在连接写锁内有界发送控制消息，并在 finally 还原 socket 超时基线。"""
+        """发送控制消息：发送线程活跃时入队优先控制队列立即返回，未启动或单测回退走同步写锁。"""
+        if self.sender_active:
+            if threading.get_ident() == self._sender_tid:
+                # 已处于该连接的唯一发送线程内：直接整包写出，零锁竞争、零每帧超时切换。
+                sock.sendall(pack_msg(obj))
+                return
+            raw = pack_msg(obj)
+            with self._send_cond:
+                if self._stop.is_set():
+                    raise OSError("客户端发送线程已停止")
+                if self.sender_active:
+                    if len(self._ctrl_queue) >= self._ctrl_queue_max:
+                        self._ctrl_overflow = True
+                        self._send_cond.notify_all()
+                        raise OSError("控制消息发送队列已满")
+                    self._ctrl_queue.append(raw)
+                    self._send_cond.notify()
+                    return
         with self._write_lock:
             prev: float | None = None
             saved = False
@@ -224,9 +254,23 @@ class ClientInfo:
             self._pending_keyframe = False
             return True
 
+    def consume_ctrl(self) -> bytes | None:
+        """原子取出一条待发序列化控制消息（FIFO）。"""
+        with self._lock:
+            if not self._ctrl_queue:
+                return None
+            return self._ctrl_queue.popleft()
+
+    def has_ctrl_overflow(self) -> bool:
+        """检查控制队列是否已发生溢出。"""
+        with self._lock:
+            return self._ctrl_overflow
+
     def _has_pending_work_locked(self) -> bool:
         return (
-            self._pending_room_state is not None
+            self._ctrl_overflow
+            or bool(self._ctrl_queue)
+            or self._pending_room_state is not None
             or self._pending_keyframe
             or not self.send_queue.empty()
         )
@@ -283,10 +327,45 @@ class ClientInfo:
                 return self.last_send_ms
             return 0.0
 
-    def stop_sender(self) -> None:
+    def attach_sender_thread(self, thread: threading.Thread) -> None:
+        """登记当前连接的唯一发送线程句柄，供断开时安全 join。"""
+        with self._lock:
+            self._sender_thread = thread
+
+    def _bind_sender_thread(self, thread: threading.Thread) -> None:
+        with self._send_cond:
+            self._sender_thread = thread
+            self._sender_tid = thread.ident
+            self.sender_active = True
+
+    def _unbind_sender_thread(self, thread: threading.Thread) -> None:
+        with self._send_cond:
+            if self._sender_thread is thread:
+                self._sender_thread = None
+            if self._sender_tid == thread.ident:
+                self._sender_tid = None
+            self.sender_active = False
+            self._ctrl_queue.clear()
+            self._send_cond.notify_all()
+
+    def signal_stop_sender(self) -> None:
+        """非阻塞通知发送线程退出（配合先 close socket 再 join_sender 避免阻塞）。"""
         self._stop.set()
         with self._send_cond:
             self._send_cond.notify_all()
+
+    def join_sender(self, timeout: float = 2.0) -> None:
+        """等待发送线程彻底退出，防止陈旧线程写入已关闭或已替换的 socket。"""
+        with self._lock:
+            th = self._sender_thread
+        if th is not None and th is not threading.current_thread() and th.is_alive():
+            th.join(timeout=timeout)
+
+    def stop_sender(self, join_timeout: float = 2.0) -> None:
+        """停止并等待当前连接的发送线程退出。"""
+        self.signal_stop_sender()
+        if join_timeout > 0.0:
+            self.join_sender(timeout=join_timeout)
 
     @property
     def send_stop(self) -> threading.Event:
@@ -299,45 +378,70 @@ def client_sender_loop(
     runtime: Any,
     send_timeout: float = 2.0,
 ) -> None:
-    """单个客户端的独立发送线程：慢客户端只淘汰自己，不拖累其他观众。"""
+    """单个客户端的唯一发送线程：先排空优先控制队列，再发最新视频帧，零锁竞争与零每帧超时切换。"""
+    cur_thread = threading.current_thread()
+    info._bind_sender_thread(cur_thread)
     try:
+        try:
+            sock.settimeout(send_timeout)
+        except OSError:
+            pass
         while not info.send_stop.is_set() and not runtime.stop_event.is_set():
             if not info.wait_send_work(runtime.stop_event, timeout=0.2):
                 continue
             if info.send_stop.is_set() or runtime.stop_event.is_set():
                 break
-            room_state = info.consume_room_state()
-            if room_state is not None:
-                try:
-                    info.send_ctrl(sock, room_state, send_timeout=send_timeout)
-                except OSError as exc:
-                    get_logger().debug("异步推送房间状态失败: %s", exc)
+            if info.has_ctrl_overflow():
+                runtime.drop_client(sock, info, "控制消息写入失败")
+                return
+            # 1) 先排空所有待发控制帧，确保心跳/关键帧/房间状态优先于视频帧发出
+            while not info.send_stop.is_set() and not runtime.stop_event.is_set():
+                if info.has_ctrl_overflow():
                     runtime.drop_client(sock, info, "控制消息写入失败")
                     return
+                ctrl_raw = info.consume_ctrl()
+                if ctrl_raw is not None:
+                    try:
+                        sock.sendall(ctrl_raw)
+                    except OSError as exc:
+                        get_logger().debug("异步发送控制消息失败: %s", exc)
+                        runtime.drop_client(sock, info, "控制消息写入失败")
+                        return
+                    continue
+                room_state = info.consume_room_state()
+                if room_state is not None:
+                    try:
+                        info.send_ctrl(sock, room_state, send_timeout=send_timeout)
+                    except OSError as exc:
+                        get_logger().debug("异步推送房间状态失败: %s", exc)
+                        runtime.drop_client(sock, info, "控制消息写入失败")
+                        return
+                    continue
+                if info.consume_keyframe_request():
+                    try:
+                        info.send_ctrl(
+                            sock,
+                            {"action": Act.REQ_KEYFRAME.value},
+                            send_timeout=send_timeout,
+                        )
+                    except OSError as exc:
+                        get_logger().debug("异步发送关键帧请求失败: %s", exc)
+                        runtime.drop_client(sock, info, "控制消息写入失败")
+                        return
+                    continue
+                break
             if info.send_stop.is_set() or runtime.stop_event.is_set():
                 break
-            if info.consume_keyframe_request():
-                try:
-                    info.send_ctrl(
-                        sock,
-                        {"action": Act.REQ_KEYFRAME.value},
-                        send_timeout=send_timeout,
-                    )
-                except OSError as exc:
-                    get_logger().debug("异步发送关键帧请求失败: %s", exc)
-                    runtime.drop_client(sock, info, "控制消息写入失败")
-                    return
-            if info.send_stop.is_set() or runtime.stop_event.is_set():
-                break
+            # 2) 再弹出单槽最新视频帧直接写出
             frame = info.consume_frame()
             if frame is None:
                 continue
             try:
                 start = time.perf_counter()
-                info.send_raw_sync(sock, frame, send_timeout=send_timeout)
+                sock.sendall(frame)
                 info.record_sent(len(frame), send_ms=(time.perf_counter() - start) * 1000.0)
             except OSError:
                 runtime.drop_client(sock, info, "发送失败")
                 return
     finally:
-        info.sender_active = False
+        info._unbind_sender_thread(cur_thread)

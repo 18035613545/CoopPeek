@@ -822,12 +822,14 @@ def _handle_client_inner(
             runtime.clients[sock] = info
             count = len(runtime.clients)
         runtime.sync_local_demand()
-        threading.Thread(
+        sender_th = threading.Thread(
             target=client_sender_loop,
             args=(sock, info, runtime),
             name="client-sender-%s" % (addr[0] if isinstance(addr, tuple) else addr),
             daemon=True,
-        ).start()
+        )
+        info.attach_sender_thread(sender_th)
+        sender_th.start()
         runtime.broadcast_room_state()
         log.info("客户端接入: %s（%s，当前 %d 个客户端）", addr, username or "匿名", count)
         auth_cfg = cfg_section(host_cfg, "auth")

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import threading
 import time
+from collections.abc import Callable
 from typing import Any
 
 from cooppeek.core.config import cfg_section, normalize_region, safe_float, safe_int
@@ -27,13 +28,16 @@ class ScreenShareSession:
     def __init__(
         self,
         sock: Any,
-        tx_lock: threading.Lock,
+        tx_lock: threading.Lock | None,
         cfg: dict[str, Any] | None,
         name: str,
         capture: Any = None,
+        *,
+        send_fn: Callable[[bytes], bool] | None = None,
     ) -> None:
         self._sock = sock
         self._tx = tx_lock
+        self._send_fn = send_fn
         self._name = name
         self._stop = threading.Event()
         self._key_evt = threading.Event()
@@ -320,9 +324,30 @@ class ScreenShareSession:
         return self._send_msg(pack_frame(jpeg, time.time_ns() // 1000))
 
     def _send_msg(self, msg: bytes) -> bool:
-        """在写锁内临时收紧发送超时，并在 finally 还原接收循环的阻塞基线。"""
+        """优先通过单写者发送回调异步入队；未提供回调时回退到同步写锁发送。"""
+        if self._send_fn is not None:
+            try:
+                if self._send_fn(msg):
+                    return True
+                get_logger().warning("频道[%s] 共享发送通道已关闭，已停止", self._name)
+                self.exit_reason = "发送失败（连接已断）"
+                self._stop.set()
+                return False
+            except OSError as exc:
+                get_logger().warning("频道[%s] 共享发送失败，已停止: %s", self._name, exc)
+                self.exit_reason = "发送失败（连接已断）: %s" % exc
+                self._stop.set()
+                return False
         try:
-            with self._tx:
+            if self._tx is not None:
+                with self._tx:
+                    prev = self._sock.gettimeout()
+                    try:
+                        self._sock.settimeout(5.0)
+                        self._sock.sendall(msg)
+                    finally:
+                        self._sock.settimeout(prev)
+            else:
                 prev = self._sock.gettimeout()
                 try:
                     self._sock.settimeout(5.0)
