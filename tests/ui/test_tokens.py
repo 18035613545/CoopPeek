@@ -182,6 +182,71 @@ class TestTokensAndTheme(unittest.TestCase):
         self.assertGreaterEqual(int(hh.group(1)) + 2 * int(hb.group(1)), T.MIN_TARGET_SIZE)
         self.assertGreaterEqual(int(hr.group(1)), 12)
 
+    def test_non_text_contrast_requirements_met(self) -> None:
+        self.assertEqual(T.BORDER_INPUT, "#6B738C")
+        self.assertEqual(T.BORDER_CONTROL, "#6B738C")
+        self.assertEqual(T.BORDER_CONTROL_HOVER, "#757D99")
+        self.assertEqual(T.BORDER_SUBTLE, "#252938")
+        self.assertEqual(T.BORDER_FOCUS, "#7C6AF2")
+
+        for token_name in (
+            "BORDER_INPUT",
+            "BORDER_CONTROL",
+            "BORDER_CONTROL_HOVER",
+            "BORDER_FOCUS",
+        ):
+            self.assertIn(token_name, T.NON_TEXT_CONTRAST_REQUIREMENTS)
+
+        for token_name, (surfaces, minimum) in T.NON_TEXT_CONTRAST_REQUIREMENTS.items():
+            self.assertGreaterEqual(minimum, 3.0)
+            color = getattr(T, token_name)
+            for surface_name in surfaces:
+                surface = getattr(T, surface_name)
+                ratio = T.ui_contrast_ratio(color, surface)
+                self.assertGreaterEqual(
+                    ratio,
+                    minimum,
+                    "%s (%s) 对 %s (%s) 对比度 %.2f < %.2f"
+                    % (token_name, color, surface_name, surface, ratio, minimum),
+                )
+
+    def test_interactive_and_decorative_border_token_separation(self) -> None:
+        qss = build_qss()
+
+        def _rule_block(selector: str) -> str:
+            m = re.search(rf"{re.escape(selector)}\s*\{{([^}}]*)\}}", qss)
+            self.assertIsNotNone(m, "QSS 缺少规则块: %s" % selector)
+            assert m is not None
+            return m.group(1)
+
+        # 交互控件边界必须使用高对比度 BORDER_CONTROL
+        for sel in (
+            "QPushButton",
+            'QPushButton[variant="pill"]',
+            'QPushButton[variant="rail-icon"]',
+            "QTabBar::tab",
+        ):
+            block = _rule_block(sel)
+            self.assertIn(T.BORDER_CONTROL, block, "%s 应使用 BORDER_CONTROL" % sel)
+            self.assertNotIn(T.BORDER_SUBTLE, block, "%s 不应使用 BORDER_SUBTLE" % sel)
+
+        # 悬停态按钮（BG_ACTIVE 底色）必须使用 BORDER_CONTROL_HOVER
+        for sel in (
+            "QPushButton:hover",
+            'QPushButton[variant="overlay-quick"]:hover',
+        ):
+            block = _rule_block(sel)
+            self.assertIn(T.BORDER_CONTROL_HOVER, block, "%s 应使用 BORDER_CONTROL_HOVER" % sel)
+
+        # 装饰性容器继续保留低对比度 BORDER_SUBTLE
+        for sel in (
+            'QFrame[role="card"]',
+            'QFrame[role="empty-card"]',
+            "QTabWidget::pane",
+        ):
+            block = _rule_block(sel)
+            self.assertIn(T.BORDER_SUBTLE, block, "%s 应保留 BORDER_SUBTLE" % sel)
+
 
 if __name__ == "__main__":
     unittest.main()
