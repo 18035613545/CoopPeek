@@ -182,7 +182,7 @@ class ShareInviteManager(QObject):
         self._order: list[tuple[object, str]] = []
 
     def push_invite(self, ch: Channel, requester: str) -> bool:
-        """登记一条共享邀请；若目标频道已在共享则静默忽略，若同键重复则刷新过期计时器。"""
+        """登记一条共享邀请；若目标频道已在共享则静默忽略，同键重复则刷新计时器，同频道新请求替换旧项。"""
         if _channel_is_sharing(ch):
             return False
 
@@ -192,6 +192,18 @@ class ShareInviteManager(QObject):
             # 同一队友在同一频道重复催促时仅刷新 15s 倒计时，不堆叠重复卡片
             existing.timer.start(self._ttl_ms)
             return False
+
+        need_reflow = False
+        # 同一频道收到新邀请人请求时替换该频道旧邀请，防止单频道重复堆积
+        same_ch_keys = [k for k in list(self._order) if k[0] is ch]
+        for old_key in same_ch_keys:
+            if self._remove_entry(old_key) is not None:
+                need_reflow = True
+
+        # 并发邀请上限为 MAX_VISIBLE_TOASTS，超出时淘汰最旧项以防内存与横幅堆积
+        while len(self._entries) >= self.MAX_VISIBLE_TOASTS and self._order:
+            if self._remove_entry(self._order[0]) is not None:
+                need_reflow = True
 
         self._seq += 1
         invite_id = "invite:%d" % self._seq
@@ -218,6 +230,8 @@ class ShareInviteManager(QObject):
             functools.partial(self._handle_decline, key),
         )
         self._maybe_show_toast(entry)
+        if need_reflow:
+            self._reflow_toasts()
         timer.start(self._ttl_ms)
         return True
 
@@ -256,6 +270,7 @@ class ShareInviteManager(QObject):
             entry.channel.name,
             functools.partial(self._handle_accept, entry.key),
             functools.partial(self._handle_decline, entry.key),
+            on_closed=functools.partial(self._handle_toast_closed, entry.key),
         )
         entry.toast = toast
         toast.show_corner(bottom_offset=bottom_offset, right_offset=self.TOAST_MARGIN)
@@ -302,9 +317,16 @@ class ShareInviteManager(QObject):
             entry.toast = None
             try:
                 toast.close()
-            except Exception:
+                toast.deleteLater()
+            except RuntimeError:
                 pass
         return entry
+
+    def _handle_toast_closed(self, key: tuple[object, str]) -> None:
+        entry = self._remove_entry(key)
+        if entry is None:
+            return
+        self._promote_and_reflow()
 
     def _handle_accept(self, key: tuple[object, str]) -> None:
         entry = self._remove_entry(key)

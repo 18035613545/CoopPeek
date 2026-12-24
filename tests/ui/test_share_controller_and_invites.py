@@ -249,16 +249,20 @@ class TestShareControllerAndInvites(unittest.TestCase):
         )
         self.addCleanup(mgr.clear)
 
-        ch_a = MagicMock()
-        ch_a.name = "主房"
-        ch_a.share_enabled = False
-        ch_a.share_alive = False
+        def _make_ch(name: str, *, sharing: bool = False) -> MagicMock:
+            ch = MagicMock()
+            ch.name = name
+            ch.share_enabled = sharing
+            ch.share_alive = sharing
+            return ch
+
+        ch_a = _make_ch("主房")
+        ch_b = _make_ch("二房")
+        ch_c = _make_ch("三房")
+        ch_d = _make_ch("四房")
 
         # 1) 目标频道已在共享时静默抑制邀请
-        ch_sharing = MagicMock()
-        ch_sharing.name = "已在共享房"
-        ch_sharing.share_enabled = True
-        ch_sharing.share_alive = True
+        ch_sharing = _make_ch("已在共享房", sharing=True)
         self.assertFalse(mgr.push_invite(ch_sharing, "队友X"))
         self.assertEqual(len(mgr.visible_toasts()), 0)
         self.assertEqual(panel.invite_banner.pending_count(), 0)
@@ -269,14 +273,15 @@ class TestShareControllerAndInvites(unittest.TestCase):
         self.assertEqual(len(mgr.visible_toasts()), 1)
         self.assertEqual(panel.invite_banner.pending_count(), 1)
 
-        # 3) 发送第 2、3 条不同邀请：3 条 Toast 纵向不重叠堆叠，均保持不抢焦点标志
-        self.assertTrue(mgr.push_invite(ch_a, "小红"))
-        self.assertTrue(mgr.push_invite(ch_a, "小刚"))
+        # 3) 发送第 2、3 条不同频道邀请：3 条 Toast 纵向不重叠堆叠，均保持不抢焦点与关闭即释放标志
+        self.assertTrue(mgr.push_invite(ch_b, "小红"))
+        self.assertTrue(mgr.push_invite(ch_c, "小刚"))
         toasts = mgr.visible_toasts()
         self.assertEqual(len(toasts), 3)
         self.assertEqual(panel.invite_banner.pending_count(), 3)
         for toast in toasts:
             self.assertTrue(toast.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating))
+            self.assertTrue(toast.testAttribute(Qt.WidgetAttribute.WA_DeleteOnClose))
             self.assertTrue(bool(toast.windowFlags() & Qt.WindowType.WindowDoesNotAcceptFocus))
 
         # 校验三条 Toast 纵向坐标严格互不重叠（从底向上依次递增高度）
@@ -286,10 +291,10 @@ class TestShareControllerAndInvites(unittest.TestCase):
         self.assertLessEqual(y1 + h1, y0)
         self.assertLessEqual(y2 + h2, y1)
 
-        # 4) 第 4 条不同邀请进入队列：可见浮窗上限保持 3，横幅镜像为 4 条
-        self.assertTrue(mgr.push_invite(ch_a, "小李"))
+        # 4) 第 4 条不同频道邀请到达时淘汰最旧项，可见浮窗与横幅均保持上限 3 且重排不重叠
+        self.assertTrue(mgr.push_invite(ch_d, "小李"))
         self.assertEqual(len(mgr.visible_toasts()), 3)
-        self.assertEqual(panel.invite_banner.pending_count(), 4)
+        self.assertEqual(panel.invite_banner.pending_count(), 3)
 
         # 5) 120ms 自动过期：所有到期邀请关闭 Toast 与横幅
         self.assertTrue(

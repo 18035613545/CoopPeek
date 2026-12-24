@@ -22,6 +22,7 @@ from cooppeek.core.constants import (
     CODEC_H264,
     CODEC_HEVC,
     KDF_SALT_HEX_LEN,
+    MAX_USERNAME_LEN,
     MSG_FRAME,
     MSG_VIDEO,
     PBKDF2_ITERATIONS,
@@ -65,14 +66,16 @@ _BACKLOG_LAG_MS = 600.0
 _BACKLOG_BATCH_THRESHOLD = 12
 _BACKLOG_RESYNC_GIVEUP_S = 5.0
 _KEY_REQUEST_COOLDOWN_S = 0.5
+_SHARE_INVITE_COOLDOWN_S = 10.0
 #: 服务端认证错误与共享邀请来源名长度上限，防止超长报文撑爆对话框/通知条布局
 _MAX_AUTH_MSG_LEN = 200
-_MAX_INVITE_FROM_LEN = 64
+_MAX_INVITE_FROM_LEN = MAX_USERNAME_LEN
 
 
 def _clamp_ui_text(raw: object, max_len: int, default: str = "") -> str:
-    """将服务端发来的界面展示文案归一为可控长度单行文本（不做 HTML 转义，由 Qt PlainText 负责渲染安全）。"""
-    text = str(raw or "").replace("\r", " ").replace("\n", " ").strip()
+    """将服务端发来的界面展示文案归一为可控长度单行可打印文本（不做 HTML 转义，由 Qt PlainText 负责渲染安全）。"""
+    text = str(raw or "").replace("\r", " ").replace("\n", " ")
+    text = "".join(ch for ch in text if ch.isprintable()).strip()
     if not text:
         return default
     if len(text) > max_len:
@@ -187,6 +190,7 @@ class Channel:
         self.watch_source = "local"
         self.share_enabled = False
         self._share: ScreenShareSession | None = None
+        self._last_share_invite_at: float | None = None
 
         self._running = True
         self._stop_evt = threading.Event()
@@ -1198,6 +1202,16 @@ class Channel:
         elif action == Act.REQ_KEYFRAME:
             self.request_keyframe()
         elif action == Act.SHARE_INVITE:
+            # 已开启本机共享时忽略重复邀请，并对单频道邀请做冷却节流防止弹窗风暴
+            if self.share_enabled:
+                return
+            now = time.monotonic()
+            if (
+                self._last_share_invite_at is not None
+                and (now - self._last_share_invite_at) < _SHARE_INVITE_COOLDOWN_S
+            ):
+                return
+            self._last_share_invite_at = now
             requester = (
                 _clamp_ui_text(msg.get("from"), _MAX_INVITE_FROM_LEN)
                 or _clamp_ui_text(msg.get("from_addr"), _MAX_INVITE_FROM_LEN, default="队友")

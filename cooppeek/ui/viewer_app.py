@@ -838,6 +838,8 @@ class ViewerApp(QObject):
         self.panel.set_status(msg, error=error)
 
     def _show_share_invite(self, ch: Channel, requester: str) -> None:
+        if self._shutting_down:
+            return
         self._invite_manager.push_invite(ch, requester)
 
     def _on_invite_accepted(self, ch: Channel, requester: str) -> None:
