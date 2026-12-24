@@ -23,11 +23,19 @@ class TestFraming(unittest.TestCase):
     def test_frame_and_video_wire_layout(self) -> None:
         frame = framing.pack_frame(memoryview(b"jpg"), ts=42)
         self.assertEqual(frame, bytes.fromhex("01 0000000b 000000000000002a") + b"jpg")
-        self.assertEqual(framing.parse_message(frame), (len(frame), MSG_FRAME, frame[5:]))
+        buf = framing.RecvBuffer()
+        buf.extend(frame)
+        self.assertEqual(buf.pop(), (MSG_FRAME, frame[5:], None))
+        self.assertEqual(len(buf), 0)
 
         video = framing.pack_video(b"nal", ts=42, keyframe=True, codec=CODEC_HEVC, seq=2**32 + 7)
         self.assertEqual(video, bytes.fromhex("03 00000011 000000000000002a 02 01 00000007") + b"nal")
-        self.assertEqual(framing.parse_message_raw(video), (len(video), MSG_VIDEO, video))
+        buf.extend(video)
+        item = buf.pop(frozenset({MSG_VIDEO}))
+        assert item is not None
+        kind, payload, raw = item
+        self.assertEqual((kind, bytes(payload), raw), (MSG_VIDEO, video[5:], video))
+        self.assertEqual(len(buf), 0)
         self.assertEqual(framing.peek_video_header(memoryview(video)[5:]), (42, CODEC_HEVC, 1, 7))
         packet = framing.parse_video(video[5:])
         self.assertEqual(packet.nal, b"nal")
@@ -41,7 +49,6 @@ class TestFraming(unittest.TestCase):
         for idx, byte in enumerate(video[:-1], 1):
             with self.subTest(prefix_len=idx):
                 buf.extend(bytes((byte,)))
-                self.assertEqual(framing.parse_message(video[:idx]), (0, None, None))
                 self.assertIsNone(buf.pop(frozenset({MSG_VIDEO})))
                 self.assertEqual(len(buf), idx)
 
@@ -79,10 +86,19 @@ class TestFraming(unittest.TestCase):
             (0, 1),
         ):
             with self.subTest(kind=kind, size=size), self.assertRaises(ValueError):
-                framing.parse_message(struct.pack(">BI", kind, size))
-        self.assertEqual(framing.parse_message(struct.pack(">BI", MSG_CTRL, MAX_CTRL_PAYLOAD)), (0, None, None))
-        self.assertEqual(framing.parse_message(struct.pack(">BI", MSG_FRAME, MAX_PAYLOAD)), (0, None, None))
-        self.assertEqual(framing.parse_message(struct.pack(">BI", MSG_VIDEO, MAX_PAYLOAD)), (0, None, None))
+                buf = framing.RecvBuffer()
+                buf.extend(struct.pack(">BI", kind, size))
+                buf.pop()
+        for kind, size in (
+            (MSG_CTRL, MAX_CTRL_PAYLOAD),
+            (MSG_FRAME, MAX_PAYLOAD),
+            (MSG_VIDEO, MAX_PAYLOAD),
+        ):
+            with self.subTest(kind=kind, size=size):
+                buf = framing.RecvBuffer()
+                buf.extend(struct.pack(">BI", kind, size))
+                self.assertIsNone(buf.pop())
+                self.assertEqual(len(buf), 5)
 
         # 缩小上限即可覆盖打包边界，避免为单测分配几十兆字节。
         with patch.object(framing, "MAX_PAYLOAD", 9):

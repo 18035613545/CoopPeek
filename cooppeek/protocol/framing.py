@@ -224,14 +224,6 @@ def _parse(buf: BytesLike, offset: int, raw: bool) -> ParsedMessage:
     return consumed, kind, bytes(memoryview(buf)[start:offset + consumed])
 
 
-def parse_message(buf: BytesLike) -> ParsedMessage:
-    return _parse(buf, 0, False)
-
-
-def parse_message_raw(buf: BytesLike) -> ParsedMessage:
-    return _parse(buf, 0, True)
-
-
 class RecvBuffer:
     """游标之前的字节不再可见；只在足够多数据已消费时搬移剩余数据。"""
 
