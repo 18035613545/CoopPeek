@@ -85,3 +85,71 @@ class CodecTests(unittest.TestCase):
         self.assertTrue(dec.needs_keyframe)
         dec.clear_needs_keyframe()
         self.assertFalse(dec.needs_keyframe)
+
+    def test_decode_batch_converts_only_final_frame(self) -> None:
+        enc = codec.VideoEncoder(160, 96, fps=30, bitrate=600_000, keyint=30, encoder_sel="x264")
+        self.addCleanup(enc.close)
+        if not enc.available:
+            self.skipTest("libx264 不可用")
+
+        nals: list[bytes] = []
+        for idx in range(6):
+            frame = np.zeros((96, 160, 3), dtype=np.uint8)
+            frame[16:80, 10 + idx * 15 : 60 + idx * 15] = (30 + idx * 25, 180, 220 - idx * 20)
+            res = enc.encode(frame, raw_ts=1000 + idx * 33_333, force_key=(idx == 0))
+            self.assertIsNotNone(res)
+            assert res is not None
+            nals.append(res[0])
+
+        dec_full = codec.VideoDecoder(CODEC_H264)
+        self.addCleanup(dec_full.close)
+        self.assertTrue(dec_full.available)
+        full_last = None
+        for nal in nals:
+            frames = dec_full.decode(nal)
+            if frames:
+                full_last = frames[-1]
+        self.assertIsNotNone(full_last)
+        assert full_last is not None
+
+        dec_batch = codec.VideoDecoder(CODEC_H264)
+        self.addCleanup(dec_batch.close)
+        self.assertTrue(dec_batch.available)
+
+        to_ndarray_calls = 0
+
+        class _FrameSpy:
+            def __init__(self, inner: object) -> None:
+                self._inner = inner
+
+            def to_ndarray(self, *args: object, **kwargs: object) -> object:
+                nonlocal to_ndarray_calls
+                to_ndarray_calls += 1
+                return self._inner.to_ndarray(*args, **kwargs)  # type: ignore[attr-defined]
+
+        real_ctx = dec_batch._ctx
+
+        class _CtxProxy:
+            def decode(self, pkt: object) -> list[_FrameSpy]:
+                return [_FrameSpy(f) for f in real_ctx.decode(pkt)]
+
+            def flush_buffers(self) -> None:
+                real_ctx.flush_buffers()
+
+            def close(self) -> None:
+                real_ctx.close()
+
+        dec_batch._ctx = _CtxProxy()
+        batch_last = dec_batch.decode_batch(nals)
+        self.assertIsNotNone(batch_last)
+        assert batch_last is not None
+        self.assertEqual(to_ndarray_calls, 1)
+        self.assertTrue(batch_last.flags["C_CONTIGUOUS"])
+        self.assertEqual(dec_batch.decoded_frames, dec_full.decoded_frames)
+        self.assertTrue(np.array_equal(batch_last, full_last))
+
+        # convert_to_bgr=False 直接返回原始 AVFrame，不触发 to_ndarray
+        to_ndarray_calls = 0
+        raw_frames = dec_batch.decode(nals[0], convert_to_bgr=False)
+        self.assertGreaterEqual(len(raw_frames), 1)
+        self.assertEqual(to_ndarray_calls, 0)

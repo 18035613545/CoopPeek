@@ -147,6 +147,7 @@ class ViewerController:
                 auth=item.get("auth") if isinstance(item.get("auth"), dict) else None,
                 owner=self,
                 auto_start=auto_start_channels,
+                active=(not addr_override and i == 0),
             )
             self.channels.append(ch)
         if addr_override:
@@ -158,8 +159,10 @@ class ViewerController:
                     owner=self,
                     ephemeral=True,
                     auto_start=auto_start_channels,
+                    active=True,
                 ),
             )
+        self._sync_active_channels()
 
     @staticmethod
     def _normalize_channel_items(viewer_cfg: dict[str, Any]) -> list[dict[str, Any]]:
@@ -272,6 +275,22 @@ class ViewerController:
 
     # ---------- 频道与外观业务 ----------
 
+    def _sync_active_channels(self) -> None:
+        """在锁外同步各频道激活态，仅让当前 active_channel 解码。"""
+        with self._channels_lock:
+            chans = list(self.channels)
+            active = (
+                self.channels[self.active_idx]
+                if self.channels and 0 <= self.active_idx < len(self.channels)
+                else None
+            )
+        # 先停用非激活频道再激活目标频道，避免切换瞬间双路并发解码。
+        for ch in chans:
+            if ch is not active:
+                ch.set_active(False)
+        if active is not None:
+            active.set_active(True)
+
     @property
     def active_channel(self) -> Channel | None:
         with self._channels_lock:
@@ -286,6 +305,7 @@ class ViewerController:
                 return None
             self.active_idx = max(0, min(int(index), len(self.channels) - 1))
             ch = self.channels[self.active_idx]
+        self._sync_active_channels()
         get_logger().info("切换到频道[%s] %s", ch.name, ch.addr)
         return ch
 
@@ -324,10 +344,11 @@ class ViewerController:
                         raise
                     continue
             label = (name or "").strip() or ("频道%d" % (len(self.channels) + 1))
-            ch = Channel(label, cleaned_addr, owner=self, auto_start=auto_start)
+            ch = Channel(label, cleaned_addr, owner=self, auto_start=auto_start, active=True)
             self.channels.append(ch)
             idx = len(self.channels) - 1
             self.active_idx = idx
+        self._sync_active_channels()
         self.save_channels()
         get_logger().info("新增频道[%s] %s", label, cleaned_addr)
         return idx
@@ -344,7 +365,9 @@ class ViewerController:
                 self.active_idx = len(self.channels) - 1
             elif self.active_idx > idx:
                 self.active_idx -= 1
-        # stop() 与写盘在锁外执行，避免阻塞接收线程写凭据。
+        # 激活态同步、stop() 与写盘在锁外执行，避免阻塞接收线程写凭据。
+        removed.set_active(False)
+        self._sync_active_channels()
         removed.stop()
         self.save_channels()
         get_logger().info("删除频道[%s] %s", removed.name, removed.addr)
