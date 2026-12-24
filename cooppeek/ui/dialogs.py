@@ -6,7 +6,7 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QGuiApplication
+from PySide6.QtGui import QCloseEvent, QGuiApplication
 from PySide6.QtWidgets import (
     QDialog,
     QFrame,
@@ -562,8 +562,10 @@ class ShareInviteToast(QWidget):
         channel_name: str,
         on_accept: Callable[[], None],
         on_decline: Callable[[], None],
+        on_closed: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(None)
+        self._on_closed = on_closed
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
@@ -571,6 +573,7 @@ class ShareInviteToast(QWidget):
             | Qt.WindowType.WindowDoesNotAcceptFocus
         )
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self.setFixedWidth(340)
         self._announce_text = "队友请求看你的画面：%s 在频道「%s」中邀请你开启屏幕共享。" % (
             requester,
@@ -618,6 +621,13 @@ class ShareInviteToast(QWidget):
         row.addWidget(no_btn)
         row.addWidget(yes_btn)
         lay.addLayout(row)
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        cb = self._on_closed
+        self._on_closed = None
+        if cb is not None:
+            cb()
+        super().closeEvent(event)
 
     def show_corner(self) -> None:
         self.adjustSize()
