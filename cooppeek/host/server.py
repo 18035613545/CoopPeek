@@ -679,27 +679,40 @@ def _client_recv_loop(
         return "异常: %s" % exc
 
 
-def handle_client(sock: socket.socket, addr: Any, runtime: HostRuntime) -> None:
+def handle_client(
+    sock: socket.socket,
+    addr: Any,
+    runtime: HostRuntime,
+    *,
+    _conn_acquired: bool = False,
+    _pending_acquired: bool = False,
+) -> None:
     """单个客户端连接完整生命周期（含总连接数与未认证连接双重配额）。"""
     log = get_logger()
-    if not runtime.acquire_conn():
+    if not _conn_acquired and not runtime.acquire_conn():
         log.warning("连接数已达上限 %d，拒绝来自 %s 的新连接", runtime.max_clients, addr)
+        if _pending_acquired:
+            runtime.release_pending()
         try:
             sock.close()
         except OSError:
             pass
         return
     try:
-        _handle_client_inner(sock, addr, runtime)
+        _handle_client_inner(sock, addr, runtime, _pending_acquired=_pending_acquired)
     finally:
         runtime.release_conn()
 
 
-def _handle_client_inner(sock: socket.socket, addr: Any, runtime: HostRuntime) -> None:
+def _handle_client_inner(
+    sock: socket.socket,
+    addr: Any,
+    runtime: HostRuntime,
+    *,
+    _pending_acquired: bool = False,
+) -> None:
     log = get_logger()
-    host_cfg = cfg_section(runtime.cfg, "host")
-    net_cfg = cfg_section(host_cfg, "net")
-    if not runtime.acquire_pending():
+    if not _pending_acquired and not runtime.acquire_pending():
         log.warning("未认证连接数已达上限 %d，拒绝 %s", runtime.max_pending_auth, addr)
         try:
             sock.close()
@@ -707,6 +720,8 @@ def _handle_client_inner(sock: socket.socket, addr: Any, runtime: HostRuntime) -
             pass
         return
     try:
+        host_cfg = cfg_section(runtime.cfg, "host")
+        net_cfg = cfg_section(host_cfg, "net")
         if not _do_handshake(sock, addr, net_cfg):
             try:
                 sock.close()
@@ -851,8 +866,16 @@ def _accept_loop(
     runtime: HostRuntime,
     spawn: Callable[[socket.socket, Any, HostRuntime], None] | None = None,
 ) -> None:
+    log = get_logger()
+
     def _default_spawn(s: socket.socket, a: Any, rt: HostRuntime) -> None:
-        threading.Thread(target=handle_client, args=(s, a, rt), name="client-handler", daemon=True).start()
+        threading.Thread(
+            target=handle_client,
+            args=(s, a, rt),
+            kwargs={"_conn_acquired": True, "_pending_acquired": True},
+            name="client-handler",
+            daemon=True,
+        ).start()
 
     launcher = spawn or _default_spawn
     active = list(servers)
@@ -865,7 +888,7 @@ def _accept_loop(
             if len(alive) == len(active):
                 fails += 1
                 if fails == 1 or fails % 20 == 0:
-                    get_logger().warning("accept 失败（连续 %d 次）: %s", fails, exc)
+                    log.warning("accept 失败（连续 %d 次）: %s", fails, exc)
                 time.sleep(0.05)
                 continue
             active = alive
@@ -882,10 +905,36 @@ def _accept_loop(
                     continue
                 fails += 1
                 if fails == 1 or fails % 20 == 0:
-                    get_logger().warning("accept 失败（连续 %d 次）: %s", fails, exc)
+                    log.warning("accept 失败（连续 %d 次）: %s", fails, exc)
                 time.sleep(0.05)
                 continue
-            launcher(sock, addr, runtime)
+            # 在创建处理线程前同步扣减总连接与未认证配额，防止超限连接耗尽 OS 线程资源
+            if not runtime.acquire_conn():
+                log.warning("连接数已达上限 %d，拒绝来自 %s 的新连接", runtime.max_clients, addr)
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                continue
+            if not runtime.acquire_pending():
+                runtime.release_conn()
+                log.warning("未认证连接数已达上限 %d，拒绝 %s", runtime.max_pending_auth, addr)
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                continue
+            try:
+                launcher(sock, addr, runtime)
+            except Exception as exc:
+                runtime.release_pending()
+                runtime.release_conn()
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                log.warning("启动客户端处理线程失败（%s）: %s", addr, exc)
+                runtime.stop_event.wait(0.05)
 
 
 def _sock_alive(sock: socket.socket) -> bool:

@@ -14,6 +14,7 @@ from cooppeek.core.constants import DEFAULT_CONFIG, PROTOCOL_VERSION
 from cooppeek.host.client import ClientInfo
 from cooppeek.host.runtime import HostRuntime
 from cooppeek.host.server import (
+    _accept_loop,
     _dispatch_ctrl,
     _perf_tick,
     bind_listener,
@@ -260,6 +261,221 @@ class TestServerAuthAndRouting(unittest.TestCase):
         scale_before = float(rt.slot["scale"])
         _perf_tick(rt, params)
         self.assertLess(float(rt.slot["scale"]), scale_before)
+
+
+class TestAcceptLoopQuotas(unittest.TestCase):
+    def _make_runtime_and_listener(
+        self,
+        *,
+        max_clients: int = 4,
+    ) -> tuple[HostRuntime, list[socket.socket], int]:
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe.bind(("127.0.0.1", 0))
+        free_port = probe.getsockname()[1]
+        probe.close()
+
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["host"]["listen_host"] = "127.0.0.1"
+        cfg["host"]["port"] = free_port
+        cfg["host"]["net"]["max_clients"] = max_clients
+        cfg["host"]["net"]["msg_timeout_s"] = 5.0
+        rt = HostRuntime(cfg, accounts=None)
+        self.addCleanup(rt.shutdown)
+        servers = bind_listener(rt)
+        self.assertIsNotNone(servers)
+        assert servers is not None
+        for srv in servers:
+            self.addCleanup(srv.close)
+        return rt, servers, free_port
+
+    def _wait_until(self, predicate: object, timeout: float = 3.0) -> bool:
+        assert callable(predicate)
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return True
+            time.sleep(0.01)
+        return bool(predicate())
+
+    def test_over_quota_max_clients_spawns_zero_excess_threads(self) -> None:
+        rt, servers, port = self._make_runtime_and_listener(max_clients=4)
+        accept_th = threading.Thread(
+            target=_accept_loop,
+            args=(servers, rt),
+            name="host-accept-test",
+            daemon=True,
+        )
+        accept_th.start()
+        self.addCleanup(accept_th.join, 2.0)
+        self.addCleanup(rt.stop_event.set)
+
+        # 1) 占满 max_clients=4 个空闲 TCP 连接
+        holders: list[socket.socket] = []
+        for _ in range(4):
+            c = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+            holders.append(c)
+            self.addCleanup(c.close)
+        self.assertTrue(self._wait_until(lambda: rt.conn_count() == 4))
+
+        # 2) 再发起 20 个超限原始 TCP 连接，验证零额外 client-handler 线程被创建
+        orig_start = threading.Thread.start
+        excess_threads_spawned = 0
+
+        def _counting_start(th: threading.Thread) -> None:
+            nonlocal excess_threads_spawned
+            if th.name == "client-handler":
+                excess_threads_spawned += 1
+            orig_start(th)
+
+        with patch.object(threading.Thread, "start", _counting_start):
+            extras: list[socket.socket] = []
+            for _ in range(20):
+                s = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+                s.settimeout(2.0)
+                extras.append(s)
+            # 等待服务端同步关闭超限套接字（客户端读到 EOF 或连接重置）
+            for s in extras:
+                try:
+                    data = s.recv(16)
+                    self.assertEqual(data, b"")
+                except ConnectionResetError:
+                    pass
+                finally:
+                    s.close()
+
+        self.assertEqual(excess_threads_spawned, 0)
+        self.assertEqual(rt.conn_count(), 4)
+        self.assertTrue(accept_th.is_alive())
+
+        for c in holders:
+            c.close()
+        self.assertTrue(self._wait_until(lambda: rt.conn_count() == 0 and rt._pending_count == 0))
+
+    def test_over_quota_pending_auth_releases_conn_without_spawning(self) -> None:
+        rt, servers, port = self._make_runtime_and_listener(max_clients=8)
+        rt.max_pending_auth = 2
+        accept_th = threading.Thread(
+            target=_accept_loop,
+            args=(servers, rt),
+            name="host-accept-test",
+            daemon=True,
+        )
+        accept_th.start()
+        self.addCleanup(accept_th.join, 2.0)
+        self.addCleanup(rt.stop_event.set)
+
+        holders: list[socket.socket] = []
+        for _ in range(2):
+            c = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+            holders.append(c)
+            self.addCleanup(c.close)
+        self.assertTrue(self._wait_until(lambda: rt.conn_count() == 2 and rt._pending_count == 2))
+
+        orig_start = threading.Thread.start
+        excess_threads_spawned = 0
+
+        def _counting_start(th: threading.Thread) -> None:
+            nonlocal excess_threads_spawned
+            if th.name == "client-handler":
+                excess_threads_spawned += 1
+            orig_start(th)
+
+        with patch.object(threading.Thread, "start", _counting_start):
+            for _ in range(5):
+                s = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+                s.settimeout(2.0)
+                try:
+                    self.assertEqual(s.recv(16), b"")
+                except ConnectionResetError:
+                    pass
+                finally:
+                    s.close()
+
+        # acquire_pending 失败时必须回退 release_conn，避免总连接槽位泄漏
+        self.assertEqual(excess_threads_spawned, 0)
+        self.assertEqual(rt.conn_count(), 2)
+        self.assertEqual(rt._pending_count, 2)
+
+        for c in holders:
+            c.close()
+        self.assertTrue(self._wait_until(lambda: rt.conn_count() == 0 and rt._pending_count == 0))
+
+    def test_thread_start_runtime_error_keeps_accept_loop_alive_and_releases_quotas(self) -> None:
+        rt, servers, port = self._make_runtime_and_listener(max_clients=4)
+        accept_th = threading.Thread(
+            target=_accept_loop,
+            args=(servers, rt),
+            name="host-accept-test",
+            daemon=True,
+        )
+        accept_th.start()
+        self.addCleanup(accept_th.join, 2.0)
+        self.addCleanup(rt.stop_event.set)
+
+        orig_start = threading.Thread.start
+        injected = False
+
+        def _fail_once(th: threading.Thread) -> None:
+            nonlocal injected
+            if th.name == "client-handler" and not injected:
+                injected = True
+                raise RuntimeError("can't start new thread")
+            orig_start(th)
+
+        with patch.object(threading.Thread, "start", _fail_once):
+            s1 = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+            s1.settimeout(2.0)
+            try:
+                self.assertEqual(s1.recv(16), b"")
+            except ConnectionResetError:
+                pass
+            finally:
+                s1.close()
+
+            self.assertTrue(injected)
+            self.assertTrue(accept_th.is_alive())
+            self.assertEqual(rt.conn_count(), 0)
+            self.assertEqual(rt._pending_count, 0)
+
+            # 异常恢复后，后续新连接仍能被正常接收
+            s2 = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+            self.addCleanup(s2.close)
+            self.assertTrue(self._wait_until(lambda: rt.conn_count() == 1))
+            s2.close()
+            self.assertTrue(self._wait_until(lambda: rt.conn_count() == 0 and rt._pending_count == 0))
+
+    def test_custom_spawn_exception_releases_quotas_and_closes_socket(self) -> None:
+        rt, servers, port = self._make_runtime_and_listener(max_clients=4)
+        accepted_socks: list[socket.socket] = []
+
+        def _failing_spawn(s: socket.socket, _a: object, _rt: HostRuntime) -> None:
+            accepted_socks.append(s)
+            raise ValueError("custom spawn boom")
+
+        accept_th = threading.Thread(
+            target=_accept_loop,
+            args=(servers, rt, _failing_spawn),
+            name="host-accept-test",
+            daemon=True,
+        )
+        accept_th.start()
+        self.addCleanup(accept_th.join, 2.0)
+        self.addCleanup(rt.stop_event.set)
+
+        s = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+        s.settimeout(2.0)
+        try:
+            self.assertEqual(s.recv(16), b"")
+        except ConnectionResetError:
+            pass
+        finally:
+            s.close()
+
+        self.assertTrue(self._wait_until(lambda: len(accepted_socks) == 1))
+        self.assertTrue(accept_th.is_alive())
+        self.assertEqual(rt.conn_count(), 0)
+        self.assertEqual(rt._pending_count, 0)
+        self.assertEqual(accepted_socks[0].fileno(), -1)
 
 
 if __name__ == "__main__":
