@@ -201,6 +201,8 @@ QPushButton {{
     border-radius: {T.RADIUS_SM}px;
     padding: 6px 12px;
     font-weight: 500;
+    min-width: {T.MIN_TARGET_SIZE}px;
+    min-height: {T.MIN_TARGET_SIZE}px;
 }}
 
 QPushButton:hover {{
@@ -271,6 +273,8 @@ QPushButton[variant="ghost"] {{
     color: {T.FG_SECONDARY};
     border: 1px solid transparent;
     padding: 4px 8px;
+    min-width: {T.MIN_TARGET_SIZE}px;
+    min-height: {T.MIN_TARGET_SIZE}px;
 }}
 
 QPushButton[variant="ghost"]:hover {{
@@ -288,9 +292,11 @@ QPushButton[variant="row-action"] {{
     color: {T.ACCENT_TEXT};
     border: 1px solid transparent;
     border-radius: {T.RADIUS_XS}px;
-    padding: 3px 8px;
+    padding: 4px 8px;
     font-size: {T.FS_SMALL}px;
     font-weight: 500;
+    min-width: {T.MIN_TARGET_SIZE}px;
+    min-height: {T.MIN_TARGET_SIZE}px;
 }}
 
 QPushButton[variant="row-action"]:hover {{
@@ -300,7 +306,7 @@ QPushButton[variant="row-action"]:hover {{
 
 QPushButton[variant="row-action"]:focus {{
     border: {T.FOCUS_RING_WIDTH}px solid {T.FOCUS_RING_COLOR};
-    padding: 2px 7px;
+    padding: 3px 7px;
 }}
 
 QPushButton[variant="overlay-quick"] {{
@@ -311,6 +317,8 @@ QPushButton[variant="overlay-quick"] {{
     padding: 1px 6px;
     font-size: {T.FS_TINY}px;
     font-weight: 500;
+    min-width: {T.MIN_TARGET_SIZE}px;
+    min-height: {T.MIN_TARGET_SIZE}px;
 }}
 
 QPushButton[variant="overlay-quick"]:hover {{
@@ -508,11 +516,17 @@ QCheckBox {{
     spacing: 8px;
     color: {T.FG_PRIMARY};
     background: transparent;
+    min-height: {T.MIN_TARGET_SIZE}px;
+}}
+
+ToggleSwitch {{
+    min-width: 44px;
+    min-height: 28px;
 }}
 
 QCheckBox::indicator {{
-    width: 16px;
-    height: 16px;
+    width: 18px;
+    height: 18px;
     border-radius: 4px;
     border: 1px solid {T.BORDER_INPUT};
     background-color: {T.BG_INPUT};
@@ -535,6 +549,10 @@ QCheckBox::indicator:checked:focus {{
     border: {T.FOCUS_RING_WIDTH}px solid {T.FOCUS_RING_ON_FILL};
 }}
 
+QSlider:horizontal {{
+    min-height: {T.MIN_TARGET_SIZE}px;
+}}
+
 QSlider::groove:horizontal {{
     height: 4px;
     background-color: {T.BORDER_INPUT};
@@ -549,10 +567,10 @@ QSlider::sub-page:horizontal {{
 QSlider::handle:horizontal {{
     background-color: {T.FG_PRIMARY};
     border: 2px solid {T.ACCENT};
-    width: 14px;
-    height: 14px;
-    margin: -6px 0;
-    border-radius: 8px;
+    width: 20px;
+    height: 20px;
+    margin: -10px 0;
+    border-radius: 12px;
 }}
 
 QSlider::handle:horizontal:hover {{

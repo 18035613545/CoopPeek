@@ -96,12 +96,14 @@ class Channel:
         owner: ViewerPort | None = None,
         ephemeral: bool = False,
         auto_start: bool = True,
+        active: bool = True,
     ) -> None:
         self.name = name
         self.addr = addr
         self.auth: dict[str, Any] = dict(auth) if isinstance(auth, dict) else {}
         self.owner = owner
         self.ephemeral = bool(ephemeral)
+        self._active = bool(active)
 
         self.username = str(self.auth.get("username", "") or "")
         self.auth_msg = ""
@@ -219,6 +221,40 @@ class Channel:
             self._decoder.close()
 
     # ---------- 对外状态与控制 ----------
+
+    @property
+    def is_active(self) -> bool:
+        return self._active
+
+    def set_active(self, active: bool) -> None:
+        """切换频道的激活状态：非激活时跳过解码以省 CPU，重新激活时清解码器并请求关键帧。"""
+        want = bool(active)
+        if want == self._active:
+            return
+        if not want:
+            self._active = False
+            self._gen += 1
+            # 退出追新状态，防止非激活期间 _on_idle 因未解码关键帧而误判超时重连。
+            self._resync = False
+            self._resync_at = 0.0
+            return
+        self._gen += 1
+        self._got_key = False
+        self._resync = False
+        self._resync_at = 0.0
+        self._lag_base_d = None
+        with self._dec_lock:
+            self._decoder.reset()
+        self._active = True
+        sock = self._active_sock
+        if sock is not None:
+            self._key_requested_at = time.monotonic()
+            try:
+                self._send_locked(
+                    sock, {"action": Act.REQ_KEYFRAME.value, "t": time.time_ns()}, timeout=1.2,
+                )
+            except OSError:
+                pass
 
     @property
     def codec_label(self) -> str:
@@ -551,7 +587,7 @@ class Channel:
             )
 
     def _maybe_send_feedback(self, sock: socket.socket) -> None:
-        if self._fb_interval <= 0.0:
+        if not self._active or self._fb_interval <= 0.0:
             return
         now = time.monotonic()
         if (now - self._fb_sent_at) < self._fb_interval:
@@ -863,7 +899,7 @@ class Channel:
             self.video_mode = False
             self._got_key = False
             return
-        last_frame: FrameBGR | None = None
+        last_av_frame: Any = None
         last_ts = 0
         gen = self._gen
         for pkt in batch:
@@ -883,7 +919,7 @@ class Channel:
                 self._resync = False
             with self._dec_lock:
                 t0 = time.perf_counter()
-                frames = self._decoder.decode(pkt.nal)
+                frames = self._decoder.decode(pkt.nal, convert_to_bgr=False)
                 self._note_decode_ms((time.perf_counter() - t0) * 1000.0)
                 need_key = self._decoder.needs_keyframe
                 if need_key:
@@ -893,13 +929,18 @@ class Channel:
                 self._request_keyframe(sock)
                 frames = []
             if frames and self._got_key:
-                last_frame = frames[-1]
+                last_av_frame = frames[-1]
                 last_ts = pkt.ts
             else:
                 self._request_keyframe(sock)
-        if last_frame is not None:
-            self._store_frame(last_frame, last_ts)
-            self._retry_delay = 0.0
+        if last_av_frame is not None and gen == self._gen:
+            t0 = time.perf_counter()
+            last_frame = self._decoder.frame_to_bgr(last_av_frame)
+            if last_frame is not None:
+                self._note_decode_ms((time.perf_counter() - t0) * 1000.0)
+                if gen == self._gen:
+                    self._store_frame(last_frame, last_ts)
+                    self._retry_delay = 0.0
 
     def _handle_ctrl(self, payload: bytes | memoryview) -> None:
         try:
@@ -1015,7 +1056,8 @@ class Channel:
                 self.multiview = False
                 self._cap_event.clear()
                 try:
-                    self._send_locked(sock, {"action": Act.REQ_KEYFRAME.value, "t": time.time_ns()})
+                    if self._active:
+                        self._send_locked(sock, {"action": Act.REQ_KEYFRAME.value, "t": time.time_ns()})
                     self._send_locked(sock, {"action": Act.CAP_PROBE.value})
                     if self.watch_source != "local":
                         self._send_locked(sock, {"action": Act.WATCH.value, "source": self.watch_source})
@@ -1038,7 +1080,7 @@ class Channel:
                         raise ConnectionError("追新超时未等到关键帧，重连恢复")
                     if (now - last_media_rx) > 1.0:
                         self._note_no_media()
-                    if self.status == "receiving" and (now - last_media_rx) > self._read_idle_s:
+                    if self._active and self.status == "receiving" and (now - last_media_rx) > self._read_idle_s:
                         self._request_keyframe(sock)
                     if (now - last_rx) > self._read_idle_s:
                         raise ConnectionError("%.0f 秒未收到数据，连接停滞" % self._read_idle_s)
@@ -1074,8 +1116,11 @@ class Channel:
                         video_batch.append(pkt)
                     elif kind == MSG_FRAME:
                         if len(payload) >= 8:
-                            (ts,) = struct.unpack_from(">Q", payload, 0)
-                            latest_jpeg = (ts, bytes(memoryview(payload)[8:]))
+                            if not self._active:
+                                latest_jpeg = (0, b"")
+                            else:
+                                (ts,) = struct.unpack_from(">Q", payload, 0)
+                                latest_jpeg = (ts, bytes(memoryview(payload)[8:]))
                     else:
                         self._handle_ctrl(payload)
                     return None
@@ -1084,10 +1129,14 @@ class Channel:
                     nonlocal last_media_rx
                     if video_batch:
                         last_media_rx = time.monotonic()
+                        if not self._active:
+                            return
                         self._check_backlog(sock, video_batch)
                         self._decode_video_batch(sock, video_batch)
                     elif latest_jpeg is not None:
                         last_media_rx = time.monotonic()
+                        if not self._active:
+                            return
                         ts, data = latest_jpeg
                         self.video_mode = False
                         frame = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)

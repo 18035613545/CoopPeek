@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -105,20 +106,21 @@ class OverlayWindow(QWidget):
         self.canvas.setMinimumSize(160, 90)
         root.addWidget(self.canvas, 1)
 
-        # 底部紧凑 HUD 状态条
+        # 底部紧凑 HUD 状态条（1px 顶边框 + 上下各 4px 边距 + 28px 快捷按钮 = 37px，防裁剪）
         self.hud_bar = QFrame(self)
         self.hud_bar.setObjectName("overlay-hud")
-        self.hud_bar.setFixedHeight(26)
+        self.hud_bar.setFixedHeight(max(37, T.MIN_TARGET_SIZE + 13))
         self.hud_bar.setStyleSheet(
             f"QFrame#overlay-hud {{ background-color: {T.BG_DEEP}; border-top: 1px solid {T.DIVIDER}; "
             "border-left: none; border-right: none; border-bottom: none; }"
         )
         hud_lay = QHBoxLayout(self.hud_bar)
-        hud_lay.setContentsMargins(8, 2, 8, 2)
+        hud_lay.setContentsMargins(8, 4, 8, 4)
         hud_lay.setSpacing(6)
 
         self.status_label = QLabel("—", self.hud_bar)
         self.status_label.setProperty("role", "mono")
+        self.status_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.status_label.setStyleSheet(
             f"color: {T.FG_PRIMARY}; font-size: {T.FS_SMALL}px; border: none; background: transparent;"
         )
@@ -135,7 +137,7 @@ class OverlayWindow(QWidget):
         )
         qb_lay = QHBoxLayout(self._quick_box)
         qb_lay.setContentsMargins(0, 0, 0, 0)
-        qb_lay.setSpacing(4)
+        qb_lay.setSpacing(6)
         for text, cb in (
             ("切源", on_next_source),
             ("面板", on_toggle_panel),
@@ -145,6 +147,7 @@ class OverlayWindow(QWidget):
                 continue
             b = QPushButton(text, self._quick_box)
             b.setProperty("variant", "overlay-quick")
+            b.setMinimumSize(T.MIN_TARGET_SIZE, T.MIN_TARGET_SIZE)
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             b.clicked.connect(cb)
             qb_lay.addWidget(b)
@@ -180,6 +183,7 @@ class OverlayWindow(QWidget):
         self._click_through = flag
         if flag:
             self._quick_box.setVisible(False)
+            self._sync_hud_compact_visibility()
         was_visible = self.isVisible()
         pos = self.pos()
         self.setWindowFlag(Qt.WindowType.WindowTransparentForInput, flag)
@@ -327,13 +331,24 @@ class OverlayWindow(QWidget):
 
     # ------------------------- 悬停与拖拽 -------------------------
 
+    def _sync_hud_compact_visibility(self) -> None:
+        """窄悬浮窗悬停展示快捷按钮时隐藏编码徽章，避免三个 24px+ 按钮被挤压重叠。"""
+        narrow_hover = (not self._quick_box.isHidden()) and self.width() < 240
+        self.codec_badge.setVisible(not narrow_hover)
+
+    def resizeEvent(self, event: object) -> None:
+        super().resizeEvent(event)  # type: ignore[arg-type]
+        self._sync_hud_compact_visibility()
+
     def enterEvent(self, event: QEnterEvent) -> None:
         if not self._click_through:
             self._quick_box.setVisible(True)
+            self._sync_hud_compact_visibility()
         super().enterEvent(event)
 
     def leaveEvent(self, event: object) -> None:
         self._quick_box.setVisible(False)
+        self._sync_hud_compact_visibility()
         super().leaveEvent(event)  # type: ignore[arg-type]
 
     def mousePressEvent(self, event: QMouseEvent) -> None:

@@ -9,13 +9,24 @@ import threading
 import time
 import unittest
 from typing import Any
+from unittest.mock import patch
 
+import cv2
 import numpy as np
 
-from cooppeek.core.constants import DEFAULT_CONFIG
+from cooppeek.core.constants import CODEC_H264, DEFAULT_CONFIG, VIDEO_FLAG_KEY
 from cooppeek.host.runtime import HostRuntime
 from cooppeek.host.server import handle_client
+from cooppeek.media.codec import VideoDecoder, VideoEncoder
 from cooppeek.protocol.auth import AccountStore
+from cooppeek.protocol.framing import (
+    VideoPacket,
+    pack_frame,
+    pack_video,
+    recv_msg,
+    send_msg,
+    server_handshake,
+)
 from cooppeek.protocol.messages import Act, RoomMember, RoomState
 from cooppeek.viewer.channel import Channel
 
@@ -23,6 +34,8 @@ from cooppeek.viewer.channel import Channel
 class _FakeOwner:
     def __init__(self) -> None:
         self.cfg: dict[str, Any] = {}
+        self.mainloop_ready = threading.Event()
+        self.mainloop_ready.set()
         self.ui_calls: list[Any] = []
         self.frames: list[Channel] = []
         self.statuses: list[Channel] = []
@@ -209,6 +222,217 @@ class TestChannelUnit(unittest.TestCase):
         self.assertIs(authed_direct, direct_sock)
         direct_sock.close()
         self.assertEqual(accepted_count, 3)
+
+    def test_decode_video_batch_converts_only_final_frame(self) -> None:
+        enc = VideoEncoder(160, 96, fps=30, bitrate=600_000, keyint=30, encoder_sel="x264")
+        self.addCleanup(enc.close)
+        if not enc.available:
+            self.skipTest("libx264 不可用")
+
+        owner = _FakeOwner()
+        ch = Channel("批解码", "127.0.0.1:5700", owner=owner, auto_start=False)
+        self.addCleanup(ch.stop)
+        if not ch._decoder.available:
+            self.skipTest("PyAV 解码器不可用")
+
+        batch: list[VideoPacket] = []
+        ref_dec = VideoDecoder(CODEC_H264)
+        self.addCleanup(ref_dec.close)
+        expected_last = None
+        for idx in range(4):
+            img = np.zeros((96, 160, 3), dtype=np.uint8)
+            img[10:70, 15 + idx * 20 : 55 + idx * 20] = (50 + idx * 40, 140, 210)
+            res = enc.encode(img, raw_ts=5000 + idx * 33_333, force_key=(idx == 0))
+            self.assertIsNotNone(res)
+            assert res is not None
+            nal, is_key, _ms, ts = res
+            batch.append(
+                VideoPacket(
+                    ts=ts,
+                    seq=idx + 1,
+                    codec=CODEC_H264,
+                    flags=VIDEO_FLAG_KEY if is_key else 0,
+                    nal=nal,
+                )
+            )
+            decoded = ref_dec.decode(nal)
+            if decoded:
+                expected_last = decoded[-1]
+        self.assertIsNotNone(expected_last)
+        assert expected_last is not None
+
+        client_sock, server_sock = socket.socketpair()
+        self.addCleanup(client_sock.close)
+        self.addCleanup(server_sock.close)
+
+        with patch.object(VideoDecoder, "frame_to_bgr", wraps=VideoDecoder.frame_to_bgr) as spy_conv:
+            ch._decode_video_batch(client_sock, batch)
+            self.assertEqual(spy_conv.call_count, 1)
+
+        self.assertEqual(ch._decoder.decoded_frames, 4)
+        self.assertEqual(len(owner.frames), 1)
+        _fid, got = ch.get_frame()
+        self.assertIsNotNone(got)
+        assert got is not None
+        self.assertTrue(got.flags["C_CONTIGUOUS"])
+        self.assertTrue(np.array_equal(got, expected_last))
+
+    def test_set_active_resets_decoder_and_requests_keyframe(self) -> None:
+        ch = Channel("激活切换", "127.0.0.1:5700", auto_start=False, active=False)
+        self.addCleanup(ch.stop)
+        client_sock, server_sock = socket.socketpair()
+        self.addCleanup(client_sock.close)
+        self.addCleanup(server_sock.close)
+        server_sock.settimeout(2.0)
+
+        ch._active_sock = client_sock
+        ch._got_key = True
+        ch._resync = True
+        ch._resync_at = time.monotonic()
+        gen_before = ch._gen
+
+        with patch.object(ch._decoder, "reset", wraps=ch._decoder.reset) as spy_reset:
+            ch.set_active(True)
+            self.assertTrue(ch.is_active)
+            self.assertEqual(ch._gen, gen_before + 1)
+            self.assertFalse(ch._got_key)
+            self.assertFalse(ch._resync)
+            self.assertEqual(spy_reset.call_count, 1)
+
+            msg = recv_msg(server_sock, deadline=time.monotonic() + 2.0)
+            self.assertEqual(msg.get("action"), Act.REQ_KEYFRAME)
+
+            # 重复激活应为无操作，不重复 reset 或请求关键帧
+            ch.set_active(True)
+            self.assertEqual(spy_reset.call_count, 1)
+
+        # 停用应清除 _resync 并递增 _gen
+        ch._resync = True
+        gen_active = ch._gen
+        ch.set_active(False)
+        self.assertFalse(ch.is_active)
+        self.assertFalse(ch._resync)
+        self.assertEqual(ch._gen, gen_active + 1)
+
+    def test_inactive_channel_skips_decode_and_processes_ctrl(self) -> None:
+        owner = _FakeOwner()
+        owner.cfg = {
+            "viewer": {
+                "ping_interval_s": 0.2,
+                "feedback_interval_s": 0.2,
+                "net": {"read_idle_s": 5.0},
+            }
+        }
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+        self.addCleanup(srv.close)
+
+        # 构造一条真实 JPEG 和一条视频包
+        img = np.zeros((32, 48, 3), dtype=np.uint8)
+        ok_jpg, jpg_buf = cv2.imencode(".jpg", img)
+        self.assertTrue(ok_jpg)
+        now_us = time.time_ns() // 1000
+        vid_packet = pack_video(
+            b"\x00\x00\x00\x01\x65\x88", ts=now_us, keyframe=True, codec=CODEC_H264, seq=1,
+        )
+        jpg_packet = pack_frame(jpg_buf.tobytes(), ts=now_us)
+
+        received_actions: list[str] = []
+        server_done = threading.Event()
+
+        def _fake_host() -> None:
+            conn, _ = srv.accept()
+            try:
+                conn.settimeout(3.0)
+                server_handshake(conn, deadline=time.monotonic() + 3.0)
+                probe = recv_msg(conn, deadline=time.monotonic() + 3.0)
+                received_actions.append(str(probe.get("action") or ""))
+                send_msg(conn, {"ok": True})
+
+                # 发送视频包 + JPEG 包 + 控制消息（PONG / ROOM_STATE / SHARE_INVITE）
+                conn.sendall(vid_packet)
+                conn.sendall(jpg_packet)
+                send_msg(conn, {"action": Act.PONG.value, "t": time.time_ns() - 12_000_000})
+                send_msg(
+                    conn,
+                    {
+                        "action": Act.ROOM_STATE.value,
+                        "room_name": "后台房间",
+                        "self_id": "viewer:1",
+                        "members": [
+                            {"id": "viewer:1", "name": "我", "sharing": False, "watching": "local"},
+                        ],
+                    },
+                )
+                send_msg(conn, {"action": Act.SHARE_INVITE.value, "from": "队友甲"})
+
+                # 收集客户端在后台期间发出的控制消息（应含 CAP_PROBE / PING，不含 FEEDBACK）
+                end = time.monotonic() + 0.6
+                conn.settimeout(0.15)
+                while time.monotonic() < end and not server_done.is_set():
+                    try:
+                        m = recv_msg(conn, deadline=time.monotonic() + 0.15)
+                        received_actions.append(str(m.get("action") or ""))
+                    except (TimeoutError, OSError):
+                        continue
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+        th = threading.Thread(target=_fake_host, daemon=True)
+        th.start()
+
+        with (
+            patch.object(Channel, "_decode_video_batch", autospec=True) as spy_vdec,
+            patch("cooppeek.viewer.channel.cv2.imdecode", wraps=cv2.imdecode) as spy_jpeg,
+        ):
+            ch = Channel("后台频道", "127.0.0.1:%d" % port, owner=owner, auto_start=True, active=False)
+            self.addCleanup(ch.stop)
+
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                if ch.room_name == "后台房间" and owner.invites and ch.round_trip_ms > 0.0:
+                    break
+                time.sleep(0.02)
+
+            # 再等待一小段时间确保 ping 循环走过一次 _maybe_send_feedback
+            time.sleep(0.3)
+            server_done.set()
+            th.join(timeout=2.0)
+
+            self.assertEqual(ch.status, "receiving")
+            self.assertEqual(spy_vdec.call_count, 0)
+            self.assertEqual(spy_jpeg.call_count, 0)
+            self.assertEqual(len(owner.frames), 0)
+            self.assertIsNone(ch.get_frame()[1])
+            self.assertEqual(ch.room_name, "后台房间")
+            self.assertGreater(ch.round_trip_ms, 0.0)
+            self.assertEqual(len(owner.invites), 1)
+            self.assertEqual(owner.invites[0][1], "队友甲")
+            self.assertNotIn(Act.FEEDBACK.value, received_actions)
+            self.assertIn(Act.CAP_PROBE.value, received_actions)
+
+        # 顺带确认 _maybe_send_feedback 在非激活时直接跳过发送
+        c_sock, s_sock = socket.socketpair()
+        self.addCleanup(c_sock.close)
+        self.addCleanup(s_sock.close)
+        s_sock.settimeout(0.2)
+        ch_fb = Channel("反馈门控", "127.0.0.1:5700", owner=owner, auto_start=False, active=False)
+        self.addCleanup(ch_fb.stop)
+        ch_fb._fb_sent_at = 0.0
+        ch_fb._maybe_send_feedback(c_sock)
+        with self.assertRaises(TimeoutError):
+            recv_msg(s_sock, deadline=time.monotonic() + 0.1)
+
+        ch_fb.set_active(True)
+        ch_fb._maybe_send_feedback(c_sock)
+        fb_msg = recv_msg(s_sock, deadline=time.monotonic() + 1.0)
+        self.assertEqual(fb_msg.get("action"), Act.FEEDBACK)
 
 
 if __name__ == "__main__":

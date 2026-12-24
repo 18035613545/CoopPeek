@@ -5,8 +5,9 @@ from __future__ import annotations
 
 import threading
 import time
+from collections.abc import Sequence
 from fractions import Fraction
-from typing import Any, cast
+from typing import Any, Literal, cast, overload
 
 import numpy as np
 from numpy.typing import NDArray
@@ -483,8 +484,29 @@ class VideoDecoder:
     def clear_needs_keyframe(self) -> None:
         self.needs_keyframe = False
 
-    def decode(self, annexb: bytes | memoryview) -> list[FrameBGR]:
-        """解码 Annex-B NAL，返回 C 连续 BGR 数组列表；异常时置 needs_keyframe 并恢复。"""
+    @staticmethod
+    def frame_to_bgr(frame: Any) -> FrameBGR | None:
+        """将单个 AVFrame 转换为 C 连续 BGR24 数组；异常时返回 None。"""
+        try:
+            arr = frame.to_ndarray(format="bgr24")
+            # PyAV 按 AVFrame 行步长对齐的数组可能非 C 连续，归一后下游 QImage 零报错。
+            if not arr.flags["C_CONTIGUOUS"]:
+                arr = np.ascontiguousarray(arr)
+            return cast(FrameBGR, arr)
+        except Exception:
+            return None
+
+    @overload
+    def decode(self, annexb: bytes | memoryview, *, convert_to_bgr: Literal[True] = ...) -> list[FrameBGR]: ...
+
+    @overload
+    def decode(self, annexb: bytes | memoryview, *, convert_to_bgr: Literal[False]) -> list[Any]: ...
+
+    @overload
+    def decode(self, annexb: bytes | memoryview, *, convert_to_bgr: bool) -> list[Any]: ...
+
+    def decode(self, annexb: bytes | memoryview, *, convert_to_bgr: bool = True) -> list[Any]:
+        """解码 Annex-B NAL；默认返回 C 连续 BGR 数组列表，convert_to_bgr=False 时保留原始 AVFrame。"""
         if self._ctx is None:
             return []
         try:
@@ -501,18 +523,29 @@ class VideoDecoder:
                 except Exception:
                     pass
             return []
+        if not convert_to_bgr:
+            # 仅更新解码器参考帧状态，跳过中间帧的 swscale 颜色转换与连续拷贝。
+            out_raw = list(frames)
+            self.decoded_frames += len(out_raw)
+            return out_raw
         out: list[FrameBGR] = []
         for frame in frames:
-            try:
-                arr = frame.to_ndarray(format="bgr24")
-                # PyAV 按 AVFrame 行步长对齐的数组可能非 C 连续，归一后下游 QImage 零报错。
-                if not arr.flags["C_CONTIGUOUS"]:
-                    arr = np.ascontiguousarray(arr)
+            arr = self.frame_to_bgr(frame)
+            if arr is not None:
                 out.append(arr)
-            except Exception:
-                continue
         self.decoded_frames += len(out)
         return out
+
+    def decode_batch(self, packets: Sequence[bytes | memoryview]) -> FrameBGR | None:
+        """批量解码多个 Annex-B NAL，维护帧间参考状态，仅将最后一帧 AVFrame 转为 BGR24。"""
+        last_av: Any = None
+        for pkt in packets:
+            frames = self.decode(pkt, convert_to_bgr=False)
+            if frames:
+                last_av = frames[-1]
+        if last_av is None:
+            return None
+        return self.frame_to_bgr(last_av)
 
     def close(self) -> None:
         ctx, self._ctx = self._ctx, None
