@@ -552,11 +552,12 @@ class HostRuntime:
         else:
             self.sync_local_demand()
             self.broadcast_room_state()
-        removed.stop_sender()
+        removed.signal_stop_sender()
         try:
             sock.close()
         except OSError:
             pass
+        removed.join_sender(timeout=2.0)
         get_logger().info(
             "客户端 %s %s已移除（累计发送 %.1f MB，剩余 %d 个客户端）",
             removed.addr, reason, removed.total_sent_mb(), remaining,
@@ -725,11 +726,13 @@ class HostRuntime:
         with self.clients_lock:
             pairs = list(self.clients.items())
         for sock, info in pairs:
-            info.stop_sender()
+            info.signal_stop_sender()
             try:
                 sock.close()
             except OSError:
                 pass
+        for _sock, info in pairs:
+            info.join_sender(timeout=2.0)
         self.frp.stop()
         if self._server_thread is not None:
             self._server_thread.join(timeout=3.0)

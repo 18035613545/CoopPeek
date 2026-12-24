@@ -452,6 +452,113 @@ class TestChannelUnit(unittest.TestCase):
         fb_msg = recv_msg(s_sock, deadline=time.monotonic() + 1.0)
         self.assertEqual(fb_msg.get("action"), Act.FEEDBACK)
 
+    def test_viewer_ctrl_does_not_block_behind_congested_share_video_and_records_ping_on_wire(
+        self,
+    ) -> None:
+        from cooppeek.core.constants import MSG_CTRL, MSG_VIDEO
+        from cooppeek.media.share import ScreenShareSession
+        from cooppeek.protocol.framing import RecvBuffer
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+        cli = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        cli.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 16384)
+        cli.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16384)
+        cli.connect(("127.0.0.1", port))
+        acc, _ = srv.accept()
+        srv.close()
+        acc.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16384)
+        acc.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 16384)
+        acc.settimeout(3.0)
+        self.addCleanup(cli.close)
+        self.addCleanup(acc.close)
+
+        ch = Channel("共享拥塞测试", "127.0.0.1:%d" % port, auto_start=False)
+        self.addCleanup(ch.stop)
+        ch._active_sock = cli
+        ch._start_sender(cli, send_timeout=3.0)
+        sender_th = ch._sender_thread
+        self.assertIsNotNone(sender_th)
+
+        sess = ScreenShareSession(
+            cli,
+            None,
+            {},
+            ch.name,
+            send_fn=lambda data: ch._enqueue_video(cli, data),
+        )
+
+        # 用超大视频帧填满内核 TCP 发送缓冲，使 Channel._sender_loop 阻塞在 sendall
+        big_payload = bytes(range(256)) * 8192  # 2 MiB
+        big_video = pack_video(big_payload, keyframe=True, seq=55)
+        self.assertTrue(sess._send_msg(big_video))
+
+        # 等待发送线程取出视频帧并进入阻塞 sendall
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            with ch._send_cond:
+                if ch._pending_video is None:
+                    break
+            time.sleep(0.005)
+        time.sleep(0.03)
+
+        # 拥塞期间发送 PING 与 REQ_KEYFRAME 必须立即入队返回（< 50ms），不等待视频 sendall
+        ping_ts_ns = time.time_ns()
+        t0 = time.perf_counter()
+        ch._send_locked(
+            cli,
+            {"action": Act.PING.value, "t": ping_ts_ns},
+            timeout=2.0,
+            ping_ts_ns=ping_ts_ns,
+        )
+        ch._send_locked(
+            cli,
+            {"action": Act.REQ_KEYFRAME.value, "t": 1},
+            timeout=2.0,
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertLess(elapsed_ms, 50.0, "观看端控制发送在共享视频背压下耗时 %.2f ms" % elapsed_ms)
+
+        # PING 尚在控制队列等待写出时，不应提前写入 _ping_sent，防止视频拥塞扭曲 RTT
+        with ch._ping_lock:
+            self.assertNotIn(ping_ts_ns, ch._ping_sent)
+
+        # 对端排空 TCP 流，校验大视频帧 + PING + REQ_KEYFRAME 全部完整无损坏
+        buf = RecvBuffer()
+        got: list[tuple[int, bytes]] = []
+        read_deadline = time.monotonic() + 5.0
+        while len(got) < 3 and time.monotonic() < read_deadline:
+            chunk = acc.recv(65536)
+            self.assertTrue(chunk)
+            buf.extend(chunk)
+            while True:
+                item = buf.pop()
+                if item is None:
+                    break
+                kind, payload, _raw = item
+                got.append((kind, bytes(payload)))
+
+        self.assertEqual(len(got), 3)
+        self.assertEqual(got[0][0], MSG_VIDEO)
+        self.assertTrue(got[0][1].endswith(big_payload))
+        self.assertEqual(got[1][0], MSG_CTRL)
+        self.assertEqual(json.loads(got[1][1].decode("utf-8")), {"action": Act.PING.value, "t": ping_ts_ns})
+        self.assertEqual(got[2][0], MSG_CTRL)
+        self.assertEqual(json.loads(got[2][1].decode("utf-8")), {"action": Act.REQ_KEYFRAME.value, "t": 1})
+
+        # PING 写出后 _ping_sent 应已记录实际发包时间戳
+        with ch._ping_lock:
+            self.assertIn(ping_ts_ns, ch._ping_sent)
+
+        # 断开清理应干净停止并 join 发送线程
+        ch._stop_sender(cli, join=True)
+        assert sender_th is not None
+        self.assertFalse(sender_th.is_alive())
+        self.assertFalse(ch._sender_active)
+
 
 if __name__ == "__main__":
     unittest.main()

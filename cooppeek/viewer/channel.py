@@ -39,6 +39,7 @@ from cooppeek.protocol.framing import (
     VideoPacket,
     client_handshake,
     message_pump,
+    pack_msg,
     recv_msg,
     send_msg,
     tune_socket,
@@ -68,6 +69,9 @@ _KEY_REQUEST_COOLDOWN_S = 0.5
 #: 服务端认证错误与共享邀请来源名长度上限，防止超长报文撑爆对话框/通知条布局
 _MAX_AUTH_MSG_LEN = 200
 _MAX_INVITE_FROM_LEN = 64
+#: 单连接控制消息 FIFO 队列上限与发送线程固定写超时（秒）。
+_CTRL_QUEUE_MAX = 64
+_SENDER_TIMEOUT_S = 5.0
 
 
 def _clamp_ui_text(raw: object, max_len: int, default: str = "") -> str:
@@ -180,6 +184,15 @@ class Channel:
         self.lock = threading.Lock()
 
         self._tx_lock = threading.Lock()
+        self._send_lock = threading.Lock()
+        self._send_cond = threading.Condition(self._send_lock)
+        self._ctrl_queue: deque[tuple[bytes, int | None]] = deque()
+        self._ctrl_queue_max = _CTRL_QUEUE_MAX
+        self._pending_video: bytes | None = None
+        self._sender_sock: socket.socket | None = None
+        self._sender_stop = threading.Event()
+        self._sender_thread: threading.Thread | None = None
+        self._sender_active = False
         self._share_lock = threading.RLock()
         self.multiview = False
         self._cap_event = threading.Event()
@@ -240,6 +253,7 @@ class Channel:
         with self._share_lock:
             if self._share is not None:
                 self._share.signal_stop()
+        self._stop_sender(join=False)
         sock = self._active_sock
         if sock is not None:
             try:
@@ -251,6 +265,7 @@ class Channel:
         """完整停止频道并回收解码器与共享会话资源。"""
         self.request_stop()
         self._stop_share()
+        self._stop_sender(join=True)
         th = self._recv_thread
         if th is not None and th is not threading.current_thread():
             th.join(timeout=2.0)
@@ -526,7 +541,16 @@ class Channel:
             if self._share is not None and self._share.alive:
                 return True, "正在共享屏幕"
             cfg = self.owner.cfg if self.owner is not None else {}
-            sess = ScreenShareSession(sock, self._tx_lock, cfg, self.name)
+            if self._sender_active and self._sender_sock is sock:
+                sess = ScreenShareSession(
+                    sock,
+                    None,
+                    cfg,
+                    self.name,
+                    send_fn=lambda data: self._enqueue_video(sock, data),
+                )
+            else:
+                sess = ScreenShareSession(sock, self._tx_lock, cfg, self.name)
             sess.start()
             self._share = sess
         return True, "已开始共享屏幕"
@@ -732,7 +756,134 @@ class Channel:
 
     # ---------- 认证、解码与接收循环 ----------
 
-    def _send_locked(self, sock: socket.socket, obj: dict[str, Any], timeout: float = 5.0) -> None:
+    def _record_ping_sent(self, ts_ns: int) -> None:
+        with self._ping_lock:
+            self._ping_sent[ts_ns] = time.monotonic()
+            if len(self._ping_sent) > 16:
+                oldest = min(self._ping_sent)
+                self._ping_sent.pop(oldest, None)
+
+    def _start_sender(self, sock: socket.socket, send_timeout: float = _SENDER_TIMEOUT_S) -> None:
+        """启动当前已认证连接的唯一发送线程：先排空控制队列，再发送最新视频帧。"""
+        self._stop_sender(join=True)
+        with self._send_cond:
+            self._ctrl_queue.clear()
+            self._pending_video = None
+            self._sender_stop.clear()
+            self._sender_sock = sock
+            self._sender_active = True
+            th = threading.Thread(
+                target=self._sender_loop,
+                args=(sock, send_timeout),
+                name="channel-send-%s" % self.name,
+                daemon=True,
+            )
+            self._sender_thread = th
+        th.start()
+
+    def _stop_sender(self, sock: socket.socket | None = None, *, join: bool = True) -> None:
+        """停止并按需 join 发送线程，防止陈旧线程写入已关闭或已替换的 socket。"""
+        with self._send_cond:
+            if sock is not None and self._sender_sock is not None and self._sender_sock is not sock:
+                return
+            self._sender_stop.set()
+            self._sender_active = False
+            self._ctrl_queue.clear()
+            self._pending_video = None
+            th = self._sender_thread
+            self._send_cond.notify_all()
+        if join and th is not None and th is not threading.current_thread() and th.is_alive():
+            th.join(timeout=2.0)
+        if th is None or not th.is_alive():
+            with self._send_cond:
+                if self._sender_thread is th:
+                    self._sender_thread = None
+
+    def _enqueue_video(self, sock: socket.socket, frame: bytes) -> bool:
+        """原子覆盖单槽待发视频帧（丢旧保新），不阻塞共享上传线程或控制发送。"""
+        with self._send_cond:
+            if not self._sender_active or self._sender_sock is not sock or self._sender_stop.is_set():
+                return False
+            self._pending_video = frame
+            self._send_cond.notify()
+            return True
+
+    def _sender_loop(self, sock: socket.socket, send_timeout: float = _SENDER_TIMEOUT_S) -> None:
+        """单写者发送循环：启动时配置一次超时，优先排空控制帧，再写出最新视频帧。"""
+        try:
+            try:
+                sock.settimeout(send_timeout)
+            except OSError:
+                pass
+            while self._running and not self._stop_evt.is_set() and not self._sender_stop.is_set():
+                ctrl_item: tuple[bytes, int | None] | None = None
+                video_frame: bytes | None = None
+                with self._send_cond:
+                    if not self._ctrl_queue and self._pending_video is None:
+                        self._send_cond.wait(timeout=0.2)
+                    if not self._running or self._stop_evt.is_set() or self._sender_stop.is_set():
+                        break
+                    if self._ctrl_queue:
+                        ctrl_item = self._ctrl_queue.popleft()
+                    elif self._pending_video is not None:
+                        video_frame = self._pending_video
+                        self._pending_video = None
+                if ctrl_item is not None:
+                    raw, ping_ts_ns = ctrl_item
+                    if ping_ts_ns is not None:
+                        # 在实际出队写入网卡前记录发送时刻，避免视频上传拥塞扭曲 RTT 估算。
+                        self._record_ping_sent(ping_ts_ns)
+                    try:
+                        sock.sendall(raw)
+                    except OSError as exc:
+                        get_logger().debug("频道[%s] 异步发送控制消息失败: %s", self.name, exc)
+                        self._close_sock(sock)
+                        return
+                    continue
+                if video_frame is not None:
+                    try:
+                        sock.sendall(video_frame)
+                    except OSError as exc:
+                        get_logger().debug("频道[%s] 异步发送视频帧失败: %s", self.name, exc)
+                        self._close_sock(sock)
+                        return
+        finally:
+            with self._send_cond:
+                if self._sender_sock is sock:
+                    self._sender_active = False
+                    self._sender_sock = None
+                    self._ctrl_queue.clear()
+                    self._pending_video = None
+                    self._send_cond.notify_all()
+
+    def _send_locked(
+        self,
+        sock: socket.socket,
+        obj: dict[str, Any],
+        timeout: float = 5.0,
+        *,
+        ping_ts_ns: int | None = None,
+    ) -> None:
+        if self._sender_active and self._sender_sock is sock:
+            raw = pack_msg(obj)
+            overflow = False
+            with self._send_cond:
+                if not self._sender_active or self._sender_sock is not sock or self._sender_stop.is_set():
+                    raise OSError("频道发送通道已关闭")
+                if len(self._ctrl_queue) >= self._ctrl_queue_max:
+                    self._sender_stop.set()
+                    self._sender_active = False
+                    self._ctrl_queue.clear()
+                    self._pending_video = None
+                    self._send_cond.notify_all()
+                    overflow = True
+                else:
+                    self._ctrl_queue.append((raw, ping_ts_ns))
+                    self._send_cond.notify()
+                    return
+            if overflow:
+                self._close_sock(sock)
+                raise OSError("控制消息发送队列已满")
         with self._tx_lock:
             prev: float | None = None
             saved = False
@@ -743,6 +894,8 @@ class Channel:
             except Exception:
                 saved = False
             try:
+                if ping_ts_ns is not None:
+                    self._record_ping_sent(ping_ts_ns)
                 send_msg(sock, obj)
             finally:
                 if saved:
@@ -768,13 +921,13 @@ class Channel:
             if self._active_sock is not sock:
                 return
             ts_ns = time.time_ns()
-            with self._ping_lock:
-                self._ping_sent[ts_ns] = time.monotonic()
-                if len(self._ping_sent) > 16:
-                    oldest = min(self._ping_sent)
-                    self._ping_sent.pop(oldest, None)
             try:
-                self._send_locked(sock, {"action": Act.PING.value, "t": ts_ns}, timeout=2.0)
+                self._send_locked(
+                    sock,
+                    {"action": Act.PING.value, "t": ts_ns},
+                    timeout=2.0,
+                    ping_ts_ns=ts_ns,
+                )
             except OSError:
                 return
             self._maybe_send_feedback(sock)
@@ -1265,6 +1418,7 @@ class Channel:
 
                 sock.settimeout(None)
                 self._active_sock = sock
+                self._start_sender(sock)
                 threading.Thread(
                     target=self._control_ping_loop, args=(sock,), name="channel-ping", daemon=True,
                 ).start()
@@ -1393,6 +1547,7 @@ class Channel:
                 if self.status != "auth":
                     self.status = "disconnected"
                 self._active_sock = None
+                self._stop_sender(sock, join=False)
                 self._invalidate_media()
                 self._stop_share()
                 if sock is not None:
@@ -1400,6 +1555,7 @@ class Channel:
                         sock.close()
                     except OSError:
                         pass
+                self._stop_sender(sock, join=True)
             if not self._running:
                 break
             if self._retry_delay <= 0.0:
