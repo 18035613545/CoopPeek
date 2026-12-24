@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """覆盖配置恢复、事务写入和防抖保存。"""
 
+import copy
 import json
 import subprocess
 import sys
@@ -171,4 +172,56 @@ class ConfigTests(unittest.TestCase):
                                                   call({"viewer": {"value": 2}}, "viewer", path)])
             self.assertTrue(saver.flush())
             self.assertEqual(save.call_count, 2)
+
+    def test_save_config_encrypts_frp_token_with_dpapi_and_clears_plaintext(self) -> None:
+        cfg = copy.deepcopy(c.DEFAULT_CONFIG)
+        canary = "SAKURA_FRP_TOKEN_WIN32_CANARY"
+        cfg["host"]["frp"]["token"] = canary
+        with (
+            patch.object(c, "dpapi_encrypt", return_value="ENC_BLOB_B64") as enc,
+            patch.object(c, "dpapi_decrypt", return_value=canary) as dec,
+        ):
+            self.assertTrue(c.save_config(cfg, "host", path=str(self.path)))
+            raw_text = self.path.read_text(encoding="utf-8")
+            self.assertNotIn(canary, raw_text)
+            on_disk = json.loads(raw_text)
+            self.assertEqual(on_disk["host"]["frp"]["token"], "")
+            self.assertEqual(on_disk["host"]["frp"]["token_enc"], "ENC_BLOB_B64")
+            loaded = c.load_config(str(self.path))
+            self.assertEqual(c.decrypt_frp_token(loaded["host"]["frp"]), canary)
+        enc.assert_called_once_with(canary)
+        dec.assert_called_once_with("ENC_BLOB_B64")
+
+    def test_save_config_never_writes_plaintext_frp_token_without_dpapi(self) -> None:
+        cfg = copy.deepcopy(c.DEFAULT_CONFIG)
+        canary = "SAKURA_FRP_TOKEN_NO_DPAPI_CANARY"
+        cfg["host"]["frp"]["token"] = canary
+        with patch.object(c, "dpapi_encrypt", return_value=""):
+            self.assertTrue(c.save_config(cfg, "host", path=str(self.path)))
+        raw_text = self.path.read_text(encoding="utf-8")
+        self.assertNotIn(canary, raw_text)
+        on_disk = json.loads(raw_text)
+        self.assertEqual(on_disk["host"]["frp"]["token"], "")
+        # 调用方内存配置不被清空，便于当前进程会话继续使用。
+        self.assertEqual(cfg["host"]["frp"]["token"], canary)
+
+    def test_store_frp_token_encrypts_clears_and_preserves_enc_across_unrelated_saves(self) -> None:
+        frp: dict[str, str] = {"token": "legacy-plain", "token_enc": ""}
+        with patch.object(c, "dpapi_encrypt", return_value="ENC_V1"):
+            self.assertTrue(c.store_frp_token(frp, "secret-v1"))
+        self.assertEqual(frp["token"], "")
+        self.assertEqual(frp["token_enc"], "ENC_V1")
+
+        # 保存其他 host 字段时不得清空已加密的 token_enc。
+        cfg = copy.deepcopy(c.DEFAULT_CONFIG)
+        cfg["host"]["frp"]["token_enc"] = "ENC_V1"
+        cfg["host"]["frp"]["token"] = ""
+        self.assertTrue(c.save_config(cfg, "host", path=str(self.path)))
+        on_disk = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertEqual(on_disk["host"]["frp"]["token_enc"], "ENC_V1")
+
+        # 显式清空 token 时同时清空 token 与 token_enc。
+        self.assertTrue(c.store_frp_token(frp, ""))
+        self.assertEqual(frp["token"], "")
+        self.assertEqual(frp["token_enc"], "")
 

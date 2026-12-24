@@ -4,6 +4,7 @@
 import base64
 import ctypes
 import ipaddress
+import os
 import sys
 
 from cooppeek.core.logging import get_logger
@@ -57,6 +58,55 @@ def dpapi_decrypt(ciphertext_b64: str) -> str:
         return bytes(data).decode("utf-8")
     except Exception:
         return ""
+
+
+def restrict_file_to_current_user(path: str) -> bool:
+    """收紧凭据临时文件权限：POSIX 设为 0o600，Windows 设为仅当前用户可访问的受保护 DACL。"""
+    if not path:
+        return False
+    if sys.platform != "win32":
+        try:
+            os.chmod(path, 0o600)
+            return True
+        except OSError as exc:
+            get_logger().warning("收紧文件权限失败 %s：%s", path, exc)
+            return False
+    try:
+        import ntsecuritycon as con
+        import win32api
+        import win32security
+
+        token_handle = win32security.OpenProcessToken(
+            win32api.GetCurrentProcess(),
+            win32security.TOKEN_QUERY,
+        )
+        try:
+            user_sid = win32security.GetTokenInformation(
+                token_handle,
+                win32security.TokenUser,
+            )[0]
+        finally:
+            win32api.CloseHandle(token_handle)
+        dacl = win32security.ACL()
+        dacl.AddAccessAllowedAce(
+            win32security.ACL_REVISION,
+            con.FILE_ALL_ACCESS,
+            user_sid,
+        )
+        win32security.SetNamedSecurityInfo(
+            path,
+            win32security.SE_FILE_OBJECT,
+            win32security.DACL_SECURITY_INFORMATION
+            | win32security.PROTECTED_DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            dacl,
+            None,
+        )
+        return True
+    except Exception as exc:
+        get_logger().warning("设置 Windows 文件 ACL 失败 %s：%s", path, exc)
+        return False
 
 
 def _ipv6(text: str) -> bool:

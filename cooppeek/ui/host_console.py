@@ -26,7 +26,15 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from cooppeek.core.config import cfg_section, register_policy, safe_float, safe_int, save_config
+from cooppeek.core.config import (
+    cfg_section,
+    decrypt_frp_token,
+    register_policy,
+    safe_float,
+    safe_int,
+    save_config,
+    store_frp_token,
+)
 from cooppeek.core.constants import APP_NAME, APP_VERSION
 from cooppeek.core.diag import build_report_text, build_report_zip
 from cooppeek.core.logging import BoundedLogQueueHandler, get_logger
@@ -805,7 +813,7 @@ class HostConsoleWindow(QWidget):
                 self._reg_w.setValue(safe_int(reg.get("width", 0), 0, 0, 8192, warn=False))
                 self._reg_h.setValue(safe_int(reg.get("height", 0), 0, 0, 8192, warn=False))
 
-            self._frp_token_in.setText(str(frp.get("token", "") or ""))
+            self._frp_token_in.setText(decrypt_frp_token(frp))
             self._frp_tunnels_in.setText(str(frp.get("tunnel_ids", "") or ""))
             self._frp_path_in.setText(str(frp.get("frpc_path", "frpc.exe") or ""))
             self._frp_auto_chk.setChecked(bool(frp.get("auto_start", False)))
@@ -1175,7 +1183,7 @@ class HostConsoleWindow(QWidget):
         if self.runtime is not None:
             host = cfg_section(self.runtime.cfg, "host")
             frp = cfg_section(host, "frp")
-            frp["token"] = self._frp_token_in.text().strip()
+            store_frp_token(frp, self._frp_token_in.text().strip())
             frp["tunnel_ids"] = self._frp_tunnels_in.text().strip()
             frp["public_addr"] = self._public_addr_in.text().strip()
             host["frp"] = frp
@@ -1234,14 +1242,20 @@ class HostConsoleWindow(QWidget):
             return
         host = cfg_section(self.runtime.cfg, "host")
         frp = cfg_section(host, "frp")
-        frp["token"] = self._frp_token_in.text().strip()
+        raw_token = self._frp_token_in.text().strip()
+        token_persisted = store_frp_token(frp, raw_token)
         frp["tunnel_ids"] = self._frp_tunnels_in.text().strip()
         frp["frpc_path"] = self._frp_path_in.text().strip() or "frpc.exe"
         frp["auto_start"] = bool(self._frp_auto_chk.isChecked())
         host["frp"] = frp
         self.runtime.cfg["host"] = host
         ok = save_config(self.runtime.cfg, "host")
-        self.set_status("隧道配置已保存" if ok else "隧道配置写盘失败", error=not ok)
+        if not ok:
+            self.set_status("隧道配置写盘失败", error=True)
+        elif raw_token and not token_persisted:
+            self.set_status("隧道配置已保存（当前环境不支持 DPAPI，访问密钥仅本次运行有效，未明文落盘）")
+        else:
+            self.set_status("隧道配置已保存")
 
     def _on_toggle_frp(self) -> None:
         if self.runtime is None or self._frp_toggle_in_flight or self._shutting_down:
@@ -1263,7 +1277,7 @@ class HostConsoleWindow(QWidget):
             try:
                 host = cfg_section(runtime.cfg, "host")
                 frp = cfg_section(host, "frp")
-                frp["token"] = token
+                store_frp_token(frp, token)
                 frp["tunnel_ids"] = tunnel_ids
                 frp["frpc_path"] = frpc_path
                 frp["auto_start"] = auto_start

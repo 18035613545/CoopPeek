@@ -3,7 +3,10 @@
 
 import base64
 import ctypes
+import os
+import stat
 import sys
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -104,6 +107,84 @@ class DpapiTests(unittest.TestCase):
         self.assertEqual(win32.dpapi_decrypt("YQ=="), "")
         self.crypto.CryptUnprotectData.side_effect = OSError
         self.assertEqual(win32.dpapi_decrypt("YQ=="), "")
+
+
+class RestrictFileTests(unittest.TestCase):
+    def test_posix_sets_0600_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = os.path.join(tmp, "secret.ini")
+            with open(target, "w", encoding="utf-8") as fh:
+                fh.write("x")
+            with patch.object(win32.sys, "platform", "linux"):
+                self.assertTrue(win32.restrict_file_to_current_user(target))
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(os.stat(target).st_mode), 0o600)
+
+    def test_windows_sets_protected_current_user_dacl(self):
+        fake_dacl = Mock()
+        fake_win32api = SimpleNamespace(
+            GetCurrentProcess=Mock(return_value=123),
+            CloseHandle=Mock(),
+        )
+        fake_win32security = SimpleNamespace(
+            TOKEN_QUERY=0x0008,
+            TokenUser=1,
+            ACL_REVISION=2,
+            SE_FILE_OBJECT=1,
+            DACL_SECURITY_INFORMATION=4,
+            PROTECTED_DACL_SECURITY_INFORMATION=0x80000000,
+            OpenProcessToken=Mock(return_value=456),
+            GetTokenInformation=Mock(return_value=("USER-SID", 0)),
+            ACL=Mock(return_value=fake_dacl),
+            SetNamedSecurityInfo=Mock(),
+        )
+        fake_ntsecuritycon = SimpleNamespace(FILE_ALL_ACCESS=0x1F01FF)
+        with (
+            patch.object(win32.sys, "platform", "win32"),
+            patch.dict(
+                sys.modules,
+                {
+                    "win32api": fake_win32api,
+                    "win32security": fake_win32security,
+                    "ntsecuritycon": fake_ntsecuritycon,
+                },
+            ),
+        ):
+            self.assertTrue(win32.restrict_file_to_current_user(r"C:\Temp\frpc.ini"))
+        fake_dacl.AddAccessAllowedAce.assert_called_once_with(2, 0x1F01FF, "USER-SID")
+        fake_win32security.SetNamedSecurityInfo.assert_called_once_with(
+            r"C:\Temp\frpc.ini",
+            1,
+            4 | 0x80000000,
+            None,
+            None,
+            fake_dacl,
+            None,
+        )
+        fake_win32api.CloseHandle.assert_called_once_with(456)
+
+    def test_windows_acl_failure_returns_false(self):
+        fake_win32api = SimpleNamespace(
+            GetCurrentProcess=Mock(side_effect=OSError("acl boom")),
+            CloseHandle=Mock(),
+        )
+        fake_win32security = SimpleNamespace(TOKEN_QUERY=0x0008, OpenProcessToken=Mock())
+        fake_ntsecuritycon = SimpleNamespace(FILE_ALL_ACCESS=0x1F01FF)
+        logger = Mock()
+        with (
+            patch.object(win32.sys, "platform", "win32"),
+            patch.object(win32, "get_logger", return_value=logger),
+            patch.dict(
+                sys.modules,
+                {
+                    "win32api": fake_win32api,
+                    "win32security": fake_win32security,
+                    "ntsecuritycon": fake_ntsecuritycon,
+                },
+            ),
+        ):
+            self.assertFalse(win32.restrict_file_to_current_user(r"C:\Temp\frpc.ini"))
+        logger.warning.assert_called_once()
 
 
 class AddressTests(unittest.TestCase):

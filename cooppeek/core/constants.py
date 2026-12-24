@@ -108,6 +108,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "auto_start": False,
             "frpc_path": "frpc.exe",
             "token": "",
+            "token_enc": "",
             "tunnel_ids": "",
             "public_addr": ""
         },
