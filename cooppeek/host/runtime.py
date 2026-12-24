@@ -6,7 +6,9 @@ from __future__ import annotations
 import socket
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from typing import Any
 
 from cooppeek.core.config import cfg_section, normalize_region, safe_float, safe_int, save_config
@@ -25,16 +27,24 @@ UNSET: Any = object()
 #: 共享成员超过该时长无上行帧则标记为 stale（无信号）。
 MEMBER_STALE_S = 10.0
 
+#: 登录失败滑动窗口与退避锁定默认参数（兼顾 SakuraFrp 共享回环地址场景）。
+AUTH_RATE_WINDOW_S = 60.0
+AUTH_USER_MAX_FAILURES = 5
+AUTH_IP_MAX_FAILURES = 15
+AUTH_BASE_COOLDOWN_S = 15.0
+AUTH_MAX_COOLDOWN_S = 60.0
+AUTH_RATE_MAX_KEYS = 1024
+
 
 def format_client_addr(addr: tuple[str, int] | str) -> str:
     """将 socket 地址格式化为易读文本，剥离 IPv4-mapped IPv6 前缀。"""
     if isinstance(addr, tuple):
         host, port = str(addr[0]), addr[1]
-        if host.startswith("::ffff:"):
+        if host[:7].lower() == "::ffff:":
             host = host[7:]
         return "%s:%s" % (host, port)
     text = str(addr)
-    return text[7:] if text.startswith("::ffff:") else text
+    return text[7:] if text[:7].lower() == "::ffff:" else text
 
 
 def _client_ip(addr: Any) -> str | None:
@@ -47,9 +57,174 @@ def _client_ip(addr: Any) -> str | None:
         host = addr.strip()
     else:
         return None
-    if host.startswith("::ffff:"):
+    if host[:7].lower() == "::ffff:":
         host = host[7:]
     return host or None
+
+
+@dataclass
+class _RateBucket:
+    """单个 IP 或用户名的失败记录与退避冷却状态。"""
+
+    failures: deque[float] = field(default_factory=deque)
+    blocked_until: float = 0.0
+    strikes: int = 0
+    last_seen: float = 0.0
+
+
+class AuthRateLimiter:
+    """线程安全的内存登录频率限制与渐进式退避锁定器。
+
+    按规范化客户端 IP 与目标用户名分别维护滑动窗口失败计数：
+    - 用户名桶阈值较严格（默认 60 秒内 5 次失败触发 15s→30s→60s 退避锁定），
+      防止针对单一账户的在线暴力猜解，且经 SakuraFrp 本地回环转发时不会误伤其他正常用户；
+    - IP 桶阈值略宽（默认 60 秒内 15 次失败），防止单来源对大量随机用户名喷洒试探；
+    - 两个映射均设键数上限并按过期 + LRU 淘汰，确保随机用户名洪泛不会耗尽内存。
+    """
+
+    def __init__(
+        self,
+        *,
+        window_s: float = AUTH_RATE_WINDOW_S,
+        user_max_failures: int = AUTH_USER_MAX_FAILURES,
+        ip_max_failures: int = AUTH_IP_MAX_FAILURES,
+        base_cooldown_s: float = AUTH_BASE_COOLDOWN_S,
+        max_cooldown_s: float = AUTH_MAX_COOLDOWN_S,
+        max_keys: int = AUTH_RATE_MAX_KEYS,
+    ) -> None:
+        self.window_s = max(1.0, float(window_s))
+        self.user_max_failures = max(1, int(user_max_failures))
+        self.ip_max_failures = max(1, int(ip_max_failures))
+        self.base_cooldown_s = max(0.1, float(base_cooldown_s))
+        self.max_cooldown_s = max(self.base_cooldown_s, float(max_cooldown_s))
+        self.max_keys = max(1, int(max_keys))
+        self._lock = threading.Lock()
+        self._user_buckets: dict[str, _RateBucket] = {}
+        self._ip_buckets: dict[str, _RateBucket] = {}
+
+    def _now(self, now: float | None) -> float:
+        return time.monotonic() if now is None else float(now)
+
+    def _prune_bucket(self, bucket: _RateBucket, now: float) -> bool:
+        """裁剪窗口外失败时间戳；若无活跃失败且冷却已过则返回 True 表示可回收。"""
+        cutoff = now - self.window_s
+        while bucket.failures and bucket.failures[0] <= cutoff:
+            bucket.failures.popleft()
+        return bucket.blocked_until <= now and not bucket.failures
+
+    def _prune_map(self, table: dict[str, _RateBucket], now: float) -> None:
+        stale = [key for key, bucket in table.items() if self._prune_bucket(bucket, now)]
+        for key in stale:
+            table.pop(key, None)
+
+    def _touch_bucket(
+        self,
+        table: dict[str, _RateBucket],
+        key: str,
+        now: float,
+    ) -> _RateBucket:
+        bucket = table.pop(key, None)
+        if bucket is None:
+            if len(table) >= self.max_keys:
+                self._prune_map(table, now)
+                while len(table) >= self.max_keys:
+                    oldest_key = next(iter(table))
+                    table.pop(oldest_key, None)
+            bucket = _RateBucket(last_seen=now)
+        else:
+            if self._prune_bucket(bucket, now):
+                bucket = _RateBucket(last_seen=now)
+            else:
+                bucket.last_seen = now
+        table[key] = bucket
+        return bucket
+
+    def _record_in_table(
+        self,
+        table: dict[str, _RateBucket],
+        key: str,
+        max_failures: int,
+        now: float,
+    ) -> bool:
+        bucket = self._touch_bucket(table, key, now)
+        bucket.failures.append(now)
+        if len(bucket.failures) >= max_failures:
+            bucket.strikes = min(bucket.strikes + 1, 16)
+            cooldown = min(self.max_cooldown_s, self.base_cooldown_s * (2 ** (bucket.strikes - 1)))
+            bucket.blocked_until = max(bucket.blocked_until, now + cooldown)
+            return True
+        return bucket.blocked_until > now
+
+    def _retry_after_in_table(
+        self,
+        table: dict[str, _RateBucket],
+        key: str,
+        now: float,
+    ) -> float:
+        bucket = table.get(key)
+        if bucket is None:
+            return 0.0
+        if self._prune_bucket(bucket, now):
+            table.pop(key, None)
+            return 0.0
+        if bucket.blocked_until > now:
+            return bucket.blocked_until - now
+        return 0.0
+
+    def retry_after(self, addr: Any, user: str = "", *, now: float | None = None) -> float:
+        """返回当前剩余冷却秒数（0.0 表示允许尝试）。"""
+        cur = self._now(now)
+        ip = _client_ip(addr)
+        uname = user.strip() if isinstance(user, str) else ""
+        with self._lock:
+            wait = 0.0
+            if uname:
+                wait = max(wait, self._retry_after_in_table(self._user_buckets, uname, cur))
+            if ip is not None:
+                wait = max(wait, self._retry_after_in_table(self._ip_buckets, ip, cur))
+            return wait
+
+    def is_blocked(self, addr: Any, user: str = "", *, now: float | None = None) -> bool:
+        """判断当前 IP 或目标用户名是否处于冷却/锁定状态。"""
+        return self.retry_after(addr, user, now=now) > 0.0
+
+    def record_failure(self, addr: Any, user: str = "", *, now: float | None = None) -> bool:
+        """记录一次失败的登录校验，返回是否已触发或处于冷却锁定。"""
+        cur = self._now(now)
+        ip = _client_ip(addr)
+        uname = user.strip() if isinstance(user, str) else ""
+        with self._lock:
+            blocked = False
+            if uname:
+                if self._record_in_table(self._user_buckets, uname, self.user_max_failures, cur):
+                    blocked = True
+            if ip is not None:
+                if self._record_in_table(self._ip_buckets, ip, self.ip_max_failures, cur):
+                    blocked = True
+            return blocked
+
+    def record_success(self, addr: Any, user: str = "", *, now: float | None = None) -> None:
+        """登录成功后清空该用户名的失败计数，并从未锁定的 IP 桶扣减对应误输记录。"""
+        cur = self._now(now)
+        ip = _client_ip(addr)
+        uname = user.strip() if isinstance(user, str) else ""
+        with self._lock:
+            cleared = 0
+            if uname:
+                user_bucket = self._user_buckets.pop(uname, None)
+                if user_bucket is not None:
+                    self._prune_bucket(user_bucket, cur)
+                    cleared = len(user_bucket.failures)
+            if ip is not None and cleared > 0:
+                ip_bucket = self._ip_buckets.get(ip)
+                if ip_bucket is not None:
+                    if self._prune_bucket(ip_bucket, cur):
+                        self._ip_buckets.pop(ip, None)
+                    elif ip_bucket.blocked_until <= cur:
+                        for _ in range(min(cleared, len(ip_bucket.failures))):
+                            ip_bucket.failures.pop()
+                        if not ip_bucket.failures:
+                            self._ip_buckets.pop(ip, None)
 
 
 class HostRuntime:
@@ -128,6 +303,8 @@ class HostRuntime:
         self.slot_lock = threading.Lock()
         self.raw_evt = threading.Event()
         self.enc_evt = threading.Event()
+        self.local_demand_evt = threading.Event()
+        self._local_demand_active = False
         self.force_key = False
 
         self.video_encoder: VideoEncoder | None = None
@@ -152,6 +329,7 @@ class HostRuntime:
         self._net_status: dict[str, Any] = {"state": "unknown", "detail": "未运行自检", "ts": 0.0}
 
         self.accounts = accounts if accounts is not None else AccountStore()
+        self.auth_limiter = AuthRateLimiter()
         self.frp = FrpManager(cfg)
         self._next_share_id = 0
         self._next_viewer_id = 0
@@ -254,6 +432,29 @@ class HostRuntime:
         get_logger().info("共享成员 %s 上线：%s（%s）", info.addr, share_id, info.username or "-")
         return share_id
 
+    def sync_local_demand(self) -> bool:
+        """同步本地媒体流订阅需求：无 local 观众时暂停流水线，0→1 上升沿立即请求关键帧并唤醒。"""
+        with self.clients_lock:
+            active = any(info.watch_source == "local" for info in self.clients.values())
+            if not active:
+                self._local_demand_active = False
+                if not self.stop_event.is_set():
+                    self.local_demand_evt.clear()
+                return False
+            rising = not self._local_demand_active or not self.local_demand_evt.is_set()
+            self._local_demand_active = True
+        if rising:
+            with self.slot_lock:
+                self.force_key = True
+        with self.clients_lock:
+            if not self._local_demand_active:
+                return False
+            self.local_demand_evt.set()
+        if rising:
+            self.raw_evt.set()
+            self.enc_evt.set()
+        return True
+
     def unregister_sharer(self, info: ClientInfo) -> bool:
         with self.clients_lock:
             if info.share_id is None:
@@ -270,6 +471,7 @@ class HostRuntime:
         with self._peer_fb_lock:
             self._peer_fb_at.pop(share_id, None)
         self._demand_state.pop(share_id, None)
+        self.sync_local_demand()
         self.broadcast_room_state()
         return True
 
@@ -281,8 +483,11 @@ class HostRuntime:
         if removed is None:
             return False
         if removed.share_id is not None:
-            self.unregister_sharer(removed)
+            if not self.unregister_sharer(removed):
+                self.sync_local_demand()
+                self.broadcast_room_state()
         else:
+            self.sync_local_demand()
             self.broadcast_room_state()
         removed.stop_sender()
         try:
@@ -429,6 +634,7 @@ class HostRuntime:
 
     def shutdown(self) -> None:
         self.stop_event.set()
+        self.local_demand_evt.set()
         self.raw_evt.set()
         self.enc_evt.set()
         listeners = list(self._servers)
