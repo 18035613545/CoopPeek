@@ -168,6 +168,29 @@ class TestViewerController(unittest.TestCase):
             msg2 = recv_msg(peers[2], deadline=time.monotonic() + 1.0)
             self.assertEqual(msg2.get("action"), Act.REQ_KEYFRAME)
 
+    def test_detach_and_finalize_removed_channel_split(self) -> None:
+        ctrl, cfg_path = self._make_controller()
+        ctrl.add_channel("二号房", "192.168.1.20:5700", auto_start=False)
+        target = ctrl.channels[1]
+
+        with (
+            patch.object(target, "stop", wraps=target.stop) as mock_stop,
+            patch.object(ctrl, "save_channels", wraps=ctrl.save_channels) as mock_save,
+        ):
+            removed = ctrl.detach_channel(1)
+            self.assertIs(removed, target)
+            self.assertEqual(len(ctrl.channels), 1)
+            self.assertEqual(mock_stop.call_count, 0)
+            self.assertEqual(mock_save.call_count, 0)
+
+            assert removed is not None
+            ctrl.finalize_removed_channel(removed)
+            self.assertEqual(mock_stop.call_count, 1)
+            self.assertEqual(mock_save.call_count, 1)
+
+        saved = load_config(cfg_path)
+        self.assertEqual(len(saved["viewer"]["channels"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

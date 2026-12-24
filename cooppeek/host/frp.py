@@ -167,6 +167,30 @@ class FrpManager:
                     return alt
         return frpc_path
 
+    _READY_MARKERS: tuple[str, ...] = (
+        "start proxy success",
+        "login to server success",
+        "proxy added",
+        "启动成功",
+        "映射启动成功",
+        "连接节点成功",
+        "已连接到节点",
+    )
+    _ERROR_MARKERS: tuple[str, ...] = (
+        "error",
+        "failed",
+        "失败",
+        "错误",
+    )
+
+    @classmethod
+    def _is_ready_output(cls, line: str) -> bool:
+        """判断 frpc 输出行是否表示隧道已健康就绪，排除含错误关键字的行。"""
+        lower = line.lower()
+        if any(err in lower for err in cls._ERROR_MARKERS):
+            return False
+        return any(marker in lower for marker in cls._READY_MARKERS)
+
     def start(self) -> tuple[bool, str]:
         with self._lock:
             if self._proc is not None and self._proc.poll() is None:
@@ -201,11 +225,36 @@ class FrpManager:
             self._last_frpc_line = ""
             self._proc = proc
 
-        reader = threading.Thread(target=self._read_output, args=(proc, token), daemon=True)
+        ready_evt = threading.Event()
+        eof_evt = threading.Event()
+        wake_evt = threading.Event()
+        reader = threading.Thread(
+            target=self._read_output,
+            args=(proc, token, ready_evt, eof_evt, wake_evt),
+            daemon=True,
+        )
         reader.start()
+
+        # 事件驱动等待：收到健康启动输出或进程退出即提前唤醒，仍以 1.0s 为上限兜底。
         deadline = time.monotonic() + 1.0
-        while time.monotonic() < deadline and proc.poll() is None:
-            time.sleep(0.05)
+        if proc.stdout is None:
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                pass
+        else:
+            while not ready_evt.is_set() and proc.poll() is None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    break
+                if eof_evt.is_set():
+                    try:
+                        proc.wait(timeout=min(0.2, remaining))
+                    except subprocess.TimeoutExpired:
+                        pass
+                    break
+                wake_evt.wait(timeout=remaining)
+
         if proc.poll() is not None:
             reader.join(timeout=0.5)
             with self._lock:
@@ -215,7 +264,14 @@ class FrpManager:
             return False, "frpc 启动后立即退出（rc=%s）：%s" % (proc.returncode, detail)
         return True, "frpc 已启动（隧道: %s）" % tunnel_ids
 
-    def _read_output(self, proc: subprocess.Popen[str], token: str) -> None:
+    def _read_output(
+        self,
+        proc: subprocess.Popen[str],
+        token: str,
+        ready_evt: threading.Event | None = None,
+        eof_evt: threading.Event | None = None,
+        wake_evt: threading.Event | None = None,
+    ) -> None:
         log = get_logger()
         if proc.stdout is None:
             return
@@ -227,8 +283,17 @@ class FrpManager:
                 safe = sanitize_secret(cleaned, token)
                 self._last_frpc_line = safe
                 log.info("frpc: %s", safe)
+                if ready_evt is not None and not ready_evt.is_set() and self._is_ready_output(safe):
+                    ready_evt.set()
+                    if wake_evt is not None:
+                        wake_evt.set()
         except Exception as exc:
             log.debug("frpc 输出读取结束: %s", sanitize_secret(str(exc), token))
+        finally:
+            if eof_evt is not None:
+                eof_evt.set()
+            if wake_evt is not None:
+                wake_evt.set()
 
     def stop(self) -> str:
         log = get_logger()

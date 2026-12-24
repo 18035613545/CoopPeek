@@ -3,10 +3,11 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import logging
 from typing import Any
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QCloseEvent, QGuiApplication
 from PySide6.QtWidgets import (
     QComboBox,
@@ -78,6 +79,8 @@ def _format_mb(mb: float) -> str:
 class HostConsoleWindow(QWidget):
     """KOOK/Discord 风格共享端控制台（五页导航 + 顶部遥测栏 + 底部有界日志）。"""
 
+    sig_frp_toggle_done = Signal(bool, str, bool)
+
     def __init__(
         self,
         runtime: HostRuntime | None = None,
@@ -99,6 +102,15 @@ class HostConsoleWindow(QWidget):
         self._last_server_status: tuple[str, str] | None = None
         self._last_net_status: tuple[str, str] | None = None
         self._last_frp_running: bool | None = None
+        self._shutting_down = False
+        self._frp_toggle_in_flight = False
+        self._worker_pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=2,
+            thread_name_prefix="cooppeek-host-ui",
+        )
+        self.sig_frp_toggle_done.connect(
+            self._on_frp_toggle_done, Qt.ConnectionType.QueuedConnection
+        )
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -778,7 +790,8 @@ class HostConsoleWindow(QWidget):
             "ok" if net_state == "ok" else ("error" if net_state == "error" else "busy"),
         )
 
-        self.set_frp_status(bool(snap.get("frp_running", False)))
+        if not self._frp_toggle_in_flight:
+            self.set_frp_status(bool(snap.get("frp_running", False)))
 
         rows: list[tuple[str, str, str, str, str, str, bool]] = []
         for cli in snap.get("clients", []):
@@ -887,17 +900,67 @@ class HostConsoleWindow(QWidget):
         self.set_status("隧道配置已保存" if ok else "隧道配置写盘失败", error=not ok)
 
     def _on_toggle_frp(self) -> None:
-        if self.runtime is None:
+        if self.runtime is None or self._frp_toggle_in_flight or self._shutting_down:
             return
-        self._on_save_frp()
-        if self.runtime.frp.is_running():
-            msg = self.runtime.frp.stop()
-            self.set_status(msg)
-            self.set_frp_status(self.runtime.frp.is_running())
-        else:
-            ok, msg = self.runtime.frp.start()
-            self.set_status(msg, error=not ok)
-            self.set_frp_status(ok)
+        runtime = self.runtime
+        token = self._frp_token_in.text().strip()
+        tunnel_ids = self._frp_tunnels_in.text().strip()
+        frpc_path = self._frp_path_in.text().strip() or "frpc.exe"
+        auto_start = bool(self._frp_auto_chk.isChecked())
+
+        self._frp_toggle_in_flight = True
+        self._frp_toggle_btn.setEnabled(False)
+        self.set_status("正在停止内网穿透隧道…" if self._last_frp_running else "正在启动内网穿透隧道…")
+
+        def _work() -> None:
+            running = False
+            msg = ""
+            is_error = False
+            try:
+                host = cfg_section(runtime.cfg, "host")
+                frp = cfg_section(host, "frp")
+                frp["token"] = token
+                frp["tunnel_ids"] = tunnel_ids
+                frp["frpc_path"] = frpc_path
+                frp["auto_start"] = auto_start
+                host["frp"] = frp
+                runtime.cfg["host"] = host
+                save_config(runtime.cfg, "host")
+
+                if runtime.frp.is_running():
+                    msg = runtime.frp.stop()
+                    running = runtime.frp.is_running()
+                    is_error = False
+                else:
+                    ok, msg = runtime.frp.start()
+                    running = bool(ok)
+                    is_error = not ok
+            except Exception as exc:
+                try:
+                    running = runtime.frp.is_running()
+                except Exception:
+                    running = False
+                msg = "切换隧道失败：%s" % exc
+                is_error = True
+            if not self._shutting_down:
+                try:
+                    self.sig_frp_toggle_done.emit(running, msg, is_error)
+                except RuntimeError:
+                    pass
+
+        try:
+            self._worker_pool.submit(_work)
+        except RuntimeError:
+            self._frp_toggle_in_flight = False
+            self._frp_toggle_btn.setEnabled(True)
+
+    def _on_frp_toggle_done(self, running: bool, msg: str, is_error: bool) -> None:
+        self._frp_toggle_in_flight = False
+        self._frp_toggle_btn.setEnabled(True)
+        if self._shutting_down:
+            return
+        self.set_status(msg, error=is_error)
+        self.set_frp_status(running)
 
     def _on_save_auth(self) -> None:
         if self.runtime is None:
@@ -958,10 +1021,12 @@ class HostConsoleWindow(QWidget):
         self.set_status(head or msg)
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        self._shutting_down = True
         self._poll_timer.stop()
         if self._log_handler is not None:
             get_logger().removeHandler(self._log_handler)
             self._log_handler = None
+        self._worker_pool.shutdown(wait=False, cancel_futures=True)
         super().closeEvent(event)
 
 

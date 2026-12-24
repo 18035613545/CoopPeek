@@ -2,6 +2,7 @@
 """键盘无障碍、原生 Qt 语义控件、邀请横幅镜像与无热键面板兜底测试。"""
 
 import copy
+import time
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -158,7 +159,12 @@ class TestKeyboardAccessibility(unittest.TestCase):
         vapp.panel.invite_banner.accept_btn.setFocus()
         QApplication.processEvents()
         QTest.keyClick(vapp.panel.invite_banner.accept_btn, Qt.Key.Key_Return)
-        QApplication.processEvents()
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            QApplication.processEvents()
+            if fake_ch.set_share.call_count >= 1 and "share_toggle" not in vapp._in_flight_actions:
+                break
+            time.sleep(0.005)
 
         fake_ch.set_share.assert_called_once_with(True)
         self.assertFalse(vapp.panel.invite_banner.isVisible())
@@ -232,6 +238,12 @@ class TestKeyboardAccessibility(unittest.TestCase):
         self.assertEqual(active.watch_source, "local")
         vapp.panel._next_source_btn.setFocus()
         QTest.keyClick(vapp.panel._next_source_btn, Qt.Key.Key_Return)
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            QApplication.processEvents()
+            if active.watch_source == "peer:2":
+                break
+            time.sleep(0.005)
         self.assertEqual(active.watch_source, "peer:2")
 
         # 2. 键盘触发「鼠标穿透」（对应 OverlayWindow._quick_box「穿透」）
