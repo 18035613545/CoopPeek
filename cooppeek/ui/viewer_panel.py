@@ -27,8 +27,10 @@ from cooppeek.ui.widgets import (
     PillBadge,
     SectionCard,
     SourceRow,
+    StatusBarMessage,
     ToggleSwitch,
     VideoCanvas,
+    get_announcer,
 )
 from cooppeek.viewer.channel import ChannelSnapshot
 from cooppeek.viewer.controller import ALPHA_MAX, ALPHA_MIN, LAYOUT_PRESETS, WIDTH_MAX, WIDTH_MIN
@@ -74,6 +76,7 @@ class ViewerPanelWindow(QWidget):
         self._share_enabled = False
         self._preset_buttons: dict[str, QPushButton] = {}
         self._rail_buttons: list[ChannelRailButton] = []
+        self._last_announced_status_key: tuple[str, str] | None = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -253,7 +256,7 @@ class ViewerPanelWindow(QWidget):
         title_col.addWidget(self._chan_addr)
         tb_lay.addLayout(title_col, 1)
 
-        self._badge_status = PillBadge("未连接", tone="neutral", parent=topbar)
+        self._badge_status = PillBadge("未连接", tone="neutral", show_tone_marker=True, parent=topbar)
         self._badge_metrics = PillBadge("— fps · — ms", tone="neutral", parent=topbar)
         self._badge_codec = PillBadge("—", tone="neutral", parent=topbar)
         tb_lay.addWidget(self._badge_status)
@@ -378,8 +381,7 @@ class ViewerPanelWindow(QWidget):
         sbar.setFixedHeight(30)
         sb_foot = QHBoxLayout(sbar)
         sb_foot.setContentsMargins(14, 0, 14, 0)
-        self._status_bar_label = QLabel("就绪", sbar)
-        self._status_bar_label.setProperty("role", "muted")
+        self._status_bar_label = StatusBarMessage("就绪", parent=sbar)
         sb_foot.addWidget(self._status_bar_label, 1)
         root.addWidget(sbar)
 
@@ -435,6 +437,7 @@ class ViewerPanelWindow(QWidget):
         self._share_btn.setEnabled(has_any)
         if not has_any:
             self._room_title.setText("未加入房间")
+            self._last_announced_status_key = None
             _clear_layout(self._sources_box)
             _clear_layout(self._members_box)
             return
@@ -453,6 +456,22 @@ class ViewerPanelWindow(QWidget):
             st_tone = "error"
         self._badge_status.setText(st_txt)
         self._badge_status.set_tone(st_tone)
+
+        status_key = (st_tone, st_txt)
+        if status_key != self._last_announced_status_key:
+            self._last_announced_status_key = status_key
+            if st_tone == "error":
+                get_announcer().announce(
+                    self._badge_status,
+                    "%s：%s" % (cur.name, st_txt),
+                    urgency="assertive",
+                )
+            elif cur.status == "disconnected":
+                get_announcer().announce(
+                    self._badge_status,
+                    "%s：%s" % (cur.name, st_txt),
+                    urgency="polite",
+                )
 
         if cur.fps > 0:
             lat_s = "%.0fms" % cur.latency_ms if cur.latency_ms > 0 else "—"
@@ -586,11 +605,7 @@ class ViewerPanelWindow(QWidget):
         self._chk_top.blockSignals(False)
 
     def set_status(self, msg: str, *, error: bool = False) -> None:
-        self._status_bar_label.setText(msg)
-        self._status_bar_label.setStyleSheet(
-            f"color: {T.STATUS_ERROR if error else T.FG_SECONDARY}; "
-            f"font-size: {T.FS_SMALL}px; background: transparent;"
-        )
+        self._status_bar_label.set_message(msg, error=error)
 
     def set_update_available(self, version: str) -> None:
         if version:

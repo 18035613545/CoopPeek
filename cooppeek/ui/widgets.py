@@ -3,12 +3,22 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 from PySide6.QtCore import QPoint, QRect, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QImage, QMouseEvent, QPainter, QPaintEvent, QPen
+from PySide6.QtGui import (
+    QAccessible,
+    QAccessibleEvent,
+    QColor,
+    QImage,
+    QMouseEvent,
+    QPainter,
+    QPaintEvent,
+    QPen,
+)
 from PySide6.QtWidgets import (
     QCheckBox,
     QFrame,
@@ -23,6 +33,8 @@ from PySide6.QtWidgets import (
 from cooppeek.media.capture import FrameBGR
 from cooppeek.ui import tokens as T
 
+Urgency = Literal["polite", "assertive"]
+
 _STATUS_COLOR: dict[str, str] = {
     "online": T.STATUS_ONLINE,
     "ok": T.STATUS_ONLINE,
@@ -35,6 +47,18 @@ _STATUS_COLOR: dict[str, str] = {
     "disconnected": T.STATUS_OFFLINE,
 }
 
+_STATUS_A11Y_LABEL: dict[str, str] = {
+    "online": "状态：在线",
+    "ok": "状态：正常",
+    "receiving": "状态：在线接收中",
+    "busy": "状态：忙碌或连接中",
+    "connecting": "状态：正在连接",
+    "warn": "状态：警告",
+    "error": "状态：错误",
+    "offline": "状态：离线",
+    "disconnected": "状态：已断开",
+}
+
 _PILL_STYLE: dict[str, tuple[str, str]] = {
     "neutral": (T.TONE_NEUTRAL_BG, T.FG_SECONDARY),
     "accent": (T.ACCENT_MUTED, T.ACCENT_TEXT),
@@ -43,21 +67,339 @@ _PILL_STYLE: dict[str, tuple[str, str]] = {
     "error": (T.TONE_ERROR_BG, T.STATUS_ERROR),
 }
 
+_TONE_A11Y_LABEL: dict[str, str] = {
+    "neutral": "状态",
+    "accent": "提示",
+    "online": "正常",
+    "busy": "处理中",
+    "error": "错误",
+}
+
+_TONE_MARKER: dict[str, str] = {
+    "error": "[错误] ",
+    "busy": "[提示] ",
+}
+
+
+def _safe_update_accessibility(event: QAccessibleEvent) -> None:
+    """安全派发 QAccessibleEvent，在无障碍插件未启用的无头测试环境中静默兜底。"""
+    try:
+        QAccessible.updateAccessibility(event)
+    except Exception:
+        pass
+
+
+class AccessibilityAnnouncer:
+    """统一无障碍播报器：封装 QAccessible.updateAccessibility 并对高频重复消息去重。
+
+    跨平台说明：
+    - `assertive` 派发标准 `QAccessible.Event.Alert`，促使屏幕阅读器立即朗读；
+    - `polite` 派发标准 `QAccessible.Event.DescriptionChanged`（或按需 `NameChanged`），
+      在不抢占键盘焦点的前提下向辅助技术同步状态变化。
+    """
+
+    def __init__(
+        self,
+        *,
+        min_interval_s: float = 1.0,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self._min_interval_s = max(0.0, float(min_interval_s))
+        self._clock: Callable[[], float] = clock if clock is not None else time.monotonic
+        self._recent: dict[tuple[int, str, str], float] = {}
+
+    def reset(self) -> None:
+        """清空去重缓存（主要供测试隔离使用）。"""
+        self._recent.clear()
+
+    def _prune(self, now: float) -> None:
+        if len(self._recent) <= 64:
+            return
+        ttl = max(self._min_interval_s * 10.0, 60.0)
+        expired = [k for k, ts in self._recent.items() if (now - ts) > ttl]
+        for k in expired:
+            self._recent.pop(k, None)
+
+    def announce(
+        self,
+        target: QWidget | None,
+        message: str,
+        *,
+        urgency: Urgency = "polite",
+        force: bool = False,
+    ) -> bool:
+        """向屏幕阅读器播报消息；若与短时间内重复内容一致则跳过并返回 False。"""
+        if target is None:
+            return False
+        text = message.strip()
+        if not text:
+            return False
+
+        now = float(self._clock())
+        key = (id(target), urgency, text)
+        last_ts = self._recent.get(key)
+        if not force and last_ts is not None and (now - last_ts) < self._min_interval_s:
+            return False
+
+        self._recent[key] = now
+        self._prune(now)
+
+        # 同步无障碍描述；若控件尚无无障碍名称则补齐，确保各平台读屏都能读出文本。
+        try:
+            target.setAccessibleDescription(text)
+            if not target.accessibleName():
+                target.setAccessibleName(text)
+        except Exception:
+            return False
+
+        ev_type = (
+            QAccessible.Event.Alert
+            if urgency == "assertive"
+            else QAccessible.Event.DescriptionChanged
+        )
+        _safe_update_accessibility(QAccessibleEvent(target, ev_type))
+        return True
+
+    def notify_name_changed(self, target: QWidget | None) -> None:
+        """在控件的 accessibleName 变化后通知辅助技术刷新名称。"""
+        if target is None:
+            return
+        _safe_update_accessibility(QAccessibleEvent(target, QAccessible.Event.NameChanged))
+
+
+_DEFAULT_ANNOUNCER = AccessibilityAnnouncer()
+
+
+def get_announcer() -> AccessibilityAnnouncer:
+    """获取全局共享的无障碍播报器实例。"""
+    return _DEFAULT_ANNOUNCER
+
+
+class ValidationBanner(QFrame):
+    """可复用表单校验与结果提示条：提供非颜色前缀/图标、目标聚焦与读屏播报。"""
+
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        announcer: AccessibilityAnnouncer | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._announcer = announcer if announcer is not None else get_announcer()
+        self._severity = ""
+        self._target: QWidget | None = None
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(10, 7, 10, 7)
+        lay.setSpacing(6)
+
+        self._icon_lbl = QLabel("", self)
+        self._icon_lbl.setFixedWidth(14)
+        self._icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lay.addWidget(self._icon_lbl, 0, Qt.AlignmentFlag.AlignTop)
+
+        self._text_lbl = QLabel("", self)
+        self._text_lbl.setWordWrap(True)
+        lay.addWidget(self._text_lbl, 1)
+
+        self.setVisible(False)
+
+    def _apply_tone(self, severity: Literal["error", "success"]) -> None:
+        if severity == "error":
+            bg, fg = T.TONE_ERROR_BG, T.STATUS_ERROR
+            icon = "✕"
+        else:
+            bg, fg = T.TONE_ONLINE_BG, T.STATUS_ONLINE
+            icon = "✓"
+        self.setStyleSheet(
+            f"ValidationBanner {{ background-color: {bg}; border: 1px solid {fg}; "
+            f"border-radius: {T.RADIUS_SM}px; }}"
+        )
+        self._icon_lbl.setText(icon)
+        self._icon_lbl.setStyleSheet(
+            f"color: {fg}; font-size: {T.FS_SMALL}px; font-weight: 700; background: transparent;"
+        )
+        self._text_lbl.setStyleSheet(
+            f"color: {fg}; font-size: {T.FS_SMALL}px; background: transparent;"
+        )
+
+    def show_error(
+        self,
+        message: str,
+        *,
+        target: QWidget | None = None,
+        focus_target: bool = True,
+        announce: bool = True,
+    ) -> None:
+        """展示错误提示（带 [错误] 前缀与图标），可选聚焦失败控件并立即播报。"""
+        raw = message.strip()
+        if not raw:
+            self.clear_message()
+            return
+        formatted = raw if raw.startswith("[错误]") else "[错误] %s" % raw
+        self._severity = "error"
+        self._target = target
+        self._apply_tone("error")
+        self._text_lbl.setText(formatted)
+        self.setAccessibleName(formatted)
+        self.setVisible(True)
+
+        if target is not None:
+            target.setAccessibleDescription(formatted)
+            if focus_target:
+                target.setFocus(Qt.FocusReason.OtherFocusReason)
+
+        if announce:
+            self._announcer.announce(self, formatted, urgency="assertive")
+
+    def show_success(
+        self,
+        message: str,
+        *,
+        target: QWidget | None = None,
+        announce: bool = True,
+    ) -> None:
+        """展示成功提示（带 [成功] 前缀与图标），不抢占焦点并温和播报。"""
+        raw = message.strip()
+        if not raw:
+            self.clear_message()
+            return
+        formatted = raw if raw.startswith("[成功]") else "[成功] %s" % raw
+        self._severity = "success"
+        self._target = target
+        self._apply_tone("success")
+        self._text_lbl.setText(formatted)
+        self.setAccessibleName(formatted)
+        self.setVisible(True)
+
+        if announce:
+            self._announcer.announce(self, formatted, urgency="polite")
+
+    def clear_message(self) -> None:
+        """清空并隐藏校验提示条。"""
+        self._severity = ""
+        self._target = None
+        self._icon_lbl.setText("")
+        self._text_lbl.setText("")
+        self.setAccessibleName("")
+        self.setVisible(False)
+
+    def text(self) -> str:
+        """返回当前展示文本，兼容原有 QLabel.text() 调用习惯。"""
+        return self._text_lbl.text()
+
+    def severity(self) -> str:
+        """返回当前语义级别：'error'、'success' 或空串。"""
+        return self._severity
+
+    def target_widget(self) -> QWidget | None:
+        """返回当前关联的输入控件。"""
+        return self._target
+
+
+class StatusBarMessage(QWidget):
+    """可复用底部状态栏语义消息组件：非颜色前缀/图标 + 不抢焦点无障碍播报。"""
+
+    def __init__(
+        self,
+        initial_text: str = "就绪",
+        *,
+        parent: QWidget | None = None,
+        announcer: AccessibilityAnnouncer | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._announcer = announcer if announcer is not None else get_announcer()
+        self._error = False
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(6)
+
+        self._icon_lbl = QLabel("", self)
+        self._icon_lbl.setFixedWidth(12)
+        self._icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lay.addWidget(self._icon_lbl)
+
+        self._text_lbl = QLabel("", self)
+        lay.addWidget(self._text_lbl, 1)
+
+        self.set_message(initial_text, error=False, announce=False)
+
+    def set_message(self, msg: str, *, error: bool = False, announce: bool = True) -> None:
+        """更新状态栏消息；error=True 时自动添加 [错误] 前缀与错误图标，永不抢占焦点。"""
+        self._error = bool(error)
+        raw = msg.strip()
+        if self._error:
+            display = raw if raw.startswith("[错误]") else "[错误] %s" % raw
+            icon = "✕"
+            fg = T.STATUS_ERROR
+        else:
+            display = raw
+            icon = "●"
+            fg = T.FG_SECONDARY
+
+        self._icon_lbl.setText(icon)
+        self._icon_lbl.setStyleSheet(
+            f"color: {fg}; font-size: {T.FS_TINY}px; font-weight: 700; background: transparent;"
+        )
+        self._text_lbl.setText(display)
+        self._text_lbl.setStyleSheet(
+            f"color: {fg}; font-size: {T.FS_SMALL}px; background: transparent;"
+        )
+        self.setAccessibleName(display)
+
+        if announce and display:
+            self._announcer.announce(
+                self,
+                display,
+                urgency="assertive" if self._error else "polite",
+            )
+
+    def text(self) -> str:
+        """返回当前状态栏展示文本。"""
+        return self._text_lbl.text()
+
+    def is_error(self) -> bool:
+        """返回当前是否处于错误态。"""
+        return self._error
+
 
 class StatusDot(QWidget):
-    """抗锯齿状态圆点，用于频道轨、成员在线态与服务指示。"""
+    """抗锯齿状态圆点，用于频道轨、成员在线态与服务指示（带语义无障碍名称）。"""
 
-    def __init__(self, state: str = "offline", size: int = T.STATUS_DOT, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        state: str = "offline",
+        size: int = T.STATUS_DOT,
+        parent: QWidget | None = None,
+        *,
+        accessible_prefix: str = "",
+    ) -> None:
         super().__init__(parent)
+        self._state = state
+        self._accessible_prefix = accessible_prefix.strip()
         self._color = QColor(_STATUS_COLOR.get(state, T.STATUS_OFFLINE))
         self._size = max(5, int(size))
         self.setFixedSize(self._size + 2, self._size + 2)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAccessibleName(self._format_accessible_name(state))
+
+    def _format_accessible_name(self, state: str) -> str:
+        base = _STATUS_A11Y_LABEL.get(state, "状态：%s" % state)
+        if self._accessible_prefix:
+            return "%s %s" % (self._accessible_prefix, base)
+        return base
 
     def set_state(self, state: str) -> None:
         col = QColor(_STATUS_COLOR.get(state, T.STATUS_OFFLINE))
-        if col != self._color:
-            self._color = col
+        changed_visual = col != self._color or state != self._state
+        self._state = state
+        self._color = col
+        new_name = self._format_accessible_name(state)
+        if new_name != self.accessibleName():
+            self.setAccessibleName(new_name)
+            get_announcer().notify_name_changed(self)
+        if changed_visual:
             self.update()
 
     def paintEvent(self, _event: QPaintEvent) -> None:
@@ -66,20 +408,66 @@ class StatusDot(QWidget):
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(self._color)
         offset = (self.width() - self._size) / 2.0
-        p.drawEllipse(int(offset), int(offset), self._size, self._size)
+        ox, oy = int(offset), int(offset)
+        p.drawEllipse(ox, oy, self._size, self._size)
+
+        # 对错误/忙碌态叠加非颜色几何标记，降低色弱用户误判风险。
+        if self._state == "error" and self._size >= 7:
+            p.setPen(QPen(QColor(T.BG_DEEP), 1.2))
+            pad = max(2, self._size // 4)
+            p.drawLine(ox + pad, oy + pad, ox + self._size - pad, oy + self._size - pad)
+            p.drawLine(ox + self._size - pad, oy + pad, ox + pad, oy + self._size - pad)
+        elif self._state in ("busy", "connecting", "warn") and self._size >= 7:
+            p.setPen(QPen(QColor(T.BG_DEEP), 1.2))
+            mid_y = oy + self._size // 2
+            pad = max(2, self._size // 4)
+            p.drawLine(ox + pad, mid_y, ox + self._size - pad, mid_y)
 
 
 class PillBadge(QLabel):
-    """圆角紧凑状态徽章（编码/FPS/延迟/成员角色）。"""
+    """圆角紧凑状态徽章（编码/FPS/延迟/成员角色），支持语义无障碍名称与可选非颜色标记。"""
 
-    def __init__(self, text: str = "", tone: str = "neutral", parent: QWidget | None = None) -> None:
-        super().__init__(text, parent)
+    def __init__(
+        self,
+        text: str = "",
+        tone: str = "neutral",
+        parent: QWidget | None = None,
+        *,
+        show_tone_marker: bool = False,
+    ) -> None:
+        super().__init__("", parent)
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._raw_text = text
         self._tone = ""
+        self._show_tone_marker = bool(show_tone_marker)
+        self._init_done = False
         self.set_tone(tone)
+        self._init_done = True
+
+    def _display_text(self) -> str:
+        raw = self._raw_text
+        if not self._show_tone_marker or not raw:
+            return raw
+        marker = _TONE_MARKER.get(self._tone, "")
+        if marker and not raw.startswith(marker.strip()):
+            return "%s%s" % (marker, raw)
+        return raw
+
+    def _sync_text_and_a11y(self) -> None:
+        super().setText(self._display_text())
+        tone_label = _TONE_A11Y_LABEL.get(self._tone, "状态")
+        new_name = "%s：%s" % (tone_label, self._raw_text) if self._raw_text else tone_label
+        if new_name != self.accessibleName():
+            self.setAccessibleName(new_name)
+            if self._init_done:
+                get_announcer().notify_name_changed(self)
+
+    def setText(self, text: str) -> None:
+        self._raw_text = text
+        self._sync_text_and_a11y()
 
     def set_tone(self, tone: str) -> None:
-        if tone == self._tone:
+        if tone == self._tone and self._init_done:
             return
         self._tone = tone
         bg, fg = _PILL_STYLE.get(tone, _PILL_STYLE["neutral"])
@@ -88,6 +476,7 @@ class PillBadge(QLabel):
             f"border-radius: {T.RADIUS_XS}px; padding: 2px 7px; "
             f"font-size: {T.FS_SMALL}px; font-weight: 600;"
         )
+        self._sync_text_and_a11y()
 
 
 class SectionCard(QFrame):
