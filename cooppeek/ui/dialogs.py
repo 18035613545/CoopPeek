@@ -44,6 +44,7 @@ class LoginDialog(QDialog):
         *,
         initial_user: str = "",
         error_text: str = "",
+        initial_mode: str = "login",
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -142,8 +143,12 @@ class LoginDialog(QDialog):
         self._tabs.addTab(reg_tab, "注册新账号")
         lay.addWidget(self._tabs)
 
+        active_tab_idx = 1 if initial_mode == "register" else 0
+        self._tabs.setCurrentIndex(active_tab_idx)
+
         if error_text:
-            self._err.show_error(error_text, target=self._login_user, focus_target=False)
+            err_target = self._reg_user if active_tab_idx == 1 else self._login_user
+            self._err.show_error(error_text, target=err_target, focus_target=False)
 
         btns = QHBoxLayout()
         btns.addStretch(1)

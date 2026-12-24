@@ -24,6 +24,7 @@ from cooppeek.protocol.messages import RoomMember
 from cooppeek.ui import tokens as T
 from cooppeek.ui.overlay import NUDGE_STEP
 from cooppeek.ui.widgets import (
+    AuthBanner,
     ChannelRailButton,
     EmptyStateCard,
     IconButton,
@@ -73,6 +74,8 @@ class ViewerPanelWindow(QWidget):
     sig_open_about = Signal()
     sig_copy_diag = Signal()
     sig_open_update = Signal()
+    sig_retry_auth = Signal()
+    sig_switch_account = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -292,12 +295,25 @@ class ViewerPanelWindow(QWidget):
         self._update_btn.clicked.connect(self.sig_open_update.emit)
         tb_lay.addWidget(self._update_btn)
 
+        self._switch_account_btn = QPushButton("切换账号", topbar)
+        self._switch_account_btn.setProperty("variant", "ghost")
+        self._switch_account_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._switch_account_btn.setAccessibleName("切换当前频道登录账号")
+        self._switch_account_btn.setVisible(False)
+        self._switch_account_btn.clicked.connect(self.sig_switch_account.emit)
+        tb_lay.addWidget(self._switch_account_btn)
+
         diag_btn = QPushButton("复制诊断", topbar)
         diag_btn.setProperty("variant", "ghost")
         diag_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         diag_btn.clicked.connect(self.sig_copy_diag.emit)
         tb_lay.addWidget(diag_btn)
         st_lay.addWidget(topbar)
+
+        self.auth_banner = AuthBanner(stage_page)
+        self.auth_banner.retry_clicked.connect(self.sig_retry_auth.emit)
+        self.auth_banner.switch_account_clicked.connect(self.sig_switch_account.emit)
+        st_lay.addWidget(self.auth_banner)
 
         content_scroll = QScrollArea(stage_page)
         content_scroll.setWidgetResizable(True)
@@ -500,12 +516,15 @@ class ViewerPanelWindow(QWidget):
             _clear_layout(self._rail_box)
             self._rail_buttons.clear()
             for i, snap in enumerate(snapshots):
-                tip = "%s\n%s · %s" % (snap.name, snap.addr, snap.status)
+                auth_req = snap.auth_pending or snap.status == "auth"
+                tip_status = "需要登录" if auth_req else snap.status
+                tip = "%s\n%s · %s" % (snap.name, snap.addr, tip_status)
                 btn = ChannelRailButton(
                     snap.name,
                     tooltip=tip,
                     status=snap.status,
                     active=(i == self._active_idx),
+                    auth_required=auth_req,
                     parent=self,
                 )
                 btn.clicked.connect(lambda idx=i: self.sig_select_channel.emit(idx))
@@ -515,8 +534,15 @@ class ViewerPanelWindow(QWidget):
             self._rail_keys = keys
         else:
             for i, (btn, snap) in enumerate(zip(self._rail_buttons, snapshots, strict=True)):
-                tip = "%s\n%s · %s" % (snap.name, snap.addr, snap.status)
-                btn.set_state(snap.status, active=(i == self._active_idx), tooltip=tip)
+                auth_req = snap.auth_pending or snap.status == "auth"
+                tip_status = "需要登录" if auth_req else snap.status
+                tip = "%s\n%s · %s" % (snap.name, snap.addr, tip_status)
+                btn.set_state(
+                    snap.status,
+                    active=(i == self._active_idx),
+                    tooltip=tip,
+                    auth_required=auth_req,
+                )
 
         has_any = bool(snapshots)
         self._stage_stack.setCurrentIndex(1 if has_any else 0)
@@ -525,6 +551,9 @@ class ViewerPanelWindow(QWidget):
         if not has_any:
             self._room_title.setText("未加入房间")
             self._last_announced_status_key = None
+            self.auth_banner.hide_banner()
+            if not self._switch_account_btn.isHidden():
+                self._switch_account_btn.setVisible(False)
             _clear_layout(self._sources_box)
             _clear_layout(self._members_box)
             return
@@ -535,6 +564,7 @@ class ViewerPanelWindow(QWidget):
         status_map = {
             "receiving": ("在线接收中", "online"),
             "connecting": ("正在连接", "busy"),
+            "auth": ("需要登录", "error"),
             "disconnected": ("已断开", "offline"),
         }
         st_txt, st_tone = status_map.get(cur.status, (cur.status, "neutral"))
@@ -543,6 +573,26 @@ class ViewerPanelWindow(QWidget):
             st_tone = "error"
         self._badge_status.setText(st_txt)
         self._badge_status.set_tone(st_tone)
+
+        needs_auth = cur.auth_pending or cur.status == "auth" or bool(cur.auth_msg)
+        if needs_auth:
+            banner_msg = cur.auth_error or cur.auth_msg or "该频道需要登录后观看"
+            self.auth_banner.show_auth(cur.name, banner_msg)
+            if not self._switch_account_btn.isHidden():
+                self._switch_account_btn.setVisible(False)
+        else:
+            self.auth_banner.hide_banner()
+            can_switch = bool(cur.username) or cur.has_saved_auth or cur.status == "receiving"
+            if self._switch_account_btn.isHidden() == can_switch:
+                self._switch_account_btn.setVisible(can_switch)
+            if can_switch:
+                tip = (
+                    "当前账号：%s，点击清除保存凭据并切换账号" % cur.username
+                    if cur.username
+                    else "清除保存的频道凭据并切换账号"
+                )
+                if tip != self._switch_account_btn.toolTip():
+                    self._switch_account_btn.setToolTip(tip)
 
         status_key = (st_tone, st_txt)
         if status_key != self._last_announced_status_key:

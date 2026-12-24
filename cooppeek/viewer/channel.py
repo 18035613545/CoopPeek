@@ -82,6 +82,10 @@ class ChannelSnapshot:
     drop_pct: float
     room_name: str
     member_count: int
+    auth_pending: bool = False
+    auth_error: str = ""
+    username: str = ""
+    has_saved_auth: bool = False
 
 
 class Channel:
@@ -109,11 +113,15 @@ class Channel:
         self.auth_msg = ""
         self._auth_error_text = ""
         self._last_auth_user = ""
+        self._last_auth_mode = "login"
         self._password: str | None = None
         self._prompt_blocked_until = 0.0
+        self._auth_pending = False
         self._anon_ok = False
         self._cred_timeout = False
         self._cred_evicted = False
+        self._cred_deferred = False
+        self._cred_cooldown = False
 
         viewer_cfg = cfg_section(owner.cfg if owner is not None else {}, "viewer")
         net_cfg = cfg_section(viewer_cfg, "net")
@@ -157,6 +165,8 @@ class Channel:
 
         self._running = True
         self._stop_evt = threading.Event()
+        self._sleep_cond = threading.Condition()
+        self._wake_requested = False
         self._active_sock: socket.socket | None = None
         self._share_sync_timer: threading.Timer | None = None
         self._recv_thread: threading.Thread | None = None
@@ -198,6 +208,8 @@ class Channel:
         """非阻塞第一阶段停止：置位退出事件、取消定时器和共享上传。"""
         self._running = False
         self._stop_evt.set()
+        with self._sleep_cond:
+            self._sleep_cond.notify_all()
         if self._share_sync_timer is not None:
             self._share_sync_timer.cancel()
         with self._share_lock:
@@ -255,6 +267,79 @@ class Channel:
                 )
             except OSError:
                 pass
+        elif (self._auth_pending or self.status == "auth") and time.monotonic() >= self._prompt_blocked_until:
+            # 切到待认证后台频道时立刻唤醒重连，无需等待退避定时器
+            self.wake_reconnect()
+
+    def _wait_reconnect(self, delay: float) -> bool:
+        """等待重连退避或立即唤醒信号；若已请求停止返回 True。"""
+        with self._sleep_cond:
+            if not self._running or self._stop_evt.is_set():
+                return True
+            if self._wake_requested:
+                self._wake_requested = False
+                return False
+            self._sleep_cond.wait(timeout=max(0.0, delay))
+            if not self._running or self._stop_evt.is_set():
+                return True
+            self._wake_requested = False
+            return False
+
+    def wake_reconnect(self) -> None:
+        """归零重连退避并立即唤醒接收线程，不阻塞调用方。"""
+        self._retry_delay = 0.0
+        with self._sleep_cond:
+            self._wake_requested = True
+            self._sleep_cond.notify_all()
+
+    def mark_auth_pending(self, msg: str = "") -> None:
+        """标记频道处于待认证状态（供后台门控或队列延迟时调用）。"""
+        self._auth_pending = True
+        self.status = "auth"
+        if msg:
+            self.auth_msg = msg
+        elif not self.auth_msg:
+            self.auth_msg = self._auth_error_text or "需要登录"
+        self._notify_status()
+
+    def retry_auth(self) -> None:
+        """清除取消登录冷却并立即唤醒重连认证。"""
+        self._prompt_blocked_until = 0.0
+        if self.auth_msg == "用户取消登录":
+            self.auth_msg = self._auth_error_text or "需要登录"
+        self.wake_reconnect()
+        self._notify_status()
+
+    def switch_account(self) -> None:
+        """清除已保存凭据与会话认证状态，断开当前连接并立即重新发起认证。"""
+        had_saved = bool(self.auth)
+        self.username = ""
+        self._password = None
+        self._last_auth_user = ""
+        self._last_auth_mode = "login"
+        self._auth_error_text = ""
+        self.auth_msg = "需要登录"
+        self._auth_pending = True
+        self._anon_ok = False
+        self._prompt_blocked_until = 0.0
+        self.auth = {}
+        if had_saved and self.owner is not None:
+            try:
+                self.owner.save_channels()
+            except Exception as exc:
+                get_logger().warning("频道[%s] 清除凭据持久化失败: %s", self.name, exc)
+        sock = self._active_sock
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+        self.wake_reconnect()
+        self._notify_status()
 
     @property
     def codec_label(self) -> str:
@@ -312,6 +397,10 @@ class Channel:
             drop_pct=self._fb_drop_pct,
             room_name=rname,
             member_count=mcount,
+            auth_pending=self._auth_pending or status == "auth",
+            auth_error=self._auth_error_text,
+            username=self.username,
+            has_saved_auth=bool(self.auth),
         )
 
     @property
@@ -691,18 +780,34 @@ class Channel:
                         self._anon_ok = True
                         self.auth_msg = ""
                         self._auth_error_text = ""
+                        self._last_auth_mode = "login"
+                        self._auth_pending = False
+                        self._prompt_blocked_until = 0.0
                         log.info("频道[%s] 匿名接入成功（准入关闭）", self.name)
                         return True
                     msg_text = str(reply.get("msg") or "")
                     if msg_text == "需要登录":
                         self._anon_ok = False
-                        self.auth_msg = msg_text
+                        if self._auth_error_text:
+                            self.auth_msg = self._auth_error_text
+                        elif not (time.monotonic() < self._prompt_blocked_until and self.auth_msg):
+                            self.auth_msg = msg_text
                         continue
                     self.auth_msg = msg_text or "服务端拒绝连接"
                     return False
 
                 cred = self._ask_credentials()
                 if cred is None:
+                    if self._cred_deferred:
+                        self._cred_deferred = False
+                        self._auth_pending = True
+                        self.auth_msg = self._auth_error_text or self.auth_msg or "需要登录"
+                        return False
+                    if self._cred_cooldown:
+                        self._cred_cooldown = False
+                        self._auth_pending = True
+                        self.auth_msg = self.auth_msg or "用户取消登录"
+                        return False
                     if self._cred_evicted:
                         self._cred_evicted = False
                         self.auth_msg = "登录请求已被新请求替换，稍后重试"
@@ -714,12 +819,15 @@ class Channel:
                         self._retry_delay = 0.0
                         return False
                     self._prompt_blocked_until = time.monotonic() + 30.0
+                    self._auth_pending = True
                     self.auth_msg = "用户取消登录"
                     return False
                 mode, user, password = cred
                 self.username = user
+                self._last_auth_mode = mode
             else:
                 mode = "login"
+                self._last_auth_mode = mode
 
             self._last_auth_user = user
             try:
@@ -741,10 +849,15 @@ class Channel:
                             log.warning("频道[%s] 凭据持久化失败: %s", self.name, exc)
                 self.auth_msg = ""
                 self._auth_error_text = ""
+                self._last_auth_mode = "login"
+                self._auth_pending = False
+                self._prompt_blocked_until = 0.0
                 log.info("频道[%s] 以用户 %s 登录成功", self.name, user)
                 return True
 
             err = str(reply.get("msg") or "认证失败")
+            self._password = None
+            self._auth_pending = True
             if mode == "register":
                 self._auth_error_text = "注册失败：%s" % err
                 self.auth_msg = self._auth_error_text
@@ -753,7 +866,6 @@ class Channel:
             if err in ("用户名或密码错误", "账号不存在"):
                 self._auth_error_text = "%s（用户名区分大小写）" % err
                 self.auth_msg = "认证失败：%s" % err
-                self._password = None
                 self.username = ""
                 self._retry_delay = 0.0
                 if self.auth:
@@ -821,7 +933,17 @@ class Channel:
         return recv_msg(sock, deadline=time.monotonic() + 10.0)
 
     def _ask_credentials(self) -> CredResult | None:
+        self._cred_timeout = False
+        self._cred_evicted = False
+        self._cred_deferred = False
+        self._cred_cooldown = False
+        if not self._active:
+            self._cred_deferred = True
+            self._auth_pending = True
+            self._notify_status()
+            return None
         if time.monotonic() < self._prompt_blocked_until:
+            self._cred_cooldown = True
             return None
         owner = self.owner
         if owner is None:
@@ -834,8 +956,6 @@ class Channel:
                 return None
         box: dict[str, Any] = {}
         done = threading.Event()
-        self._cred_timeout = False
-        self._cred_evicted = False
         owner.enqueue_cred_request(self, done, box)
         waited = 0.0
         while not done.is_set():
@@ -848,6 +968,10 @@ class Channel:
                 return None
             waited += 0.5
         result = box.get("result")
+        if isinstance(result, dict) and result.get("deferred"):
+            self._cred_deferred = True
+            self._auth_pending = True
+            return None
         if isinstance(result, dict) and "error" in result:
             self._cred_evicted = True
             return None
@@ -1002,10 +1126,14 @@ class Channel:
                         "%s · TCP 已通但握手未响应，请确认共享端已启动且隧道端口正确" % exc
                     ) from exc
 
-                self.auth_msg = ""
+                if self._auth_error_text:
+                    self.auth_msg = self._auth_error_text
+                elif not (time.monotonic() < self._prompt_blocked_until and self.auth_msg) and not self._auth_pending:
+                    self.auth_msg = ""
                 if not self._authenticate(sock):
                     self.status = "auth"
-                    self.auth_msg = self.auth_msg or "需要登录后观看"
+                    self._auth_pending = True
+                    self.auth_msg = self.auth_msg or self._auth_error_text or "需要登录后观看"
                     self._invalidate_media()
                     raise ConnectionError("认证未通过")
 
@@ -1144,6 +1272,6 @@ class Channel:
                 break
             if self._retry_delay <= 0.0:
                 self._retry_delay = self._backoff_base
-            if self._stop_evt.wait(self._retry_delay):
+            if self._wait_reconnect(self._retry_delay):
                 break
             self._retry_delay = min(self._retry_delay * self._backoff_factor, self._backoff_max)

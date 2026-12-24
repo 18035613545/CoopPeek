@@ -154,6 +154,12 @@ QFrame[role="invite-banner"] {{
     border-radius: {T.RADIUS_MD}px;
 }}
 
+QFrame[role="auth-banner"] {{
+    background-color: {T.TONE_ERROR_BG};
+    border: 1px solid {T.STATUS_ERROR};
+    border-radius: {T.RADIUS_MD}px;
+}}
+
 QFrame[role="row"], QAbstractButton[role="row"] {{
     background-color: transparent;
     border: 1px solid transparent;
