@@ -34,6 +34,7 @@ from cooppeek.ui.dialogs import (
     ShareInviteToast,
 )
 from cooppeek.ui.overlay import OverlayWindow
+from cooppeek.ui.share_controller import AsyncShareController, ShareInviteManager
 from cooppeek.ui.splash import SplashWindow
 from cooppeek.ui.theme import apply_theme
 from cooppeek.ui.viewer_panel import ViewerPanelWindow
@@ -88,9 +89,8 @@ class ViewerApp(QObject):
     sig_room = Signal(object)
     sig_update_msg = Signal(str)
     sig_source_switched = Signal(object, int, str, bool, str, str)
-    sig_share_result = Signal(object, bool, bool, str, str)
     sig_member_share_result = Signal(object, bool, str)
-    sig_share_health_result = Signal(object, object)
+    sig_share_health_result = Signal(object)
     sig_remove_channel_result = Signal(object, str)
 
     def __init__(
@@ -110,8 +110,6 @@ class ViewerApp(QObject):
         self._enable_hotkeys = enable_hotkeys
         self._last_drawn_serial: tuple[int, int] = (-1, -1)
         self._update_url = ""
-        self._invite_toasts: list[ShareInviteToast] = []
-        self._invite_seq = 0
         self._cred_modal_open = False
         self._cert_modal_open = False
         self.controller.has_cert_confirm_ui = True
@@ -142,6 +140,13 @@ class ViewerApp(QObject):
             on_toggle_click_through=self._toggle_click_through,
         )
         self.panel = ViewerPanelWindow()
+        self._share_controller = AsyncShareController(self._worker_pool, parent=self)
+        self._invite_manager = ShareInviteManager(
+            self.panel,
+            on_accept=self._on_invite_accepted,
+            on_decline=self._on_invite_declined,
+            parent=self,
+        )
 
         # 绑定跨线程事件驱动钩子（全部通过 QueuedConnection 回到 Qt 主线程）
         self.sig_ui_wake.connect(self._on_ui_wake, Qt.ConnectionType.QueuedConnection)
@@ -152,7 +157,9 @@ class ViewerApp(QObject):
         self.sig_source_switched.connect(
             self._on_source_switched, Qt.ConnectionType.QueuedConnection
         )
-        self.sig_share_result.connect(self._on_share_result, Qt.ConnectionType.QueuedConnection)
+        self._share_controller.sig_result.connect(
+            self._on_share_result, Qt.ConnectionType.QueuedConnection
+        )
         self.sig_member_share_result.connect(
             self._on_member_share_result, Qt.ConnectionType.QueuedConnection
         )
@@ -389,15 +396,15 @@ class ViewerApp(QObject):
         self._telemetry_timer.stop()
         if self._hotkeys is not None:
             self._hotkeys.stop()
-        for toast in list(self._invite_toasts):
-            try:
-                toast.close()
-            except Exception:
-                pass
-        self._invite_toasts.clear()
-        self.panel.clear_share_invites()
+        self._share_controller.shutdown()
+        self._invite_manager.clear()
         self.controller.shutdown()
         self._worker_pool.shutdown(wait=False, cancel_futures=True)
+
+    @property
+    def _invite_toasts(self) -> list[ShareInviteToast]:
+        """兼容外部与测试访问当前可见的悬浮邀请条列表。"""
+        return self._invite_manager.visible_toasts()
 
     # ------------------------- 后台工作池调度辅助 -------------------------
 
@@ -418,32 +425,48 @@ class ViewerApp(QObject):
         except RuntimeError:
             pass
 
-    def _dispatch_share_health(self, ch: Channel) -> None:
+    def _dispatch_share_health(self, channels: list[Channel]) -> None:
+        if not channels:
+            return
         with self._io_lock:
             if "share_health" in self._in_flight_actions:
                 return
             self._in_flight_actions.add("share_health")
 
         def _work() -> None:
-            err: str | None = None
-            try:
-                err = ch.check_share_health()
-            except Exception as exc:
-                err = str(exc)
-            self._safe_emit(self.sig_share_health_result, ch, err)
+            crashes: list[tuple[Channel, str]] = []
+            for ch in channels:
+                err: str | None = None
+                try:
+                    err = ch.check_share_health()
+                except Exception as exc:
+                    err = str(exc)
+                if isinstance(err, str) and err:
+                    crashes.append((ch, err))
+            self._safe_emit(self.sig_share_health_result, crashes)
 
         if not self._submit_io(_work):
             with self._io_lock:
                 self._in_flight_actions.discard("share_health")
 
-    def _on_share_health_result(self, ch_obj: object, err_obj: object) -> None:
+    def _on_share_health_result(self, crashes_obj: object) -> None:
         with self._io_lock:
             self._in_flight_actions.discard("share_health")
-        if self._shutting_down or self.controller.active_channel is not ch_obj:
+        if self._shutting_down or not isinstance(crashes_obj, list):
             return
-        if isinstance(err_obj, str) and err_obj:
-            self.panel.set_share_state(False)
-            self.panel.set_status("本机屏幕共享已停止：%s" % err_obj, error=True)
+        active = self.controller.active_channel
+        for item in crashes_obj:
+            if not isinstance(item, tuple) or len(item) != 2:
+                continue
+            ch_obj, err_obj = item
+            if not isinstance(err_obj, str) or not err_obj:
+                continue
+            if active is ch_obj:
+                self.panel.set_share_state(False, pending=False)
+                self.panel.set_status("本机屏幕共享已停止：%s" % err_obj, error=True)
+            else:
+                ch_name = str(getattr(ch_obj, "name", "") or "后台频道")
+                self.panel.set_status("频道「%s」屏幕共享已停止：%s" % (ch_name, err_obj), error=True)
 
     def _enqueue_source_request(
         self,
@@ -545,6 +568,18 @@ class ViewerApp(QObject):
         self._refresh_room(ch)
         self.panel.set_status("%s%s" % (prefix, "房主画面" if target == "local" else target))
 
+    def _sync_active_share_state(self) -> None:
+        """按当前活跃频道的在途请求或实际快照同步共享按钮状态。"""
+        active = self.controller.active_channel
+        if active is None:
+            self.panel.set_share_state(False, pending=False)
+            return
+        pending_target = self._share_controller.pending_target(active)
+        if pending_target is not None:
+            self.panel.set_share_state(pending_target, pending=True)
+        else:
+            self.panel.set_share_state(active.snapshot().sharing, pending=False)
+
     def _dispatch_set_share(
         self,
         ch: Channel,
@@ -552,61 +587,61 @@ class ViewerApp(QObject):
         *,
         requester: str = "",
     ) -> None:
+        req_id = self._share_controller.request_share(ch, enabled, requester=requester)
+        if req_id is None:
+            return
         with self._io_lock:
-            if "share_toggle" in self._in_flight_actions:
-                return
             self._in_flight_actions.add("share_toggle")
-        self.panel.set_share_busy(True)
-
-        def _work() -> None:
-            ok = False
-            msg = ""
-            try:
-                res: Any = ch.set_share(enabled)
-                if isinstance(res, tuple) and len(res) == 2:
-                    ok, msg = bool(res[0]), str(res[1])
-                else:
-                    ok, msg = True, ""
-            except Exception as exc:
-                ok, msg = False, "切换屏幕共享失败：%s" % exc
-            self._safe_emit(self.sig_share_result, ch, enabled, ok, msg, requester)
-
-        if not self._submit_io(_work):
-            with self._io_lock:
-                self._in_flight_actions.discard("share_toggle")
-            self.panel.set_share_busy(False)
+        if self.controller.active_channel is ch:
+            self.panel.set_share_state(enabled, pending=True)
 
     def _on_share_result(
         self,
         ch_obj: object,
-        enabled: bool,
+        req_id: int,
         ok: bool,
         msg: str,
-        requester: str,
     ) -> None:
-        with self._io_lock:
-            self._in_flight_actions.discard("share_toggle")
-        self.panel.set_share_busy(False)
+        is_current, enabled, requester = self._share_controller.consume_result(ch_obj, req_id)
+        if not self._share_controller.has_in_flight():
+            with self._io_lock:
+                self._in_flight_actions.discard("share_toggle")
         if self._shutting_down:
             return
-        active = self.controller.active_channel
-        if requester:
-            # 邀请场景在有频道列表时需确认目标频道仍是当前活跃频道
-            if self.controller.channels and active is not ch_obj:
-                return
-        elif active is not ch_obj:
+        if not is_current:
+            self._sync_active_share_state()
             return
+
+        if ok and enabled:
+            self._invite_manager.dismiss_channel(ch_obj)
+
+        active = self.controller.active_channel
+        if active is not ch_obj:
+            # 目标频道不是当前活跃频道：绝不改动当前频道的共享按钮，仅同步活跃频道快照
+            self._sync_active_share_state()
+            if requester:
+                ch_name = str(getattr(ch_obj, "name", "") or "")
+                if ok:
+                    if ch_name:
+                        self.panel.set_status("已在频道「%s」应 %s 邀请开启屏幕共享" % (ch_name, requester))
+                    else:
+                        self.panel.set_status("已应 %s 邀请开启屏幕共享" % requester)
+                else:
+                    self.panel.set_status(msg or "屏幕共享操作失败", error=True)
+            return
+
         if ok:
-            self.panel.set_share_state(enabled)
+            self.panel.set_share_state(enabled, pending=False)
             if requester:
                 self.panel.set_status("已应 %s 邀请开启屏幕共享" % requester)
             else:
                 self.panel.set_status("已开启本机屏幕共享" if enabled else "已停止本机屏幕共享")
         else:
-            actual = bool(getattr(ch_obj, "share_enabled", False)) and bool(
-                getattr(ch_obj, "share_alive", False)
+            actual = (
+                getattr(ch_obj, "share_enabled", False) is True
+                and getattr(ch_obj, "share_alive", False) is True
             )
-            self.panel.set_share_state(actual)
+            self.panel.set_share_state(actual, pending=False)
             self.panel.set_status(msg or "屏幕共享操作失败", error=True)
 
     def _on_member_share_result(self, ch_obj: object, ok: bool, err_msg: str) -> None:
@@ -652,9 +687,11 @@ class ViewerApp(QObject):
         self.controller.drain_ui_queue()
         self._process_cert_confirm_requests()
         self._process_cred_requests()
+        channels = list(self.controller.channels)
+        if channels:
+            self._dispatch_share_health(channels)
         active = self.controller.active_channel
         if active is not None:
-            self._dispatch_share_health(active)
             self._render_active_frame(active)
         self._refresh_channels_and_overlay_text()
 
@@ -801,44 +838,13 @@ class ViewerApp(QObject):
         self.panel.set_status(msg, error=error)
 
     def _show_share_invite(self, ch: Channel, requester: str) -> None:
-        self._invite_seq += 1
-        invite_id = "invite:%d" % self._invite_seq
-        settled = False
-        toast_ref: list[ShareInviteToast] = []
+        self._invite_manager.push_invite(ch, requester)
 
-        def _cleanup() -> None:
-            self.panel.dismiss_share_invite(invite_id)
-            if toast_ref:
-                toast = toast_ref[0]
-                if toast in self._invite_toasts:
-                    self._invite_toasts.remove(toast)
-                try:
-                    toast.close()
-                except Exception:
-                    pass
+    def _on_invite_accepted(self, ch: Channel, requester: str) -> None:
+        self._dispatch_set_share(ch, True, requester=requester)
 
-        def _accept() -> None:
-            nonlocal settled
-            if settled:
-                return
-            settled = True
-            _cleanup()
-            self._dispatch_set_share(ch, True, requester=requester)
-
-        def _decline() -> None:
-            nonlocal settled
-            if settled:
-                return
-            settled = True
-            _cleanup()
-            self.panel.set_status("已婉拒 %s 的共享请求" % requester)
-
-        # 同步在控制台镜像可聚焦横幅，确保不抢游戏焦点的同时支持纯键盘响应
-        self.panel.add_share_invite(invite_id, requester, ch.name, _accept, _decline)
-        toast = ShareInviteToast(requester, ch.name, _accept, _decline)
-        toast_ref.append(toast)
-        self._invite_toasts.append(toast)
-        toast.show_corner()
+    def _on_invite_declined(self, _ch: Channel, requester: str) -> None:
+        self.panel.set_status("已婉拒 %s 的共享请求" % requester)
 
     def _on_hotkeys_ready(self, registered: set[str], failed: list[str]) -> None:
         failed_list = list(failed)
@@ -870,6 +876,7 @@ class ViewerApp(QObject):
     def _on_select_channel(self, index: int) -> None:
         ch = self.controller.switch_channel(index)
         self._last_drawn_serial = (-1, -1)
+        self._sync_active_share_state()
         self._refresh_all_views()
         if ch is not None:
             self.panel.set_status("已切换到频道「%s」" % ch.name)
@@ -885,6 +892,7 @@ class ViewerApp(QObject):
             self.panel.set_status(str(exc), error=True)
             return
         self._last_drawn_serial = (-1, -1)
+        self._sync_active_share_state()
         self._refresh_all_views()
         self.panel.set_status("已加入频道「%s」(%s)" % (name, addr))
 
@@ -894,6 +902,11 @@ class ViewerApp(QObject):
             return
         ch_id = id(removed)
         remove_key = ("remove", ch_id)
+        self._share_controller.invalidate_channel(removed)
+        self._invite_manager.dismiss_channel(removed)
+        if not self._share_controller.has_in_flight():
+            with self._io_lock:
+                self._in_flight_actions.discard("share_toggle")
         with self._io_lock:
             if remove_key in self._in_flight_actions:
                 return
@@ -901,6 +914,7 @@ class ViewerApp(QObject):
             self._pending_source_reqs.pop(ch_id, None)
             self._source_gen.pop(ch_id, None)
         self._last_drawn_serial = (-1, -1)
+        self._sync_active_share_state()
         self._refresh_all_views()
         self.panel.set_status("已移除频道「%s」" % removed.name)
 
@@ -1069,10 +1083,12 @@ class ViewerApp(QObject):
         if action == "prev_channel":
             self.controller.step_channel(-1)
             self._last_drawn_serial = (-1, -1)
+            self._sync_active_share_state()
             self._refresh_all_views()
         elif action == "next_channel":
             self.controller.step_channel(1)
             self._last_drawn_serial = (-1, -1)
+            self._sync_active_share_state()
             self._refresh_all_views()
         elif action == "prev_source":
             self._step_source(-1)
