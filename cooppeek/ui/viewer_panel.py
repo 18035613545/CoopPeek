@@ -23,12 +23,14 @@ from cooppeek.ui import tokens as T
 from cooppeek.ui.widgets import (
     ChannelRailButton,
     EmptyStateCard,
+    IconButton,
     MemberRow,
     PillBadge,
     SectionCard,
     SourceRow,
     ToggleSwitch,
     VideoCanvas,
+    bind_accessible_label,
 )
 from cooppeek.viewer.channel import ChannelSnapshot
 from cooppeek.viewer.controller import ALPHA_MAX, ALPHA_MIN, LAYOUT_PRESETS, WIDTH_MAX, WIDTH_MIN
@@ -119,19 +121,23 @@ class ViewerPanelWindow(QWidget):
         rail_scroll.setWidget(rail_container)
         rail_lay.addWidget(rail_scroll, 1)
 
-        add_btn = QPushButton("+", rail)
-        add_btn.setProperty("variant", "rail-icon")
-        add_btn.setFixedSize(38, 38)
-        add_btn.setToolTip("加入房间 / 添加频道")
-        add_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        add_btn = IconButton(
+            "+",
+            "加入房间 / 添加频道",
+            variant="rail-icon",
+            fixed_size=(38, 38),
+            parent=rail,
+        )
         add_btn.clicked.connect(self.sig_add_channel.emit)
         rail_lay.addWidget(add_btn, alignment=Qt.AlignmentFlag.AlignHCenter)
 
-        about_btn = QPushButton("?", rail)
-        about_btn.setProperty("variant", "ghost")
-        about_btn.setFixedSize(34, 30)
-        about_btn.setToolTip("关于 CoopPeek")
-        about_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        about_btn = IconButton(
+            "?",
+            "关于 CoopPeek",
+            variant="ghost",
+            fixed_size=(34, 30),
+            parent=rail,
+        )
         about_btn.clicked.connect(self.sig_open_about.emit)
         rail_lay.addWidget(about_btn, alignment=Qt.AlignmentFlag.AlignHCenter)
 
@@ -310,32 +316,46 @@ class ViewerPanelWindow(QWidget):
             preset_row.addWidget(btn, 1)
         layout_card.body.addLayout(preset_row)
 
+        self._width_slider = QSlider(Qt.Orientation.Horizontal, layout_card)
+        self._width_slider.setRange(WIDTH_MIN, WIDTH_MAX)
+        self._width_slider.setValue(480)
+        self._width_slider.valueChanged.connect(self._on_width_slider)
+
         w_row = QHBoxLayout()
-        w_row.addWidget(QLabel("显示宽度", layout_card))
+        w_row.addWidget(
+            bind_accessible_label(
+                "显示宽度",
+                self._width_slider,
+                description="调节悬浮窗显示宽度（像素）",
+                parent=layout_card,
+            )
+        )
         self._width_val = QLabel("480 px", layout_card)
         self._width_val.setProperty("role", "mono")
         w_row.addStretch(1)
         w_row.addWidget(self._width_val)
         layout_card.body.addLayout(w_row)
-
-        self._width_slider = QSlider(Qt.Orientation.Horizontal, layout_card)
-        self._width_slider.setRange(WIDTH_MIN, WIDTH_MAX)
-        self._width_slider.setValue(480)
-        self._width_slider.valueChanged.connect(self._on_width_slider)
         layout_card.body.addWidget(self._width_slider)
-
-        a_row = QHBoxLayout()
-        a_row.addWidget(QLabel("不透明度", layout_card))
-        self._alpha_val = QLabel("90%", layout_card)
-        self._alpha_val.setProperty("role", "mono")
-        a_row.addStretch(1)
-        a_row.addWidget(self._alpha_val)
-        layout_card.body.addLayout(a_row)
 
         self._alpha_slider = QSlider(Qt.Orientation.Horizontal, layout_card)
         self._alpha_slider.setRange(int(round(ALPHA_MIN * 100)), int(round(ALPHA_MAX * 100)))
         self._alpha_slider.setValue(90)
         self._alpha_slider.valueChanged.connect(self._on_alpha_slider)
+
+        a_row = QHBoxLayout()
+        a_row.addWidget(
+            bind_accessible_label(
+                "不透明度",
+                self._alpha_slider,
+                description="调节悬浮窗不透明度（百分比）",
+                parent=layout_card,
+            )
+        )
+        self._alpha_val = QLabel("90%", layout_card)
+        self._alpha_val.setProperty("role", "mono")
+        a_row.addStretch(1)
+        a_row.addWidget(self._alpha_val)
+        layout_card.body.addLayout(a_row)
         layout_card.body.addWidget(self._alpha_slider)
         grid.addWidget(layout_card, 1)
 
