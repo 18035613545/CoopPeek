@@ -43,6 +43,100 @@ _PILL_STYLE: dict[str, tuple[str, str]] = {
     "error": (T.TONE_ERROR_BG, T.STATUS_ERROR),
 }
 
+_CHANNEL_STATUS_TEXT: dict[str, str] = {
+    "online": "在线",
+    "ok": "在线",
+    "receiving": "在线接收中",
+    "busy": "连接中",
+    "connecting": "正在连接",
+    "warn": "连接波动",
+    "error": "连接异常",
+    "offline": "离线",
+    "disconnected": "已断开",
+}
+
+
+def bind_accessible_label(
+    label_text: str,
+    widget: QWidget,
+    *,
+    description: str = "",
+    accessible_name: str = "",
+    role: str = "",
+    parent: QWidget | None = None,
+) -> QLabel:
+    """创建可见标签并绑定无障碍名称/说明（QLabel.setBuddy + setAccessibleName/Description）。"""
+    label = QLabel(label_text, parent if parent is not None else widget.parentWidget())
+    if role:
+        label.setProperty("role", role)
+    label.setBuddy(widget)
+    name = (accessible_name or label_text.rstrip(":：")).strip()
+    if name:
+        widget.setAccessibleName(name)
+    if description:
+        widget.setAccessibleDescription(description)
+    return label
+
+
+class LabeledField(QWidget):
+    """纵向「可见标签 + 输入控件」组合容器，防止紧凑横向行内标签缺失或被裁剪。"""
+
+    def __init__(
+        self,
+        label_text: str,
+        widget: QWidget,
+        *,
+        description: str = "",
+        accessible_name: str = "",
+        label_role: str = "",
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setProperty("role", "transparent")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(4)
+        self.label = bind_accessible_label(
+            label_text,
+            widget,
+            description=description,
+            accessible_name=accessible_name,
+            role=label_role,
+            parent=self,
+        )
+        self.widget = widget
+        lay.addWidget(self.label)
+        lay.addWidget(widget)
+
+
+class IconButton(QPushButton):
+    """图标或符号按钮：强制提供描述性无障碍名称，避免屏幕阅读器仅朗读 `+`/`?` 等符号。"""
+
+    def __init__(
+        self,
+        icon_text: str,
+        accessible_name: str,
+        *,
+        tooltip: str = "",
+        variant: str = "",
+        fixed_size: tuple[int, int] | None = None,
+        description: str = "",
+        parent: QWidget | None = None,
+    ) -> None:
+        name = accessible_name.strip()
+        if not name:
+            raise ValueError("IconButton 必须提供非空的 accessible_name")
+        super().__init__(icon_text, parent)
+        self.setAccessibleName(name)
+        if description:
+            self.setAccessibleDescription(description)
+        self.setToolTip(tooltip or name)
+        if variant:
+            self.setProperty("variant", variant)
+        if fixed_size is not None:
+            self.setFixedSize(fixed_size[0], fixed_size[1])
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
 
 class StatusDot(QWidget):
     """抗锯齿状态圆点，用于频道轨、成员在线态与服务指示。"""
@@ -145,6 +239,8 @@ class ChannelRailButton(QWidget):
         self.setFixedSize(T.ICON_RAIL_W - 2, 46)
         self.setToolTip(tooltip)
 
+        self._label = label.strip() or "未命名频道"
+        self._status = status
         self._active = active
         self._indicator = QFrame(self)
         self._indicator.setFixedSize(3, 24 if active else 0)
@@ -166,8 +262,17 @@ class ChannelRailButton(QWidget):
         self._dot = StatusDot(status, size=8, parent=self)
         self._dot.move(39, 32)
         self._dot.raise_()
+        self._refresh_accessible_name()
+
+    def _refresh_accessible_name(self) -> None:
+        status_text = _CHANNEL_STATUS_TEXT.get(self._status, self._status or "未知状态")
+        suffix = "（当前频道）" if self._active else ""
+        acc_name = "%s · %s%s" % (self._label, status_text, suffix)
+        self.setAccessibleName(acc_name)
+        self._btn.setAccessibleName(acc_name)
 
     def set_state(self, status: str, active: bool, tooltip: str = "") -> None:
+        self._status = status
         self._active = active
         self._indicator.setFixedHeight(24 if active else 0)
         self._btn.setProperty("active", "true" if active else "false")
@@ -177,6 +282,7 @@ class ChannelRailButton(QWidget):
         if tooltip:
             self.setToolTip(tooltip)
             self._btn.setToolTip(tooltip)
+        self._refresh_accessible_name()
 
 
 class SourceRow(QFrame):

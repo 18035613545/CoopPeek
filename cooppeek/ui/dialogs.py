@@ -26,7 +26,7 @@ from cooppeek.core.update import open_url
 from cooppeek.protocol.auth import AccountStore
 from cooppeek.protocol.invite import InviteError, parse_invite
 from cooppeek.ui import tokens as T
-from cooppeek.ui.widgets import PillBadge
+from cooppeek.ui.widgets import LabeledField, PillBadge, bind_accessible_label
 
 
 class LoginDialog(QDialog):
@@ -68,42 +68,77 @@ class LoginDialog(QDialog):
         lay.addWidget(self._err)
 
         self._tabs = QTabWidget(self)
-        self._login_user = QLineEdit(initial_user, self)
+        login_tab = QWidget(self)
+        login_tab.setProperty("role", "tab-body")
+        self._login_user = QLineEdit(initial_user, login_tab)
         self._login_user.setPlaceholderText("输入用户名")
-        self._login_pwd = QLineEdit(self)
+        self._login_pwd = QLineEdit(login_tab)
         self._login_pwd.setEchoMode(QLineEdit.EchoMode.Password)
         self._login_pwd.setPlaceholderText("输入密码")
 
-        login_tab = QWidget(self)
-        login_tab.setProperty("role", "tab-body")
         ll = QVBoxLayout(login_tab)
         ll.setContentsMargins(14, 14, 14, 14)
         ll.setSpacing(8)
-        ll.addWidget(QLabel("用户名", login_tab))
+        ll.addWidget(
+            bind_accessible_label(
+                "用户名",
+                self._login_user,
+                description="输入已授权观看账号的用户名",
+                parent=login_tab,
+            )
+        )
         ll.addWidget(self._login_user)
-        ll.addWidget(QLabel("密码", login_tab))
+        ll.addWidget(
+            bind_accessible_label(
+                "密码",
+                self._login_pwd,
+                description="输入对应账号的登录密码",
+                parent=login_tab,
+            )
+        )
         ll.addWidget(self._login_pwd)
         self._tabs.addTab(login_tab, "登录")
 
-        self._reg_user = QLineEdit(initial_user, self)
+        reg_tab = QWidget(self)
+        reg_tab.setProperty("role", "tab-body")
+        self._reg_user = QLineEdit(initial_user, reg_tab)
         self._reg_user.setPlaceholderText("设置新用户名（1~32 字符）")
-        self._reg_pwd = QLineEdit(self)
+        self._reg_pwd = QLineEdit(reg_tab)
         self._reg_pwd.setEchoMode(QLineEdit.EchoMode.Password)
         self._reg_pwd.setPlaceholderText("设置密码")
-        self._reg_pwd2 = QLineEdit(self)
+        self._reg_pwd2 = QLineEdit(reg_tab)
         self._reg_pwd2.setEchoMode(QLineEdit.EchoMode.Password)
         self._reg_pwd2.setPlaceholderText("再次确认密码")
 
-        reg_tab = QWidget(self)
-        reg_tab.setProperty("role", "tab-body")
         rl = QVBoxLayout(reg_tab)
         rl.setContentsMargins(14, 14, 14, 14)
         rl.setSpacing(8)
-        rl.addWidget(QLabel("用户名", reg_tab))
+        rl.addWidget(
+            bind_accessible_label(
+                "用户名",
+                self._reg_user,
+                description="设置新用户名（1~32 字符）",
+                parent=reg_tab,
+            )
+        )
         rl.addWidget(self._reg_user)
-        rl.addWidget(QLabel("密码", reg_tab))
+        rl.addWidget(
+            bind_accessible_label(
+                "密码",
+                self._reg_pwd,
+                description="设置新账号登录密码",
+                parent=reg_tab,
+            )
+        )
         rl.addWidget(self._reg_pwd)
-        rl.addWidget(QLabel("确认密码", reg_tab))
+        rl.addWidget(
+            bind_accessible_label(
+                "确认密码",
+                self._reg_pwd2,
+                description="再次输入密码以确认一致",
+                parent=reg_tab,
+            )
+        )
         rl.addWidget(self._reg_pwd2)
         self._tabs.addTab(reg_tab, "注册新账号")
         lay.addWidget(self._tabs)
@@ -170,10 +205,17 @@ class QuickJoinDialog(QDialog):
         hint.setWordWrap(True)
         lay.addWidget(hint)
 
-        lay.addWidget(QLabel("邀请码或地址", self))
         self._input = QLineEdit(self)
         self._input.setPlaceholderText("粘贴 CP3:xxxx 或输入 host:port")
         self._input.textChanged.connect(self._on_input_changed)
+        lay.addWidget(
+            bind_accessible_label(
+                "邀请码或地址",
+                self._input,
+                description="粘贴房主分享的 CP3: 邀请码，或直接填写服务器地址（如 frp.example.com:20001）",
+                parent=self,
+            )
+        )
         lay.addWidget(self._input)
 
         self._preview = QLabel("", self)
@@ -181,9 +223,16 @@ class QuickJoinDialog(QDialog):
         self._preview.setVisible(False)
         lay.addWidget(self._preview)
 
-        lay.addWidget(QLabel("频道备注名（可选）", self))
         self._name = QLineEdit(self)
         self._name.setPlaceholderText("如：周末开黑小队")
+        lay.addWidget(
+            bind_accessible_label(
+                "频道备注名（可选）",
+                self._name,
+                description="可选显示名称，如：周末开黑小队",
+                parent=self,
+            )
+        )
         lay.addWidget(self._name)
 
         self._err = QLabel("", self)
@@ -274,26 +323,42 @@ class AccountsDialog(QDialog):
         lay.setContentsMargins(20, 18, 20, 18)
         lay.setSpacing(10)
 
-        hdr = QLabel("已授权观看账号", self)
-        hdr.setProperty("role", "title")
-        lay.addWidget(hdr)
-
         self._list = QListWidget(self)
+        hdr = bind_accessible_label(
+            "已授权观看账号",
+            self._list,
+            description="已获准连接此共享端的观看者账号列表",
+            role="title",
+            parent=self,
+        )
+        lay.addWidget(hdr)
         lay.addWidget(self._list, 1)
 
         add_row = QHBoxLayout()
         add_row.setSpacing(8)
         self._user_in = QLineEdit(self)
-        self._user_in.setPlaceholderText("用户名")
+        self._user_in.setPlaceholderText("输入新用户名")
         self._pwd_in = QLineEdit(self)
         self._pwd_in.setEchoMode(QLineEdit.EchoMode.Password)
-        self._pwd_in.setPlaceholderText("密码")
+        self._pwd_in.setPlaceholderText("输入登录密码")
+        user_field = LabeledField(
+            "用户名",
+            self._user_in,
+            description="新增授权观看账号的用户名",
+            parent=self,
+        )
+        pwd_field = LabeledField(
+            "密码",
+            self._pwd_in,
+            description="新增授权观看账号的登录密码",
+            parent=self,
+        )
         add_btn = QPushButton("添加", self)
         add_btn.setProperty("variant", "primary")
         add_btn.clicked.connect(self._on_add)
-        add_row.addWidget(self._user_in, 1)
-        add_row.addWidget(self._pwd_in, 1)
-        add_row.addWidget(add_btn)
+        add_row.addWidget(user_field, 1)
+        add_row.addWidget(pwd_field, 1)
+        add_row.addWidget(add_btn, 0, Qt.AlignmentFlag.AlignBottom)
         lay.addLayout(add_row)
 
         self._msg = QLabel("", self)
