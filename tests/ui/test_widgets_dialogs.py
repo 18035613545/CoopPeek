@@ -5,6 +5,7 @@ import copy
 import os
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -26,6 +27,7 @@ from PySide6.QtWidgets import (
 )
 
 from cooppeek.core.constants import DEFAULT_CONFIG
+from cooppeek.core.update import RELEASES_URL
 from cooppeek.host.runtime import HostRuntime
 from cooppeek.protocol.auth import AccountStore
 from cooppeek.protocol.invite import make_invite
@@ -41,6 +43,7 @@ from cooppeek.ui.dialogs import (
 from cooppeek.ui.host_console import HostConsoleWindow
 from cooppeek.ui.overlay import OverlayWindow
 from cooppeek.ui.theme import build_qss
+from cooppeek.ui.viewer_app import ViewerApp
 from cooppeek.ui.viewer_panel import ViewerPanelWindow
 from cooppeek.ui.widgets import (
     AccessibilityAnnouncer,
@@ -110,6 +113,57 @@ class TestDialogsAndPanels(unittest.TestCase):
         dlg = AboutDialog(version="3.0.0")
         self.addCleanup(dlg.close)
         self.assertIn("联机一眼", dlg.windowTitle())
+
+    def test_about_dialog_callers_use_canonical_releases_url(self) -> None:
+        # 1. ViewerApp._on_open_about
+        with patch("cooppeek.ui.viewer_app.AboutDialog") as mock_about:
+            dummy_viewer = SimpleNamespace(panel=None)
+            ViewerApp._on_open_about(dummy_viewer)  # type: ignore[arg-type]
+            mock_about.assert_called_once()
+            self.assertEqual(
+                mock_about.call_args.kwargs["links"],
+                [("GitHub 发布页", RELEASES_URL)],
+            )
+            mock_about.return_value.exec.assert_called_once_with()
+
+        # 2. HostConsoleWindow._on_open_about
+        win = HostConsoleWindow(runtime=None, monitors=["0: 全部屏幕 (1920x1080)"])
+        self.addCleanup(win.close)
+        with patch("cooppeek.ui.host_console.AboutDialog") as mock_about:
+            win._on_open_about()
+            mock_about.assert_called_once()
+            self.assertEqual(
+                mock_about.call_args.kwargs["links"],
+                [("GitHub 发布页", RELEASES_URL)],
+            )
+            self.assertIs(mock_about.call_args.kwargs["parent"], win)
+            mock_about.return_value.exec.assert_called_once_with()
+
+        # 3. scripts.ui_shots.shot_about_dialog
+        from scripts import ui_shots
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        with (
+            patch("cooppeek.ui.dialogs.AboutDialog") as mock_about,
+            patch.object(ui_shots, "_save", return_value=True) as mock_save,
+        ):
+            self.assertTrue(ui_shots.shot_about_dialog(tmp.name))
+            mock_about.assert_called_once()
+            self.assertEqual(
+                mock_about.call_args.kwargs["links"],
+                [("GitHub 发布页", RELEASES_URL)],
+            )
+            mock_save.assert_called_once()
+
+        # 4. 点击关于对话框发布页按钮应打开 canonical RELEASES_URL
+        dlg = AboutDialog(version="3.0.0", links=[("GitHub 发布页", RELEASES_URL)])
+        self.addCleanup(dlg.close)
+        release_btns = [b for b in dlg.findChildren(QPushButton) if b.text() == "GitHub 发布页"]
+        self.assertEqual(len(release_btns), 1)
+        with patch("cooppeek.ui.dialogs.open_url") as mock_open:
+            release_btns[0].click()
+            mock_open.assert_called_once_with(RELEASES_URL)
 
     def test_viewer_panel_empty_and_populated_and_signal_blocking(self) -> None:
         panel = ViewerPanelWindow()
@@ -665,7 +719,7 @@ class TestAccessibilityLabeling(unittest.TestCase):
         win = HostConsoleWindow(runtime=None, monitors=["0: 全部屏幕 (1920x1080)"])
         self.addCleanup(win.close)
         n_forms, _ = self._assert_container_accessible(win)
-        self.assertEqual(n_forms, 16)
+        self.assertEqual(n_forms, 17)
         self.assertEqual(win._room_name_in.accessibleName(), "房间名")
         self.assertEqual(win._public_addr_in.accessibleName(), "公网或局域网地址")
         self.assertIn("像素", win._reg_x.accessibleName())

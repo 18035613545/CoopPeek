@@ -77,6 +77,20 @@ class TestPackagingContracts(unittest.TestCase):
             txt = path.read_text(encoding="utf-8")
             self.assertIsNone(pattern.search(txt), "生产代码中残留 tkinter 引用: %s" % path)
 
+    def test_zero_legacy_teamview_url_in_active_code(self) -> None:
+        targets = [ROOT / "scripts" / "ui_shots.py"]
+        for dirpath, _dirs, filenames in os.walk(ROOT / "cooppeek"):
+            for fn in filenames:
+                if fn.endswith(".py"):
+                    targets.append(Path(dirpath) / fn)
+        for path in targets:
+            txt = path.read_text(encoding="utf-8")
+            self.assertNotIn(
+                "dly2303/teamview",
+                txt,
+                "活跃源码或截图脚本中残留旧仓库发布页地址: %s" % path,
+            )
+
     def test_ci_test_workflow_is_read_only_and_free_of_release_packaging(self) -> None:
         wf = (ROOT / ".github" / "workflows" / "test.yml").read_text(encoding="utf-8")
         self.assertRegex(wf, r"(?m)^permissions:\s*\n\s+contents:\s*read\s*$")
@@ -148,6 +162,45 @@ class TestPackagingContracts(unittest.TestCase):
                     stripped,
                     "run 单行命令禁止直接插值 github.ref_name: %s" % line,
                 )
+
+    def test_workflows_pin_actions_to_full_commit_shas(self) -> None:
+        wf_dir = ROOT / ".github" / "workflows"
+        wf_files = sorted(wf_dir.glob("*.yml"))
+        self.assertGreaterEqual(len(wf_files), 2)
+        uses_re = re.compile(r"^\s*-?\s*uses:\s*([^\s#]+)(.*)$")
+        sha_re = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
+        for wf_path in wf_files:
+            found_uses = 0
+            for lineno, line in enumerate(wf_path.read_text(encoding="utf-8").splitlines(), 1):
+                match = uses_re.match(line)
+                if not match:
+                    continue
+                found_uses += 1
+                ref = match.group(1)
+                self.assertRegex(
+                    ref,
+                    sha_re,
+                    "%s:%d 的 uses 未钉到 40 位 commit SHA: %s" % (wf_path.name, lineno, ref),
+                )
+            self.assertGreater(found_uses, 0, "%s 未包含任何 uses 步骤" % wf_path.name)
+
+    def test_release_workflow_pins_packaging_dependencies_and_dependabot_exists(self) -> None:
+        release_wf = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        # DXcam 必须钉到 40 位 commit SHA，comtypes 必须精确钉版本，innosetup 必须带 --version
+        self.assertRegex(
+            release_wf,
+            r"git\+https://github\.com/ra1nty/DXcam@[0-9a-f]{40}",
+        )
+        self.assertRegex(release_wf, r"\bcomtypes==\d+\.\d+(?:\.\d+)?\b")
+        self.assertRegex(
+            release_wf,
+            r"choco install innosetup\s+--version\s+6\.\d+(?:\.\d+)?\b",
+        )
+
+        dependabot = (ROOT / ".github" / "dependabot.yml").read_text(encoding="utf-8")
+        self.assertRegex(dependabot, r"(?m)^version:\s*2\s*$")
+        self.assertIn('package-ecosystem: "github-actions"', dependabot)
+        self.assertIn('interval: "weekly"', dependabot)
 
 
 if __name__ == "__main__":

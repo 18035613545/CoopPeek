@@ -1,12 +1,12 @@
 # E1（实现方案 §11.1）：默认回归进 CI。约定维持 run_tests.bat 的只匹配 test*.py
-# （e2e_*/soak_*/stress_* 不进 CI）。依赖显示环境的用例（Tk 根窗口）自带 SkipTest
-# 兜底，headless 上跳过、本机全量仍会跑。
+# （e2e_*/soak_*/stress_* 不进 CI）。PySide6 界面用例在无头环境下可离屏运行
+# （必要时以 QT_QPA_PLATFORM=offscreen 或跳过兜底），本机与 CI 均覆盖核心回归。
 # dist-022（2026-09-24）：单测步骤改为直接调用 run_tests.bat——命令口径只有这一处，不再内联
 # 复制（此前两处可各自漂移）。CI 上没有 conda/fps-screen 环境，用 TV_CI_NO_CONDA=1 让脚本
 # 退回 setup-python 的 python；本机不定义该变量，run_tests.bat 行为不变。
 # ruff/mypy 钉到本机实测版本（fps-screen 环境 ruff 0.16.8、base 环境 mypy 1.17.1）；mypy 配置
-# 在 pyproject.toml，E2 起配有但从未执行（G25），故新增执行步骤——随本批修复（common.py
-# 的 I001/B904/_msvcrt 赋值三处）后两道门在本机均为绿。
+# 在 pyproject.toml，严格检查 cooppeek 全包及根入口（host.py、viewer.py），与 ruff 一同作为
+# CI 门禁。
 #
 # P1-4/P1-5（2026-10-09）：ruff 的范围由「三个核心文件」扩到全部根模块。七轮自审漏掉的
 # 两处真 bug 都落在当时不检查的文件里（logger.py 的 F821、host_ui.py 的 except 晚绑定闭包），
@@ -35,8 +35,8 @@ jobs:
   unit:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.10"
           cache: pip

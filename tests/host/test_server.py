@@ -11,13 +11,27 @@ import time
 import unittest
 from unittest.mock import patch
 
-from cooppeek.core.constants import DEFAULT_CONFIG, MAX_CTRL_PAYLOAD, MSG_CTRL, PROTOCOL_VERSION
+import numpy as np
+
+from cooppeek.core.constants import (
+    CODEC_H264,
+    DEFAULT_CONFIG,
+    MAX_CTRL_PAYLOAD,
+    MSG_CTRL,
+    MSG_VIDEO,
+    PROTOCOL_VERSION,
+    VIDEO_FLAG_KEY,
+)
 from cooppeek.host.client import ClientInfo
 from cooppeek.host.runtime import HostRuntime
 from cooppeek.host.server import (
     _accept_loop,
+    _capture_loop,
+    _demand_tick,
     _dispatch_ctrl,
+    _encode_loop,
     _perf_tick,
+    _send_loop,
     bind_listener,
     detect_lan_ipv4,
     handle_client,
@@ -28,11 +42,12 @@ from cooppeek.host.server import (
     rebind_listener,
     route_frame,
 )
-from cooppeek.media.pipeline import PipelineParams
+from cooppeek.media.pipeline import EncodedFrame, FrameEncoder, PipelineParams
 from cooppeek.protocol.auth import AccountStore, b64d, b64e, challenge_mac, derive_dk
 from cooppeek.protocol.framing import (
     client_handshake,
     pack_video,
+    peek_video_header,
     recv_msg,
     send_msg,
 )
@@ -216,6 +231,7 @@ class TestServerAuthAndRouting(unittest.TestCase):
     def _start_single_handler(
         self,
         rt: HostRuntime,
+        addr: tuple[str, int] = ("127.0.0.1", 40000),
     ) -> tuple[socket.socket, threading.Thread]:
         s_srv, s_cli = socket.socketpair()
         self.addCleanup(s_srv.close)
@@ -223,11 +239,33 @@ class TestServerAuthAndRouting(unittest.TestCase):
         s_cli.settimeout(3.0)
         th = threading.Thread(
             target=handle_client,
-            args=(s_srv, ("127.0.0.1", 40000), rt),
+            args=(s_srv, addr, rt),
             daemon=True,
         )
         th.start()
         return s_cli, th
+
+    def _login_once(
+        self,
+        sock: socket.socket,
+        user: str,
+        password: str | None,
+    ) -> dict:
+        proto = list(PROTOCOL_VERSION)
+        send_msg(sock, {"action": Act.CHAL.value, "mode": "login", "user": user, "proto": proto})
+        chal = recv_msg(sock, deadline=time.monotonic() + 3.0)
+        if chal.get("action") != Act.CHAL.value:
+            return chal
+        if password is None:
+            proof = b"\x00" * 32
+        else:
+            dk = derive_dk(password, chal["salt"], int(chal["iter"]))
+            proof = challenge_mac(dk, b64d(chal["nonce"]), user)
+        send_msg(
+            sock,
+            {"action": Act.AUTH_PROOF.value, "user": user, "proof": b64e(proof), "proto": proto},
+        )
+        return recv_msg(sock, deadline=time.monotonic() + 3.0)
 
     def test_v3_challenge_response_register_and_login(self) -> None:
         tmp = tempfile.TemporaryDirectory()
@@ -412,6 +450,153 @@ class TestServerAuthAndRouting(unittest.TestCase):
         for th in threads:
             th.join(timeout=2.0)
         self.assertEqual(rt._pending_count, 0)
+
+    def test_login_succeeds_after_typos_and_resets_failure_counter(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = AccountStore(os.path.join(tmp.name, "accounts.json"))
+        ok_reg, msg_reg = store.register("alice", "alice-pass")
+        self.assertTrue(ok_reg, msg_reg)
+
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["host"]["auth"]["enabled"] = True
+        rt = HostRuntime(cfg, accounts=store)
+        self.addCleanup(rt.shutdown)
+
+        # 连续 2 次误输密码后第 3 次输入正确凭据应正常登录并重置失败计数
+        cli1, th1 = self._start_single_handler(rt, ("127.0.0.1", 42001))
+        client_handshake(cli1)
+        for _ in range(2):
+            res_bad = self._login_once(cli1, "alice", None)
+            self.assertEqual(res_bad["action"], Act.AUTH_RESULT.value)
+            self.assertFalse(res_bad["ok"])
+            self.assertEqual(res_bad["msg"], "用户名或密码错误")
+
+        res_ok = self._login_once(cli1, "alice", "alice-pass")
+        self.assertTrue(res_ok["ok"], res_ok)
+        cli1.close()
+        th1.join(timeout=2.0)
+
+        # 登录成功后计数已清零，新连接再失败 4 次仍不会提前触发 5 次阈值锁定
+        cli2, th2 = self._start_single_handler(rt, ("127.0.0.1", 42002))
+        client_handshake(cli2)
+        for _ in range(4):
+            res_bad = self._login_once(cli2, "alice", None)
+            self.assertEqual(res_bad["action"], Act.AUTH_RESULT.value)
+            self.assertFalse(res_bad["ok"])
+            self.assertEqual(res_bad["msg"], "用户名或密码错误")
+        cli2.close()
+        th2.join(timeout=2.0)
+
+    def test_login_lockout_across_connections_and_recovery_after_cooldown(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = AccountStore(os.path.join(tmp.name, "accounts.json"))
+        self.assertTrue(store.register("alice", "alice-pass")[0])
+        self.assertTrue(store.register("bob", "bob-pass")[0])
+
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["host"]["auth"]["enabled"] = True
+        rt = HostRuntime(cfg, accounts=store)
+        self.addCleanup(rt.shutdown)
+
+        clock = [1000.0]
+        with patch("cooppeek.host.runtime.time.monotonic", side_effect=lambda: clock[0]):
+            # 连接 1 连续 4 次失败
+            cli1, th1 = self._start_single_handler(rt, ("127.0.0.1", 43001))
+            client_handshake(cli1)
+            for _ in range(4):
+                res = self._login_once(cli1, "alice", None)
+                self.assertFalse(res["ok"])
+                self.assertEqual(res["msg"], "用户名或密码错误")
+            cli1.close()
+            th1.join(timeout=2.0)
+
+            # 连接 2 第 5 次失败触发冷却锁定，随后同一连接的 CHAL 被拒绝并关闭连接
+            cli2, th2 = self._start_single_handler(rt, ("127.0.0.1", 43002))
+            client_handshake(cli2)
+            res5 = self._login_once(cli2, "alice", None)
+            self.assertFalse(res5["ok"])
+            self.assertEqual(res5["msg"], "用户名或密码错误")
+
+            res6 = self._login_once(cli2, "alice", None)
+            self.assertEqual(res6["action"], Act.AUTH_RESULT.value)
+            self.assertFalse(res6["ok"])
+            self.assertEqual(res6["msg"], "登录尝试过于频繁，请稍后再试")
+            self.assertEqual(cli2.recv(16), b"")
+            cli2.close()
+            th2.join(timeout=2.0)
+
+            # 新连接以 IPv4-mapped IPv6 地址尝试 alice 同样被拒绝
+            cli3, th3 = self._start_single_handler(rt, ("::ffff:127.0.0.1", 43003))
+            client_handshake(cli3)
+            res7 = self._login_once(cli3, "alice", "alice-pass")
+            self.assertEqual(res7["action"], Act.AUTH_RESULT.value)
+            self.assertFalse(res7["ok"])
+            self.assertEqual(res7["msg"], "登录尝试过于频繁，请稍后再试")
+            self.assertEqual(cli3.recv(16), b"")
+            cli3.close()
+            th3.join(timeout=2.0)
+
+            # 同回环地址（如 SakuraFrp 隧道）上的其他正常用户 bob 仍可登录
+            cli_bob, th_bob = self._start_single_handler(rt, ("127.0.0.1", 43004))
+            client_handshake(cli_bob)
+            res_bob = self._login_once(cli_bob, "bob", "bob-pass")
+            self.assertTrue(res_bob["ok"], res_bob)
+            cli_bob.close()
+            th_bob.join(timeout=2.0)
+
+            # 冷却窗口（15s）过期后，alice 恢复正常登录
+            clock[0] += 16.0
+            cli4, th4 = self._start_single_handler(rt, ("127.0.0.1", 43005))
+            client_handshake(cli4)
+            res_ok = self._login_once(cli4, "alice", "alice-pass")
+            self.assertTrue(res_ok["ok"], res_ok)
+            cli4.close()
+            th4.join(timeout=2.0)
+
+    def test_auth_proof_blocked_when_lockout_triggered_after_challenge(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = AccountStore(os.path.join(tmp.name, "accounts.json"))
+        self.assertTrue(store.register("alice", "alice-pass")[0])
+
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["host"]["auth"]["enabled"] = True
+        rt = HostRuntime(cfg, accounts=store)
+        self.addCleanup(rt.shutdown)
+
+        proto = list(PROTOCOL_VERSION)
+        cli, th = self._start_single_handler(rt, ("127.0.0.1", 44001))
+        client_handshake(cli)
+        # 在触发锁定前先拿到挑战
+        send_msg(cli, {"action": Act.CHAL.value, "mode": "login", "user": "alice", "proto": proto})
+        chal = recv_msg(cli, deadline=time.monotonic() + 3.0)
+        self.assertEqual(chal["action"], Act.CHAL.value)
+
+        # 另一并发路径触发锁定
+        for _ in range(5):
+            rt.auth_limiter.record_failure(("127.0.0.1", 44002), "alice")
+
+        # 已持有挑战的 AUTH_PROOF 须在调用 verify_login_proof 前即被拒绝并关闭连接
+        with patch.object(store, "verify_login_proof", wraps=store.verify_login_proof) as spy_verify:
+            send_msg(
+                cli,
+                {
+                    "action": Act.AUTH_PROOF.value,
+                    "user": "alice",
+                    "proof": b64e(b"\x00" * 32),
+                    "proto": proto,
+                },
+            )
+            res = recv_msg(cli, deadline=time.monotonic() + 3.0)
+            self.assertEqual(res["action"], Act.AUTH_RESULT.value)
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["msg"], "登录尝试过于频繁，请稍后再试")
+            self.assertEqual(cli.recv(16), b"")
+            self.assertEqual(spy_verify.call_count, 0)
+        cli.close()
+        th.join(timeout=2.0)
 
     def test_watch_reject_and_share_request_to_viewer_id(self) -> None:
         cfg = copy.deepcopy(DEFAULT_CONFIG)
@@ -727,6 +912,347 @@ class TestAcceptLoopQuotas(unittest.TestCase):
         self.assertEqual(rt.conn_count(), 0)
         self.assertEqual(rt._pending_count, 0)
         self.assertEqual(accepted_socks[0].fileno(), -1)
+
+    def test_rapid_brute_force_across_six_tcp_connections_is_throttled(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = AccountStore(os.path.join(tmp.name, "accounts.json"))
+        self.assertTrue(store.register("alice", "alice-pass")[0])
+
+        rt, servers, port = self._make_runtime_and_listener(max_clients=8)
+        rt.accounts = store
+        accept_th = threading.Thread(
+            target=_accept_loop,
+            args=(servers, rt),
+            name="host-accept-test",
+            daemon=True,
+        )
+        accept_th.start()
+        self.addCleanup(accept_th.join, 2.0)
+        self.addCleanup(rt.stop_event.set)
+
+        throttled_msgs: list[str] = []
+        with patch.object(store, "verify_login_proof", wraps=store.verify_login_proof) as spy_verify:
+            for _conn_idx in range(6):
+                sock = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+                try:
+                    client_handshake(sock, deadline=time.monotonic() + 5.0)
+                    for _ in range(4):
+                        send_msg(
+                            sock,
+                            {
+                                "action": Act.CHAL.value,
+                                "mode": "login",
+                                "user": "alice",
+                                "proto": list(PROTOCOL_VERSION),
+                            },
+                        )
+                        chal = recv_msg(sock, deadline=time.monotonic() + 5.0)
+                        if chal.get("action") != Act.CHAL.value:
+                            self.assertEqual(chal.get("action"), Act.AUTH_RESULT.value)
+                            self.assertFalse(chal.get("ok"))
+                            throttled_msgs.append(str(chal.get("msg", "")))
+                            break
+                        send_msg(
+                            sock,
+                            {
+                                "action": Act.AUTH_PROOF.value,
+                                "user": "alice",
+                                "proof": b64e(b"\x00" * 32),
+                                "proto": list(PROTOCOL_VERSION),
+                            },
+                        )
+                        res = recv_msg(sock, deadline=time.monotonic() + 5.0)
+                        self.assertEqual(res.get("action"), Act.AUTH_RESULT.value)
+                        self.assertFalse(res.get("ok"))
+                finally:
+                    sock.close()
+                # 等待服务端回收当前短连接的 pending 槽位，避免触发并发连接配额而非登录限流
+                self.assertTrue(self._wait_until(lambda: rt._pending_count == 0))
+
+            # 24 次快速爆破尝试中，仅前 5 次到达 verify_login_proof，其余 5 轮连接均被限流拒绝
+            self.assertEqual(spy_verify.call_count, 5)
+            self.assertEqual(len(throttled_msgs), 5)
+            self.assertTrue(all(m == "登录尝试过于频繁，请稍后再试" for m in throttled_msgs))
+
+
+class _CountingCaptureSource:
+    """用于验证按需采集门控的计数采集源，每帧递增像素以避免静止门控误拦截。"""
+
+    def __init__(self) -> None:
+        self.grabs = 0
+        self._frame = np.zeros((64, 64, 3), dtype=np.uint8)
+
+    def working(self) -> bool:
+        return True
+
+    def set_params(self, _backend: str, _monitor: int, _region: object) -> bool:
+        return True
+
+    def grab(self) -> np.ndarray:
+        self.grabs += 1
+        self._frame[0, 0, 0] = self.grabs % 255
+        return self._frame.copy()
+
+    def close(self) -> None:
+        pass
+
+
+class TestLocalDemandGating(unittest.TestCase):
+    def _wait_until(self, predicate: object, timeout: float = 2.0) -> bool:
+        assert callable(predicate)
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return True
+            time.sleep(0.01)
+        return bool(predicate())
+
+    def _drain_queue(self, info: ClientInfo) -> list[bytes]:
+        items: list[bytes] = []
+        while not info.send_queue.empty():
+            try:
+                items.append(info.send_queue.get_nowait())
+            except Exception:
+                break
+        return items
+
+    def _has_video_keyframe(self, packets: list[bytes]) -> bool:
+        for pkt in packets:
+            if len(pkt) < 5:
+                continue
+            kind, _plen = struct.unpack_from(">BI", pkt, 0)
+            if kind != MSG_VIDEO:
+                continue
+            _ts, _codec, flags, _seq = peek_video_header(pkt[5:])
+            if flags & VIDEO_FLAG_KEY:
+                return True
+        return False
+
+    def test_local_media_loops_pause_when_idle_and_resume_with_keyframe(self) -> None:
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["host"]["fps"] = 30
+        cfg["host"]["auth"]["required"] = False
+        cfg["host"]["perf"]["still"]["enabled"] = False
+        src = _CountingCaptureSource()
+        rt = HostRuntime(cfg, accounts=None, capture_factory=lambda _b, _m, _r: src)
+        self.addCleanup(rt.shutdown)
+        params = PipelineParams.from_config(cfg)
+
+        encode_calls = 0
+        force_key_calls = 0
+        pack_calls = 0
+        keyframes_total = 0
+
+        def _fake_encode(
+            _self: FrameEncoder,
+            raw: np.ndarray,
+            raw_ts: int,
+            *,
+            force_key: bool = False,
+            scale: float = 1.0,
+            quality: int = 80,
+            fps: int | None = None,
+            bitrate: int | None = None,
+        ) -> EncodedFrame:
+            nonlocal encode_calls, force_key_calls, keyframes_total
+            encode_calls += 1
+            if force_key:
+                force_key_calls += 1
+                keyframes_total += 1
+            return EncodedFrame(
+                data=b"\x00\x00\x00\x01\x65idr" if force_key else b"\x00\x00\x00\x01\x41p",
+                is_key=bool(force_key),
+                is_video=True,
+                ts=raw_ts,
+                ms=1.0,
+                frame=raw,
+                w=int(raw.shape[1]),
+                h=int(raw.shape[0]),
+                codec_id=CODEC_H264,
+                bitrate=1_000_000,
+                keyframes=keyframes_total,
+            )
+
+        def _fake_force_idr(
+            _self: FrameEncoder,
+            frame: np.ndarray,
+        ) -> tuple[tuple[bytes, bool, float, int], None]:
+            nonlocal encode_calls, force_key_calls, keyframes_total
+            encode_calls += 1
+            force_key_calls += 1
+            keyframes_total += 1
+            return (b"\x00\x00\x00\x01\x65idr", True, 1.0, time.time_ns() // 1000), None
+
+        orig_pack_video = pack_video
+
+        def _counting_pack_video(*args: object, **kwargs: object) -> bytes:
+            nonlocal pack_calls
+            pack_calls += 1
+            return orig_pack_video(*args, **kwargs)  # type: ignore[arg-type]
+
+        with (
+            patch.object(FrameEncoder, "encode", _fake_encode),
+            patch.object(FrameEncoder, "force_idr", _fake_force_idr),
+            patch("cooppeek.host.server.pack_video", _counting_pack_video),
+        ):
+            media_threads = [
+                threading.Thread(target=_capture_loop, args=(rt, params), name="test-cap", daemon=True),
+                threading.Thread(target=_encode_loop, args=(rt, params), name="test-enc", daemon=True),
+                threading.Thread(target=_send_loop, args=(rt,), name="test-send", daemon=True),
+            ]
+            for th in media_threads:
+                th.start()
+
+            # 1) 0 个客户端时完全暂停：0 采集、0 编码、0 打包
+            time.sleep(0.25)
+            self.assertFalse(rt.local_demand_evt.is_set())
+            self.assertEqual(src.grabs, 0)
+            self.assertEqual(encode_calls, 0)
+            self.assertEqual(pack_calls, 0)
+
+            # 仅存在 peer:* 观看者时仍保持完全暂停
+            sharer_s, sharer_c = socket.socketpair()
+            viewer_s, viewer_c = socket.socketpair()
+            for s in (sharer_s, sharer_c, viewer_s, viewer_c):
+                self.addCleanup(s.close)
+
+            sharer_info = ClientInfo(("127.0.0.1", 6101), username="sharer")
+            sharer_info.viewer_id = "viewer:1"
+            sharer_info.watch_source = "peer:2"
+            sharer_info.sender_active = True
+
+            viewer_info = ClientInfo(("127.0.0.1", 6102), username="viewer")
+            viewer_info.viewer_id = "viewer:2"
+            viewer_info.watch_source = "peer:1"
+            viewer_info.sender_active = True
+
+            with rt.clients_lock:
+                rt.clients[sharer_s] = sharer_info
+                rt.clients[viewer_s] = viewer_info
+            with (
+                patch.object(sharer_info, "send_ctrl", return_value=None),
+                patch.object(viewer_info, "send_ctrl", return_value=None),
+            ):
+                share_id = rt.register_sharer(sharer_info)
+                self.assertEqual(share_id, "peer:1")
+                rt.sync_local_demand()
+                time.sleep(0.25)
+                self.assertFalse(rt.local_demand_evt.is_set())
+                self.assertEqual(src.grabs, 0)
+                self.assertEqual(encode_calls, 0)
+                self.assertEqual(pack_calls, 0)
+
+                # 2a) 新增 local 观看者立即唤醒流水线、置位 force_key 并投递关键帧
+                local_s, local_c = socket.socketpair()
+                self.addCleanup(local_s.close)
+                self.addCleanup(local_c.close)
+                local_info = ClientInfo(("127.0.0.1", 6103), username="local_viewer")
+                local_info.viewer_id = "viewer:3"
+                local_info.watch_source = "local"
+                local_info.sender_active = True
+                with rt.clients_lock:
+                    rt.clients[local_s] = local_info
+                with patch.object(local_info, "send_ctrl", return_value=None):
+                    self.assertTrue(rt.sync_local_demand())
+                    self.assertTrue(rt.local_demand_evt.is_set())
+                    self.assertTrue(self._wait_until(lambda: not local_info.send_queue.empty()))
+                    pkts = self._drain_queue(local_info)
+                    self.assertTrue(self._has_video_keyframe(pkts))
+                    self.assertGreaterEqual(force_key_calls, 1)
+                    self.assertTrue(
+                        self._wait_until(
+                            lambda: rt.get_snapshot()["perf"]["capture_fps"] > 0.0
+                            and rt.get_snapshot()["perf"]["encode_fps"] > 0.0
+                            and rt.get_snapshot()["perf"]["send_fps"] > 0.0
+                        )
+                    )
+
+                    # 3a) 通过 Act.WATCH 切走最后一个 local 观看者，流水线暂停且快照归零
+                    _dispatch_ctrl(
+                        local_s,
+                        local_info,
+                        rt,
+                        {"action": Act.WATCH.value, "source": share_id},
+                        local_info.addr,
+                        {},
+                    )
+                    self.assertFalse(rt.local_demand_evt.is_set())
+                    self.assertTrue(
+                        self._wait_until(
+                            lambda: rt.get_snapshot()["perf"]["capture_fps"] == 0.0
+                            and rt.get_snapshot()["perf"]["encode_fps"] == 0.0
+                            and rt.get_snapshot()["perf"]["send_fps"] == 0.0
+                            and rt.get_snapshot()["perf"]["avg_send_ms"] == 0.0
+                            and rt.get_snapshot()["perf"]["still"] is False
+                        )
+                    )
+                    g0, e0, p0 = src.grabs, encode_calls, pack_calls
+                    time.sleep(0.25)
+                    self.assertEqual((src.grabs, encode_calls, pack_calls), (g0, e0, p0))
+
+                    # 2b) 通过 Act.WATCH 切回 local 立即唤醒并投递关键帧
+                    self._drain_queue(local_info)
+                    fk_before = force_key_calls
+                    _dispatch_ctrl(
+                        local_s,
+                        local_info,
+                        rt,
+                        {"action": Act.WATCH.value, "source": "local"},
+                        local_info.addr,
+                        {},
+                    )
+                    self.assertTrue(rt.local_demand_evt.is_set())
+                    self.assertTrue(self._wait_until(lambda: not local_info.send_queue.empty()))
+                    pkts_watch = self._drain_queue(local_info)
+                    self.assertTrue(self._has_video_keyframe(pkts_watch))
+                    self.assertGreater(force_key_calls, fk_before)
+
+                    # 3b) 移除最后一个 local 观看者（drop_client），再次暂停并归零快照
+                    self.assertTrue(rt.drop_client(local_s, local_info, "测试断开"))
+                    self.assertFalse(rt.local_demand_evt.is_set())
+                    self.assertTrue(
+                        self._wait_until(
+                            lambda: rt.get_snapshot()["perf"]["capture_fps"] == 0.0
+                            and rt.get_snapshot()["perf"]["encode_fps"] == 0.0
+                            and rt.get_snapshot()["perf"]["send_fps"] == 0.0
+                        )
+                    )
+                    g1, e1, p1 = src.grabs, encode_calls, pack_calls
+                    time.sleep(0.25)
+                    self.assertEqual((src.grabs, encode_calls, pack_calls), (g1, e1, p1))
+
+                    # 2c) unregister_sharer 将观看者回退到 local 时，立即唤醒并投递关键帧
+                    self._drain_queue(viewer_info)
+                    fk_before_unshare = force_key_calls
+                    self.assertTrue(rt.unregister_sharer(sharer_info))
+                    self.assertEqual(viewer_info.watch_source, "local")
+                    self.assertTrue(rt.local_demand_evt.is_set())
+                    self.assertTrue(self._wait_until(lambda: not viewer_info.send_queue.empty()))
+                    pkts_fallback = self._drain_queue(viewer_info)
+                    self.assertTrue(self._has_video_keyframe(pkts_fallback))
+                    self.assertGreater(force_key_calls, fk_before_unshare)
+
+                    # 清空客户端后经 _demand_tick 兜底收敛到暂停态
+                    with rt.clients_lock:
+                        rt.clients.clear()
+                    _demand_tick(rt)
+                    self.assertFalse(rt.local_demand_evt.is_set())
+                    self.assertTrue(
+                        self._wait_until(
+                            lambda: rt.get_snapshot()["perf"]["capture_fps"] == 0.0
+                            and rt.get_snapshot()["perf"]["encode_fps"] == 0.0
+                            and rt.get_snapshot()["perf"]["send_fps"] == 0.0
+                        )
+                    )
+
+            # 4) 暂停态下调用 shutdown()，全部媒体线程须在 1 秒内干净退出
+            t_stop = time.monotonic()
+            rt.shutdown()
+            for th in media_threads:
+                th.join(timeout=1.0)
+                self.assertFalse(th.is_alive())
+            self.assertLess(time.monotonic() - t_stop, 1.0)
 
 
 if __name__ == "__main__":
