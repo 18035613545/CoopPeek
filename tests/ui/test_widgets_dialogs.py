@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import numpy as np
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QAccessible, QAccessibleEvent
+from PySide6.QtGui import QAccessible, QAccessibleEvent, QColor
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QApplication,
@@ -29,6 +29,7 @@ from cooppeek.host.runtime import HostRuntime
 from cooppeek.protocol.auth import AccountStore
 from cooppeek.protocol.invite import make_invite
 from cooppeek.protocol.messages import RoomMember
+from cooppeek.ui import tokens as T
 from cooppeek.ui.dialogs import (
     AboutDialog,
     AccountsDialog,
@@ -37,15 +38,19 @@ from cooppeek.ui.dialogs import (
     ShareInviteToast,
 )
 from cooppeek.ui.host_console import HostConsoleWindow
+from cooppeek.ui.overlay import OverlayWindow
 from cooppeek.ui.viewer_panel import ViewerPanelWindow
 from cooppeek.ui.widgets import (
     AccessibilityAnnouncer,
     ChannelRailButton,
     IconButton,
     LabeledField,
+    MemberRow,
     PillBadge,
+    SourceRow,
     StatusBarMessage,
     StatusDot,
+    ToggleSwitch,
     ValidationBanner,
     bind_accessible_label,
     get_announcer,
@@ -709,6 +714,119 @@ class TestAccessibilityLabeling(unittest.TestCase):
         QLineEdit(container)
         with self.assertRaises(AssertionError):
             self._assert_container_accessible(container)
+
+
+class TestFocusRingRendering(unittest.TestCase):
+    """焦点环绘制、内联样式清理与自定义控件键盘聚焦回归测试。"""
+
+    @staticmethod
+    def _count_ring_pixels(
+        img: object,
+        x0: int,
+        y0: int,
+        x1: int,
+        y1: int,
+        target: QColor,
+        tol: int = 36,
+    ) -> int:
+        from PySide6.QtGui import QImage
+
+        assert isinstance(img, QImage)
+        hits = 0
+        for y in range(max(0, y0), min(img.height(), y1)):
+            for x in range(max(0, x0), min(img.width(), x1)):
+                c = img.pixelColor(x, y)
+                if (
+                    abs(c.red() - target.red()) <= tol
+                    and abs(c.green() - target.green()) <= tol
+                    and abs(c.blue() - target.blue()) <= tol
+                ):
+                    hits += 1
+        return hits
+
+    def test_toggle_switch_paints_unclipped_focus_ring_when_focused(self) -> None:
+        ring_color = QColor(T.FOCUS_RING_COLOR)
+        for checked in (False, True):
+            with self.subTest(checked=checked):
+                host = QWidget()
+                host.setStyleSheet(f"background-color: {T.BG_RAISED};")
+                self.addCleanup(host.close)
+
+                toggle = ToggleSwitch("测试开关", host)
+                toggle.setChecked(checked)
+                hint = toggle.sizeHint()
+                toggle.resize(hint)
+                toggle.move(10, 10)
+                other = QPushButton("其他", host)
+                other.move(10, hint.height() + 20)
+                host.resize(max(hint.width(), 120) + 20, hint.height() + 60)
+                host.show()
+                host.activateWindow()
+                other.setFocus(Qt.FocusReason.TabFocusReason)
+                QApplication.processEvents()
+                self.assertFalse(toggle.hasFocus())
+
+                # 未聚焦时外缘焦点环区域不应出现焦点环色值
+                unfocused_img = toggle.grab().toImage()
+                pad = T.FOCUS_RING_WIDTH + T.FOCUS_RING_OFFSET
+                tw = ToggleSwitch._TRACK_W
+                th = ToggleSwitch._TRACK_H
+                ty = (toggle.height() - th) // 2
+                top_unfocused = self._count_ring_pixels(
+                    unfocused_img, pad, max(0, ty - pad), pad + tw, ty, ring_color
+                )
+                self.assertEqual(top_unfocused, 0)
+
+                # 聚焦后轨道四周（上、下、左、右）均应绘制完整且未裁剪的焦点环
+                host.activateWindow()
+                toggle.setFocus(Qt.FocusReason.TabFocusReason)
+                QApplication.processEvents()
+                self.assertTrue(toggle.hasFocus())
+
+                focused_img = toggle.grab().toImage()
+                top_hits = self._count_ring_pixels(
+                    focused_img, pad, max(0, ty - pad), pad + tw, ty, ring_color
+                )
+                bottom_hits = self._count_ring_pixels(
+                    focused_img, pad, ty + th, pad + tw, min(toggle.height(), ty + th + pad), ring_color
+                )
+                left_hits = self._count_ring_pixels(
+                    focused_img, 0, ty, pad, ty + th, ring_color
+                )
+                right_hits = self._count_ring_pixels(
+                    focused_img, pad + tw, ty, pad + tw + pad, ty + th, ring_color
+                )
+                self.assertGreater(top_hits, 0, "ToggleSwitch 顶部缺少焦点环像素")
+                self.assertGreater(bottom_hits, 0, "ToggleSwitch 底部缺少焦点环像素")
+                self.assertGreater(left_hits, 0, "ToggleSwitch 左侧缺少焦点环像素")
+                self.assertGreater(right_hits, 0, "ToggleSwitch 右侧缺少焦点环像素")
+
+    def test_member_row_and_overlay_quick_buttons_use_named_variants(self) -> None:
+        mrow = MemberRow("m1", "小明", "online", "正在共享", action_text="观看", on_action=lambda _mid: None)
+        self.addCleanup(mrow.close)
+        btns = mrow.findChildren(QPushButton)
+        self.assertEqual(len(btns), 1)
+        self.assertEqual(btns[0].property("variant"), "row-action")
+        self.assertEqual(btns[0].styleSheet(), "")
+
+        ov = OverlayWindow(
+            "测试",
+            on_toggle_panel=lambda: None,
+            on_next_source=lambda: None,
+            on_toggle_click_through=lambda: None,
+        )
+        self.addCleanup(ov.close)
+        qbtns = ov._quick_box.findChildren(QPushButton)
+        self.assertEqual(len(qbtns), 3)
+        for btn in qbtns:
+            self.assertEqual(btn.property("variant"), "overlay-quick")
+            self.assertEqual(btn.styleSheet(), "")
+
+    def test_source_row_has_strong_focus_policy_and_row_role(self) -> None:
+        row = SourceRow("local", "房主画面", "1080p", active=False, live=True)
+        self.addCleanup(row.close)
+        self.assertEqual(row.focusPolicy(), Qt.FocusPolicy.StrongFocus)
+        self.assertEqual(row.property("role"), "row")
 
 
 if __name__ == "__main__":

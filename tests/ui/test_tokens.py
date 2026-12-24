@@ -54,6 +54,83 @@ class TestTokensAndTheme(unittest.TestCase):
         used_hexes = {m.upper() for m in re.findall(r"#[0-9a-fA-F]{6}", qss)}
         self.assertTrue(used_hexes.issubset(token_hexes), "QSS 中存在未入 tokens 的游离色值: %s" % (used_hexes - token_hexes))
 
+    def test_focus_tokens_meet_wcag_non_text_contrast(self) -> None:
+        self.assertGreaterEqual(T.FOCUS_RING_WIDTH, 2)
+        self.assertGreaterEqual(T.FOCUS_CONTRAST_MIN, 3.0)
+
+        for bg_name in ("BG_DEEP", "BG_SIDEBAR", "BG_BASE", "BG_RAISED", "BG_HOVER", "BG_INPUT", "ACCENT_MUTED"):
+            ratio = T.ui_contrast_ratio(T.FOCUS_RING_COLOR, getattr(T, bg_name))
+            self.assertGreaterEqual(
+                ratio,
+                T.FOCUS_CONTRAST_MIN,
+                "FOCUS_RING_COLOR on %s 对比度 %.2f < %.2f" % (bg_name, ratio, T.FOCUS_CONTRAST_MIN),
+            )
+
+        for fill_name in (
+            "ACCENT",
+            "ACCENT_HOVER",
+            "ACCENT_PRESSED",
+            "DANGER",
+            "DANGER_HOVER",
+            "DANGER_PRESSED",
+            "BG_DEEP",
+            "BG_BASE",
+            "BG_RAISED",
+            "BG_HOVER",
+        ):
+            ratio = T.ui_contrast_ratio(T.FOCUS_RING_ON_FILL, getattr(T, fill_name))
+            self.assertGreaterEqual(
+                ratio,
+                T.FOCUS_CONTRAST_MIN,
+                "FOCUS_RING_ON_FILL on %s 对比度 %.2f < %.2f" % (fill_name, ratio, T.FOCUS_CONTRAST_MIN),
+            )
+
+    def test_qss_covers_focus_for_all_interactive_widgets_and_forbids_outline_none(self) -> None:
+        qss = build_qss()
+        self.assertIsNone(
+            re.search(r"outline\s*:\s*none", qss, flags=re.IGNORECASE),
+            "QSS 不得使用 outline: none（违反 WCAG 2.2 Failure F78）",
+        )
+
+        required_selectors = (
+            "QPushButton:focus",
+            'QPushButton[variant="primary"]:focus',
+            'QPushButton[variant="danger"]:focus',
+            'QPushButton[variant="ghost"]:focus',
+            'QPushButton[variant="row-action"]:focus',
+            'QPushButton[variant="overlay-quick"]:focus',
+            'QPushButton[variant="pill"]:focus',
+            'QPushButton[variant="nav"]:focus',
+            'QPushButton[variant="rail-icon"]:focus',
+            'QPushButton[variant="rail-icon"][active="true"]:focus',
+            "QCheckBox::indicator:focus",
+            "QCheckBox::indicator:checked:focus",
+            "QSlider::handle:horizontal:focus",
+            "QTabBar::tab:focus",
+            "QTabBar::tab:selected:focus",
+            "QListWidget:focus",
+            'QFrame[role="row"]:focus',
+            'QAbstractButton[role="row"]:focus',
+            "QComboBox QAbstractItemView:focus",
+            "QLineEdit:focus",
+            "QSpinBox:focus",
+            "QDoubleSpinBox:focus",
+            "QComboBox:focus",
+            "QPlainTextEdit:focus",
+        )
+        for selector in required_selectors:
+            self.assertIn(selector, qss, "QSS 缺少焦点选择器: %s" % selector)
+
+        filled_focus_match = re.search(
+            r'QPushButton\[variant="primary"\]:focus,\s*QPushButton\[variant="danger"\]:focus\s*\{([^}]*)\}',
+            qss,
+        )
+        self.assertIsNotNone(filled_focus_match, "未找到 primary/danger 按钮独立 :focus 规则块")
+        assert filled_focus_match is not None
+        block = filled_focus_match.group(1)
+        self.assertIn(T.FOCUS_RING_ON_FILL, block)
+        self.assertNotIn(T.BORDER_FOCUS, block)
+
 
 if __name__ == "__main__":
     unittest.main()

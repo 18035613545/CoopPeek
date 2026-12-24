@@ -8,7 +8,7 @@ from collections.abc import Callable
 from typing import Any, Literal
 
 import numpy as np
-from PySide6.QtCore import QPoint, QRect, QSize, Qt, Signal
+from PySide6.QtCore import QPoint, QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import (
     QAccessible,
     QAccessibleEvent,
@@ -94,6 +94,35 @@ _CHANNEL_STATUS_TEXT: dict[str, str] = {
     "offline": "离线",
     "disconnected": "已断开",
 }
+
+
+def paint_focus_ring(
+    painter: QPainter,
+    rect: QRect | QRectF,
+    *,
+    radius: float = float(T.RADIUS_SM),
+    color: str = T.FOCUS_RING_COLOR,
+    width: int = T.FOCUS_RING_WIDTH,
+    offset: int = T.FOCUS_RING_OFFSET,
+    inner_color: str | None = None,
+) -> None:
+    """在自绘控件外缘绘制统一高对比度焦点环（WCAG 2.2 SC 2.4.7 / 1.4.11 / C40）。"""
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+
+    base = QRectF(rect)
+    if inner_color:
+        inner_rect = base.adjusted(-0.5, -0.5, 0.5, 0.5)
+        painter.setPen(QPen(QColor(inner_color), 1.0))
+        painter.drawRoundedRect(inner_rect, radius + 0.5, radius + 0.5)
+
+    expand = float(offset) + (float(width) / 2.0)
+    ring_rect = base.adjusted(-expand, -expand, expand, expand)
+    ring_radius = radius + expand
+    painter.setPen(QPen(QColor(color), float(width)))
+    painter.drawRoundedRect(ring_rect, ring_radius, ring_radius)
+    painter.restore()
 
 
 def bind_accessible_label(
@@ -795,12 +824,8 @@ class MemberRow(QFrame):
 
         if action_text and on_action is not None:
             btn = QPushButton(action_text, self)
-            btn.setProperty("variant", "ghost")
+            btn.setProperty("variant", "row-action")
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.setStyleSheet(
-                f"color: {T.ACCENT_TEXT}; font-size: {T.FS_SMALL}px; "
-                f"padding: 3px 8px; border-radius: {T.RADIUS_XS}px;"
-            )
             btn.clicked.connect(lambda: on_action(member_id))
             lay.addWidget(btn)
 
@@ -808,16 +833,23 @@ class MemberRow(QFrame):
 class ToggleSwitch(QCheckBox):
     """KOOK/Discord 风格胶囊开关，兼容 QCheckBox 的 checked / toggled 接口。"""
 
+    _TRACK_W = 36
+    _TRACK_H = 20
+    _RING_PAD = T.FOCUS_RING_WIDTH + T.FOCUS_RING_OFFSET
+
     def __init__(self, text: str = "", parent: QWidget | None = None) -> None:
         super().__init__(text, parent)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.setMinimumHeight(26)
+        self.setMinimumHeight(self._TRACK_H + 2 * self._RING_PAD)
 
     def sizeHint(self) -> QSize:
         fm = self.fontMetrics()
         text_w = fm.horizontalAdvance(self.text()) if self.text() else 0
-        return QSize(42 + (10 + text_w if text_w else 0), max(26, fm.height() + 8))
+        track_outer_w = self._TRACK_W + 2 * self._RING_PAD
+        total_w = track_outer_w + (T.SP_S + text_w if text_w else 0)
+        total_h = max(self._TRACK_H + 2 * self._RING_PAD, fm.height() + 8)
+        return QSize(total_w, total_h)
 
     def hitButton(self, pos: QPoint) -> bool:
         return self.rect().contains(pos)
@@ -832,23 +864,25 @@ class ToggleSwitch(QCheckBox):
     def paintEvent(self, _event: QPaintEvent) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        tw, th = 36, 20
+        tw, th = self._TRACK_W, self._TRACK_H
+        tx = self._RING_PAD
         ty = (self.height() - th) // 2
         checked = self.isChecked()
         enabled = self.isEnabled()
 
+        track_rect = QRectF(float(tx), float(ty), float(tw), float(th))
         track_color = QColor(T.ACCENT if checked else T.BORDER_INPUT)
         if not enabled:
             track_color = QColor(T.BG_RAISED)
-        if self.hasFocus() and enabled:
-            p.setPen(QPen(QColor(T.BORDER_FOCUS), 2))
-        else:
-            p.setPen(Qt.PenStyle.NoPen)
+        p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(track_color)
-        p.drawRoundedRect(1, ty, tw, th, th / 2.0, th / 2.0)
+        p.drawRoundedRect(track_rect, th / 2.0, th / 2.0)
+
+        if self.hasFocus() and enabled:
+            paint_focus_ring(p, track_rect, radius=th / 2.0)
 
         knob = 14
-        kx = (tw - knob - 2) if checked else 4
+        kx = tx + (tw - knob - 3) if checked else tx + 3
         ky = ty + (th - knob) // 2
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QColor(T.FG_ON_ACCENT if enabled else T.FG_DISABLED))
@@ -856,7 +890,8 @@ class ToggleSwitch(QCheckBox):
 
         if self.text():
             p.setPen(QColor(T.FG_PRIMARY if enabled else T.FG_DISABLED))
-            text_rect = QRect(tw + 10, 0, max(0, self.width() - tw - 10), self.height())
+            text_x = tx + tw + self._RING_PAD + T.SP_S
+            text_rect = QRect(text_x, 0, max(0, self.width() - text_x), self.height())
             p.drawText(text_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, self.text())
 
 
