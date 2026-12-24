@@ -283,7 +283,7 @@
 | `reconnect.factor` | `2.0` | 重连退避倍率（1→2→4→…，成功收帧后重置） |
 | `wizard_done` | `false` | 首次引导是否已完成（由程序维护） |
 
-> 配置项以代码 `common.py` 的 `DEFAULT_CONFIG` 为单一真源；若文档与代码不符，以代码为准。
+> 配置项以代码 `cooppeek/core/constants.py` 的 `DEFAULT_CONFIG` 为单一真源；若文档与代码不符，以代码为准。
 
 ---
 
