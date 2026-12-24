@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QFrame,
@@ -20,16 +22,20 @@ from cooppeek.core.constants import APP_NAME
 from cooppeek.media.capture import FrameBGR
 from cooppeek.protocol.messages import RoomMember
 from cooppeek.ui import tokens as T
+from cooppeek.ui.overlay import NUDGE_STEP
 from cooppeek.ui.widgets import (
     ChannelRailButton,
     EmptyStateCard,
+    IconButton,
     MemberRow,
     PillBadge,
     SectionCard,
+    ShareInviteBanner,
     SourceRow,
     StatusBarMessage,
     ToggleSwitch,
     VideoCanvas,
+    bind_accessible_label,
     get_announcer,
 )
 from cooppeek.viewer.channel import ChannelSnapshot
@@ -53,6 +59,7 @@ class ViewerPanelWindow(QWidget):
     sig_add_channel = Signal()
     sig_remove_channel = Signal(int)
     sig_select_source = Signal(str)
+    sig_next_source = Signal()
     sig_request_member_share = Signal(str)
     sig_toggle_share = Signal(bool)
     sig_width_changed = Signal(int)
@@ -60,6 +67,8 @@ class ViewerPanelWindow(QWidget):
     sig_preset_clicked = Signal(str)
     sig_click_through_toggled = Signal(bool)
     sig_panel_topmost_toggled = Signal(bool)
+    sig_toggle_panel = Signal()
+    sig_nudge_overlay_pos = Signal(int, int)
     sig_reset_overlay_pos = Signal()
     sig_open_about = Signal()
     sig_copy_diag = Signal()
@@ -122,19 +131,23 @@ class ViewerPanelWindow(QWidget):
         rail_scroll.setWidget(rail_container)
         rail_lay.addWidget(rail_scroll, 1)
 
-        add_btn = QPushButton("+", rail)
-        add_btn.setProperty("variant", "rail-icon")
-        add_btn.setFixedSize(38, 38)
-        add_btn.setToolTip("加入房间 / 添加频道")
-        add_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        add_btn = IconButton(
+            "+",
+            "加入房间 / 添加频道",
+            variant="rail-icon",
+            fixed_size=(38, 38),
+            parent=rail,
+        )
         add_btn.clicked.connect(self.sig_add_channel.emit)
         rail_lay.addWidget(add_btn, alignment=Qt.AlignmentFlag.AlignHCenter)
 
-        about_btn = QPushButton("?", rail)
-        about_btn.setProperty("variant", "ghost")
-        about_btn.setFixedSize(34, 30)
-        about_btn.setToolTip("关于 CoopPeek")
-        about_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        about_btn = IconButton(
+            "?",
+            "关于 CoopPeek",
+            variant="ghost",
+            fixed_size=(34, 30),
+            parent=rail,
+        )
         about_btn.clicked.connect(self.sig_open_about.emit)
         rail_lay.addWidget(about_btn, alignment=Qt.AlignmentFlag.AlignHCenter)
 
@@ -211,8 +224,16 @@ class ViewerPanelWindow(QWidget):
         body.addWidget(sidebar)
 
         # ==================== 3. 右侧主内容舞台 ====================
+        stage_col = QVBoxLayout()
+        stage_col.setContentsMargins(0, 0, 0, 0)
+        stage_col.setSpacing(0)
+
+        self.invite_banner = ShareInviteBanner(self)
+        stage_col.addWidget(self.invite_banner)
+
         self._stage_stack = QStackedWidget(self)
-        body.addWidget(self._stage_stack, 1)
+        stage_col.addWidget(self._stage_stack, 1)
+        body.addLayout(stage_col, 1)
 
         # 3A: 空态引导页
         empty_page = QWidget(self)
@@ -313,36 +334,50 @@ class ViewerPanelWindow(QWidget):
             preset_row.addWidget(btn, 1)
         layout_card.body.addLayout(preset_row)
 
+        self._width_slider = QSlider(Qt.Orientation.Horizontal, layout_card)
+        self._width_slider.setRange(WIDTH_MIN, WIDTH_MAX)
+        self._width_slider.setValue(480)
+        self._width_slider.valueChanged.connect(self._on_width_slider)
+
         w_row = QHBoxLayout()
-        w_row.addWidget(QLabel("显示宽度", layout_card))
+        w_row.addWidget(
+            bind_accessible_label(
+                "显示宽度",
+                self._width_slider,
+                description="调节悬浮窗显示宽度（像素）",
+                parent=layout_card,
+            )
+        )
         self._width_val = QLabel("480 px", layout_card)
         self._width_val.setProperty("role", "mono")
         w_row.addStretch(1)
         w_row.addWidget(self._width_val)
         layout_card.body.addLayout(w_row)
-
-        self._width_slider = QSlider(Qt.Orientation.Horizontal, layout_card)
-        self._width_slider.setRange(WIDTH_MIN, WIDTH_MAX)
-        self._width_slider.setValue(480)
-        self._width_slider.valueChanged.connect(self._on_width_slider)
         layout_card.body.addWidget(self._width_slider)
-
-        a_row = QHBoxLayout()
-        a_row.addWidget(QLabel("不透明度", layout_card))
-        self._alpha_val = QLabel("90%", layout_card)
-        self._alpha_val.setProperty("role", "mono")
-        a_row.addStretch(1)
-        a_row.addWidget(self._alpha_val)
-        layout_card.body.addLayout(a_row)
 
         self._alpha_slider = QSlider(Qt.Orientation.Horizontal, layout_card)
         self._alpha_slider.setRange(int(round(ALPHA_MIN * 100)), int(round(ALPHA_MAX * 100)))
         self._alpha_slider.setValue(90)
         self._alpha_slider.valueChanged.connect(self._on_alpha_slider)
+
+        a_row = QHBoxLayout()
+        a_row.addWidget(
+            bind_accessible_label(
+                "不透明度",
+                self._alpha_slider,
+                description="调节悬浮窗不透明度（百分比）",
+                parent=layout_card,
+            )
+        )
+        self._alpha_val = QLabel("90%", layout_card)
+        self._alpha_val.setProperty("role", "mono")
+        a_row.addStretch(1)
+        a_row.addWidget(self._alpha_val)
+        layout_card.body.addLayout(a_row)
         layout_card.body.addWidget(self._alpha_slider)
         grid.addWidget(layout_card, 1)
 
-        # 右卡：交互与热键
+        # 右卡：交互与热键（镜像悬浮窗快捷栏与无鼠标微调，满足 WCAG G202 键盘全可控）
         inter_card = SectionCard("窗口与交互", "游戏内推荐开启鼠标穿透防误触", parent=content_inner)
         self._chk_ct = ToggleSwitch("悬浮窗鼠标穿透（Ctrl+Alt+X）", inter_card)
         self._chk_ct.setChecked(True)
@@ -354,10 +389,53 @@ class ViewerPanelWindow(QWidget):
         self._chk_top.toggled.connect(self.sig_panel_topmost_toggled.emit)
         inter_card.body.addWidget(self._chk_top)
 
-        reset_btn = QPushButton("重置悬浮窗到右上角", inter_card)
-        reset_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        reset_btn.clicked.connect(self.sig_reset_overlay_pos.emit)
-        inter_card.body.addWidget(reset_btn)
+        quick_row = QHBoxLayout()
+        quick_row.setSpacing(6)
+        self._next_source_btn = QPushButton("切换下一视角", inter_card)
+        self._next_source_btn.setProperty("variant", "pill")
+        self._next_source_btn.setAutoDefault(True)
+        self._next_source_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._next_source_btn.setToolTip("切换到下一个可用画面源（对应悬浮窗「切源」按钮）")
+        self._next_source_btn.clicked.connect(self.sig_next_source.emit)
+        quick_row.addWidget(self._next_source_btn, 1)
+
+        self._toggle_panel_btn = QPushButton("隐藏面板", inter_card)
+        self._toggle_panel_btn.setProperty("variant", "pill")
+        self._toggle_panel_btn.setAutoDefault(True)
+        self._toggle_panel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._toggle_panel_btn.setToolTip("隐藏控制面板（对应悬浮窗「面板」按钮 / Ctrl+Alt+P）")
+        self._toggle_panel_btn.clicked.connect(self.sig_toggle_panel.emit)
+        quick_row.addWidget(self._toggle_panel_btn, 1)
+        inter_card.body.addLayout(quick_row)
+
+        pos_row = QHBoxLayout()
+        pos_row.setSpacing(4)
+        self._nudge_buttons: dict[str, QPushButton] = {}
+        for key, label, acc_name, dx, dy in (
+            ("left", "←", "悬浮窗向左微调", -NUDGE_STEP, 0),
+            ("up", "↑", "悬浮窗向上微调", 0, -NUDGE_STEP),
+            ("down", "↓", "悬浮窗向下微调", 0, NUDGE_STEP),
+            ("right", "→", "悬浮窗向右微调", NUDGE_STEP, 0),
+        ):
+            nbtn = QPushButton(label, inter_card)
+            nbtn.setProperty("variant", "pill")
+            nbtn.setAutoDefault(True)
+            nbtn.setFixedWidth(34)
+            nbtn.setCursor(Qt.CursorShape.PointingHandCursor)
+            nbtn.setAccessibleName(acc_name)
+            nbtn.setToolTip("%s（步长 %d px）" % (acc_name, NUDGE_STEP))
+            nbtn.clicked.connect(lambda _c=False, x=dx, y=dy: self.sig_nudge_overlay_pos.emit(x, y))
+            self._nudge_buttons[key] = nbtn
+            pos_row.addWidget(nbtn)
+
+        self._reset_pos_btn = QPushButton("重置位置", inter_card)
+        self._reset_pos_btn.setAutoDefault(True)
+        self._reset_pos_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._reset_pos_btn.setAccessibleName("重置悬浮窗到右上角")
+        self._reset_pos_btn.setToolTip("重置悬浮窗到右上角")
+        self._reset_pos_btn.clicked.connect(self.sig_reset_overlay_pos.emit)
+        pos_row.addWidget(self._reset_pos_btn, 1)
+        inter_card.body.addLayout(pos_row)
 
         hk_hint = QLabel(
             "全局热键：Ctrl+Alt+←/→ 切频道 · ↑/↓ 切视角 · X 切换穿透 · P 显隐面板",
@@ -613,3 +691,22 @@ class ViewerPanelWindow(QWidget):
             self._update_btn.setVisible(True)
         else:
             self._update_btn.setVisible(False)
+
+    def add_share_invite(
+        self,
+        invite_id: str,
+        requester: str,
+        channel_name: str,
+        on_accept: Callable[[], None],
+        on_decline: Callable[[], None],
+    ) -> None:
+        """在控制台内镜像一条待处理的屏幕共享邀请，供纯键盘用户响应。"""
+        self.invite_banner.add_invite(invite_id, requester, channel_name, on_accept, on_decline)
+
+    def dismiss_share_invite(self, invite_id: str) -> None:
+        """移除已由悬浮通知或横幅处理完毕的共享邀请。"""
+        self.invite_banner.dismiss_invite(invite_id)
+
+    def clear_share_invites(self) -> None:
+        """清空所有待处理共享邀请横幅。"""
+        self.invite_banner.clear_invites()

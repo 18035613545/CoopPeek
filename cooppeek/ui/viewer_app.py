@@ -61,6 +61,7 @@ class ViewerApp(QObject):
         self._last_drawn_serial: tuple[int, int] = (-1, -1)
         self._update_url = ""
         self._invite_toasts: list[ShareInviteToast] = []
+        self._invite_seq = 0
         self._cred_modal_open = False
 
         # 主界面组件
@@ -91,6 +92,7 @@ class ViewerApp(QObject):
         self.panel.sig_add_channel.connect(self._on_add_channel)
         self.panel.sig_remove_channel.connect(self._on_remove_channel)
         self.panel.sig_select_source.connect(self._on_select_source)
+        self.panel.sig_next_source.connect(lambda: self._step_source(1))
         self.panel.sig_request_member_share.connect(self._on_request_member_share)
         self.panel.sig_toggle_share.connect(self._on_toggle_share)
         self.panel.sig_width_changed.connect(self._on_width_changed)
@@ -98,6 +100,8 @@ class ViewerApp(QObject):
         self.panel.sig_preset_clicked.connect(self._on_preset_clicked)
         self.panel.sig_click_through_toggled.connect(self._on_click_through_changed)
         self.panel.sig_panel_topmost_toggled.connect(self._on_panel_topmost_changed)
+        self.panel.sig_toggle_panel.connect(self.toggle_panel)
+        self.panel.sig_nudge_overlay_pos.connect(self._on_nudge_overlay_pos)
         self.panel.sig_reset_overlay_pos.connect(self._on_reset_overlay_pos)
         self.panel.sig_open_about.connect(self._on_open_about)
         self.panel.sig_copy_diag.connect(self._on_copy_diag)
@@ -189,6 +193,7 @@ class ViewerApp(QObject):
             except Exception:
                 pass
         self._invite_toasts.clear()
+        self.panel.clear_share_invites()
         self.controller.shutdown()
 
     # ------------------------- 跨线程事件槽 -------------------------
@@ -319,15 +324,44 @@ class ViewerApp(QObject):
         self.panel.set_status(msg, error=error)
 
     def _show_share_invite(self, ch: Channel, requester: str) -> None:
+        self._invite_seq += 1
+        invite_id = "invite:%d" % self._invite_seq
+        settled = False
+        toast_ref: list[ShareInviteToast] = []
+
+        def _cleanup() -> None:
+            self.panel.dismiss_share_invite(invite_id)
+            if toast_ref:
+                toast = toast_ref[0]
+                if toast in self._invite_toasts:
+                    self._invite_toasts.remove(toast)
+                try:
+                    toast.close()
+                except Exception:
+                    pass
+
         def _accept() -> None:
+            nonlocal settled
+            if settled:
+                return
+            settled = True
+            _cleanup()
             ch.set_share(True)
             self.panel.set_share_state(True)
             self.panel.set_status("已应 %s 邀请开启屏幕共享" % requester)
 
         def _decline() -> None:
+            nonlocal settled
+            if settled:
+                return
+            settled = True
+            _cleanup()
             self.panel.set_status("已婉拒 %s 的共享请求" % requester)
 
+        # 同步在控制台镜像可聚焦横幅，确保不抢游戏焦点的同时支持纯键盘响应
+        self.panel.add_share_invite(invite_id, requester, ch.name, _accept, _decline)
         toast = ShareInviteToast(requester, ch.name, _accept, _decline)
+        toast_ref.append(toast)
         self._invite_toasts.append(toast)
         toast.show_corner()
 
@@ -444,6 +478,10 @@ class ViewerApp(QObject):
     def _on_panel_topmost_changed(self, enabled: bool) -> None:
         val = self.controller.set_panel_topmost(enabled)
         self._apply_panel_topmost(val)
+
+    def _on_nudge_overlay_pos(self, dx: int, dy: int) -> None:
+        pos = self.overlay.nudge_position(dx, dy)
+        self.panel.set_status("已微调悬浮窗位置至 (%d, %d)" % (pos.x(), pos.y()))
 
     def _on_reset_overlay_pos(self) -> None:
         self.overlay.reset_position()

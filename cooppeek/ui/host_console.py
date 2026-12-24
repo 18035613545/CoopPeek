@@ -40,11 +40,13 @@ from cooppeek.ui.splash import SplashWindow
 from cooppeek.ui.viewer_app import ensure_qt_app
 from cooppeek.ui.widgets import (
     ClientMetricRow,
+    LabeledField,
     PillBadge,
     SectionCard,
     StatusBarMessage,
     StatusDot,
     ToggleSwitch,
+    bind_accessible_label,
     get_announcer,
 )
 
@@ -198,9 +200,19 @@ class HostConsoleWindow(QWidget):
         lf_lay.setContentsMargins(14, 8, 14, 10)
         lf_lay.setSpacing(6)
 
+        self._log_view = QPlainTextEdit(log_frame)
+        self._log_view.setProperty("role", "log")
+        self._log_view.setReadOnly(True)
+        self._log_view.setMaximumBlockCount(_MAX_LOG_LINES)
+        self._log_view.setFixedHeight(136)
+
         lh = QHBoxLayout()
-        ltitle = QLabel("实时日志", log_frame)
-        ltitle.setProperty("role", "section-cap")
+        ltitle = bind_accessible_label(
+            "实时日志",
+            self._log_view,
+            role="section-cap",
+            parent=log_frame,
+        )
         lh.addWidget(ltitle)
         lh.addStretch(1)
         copy_log_btn = QPushButton("复制日志", log_frame)
@@ -209,11 +221,6 @@ class HostConsoleWindow(QWidget):
         lh.addWidget(copy_log_btn)
         lf_lay.addLayout(lh)
 
-        self._log_view = QPlainTextEdit(log_frame)
-        self._log_view.setProperty("role", "log")
-        self._log_view.setReadOnly(True)
-        self._log_view.setMaximumBlockCount(_MAX_LOG_LINES)
-        self._log_view.setFixedHeight(136)
         lf_lay.addWidget(self._log_view)
         right_col.addWidget(log_frame)
 
@@ -266,17 +273,29 @@ class HostConsoleWindow(QWidget):
         row1 = QHBoxLayout()
         row1.setSpacing(10)
         self._room_name_in = QLineEdit(room_card)
-        self._room_name_in.setPlaceholderText("房间名（如：周末开黑小队）")
+        self._room_name_in.setPlaceholderText("如：周末开黑小队")
         self._public_addr_in = QLineEdit(room_card)
-        self._public_addr_in.setPlaceholderText("公网或局域网地址（如 frp.example.com:20001）")
+        self._public_addr_in.setPlaceholderText("如 frp.example.com:20001")
+        room_field = LabeledField(
+            "房间名",
+            self._room_name_in,
+            description="房间显示名称，如：周末开黑小队",
+            parent=room_card,
+        )
+        addr_field = LabeledField(
+            "公网或局域网地址",
+            self._public_addr_in,
+            description="供好友连接的公网或局域网地址，如 frp.example.com:20001",
+            parent=room_card,
+        )
         save_room_btn = QPushButton("保存并同步", room_card)
         save_room_btn.clicked.connect(self._on_save_room_info)
         probe_btn = QPushButton("连通性自检", room_card)
         probe_btn.clicked.connect(self._on_probe_tunnel)
-        row1.addWidget(self._room_name_in, 1)
-        row1.addWidget(self._public_addr_in, 2)
-        row1.addWidget(save_room_btn)
-        row1.addWidget(probe_btn)
+        row1.addWidget(room_field, 1)
+        row1.addWidget(addr_field, 2)
+        row1.addWidget(save_room_btn, 0, Qt.AlignmentFlag.AlignBottom)
+        row1.addWidget(probe_btn, 0, Qt.AlignmentFlag.AlignBottom)
         room_card.body.addLayout(row1)
         lay.addWidget(room_card)
 
@@ -302,33 +321,61 @@ class HostConsoleWindow(QWidget):
         card = SectionCard("编码与自适应码率", "修改后保存并热应用至配置（分辨率/编码器重启或重连生效）", parent=page)
 
         r1 = QHBoxLayout()
-        r1.addWidget(QLabel("目标帧率 (FPS)", card))
         self._fps_spin = QSpinBox(card)
         self._fps_spin.setRange(5, 120)
         self._fps_spin.setValue(30)
+        r1.addWidget(
+            bind_accessible_label(
+                "目标帧率 (FPS)",
+                self._fps_spin,
+                description="推流目标帧率，范围 5~120 FPS",
+                parent=card,
+            )
+        )
         r1.addWidget(self._fps_spin)
         r1.addSpacing(16)
-        r1.addWidget(QLabel("画面缩放比例", card))
         self._scale_spin = QDoubleSpinBox(card)
         self._scale_spin.setRange(0.25, 1.0)
         self._scale_spin.setSingleStep(0.05)
         self._scale_spin.setValue(0.75)
+        r1.addWidget(
+            bind_accessible_label(
+                "画面缩放比例",
+                self._scale_spin,
+                description="输出分辨率缩放比例，范围 0.25~1.00",
+                parent=card,
+            )
+        )
         r1.addWidget(self._scale_spin)
         r1.addStretch(1)
         card.body.addLayout(r1)
 
         r2 = QHBoxLayout()
-        r2.addWidget(QLabel("编码器偏好", card))
         self._enc_combo = QComboBox(card)
         for item in ("auto", "h264_nvenc", "hevc_nvenc", "h264_qsv", "h264_amf", "libx264", "jpeg"):
             self._enc_combo.addItem(item)
+        r2.addWidget(
+            bind_accessible_label(
+                "编码器偏好",
+                self._enc_combo,
+                description="优先使用的视频编码后端",
+                parent=card,
+            )
+        )
         r2.addWidget(self._enc_combo)
         r2.addSpacing(16)
-        r2.addWidget(QLabel("目标码率 (kbps)", card))
         self._br_spin = QSpinBox(card)
         self._br_spin.setRange(300, 12000)
         self._br_spin.setSingleStep(200)
         self._br_spin.setValue(2000)
+        r2.addWidget(
+            bind_accessible_label(
+                "目标码率 (kbps)",
+                self._br_spin,
+                description="视频编码目标码率，单位 kbps，范围 300~12000",
+                parent=card,
+            )
+        )
         r2.addWidget(self._br_spin)
         r2.addStretch(1)
         card.body.addLayout(r2)
@@ -354,15 +401,29 @@ class HostConsoleWindow(QWidget):
         card = SectionCard("屏幕采集源", "支持热切换显示器、采集后端与局部裁剪区域", parent=page)
 
         r1 = QHBoxLayout()
-        r1.addWidget(QLabel("目标显示器", card))
         self._mon_combo = QComboBox(card)
         for label in self._monitors:
             self._mon_combo.addItem(label)
+        r1.addWidget(
+            bind_accessible_label(
+                "目标显示器",
+                self._mon_combo,
+                description="选择要共享的显示器编号",
+                parent=card,
+            )
+        )
         r1.addWidget(self._mon_combo, 1)
         r1.addSpacing(12)
-        r1.addWidget(QLabel("采集后端", card))
         self._backend_combo = QComboBox(card)
         self._backend_combo.addItems(["dxgi", "mss"])
+        r1.addWidget(
+            bind_accessible_label(
+                "采集后端",
+                self._backend_combo,
+                description="选择屏幕采集后端（dxgi 或 mss）",
+                parent=card,
+            )
+        )
         r1.addWidget(self._backend_combo)
         card.body.addLayout(r1)
 
@@ -373,13 +434,46 @@ class HostConsoleWindow(QWidget):
         self._reg_h = QSpinBox(card)
         for sp in (self._reg_x, self._reg_y, self._reg_w, self._reg_h):
             sp.setRange(0, 8192)
-        r2.addWidget(QLabel("左:", card))
+        region_hint = "宽高为 0 表示采集整个显示器；填入具体像素后仅推送局部区域"
+        r2.addWidget(
+            bind_accessible_label(
+                "左:",
+                self._reg_x,
+                accessible_name="采集区域左偏移 (像素)",
+                description=region_hint,
+                parent=card,
+            )
+        )
         r2.addWidget(self._reg_x)
-        r2.addWidget(QLabel("上:", card))
+        r2.addWidget(
+            bind_accessible_label(
+                "上:",
+                self._reg_y,
+                accessible_name="采集区域上偏移 (像素)",
+                description=region_hint,
+                parent=card,
+            )
+        )
         r2.addWidget(self._reg_y)
-        r2.addWidget(QLabel("宽:", card))
+        r2.addWidget(
+            bind_accessible_label(
+                "宽:",
+                self._reg_w,
+                accessible_name="采集区域宽度 (像素)",
+                description=region_hint,
+                parent=card,
+            )
+        )
         r2.addWidget(self._reg_w)
-        r2.addWidget(QLabel("高:", card))
+        r2.addWidget(
+            bind_accessible_label(
+                "高:",
+                self._reg_h,
+                accessible_name="采集区域高度 (像素)",
+                description=region_hint,
+                parent=card,
+            )
+        )
         r2.addWidget(self._reg_h)
         card.body.addLayout(r2)
 
@@ -419,11 +513,32 @@ class HostConsoleWindow(QWidget):
         self._frp_path_in.setPlaceholderText("frpc.exe 路径（留空自动查找同目录或樱花启动器）")
         self._frp_auto_chk = ToggleSwitch("启动共享端时自动拉起 frpc", card)
 
-        card.body.addWidget(QLabel("访问密钥（Token）", card))
+        card.body.addWidget(
+            bind_accessible_label(
+                "访问密钥（Token）",
+                self._frp_token_in,
+                description="SakuraFrp 访问密钥（token）",
+                parent=card,
+            )
+        )
         card.body.addWidget(self._frp_token_in)
-        card.body.addWidget(QLabel("隧道 ID", card))
+        card.body.addWidget(
+            bind_accessible_label(
+                "隧道 ID",
+                self._frp_tunnels_in,
+                description="隧道 ID，多个用逗号分隔，如 123456",
+                parent=card,
+            )
+        )
         card.body.addWidget(self._frp_tunnels_in)
-        card.body.addWidget(QLabel("frpc 程序路径", card))
+        card.body.addWidget(
+            bind_accessible_label(
+                "frpc 程序路径",
+                self._frp_path_in,
+                description="frpc.exe 路径，留空自动查找同目录或樱花启动器",
+                parent=card,
+            )
+        )
         card.body.addWidget(self._frp_path_in)
         card.body.addWidget(self._frp_auto_chk)
 
@@ -453,11 +568,18 @@ class HostConsoleWindow(QWidget):
         card.body.addWidget(self._auth_en_chk)
 
         prow = QHBoxLayout()
-        prow.addWidget(QLabel("自助注册策略", card))
         self._reg_policy_combo = QComboBox(card)
         self._reg_policy_combo.addItem("closed（仅房主手动添加）", "closed")
         self._reg_policy_combo.addItem("bootstrap（首个账号自动注册后关闭）", "bootstrap")
         self._reg_policy_combo.addItem("open（允许任意队友自助注册）", "open")
+        prow.addWidget(
+            bind_accessible_label(
+                "自助注册策略",
+                self._reg_policy_combo,
+                description="控制队友是否允许自行注册观看账号",
+                parent=card,
+            )
+        )
         prow.addWidget(self._reg_policy_combo, 1)
         card.body.addLayout(prow)
 
