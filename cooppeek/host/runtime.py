@@ -10,7 +10,7 @@ from collections.abc import Callable
 from typing import Any
 
 from cooppeek.core.config import cfg_section, normalize_region, safe_float, safe_int, save_config
-from cooppeek.core.constants import CODEC_H264, ROOM_MEMBER_NAME_MAX
+from cooppeek.core.constants import CODEC_H264, MAX_PENDING_AUTH_PER_IP, ROOM_MEMBER_NAME_MAX
 from cooppeek.core.logging import get_logger
 from cooppeek.host.client import ClientInfo
 from cooppeek.host.frp import FrpManager
@@ -37,6 +37,21 @@ def format_client_addr(addr: tuple[str, int] | str) -> str:
     return text[7:] if text.startswith("::ffff:") else text
 
 
+def _client_ip(addr: Any) -> str | None:
+    """提取并规范化对端 IP（剥离 IPv4-mapped IPv6 前缀），无地址时返回 None。"""
+    if addr is None:
+        return None
+    if isinstance(addr, tuple) and addr:
+        host = str(addr[0]).strip()
+    elif isinstance(addr, str):
+        host = addr.strip()
+    else:
+        return None
+    if host.startswith("::ffff:"):
+        host = host[7:]
+    return host or None
+
+
 class HostRuntime:
     """共享端核心状态容器，供无头服务与 PySide6 控制台共同操作。"""
 
@@ -61,9 +76,11 @@ class HostRuntime:
         self.max_clients = safe_int(net_cfg.get("max_clients", 32), 32, 1, 4096)
         self.msg_timeout = safe_float(net_cfg.get("msg_timeout_s", 15.0), 15.0, 1.0, 600.0)
         self.max_pending_auth = max(4, self.max_clients // 4)
+        self.max_pending_auth_per_ip = min(MAX_PENDING_AUTH_PER_IP, self.max_pending_auth)
         self._conn_lock = threading.Lock()
         self._conn_count = 0
         self._pending_count = 0
+        self._pending_by_ip: dict[str, int] = {}
 
         self._peer_key_lock = threading.Lock()
         self._peer_key_at: dict[str, float] = {}
@@ -172,17 +189,31 @@ class HostRuntime:
         with self._conn_lock:
             return self._conn_count
 
-    def acquire_pending(self) -> bool:
+    def acquire_pending(self, addr: Any = None) -> bool:
+        """扣减全局与单 IP 未认证连接配额，防止单个来源占满全部认证槽位。"""
+        ip = _client_ip(addr)
         with self._conn_lock:
             if self._pending_count >= self.max_pending_auth:
                 return False
+            if ip is not None:
+                per_ip = self._pending_by_ip.get(ip, 0)
+                if per_ip >= self.max_pending_auth_per_ip:
+                    return False
+                self._pending_by_ip[ip] = per_ip + 1
             self._pending_count += 1
             return True
 
-    def release_pending(self) -> None:
+    def release_pending(self, addr: Any = None) -> None:
+        ip = _client_ip(addr)
         with self._conn_lock:
             if self._pending_count > 0:
                 self._pending_count -= 1
+            if ip is not None:
+                per_ip = self._pending_by_ip.get(ip, 0)
+                if per_ip <= 1:
+                    self._pending_by_ip.pop(ip, None)
+                else:
+                    self._pending_by_ip[ip] = per_ip - 1
 
     def room_name(self) -> str:
         raw = cfg_section(self.cfg, "host").get("room_name", "")

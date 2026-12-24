@@ -2,7 +2,9 @@
 """Channel 状态统计、延迟分位数、积压重同步与控制指令处理测试。"""
 
 import json
+import os
 import socket
+import tempfile
 import threading
 import time
 import unittest
@@ -12,8 +14,11 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 
-from cooppeek.core.constants import CODEC_H264, VIDEO_FLAG_KEY
+from cooppeek.core.constants import CODEC_H264, DEFAULT_CONFIG, VIDEO_FLAG_KEY
+from cooppeek.host.runtime import HostRuntime
+from cooppeek.host.server import handle_client
 from cooppeek.media.codec import VideoDecoder, VideoEncoder
+from cooppeek.protocol.auth import AccountStore
 from cooppeek.protocol.framing import (
     VideoPacket,
     pack_frame,
@@ -138,6 +143,85 @@ class TestChannelUnit(unittest.TestCase):
             ],
         )
         self.assertEqual([m.id for m in ch.sharer_members], ["peer:2"])
+
+    def test_interactive_auth_closes_probe_socket_before_prompt_and_reconnects(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = AccountStore(os.path.join(tmp.name, "accounts.json"))
+        ok_reg, msg_reg = store.register("alice", "secret42")
+        self.assertTrue(ok_reg, msg_reg)
+
+        cfg = dict(DEFAULT_CONFIG)
+        cfg["host"] = dict(DEFAULT_CONFIG["host"])
+        cfg["host"]["auth"] = {"enabled": True, "allow_register": "closed"}
+        rt = HostRuntime(cfg, accounts=store)
+        self.addCleanup(rt.shutdown)
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(4)
+        self.addCleanup(srv.close)
+        srv.settimeout(0.2)
+        port = srv.getsockname()[1]
+
+        stop_accept = threading.Event()
+        accepted_count = 0
+
+        def _accept_all() -> None:
+            nonlocal accepted_count
+            while not stop_accept.is_set():
+                try:
+                    cli, addr = srv.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                accepted_count += 1
+                threading.Thread(target=handle_client, args=(cli, addr, rt), daemon=True).start()
+
+        accept_th = threading.Thread(target=_accept_all, daemon=True)
+        accept_th.start()
+        self.addCleanup(stop_accept.set)
+
+        pending_during_prompt: list[int] = []
+
+        class _PromptOwner(_FakeOwner):
+            def __init__(self) -> None:
+                super().__init__()
+                self.mainloop_ready = threading.Event()
+                self.mainloop_ready.set()
+
+            def enqueue_cred_request(self, channel: Any, done: threading.Event, box: dict[str, Any]) -> None:
+                # 弹窗期间探测连接应已关闭，服务端 pending 槽位回到 0
+                deadline = time.monotonic() + 2.0
+                while rt._pending_count > 0 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                pending_during_prompt.append(rt._pending_count)
+                box["result"] = {"value": ("login", "alice", "secret42")}
+                done.set()
+
+        owner = _PromptOwner()
+        ch = Channel("交互认证", "127.0.0.1:%d" % port, owner=owner, auto_start=False)
+        first_sock = ch._open_and_handshake("127.0.0.1", port)
+        authed_sock = ch._authenticate(first_sock, "127.0.0.1", port)
+        self.assertIsNotNone(authed_sock)
+        assert authed_sock is not None
+        self.addCleanup(authed_sock.close)
+
+        self.assertEqual(pending_during_prompt, [0])
+        self.assertEqual(first_sock.fileno(), -1)
+        self.assertIsNot(authed_sock, first_sock)
+        self.assertEqual(accepted_count, 2)
+
+        # 已有保存凭据时，非交互登录直接发送 CHAL，不再先走 PROBE 重连
+        ch2 = Channel("自动认证", "127.0.0.1:%d" % port, owner=owner, auto_start=False)
+        ch2.username = "alice"
+        ch2._password = "secret42"
+        direct_sock = ch2._open_and_handshake("127.0.0.1", port)
+        authed_direct = ch2._authenticate(direct_sock, "127.0.0.1", port)
+        self.assertIs(authed_direct, direct_sock)
+        direct_sock.close()
+        self.assertEqual(accepted_count, 3)
 
     def test_decode_video_batch_converts_only_final_frame(self) -> None:
         enc = VideoEncoder(160, 96, fps=30, bitrate=600_000, keyint=30, encoder_sel="x264")
