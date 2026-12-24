@@ -344,18 +344,25 @@ class TestChannelUiTextClamping(unittest.TestCase):
             def ask_share_invite(self, _ch: Any, requester: str) -> None:
                 received.append(requester)
 
-        ch = Channel(
+        owner = _FakeOwner()
+        ch_short = Channel(
             "主房",
             "127.0.0.1:5700",
-            owner=_FakeOwner(),  # type: ignore[arg-type]
+            owner=owner,  # type: ignore[arg-type]
             auto_start=False,
         )
         # 短标记原样保留
         payload_short = json.dumps({"action": Act.SHARE_INVITE.value, "from": MARKER}).encode("utf-8")
-        ch._handle_ctrl(payload_short)
-        # 超长用户名被安全截断
+        ch_short._handle_ctrl(payload_short)
+        # 超长用户名被安全截断（换独立频道避免触发单频道冷却）
+        ch_long = Channel(
+            "副房",
+            "127.0.0.1:5701",
+            owner=owner,  # type: ignore[arg-type]
+            auto_start=False,
+        )
         payload_long = json.dumps({"action": Act.SHARE_INVITE.value, "from": "X" * 200}).encode("utf-8")
-        ch._handle_ctrl(payload_long)
+        ch_long._handle_ctrl(payload_long)
 
         self.assertEqual(received[0], MARKER)
         self.assertEqual(len(received[1]), _MAX_INVITE_FROM_LEN)
