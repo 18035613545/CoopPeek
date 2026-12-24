@@ -8,14 +8,17 @@ from typing import Any
 
 import numpy as np
 from PySide6.QtCore import QPoint, QRect, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QImage, QMouseEvent, QPainter, QPaintEvent, QPen
+from PySide6.QtGui import QColor, QImage, QKeyEvent, QPainter, QPaintEvent, QPen
 from PySide6.QtWidgets import (
+    QAbstractButton,
     QCheckBox,
     QFrame,
     QHBoxLayout,
     QLabel,
     QPushButton,
     QSizePolicy,
+    QStyle,
+    QStyleOption,
     QVBoxLayout,
     QWidget,
 )
@@ -179,8 +182,8 @@ class ChannelRailButton(QWidget):
             self._btn.setToolTip(tooltip)
 
 
-class SourceRow(QFrame):
-    """画面源切换行（房主画面 / 队友共享流）。"""
+class SourceRow(QAbstractButton):
+    """画面源切换行（房主画面 / 队友共享流），基于原生 QAbstractButton 提供键盘与无障碍语义。"""
 
     selected = Signal(str)
 
@@ -195,38 +198,69 @@ class SourceRow(QFrame):
     ) -> None:
         super().__init__(parent)
         self.source_id = source_id
+        self.setCheckable(True)
+        self.setChecked(bool(active))
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setText(title)
+        self.setAccessibleName(title)
+        self.setAccessibleDescription(detail)
         self.setProperty("role", "row")
         self.setProperty("selected", "true" if active else "false")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
         lay = QHBoxLayout(self)
         lay.setContentsMargins(10, 7, 10, 7)
         lay.setSpacing(8)
 
         dot = StatusDot("online" if live else "offline", size=7, parent=self)
+        dot.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         lay.addWidget(dot)
 
         text_col = QVBoxLayout()
         text_col.setSpacing(1)
-        t_lbl = QLabel(title, self)
-        t_lbl.setStyleSheet(
-            f"color: {T.ACCENT_TEXT if active else T.FG_PRIMARY}; "
-            f"font-weight: {'600' if active else '500'}; background: transparent;"
-        )
+        self._title_lbl = QLabel(title, self)
+        self._title_lbl.setProperty("role", "accent" if active else "row-title")
+        self._title_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         d_lbl = QLabel(detail, self)
         d_lbl.setProperty("role", "hint")
-        text_col.addWidget(t_lbl)
+        d_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        text_col.addWidget(self._title_lbl)
         text_col.addWidget(d_lbl)
         lay.addLayout(text_col, 1)
 
         if active:
             badge = PillBadge("当前", tone="accent", parent=self)
+            badge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
             lay.addWidget(badge)
 
-    def mousePressEvent(self, event: QMouseEvent) -> None:
-        if event.button() == Qt.MouseButton.LeftButton:
-            self.selected.emit(self.source_id)
-        super().mousePressEvent(event)
+        self.clicked.connect(self._on_clicked)
+
+    def _on_clicked(self) -> None:
+        # 画面源为单选切换：激活后保持选中态并同步动态属性，供 QSS 与无障碍状态一致
+        if not self.isChecked():
+            self.setChecked(True)
+        self.setProperty("selected", "true")
+        self._title_lbl.setProperty("role", "accent")
+        self.style().unpolish(self)
+        self.style().polish(self)
+        self._title_lbl.style().unpolish(self._title_lbl)
+        self._title_lbl.style().polish(self._title_lbl)
+        self.selected.emit(self.source_id)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        # QAbstractButton 原生支持 Space 激活，这里补充 Enter/Return 与常规按钮一致
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self.click()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def paintEvent(self, _event: QPaintEvent) -> None:
+        opt = QStyleOption()
+        opt.initFrom(self)
+        p = QPainter(self)
+        self.style().drawPrimitive(QStyle.PrimitiveElement.PE_Widget, opt, p, self)
 
 
 class MemberRow(QFrame):
@@ -282,6 +316,7 @@ class ToggleSwitch(QCheckBox):
     def __init__(self, text: str = "", parent: QWidget | None = None) -> None:
         super().__init__(text, parent)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setMinimumHeight(26)
 
     def sizeHint(self) -> QSize:
@@ -291,6 +326,13 @@ class ToggleSwitch(QCheckBox):
 
     def hitButton(self, pos: QPoint) -> bool:
         return self.rect().contains(pos)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self.click()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def paintEvent(self, _event: QPaintEvent) -> None:
         p = QPainter(self)
@@ -303,13 +345,17 @@ class ToggleSwitch(QCheckBox):
         track_color = QColor(T.ACCENT if checked else T.BORDER_INPUT)
         if not enabled:
             track_color = QColor(T.BG_RAISED)
-        p.setPen(Qt.PenStyle.NoPen)
+        if self.hasFocus() and enabled:
+            p.setPen(QPen(QColor(T.BORDER_FOCUS), 2))
+        else:
+            p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(track_color)
-        p.drawRoundedRect(0, ty, tw, th, th / 2.0, th / 2.0)
+        p.drawRoundedRect(1, ty, tw, th, th / 2.0, th / 2.0)
 
         knob = 14
-        kx = (tw - knob - 3) if checked else 3
+        kx = (tw - knob - 2) if checked else 4
         ky = ty + (th - knob) // 2
+        p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QColor(T.FG_ON_ACCENT if enabled else T.FG_DISABLED))
         p.drawEllipse(kx, ky, knob, knob)
 
@@ -317,6 +363,108 @@ class ToggleSwitch(QCheckBox):
             p.setPen(QColor(T.FG_PRIMARY if enabled else T.FG_DISABLED))
             text_rect = QRect(tw + 10, 0, max(0, self.width() - tw - 10), self.height())
             p.drawText(text_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, self.text())
+
+
+class ShareInviteBanner(QFrame):
+    """控制台内可键盘聚焦的共享邀请镜像横幅（配合非抢焦点 ShareInviteToast 使用）。"""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setProperty("role", "invite-banner")
+        self.setAccessibleName("待处理共享邀请")
+        self._invites: list[tuple[str, str, str, Callable[[], None], Callable[[], None]]] = []
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(14, 10, 14, 10)
+        lay.setSpacing(10)
+
+        self._badge = PillBadge("共享邀请", tone="accent", parent=self)
+        lay.addWidget(self._badge)
+
+        text_col = QVBoxLayout()
+        text_col.setSpacing(2)
+        self._title_lbl = QLabel("队友请求看你的画面", self)
+        self._title_lbl.setProperty("role", "heading")
+        self._body_lbl = QLabel("", self)
+        self._body_lbl.setProperty("role", "muted")
+        self._body_lbl.setWordWrap(True)
+        text_col.addWidget(self._title_lbl)
+        text_col.addWidget(self._body_lbl)
+        lay.addLayout(text_col, 1)
+
+        self.decline_btn = QPushButton("暂不", self)
+        self.decline_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.decline_btn.setAutoDefault(True)
+        self.decline_btn.setAccessibleName("暂不开启共享")
+        self.decline_btn.clicked.connect(self._on_decline_clicked)
+        lay.addWidget(self.decline_btn)
+
+        self.accept_btn = QPushButton("开启共享", self)
+        self.accept_btn.setProperty("variant", "primary")
+        self.accept_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.accept_btn.setAutoDefault(True)
+        self.accept_btn.setAccessibleName("接受邀请并开启共享")
+        self.accept_btn.clicked.connect(self._on_accept_clicked)
+        lay.addWidget(self.accept_btn)
+
+        self.setVisible(False)
+
+    def add_invite(
+        self,
+        invite_id: str,
+        requester: str,
+        channel_name: str,
+        on_accept: Callable[[], None],
+        on_decline: Callable[[], None],
+    ) -> None:
+        self._invites = [item for item in self._invites if item[0] != invite_id]
+        self._invites.append((invite_id, requester, channel_name, on_accept, on_decline))
+        self._sync_view()
+
+    def dismiss_invite(self, invite_id: str) -> None:
+        before = len(self._invites)
+        self._invites = [item for item in self._invites if item[0] != invite_id]
+        if len(self._invites) != before:
+            self._sync_view()
+
+    def clear_invites(self) -> None:
+        if self._invites:
+            self._invites.clear()
+            self._sync_view()
+
+    def pending_count(self) -> int:
+        return len(self._invites)
+
+    def _sync_view(self) -> None:
+        if not self._invites:
+            self.setVisible(False)
+            return
+        _iid, requester, channel_name, _acc, _dec = self._invites[0]
+        extra = "（另有 %d 条）" % (len(self._invites) - 1) if len(self._invites) > 1 else ""
+        self._badge.setText("共享邀请%s" % extra)
+        self._body_lbl.setText("%s 在频道「%s」中邀请你开启屏幕共享（Enter 确认，Esc 婉拒）。" % (requester, channel_name))
+        self.setVisible(True)
+
+    def _on_accept_clicked(self) -> None:
+        if not self._invites:
+            return
+        _iid, _req, _ch, on_accept, _on_decline = self._invites.pop(0)
+        self._sync_view()
+        on_accept()
+
+    def _on_decline_clicked(self) -> None:
+        if not self._invites:
+            return
+        _iid, _req, _ch, _on_accept, on_decline = self._invites.pop(0)
+        self._sync_view()
+        on_decline()
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if event.key() == Qt.Key.Key_Escape and self._invites:
+            self._on_decline_clicked()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
 
 class EmptyStateCard(QFrame):

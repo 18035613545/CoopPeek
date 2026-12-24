@@ -98,6 +98,11 @@ QLabel[role="accent"] {{
     font-weight: 600;
 }}
 
+QLabel[role="row-title"] {{
+    color: {T.FG_PRIMARY};
+    font-weight: 500;
+}}
+
 QFrame[role="rail"] {{
     background-color: {T.BG_DEEP};
     border-right: 1px solid {T.DIVIDER};
@@ -139,19 +144,39 @@ QFrame[role="empty-card"] {{
     border-radius: {T.RADIUS_LG}px;
 }}
 
-QFrame[role="row"] {{
+QFrame[role="invite-banner"] {{
+    background-color: {T.ACCENT_MUTED};
+    border: 1px solid {T.BORDER_FOCUS};
+    border-radius: {T.RADIUS_MD}px;
+}}
+
+QFrame[role="row"], QAbstractButton[role="row"] {{
     background-color: transparent;
     border: 1px solid transparent;
     border-radius: {T.RADIUS_SM}px;
+    outline: none;
 }}
 
-QFrame[role="row"]:hover {{
+QFrame[role="row"]:hover, QAbstractButton[role="row"]:hover {{
     background-color: {T.BG_HOVER};
 }}
 
-QFrame[role="row"][selected="true"] {{
+QFrame[role="row"][selected="true"],
+QAbstractButton[role="row"][selected="true"],
+QAbstractButton[role="row"]:checked {{
     background-color: {T.ACCENT_MUTED};
     border: 1px solid {T.BORDER_FOCUS};
+}}
+
+QAbstractButton[role="row"]:focus {{
+    background-color: {T.BG_HOVER};
+    border: 2px solid {T.BORDER_FOCUS};
+}}
+
+QAbstractButton[role="row"][selected="true"]:focus,
+QAbstractButton[role="row"]:checked:focus {{
+    background-color: {T.ACCENT_MUTED};
+    border: 2px solid {T.BORDER_FOCUS};
 }}
 
 QFrame[role="divider"] {{
@@ -298,6 +323,17 @@ QPushButton[variant="rail-icon"][active="true"] {{
     border-radius: 12px;
 }}
 
+QPushButton:focus,
+QPushButton[variant="primary"]:focus,
+QPushButton[variant="danger"]:focus,
+QPushButton[variant="ghost"]:focus,
+QPushButton[variant="pill"]:focus,
+QPushButton[variant="nav"]:focus,
+QPushButton[variant="rail-icon"]:focus {{
+    border: 2px solid {T.BORDER_FOCUS};
+    outline: none;
+}}
+
 QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox, QPlainTextEdit {{
     background-color: {T.BG_INPUT};
     color: {T.FG_PRIMARY};
@@ -365,6 +401,10 @@ QCheckBox::indicator:checked {{
     border-color: {T.ACCENT};
 }}
 
+QCheckBox:focus::indicator {{
+    border: 2px solid {T.BORDER_FOCUS};
+}}
+
 QSlider::groove:horizontal {{
     height: 4px;
     background-color: {T.BORDER_INPUT};
@@ -388,6 +428,11 @@ QSlider::handle:horizontal {{
 QSlider::handle:horizontal:hover {{
     background-color: {T.FG_ON_ACCENT};
     border-color: {T.ACCENT_TEXT};
+}}
+
+QSlider::handle:horizontal:focus {{
+    background-color: {T.FG_ON_ACCENT};
+    border: 2px solid {T.BORDER_FOCUS};
 }}
 
 QScrollArea {{

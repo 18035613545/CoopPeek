@@ -26,6 +26,8 @@ from cooppeek.ui.widgets import PillBadge, VideoCanvas
 
 #: 贴边余量（px）
 EDGE_MARGIN = 12
+#: 键盘方向微调步长（px）
+NUDGE_STEP = 24
 #: 画面总高上限相对屏高预留（ui-043：任务栏 + 边距）
 SCREEN_H_RESERVE = 80
 #: 绘制失败节流窗口（ui-012）
@@ -192,6 +194,27 @@ class OverlayWindow(QWidget):
         self._user_moved = False
         self._last_pos_size = None
         self.position_top_right()
+
+    def nudge_position(self, dx: int, dy: int) -> QPoint:
+        """按方向步进微调悬浮窗位置（供无鼠标/键盘控制使用），并锁定用户位置防止新帧重置。"""
+        cur = self.pos()
+        nx = cur.x() + int(dx)
+        ny = cur.y() + int(dy)
+        geo = self._screen_geometry()
+        if geo is not None:
+            w = max(self.width(), self._display_width)
+            h = max(self.height(), self.hud_bar.height() + 90)
+            min_x = geo.left()
+            max_x = max(min_x, geo.right() - w + 1)
+            min_y = geo.top()
+            max_y = max(min_y, geo.bottom() - h + 1)
+            nx = max(min_x, min(nx, max_x))
+            ny = max(min_y, min(ny, max_y))
+        target = QPoint(nx, ny)
+        self.move(target)
+        self._user_moved = True
+        self._last_pos_size = None
+        return target
 
     # ------------------------- 多屏与限高 -------------------------
 
