@@ -19,6 +19,21 @@ class TestTokensAndTheme(unittest.TestCase):
                 "%s (%s) 对 %s 对比度 %.2f < %.2f" % (name, color, T.CONTRAST_BG, ratio, minimum),
             )
 
+    def test_fg_tertiary_meets_wcag_aa_across_surfaces_and_hierarchy(self) -> None:
+        for bg_name in ("BG_BASE", "BG_RAISED", "ACCENT_MUTED", "BG_HOVER"):
+            bg = getattr(T, bg_name)
+            ratio = T.ui_contrast_ratio(T.FG_TERTIARY, bg)
+            self.assertGreaterEqual(
+                ratio,
+                4.5,
+                "FG_TERTIARY (%s) 对 %s (%s) 对比度 %.2f < 4.50" % (T.FG_TERTIARY, bg_name, bg, ratio),
+            )
+        self.assertLess(
+            T.relative_luminance(T.FG_TERTIARY),
+            T.relative_luminance(T.FG_SECONDARY),
+            "FG_TERTIARY (%s) 相对亮度应低于 FG_SECONDARY (%s)" % (T.FG_TERTIARY, T.FG_SECONDARY),
+        )
+
     def test_status_colors_within_balanced_contrast_range(self) -> None:
         lo, hi = T.STATUS_CONTRAST_RANGE
         for name in ("STATUS_ONLINE", "STATUS_BUSY", "STATUS_ERROR", "STATUS_OFFLINE"):

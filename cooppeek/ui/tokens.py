@@ -34,7 +34,7 @@ FOCUS_CONTRAST_MIN = 3.0
 # ------------------------------- 文字层级 -------------------------------
 FG_PRIMARY = "#F0F2F8"    # 正文主色（>= 12:1）
 FG_SECONDARY = "#A6ACBE"  # 次要说明（>= 5.5:1）
-FG_TERTIARY = "#7E859A"   # 弱化辅助（>= 3.5:1）
+FG_TERTIARY = "#8B92A7"   # 弱化辅助（>= 4.5:1）
 FG_DISABLED = "#4B5063"   # 禁用态
 
 # ------------------------------- 强调色 -------------------------------
@@ -155,7 +155,7 @@ def rgba(color: str, alpha: float) -> str:
 CONTRAST_REQUIREMENTS: dict[str, float] = {
     "FG_PRIMARY": 12.0,
     "FG_SECONDARY": 5.5,
-    "FG_TERTIARY": 3.5,
+    "FG_TERTIARY": 4.5,
     "ACCENT_TEXT": 4.5,
 }
 
