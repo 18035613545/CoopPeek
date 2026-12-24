@@ -51,6 +51,23 @@ class TestInvite(unittest.TestCase):
             InviteInfo("example.test:5700"),
         )
 
+    def test_invite_fingerprint_round_trip_and_validation(self) -> None:
+        fp = "a1b2c3d4" * 8
+        formatted = ":".join(fp.upper()[i : i + 2] for i in range(0, len(fp), 2))
+        code = make_invite("frp.example.com:20001", room_name="开黑房", cert_fp=formatted)
+        parsed = parse_invite(code)
+        self.assertEqual(parsed, InviteInfo("frp.example.com:20001", "开黑房", "", fp))
+
+        # 非法指纹在编码与解析两端均须直接拒绝
+        for bad_fp in ("short", "z" * 64, "ab" * 31, "00" * 33):
+            with self.subTest(bad_fp=bad_fp):
+                with self.assertRaises(InviteError):
+                    make_invite("example.test:5700", cert_fp=bad_fp)
+                with self.assertRaises(InviteError):
+                    parse_invite(self._coded_payload({"a": "example.test:5700", "fp": bad_fp}))
+        with self.assertRaises(InviteError):
+            parse_invite(self._coded_payload({"a": "example.test:5700", "fp": 12345}))
+
     def test_frpc_ini_and_toml_style_entries(self) -> None:
         ini = """
             [common]

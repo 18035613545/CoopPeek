@@ -125,6 +125,10 @@ class ViewerController:
         self.running = True
         self.mainloop_ready = threading.Event()
         self.cred_requests: queue.Queue[tuple[Channel, threading.Event, dict[str, Any]]] = queue.Queue()
+        self.cert_confirm_requests: queue.Queue[
+            tuple[Channel, str, threading.Event, dict[str, Any]]
+        ] = queue.Queue()
+        self.has_cert_confirm_ui = False
         self.ui_queue: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
         self._channels_lock = threading.RLock()
         self._saver = DebouncedConfigSaver(delay=0.5, path=config_path)
@@ -146,6 +150,7 @@ class ViewerController:
                 str(item.get("name") or ("频道%d" % (i + 1))),
                 str(item.get("addr") or ""),
                 auth=item.get("auth") if isinstance(item.get("auth"), dict) else None,
+                cert_fp=str(item.get("cert_fp") or ""),
                 owner=self,
                 auto_start=auto_start_channels,
                 active=(not addr_override and i == 0),
@@ -227,6 +232,29 @@ class ViewerController:
             except Exception:
                 pass
 
+    def enqueue_cert_confirm(
+        self,
+        channel: Channel,
+        peer_fp: str,
+        done: threading.Event,
+        box: dict[str, Any],
+    ) -> None:
+        """将首次连接的主机证书指纹确认请求投递给 UI 主线程。"""
+        try:
+            while self.cert_confirm_requests.qsize() >= 4:
+                _old_ch, _old_fp, old_done, old_box = self.cert_confirm_requests.get_nowait()
+                old_box["trusted"] = False
+                old_done.set()
+        except queue.Empty:
+            pass
+        self.cert_confirm_requests.put((channel, peer_fp, done, box))
+        hook = self.on_ui_wake
+        if hook is not None:
+            try:
+                hook()
+            except Exception:
+                pass
+
     def notify_frame(self, channel: Channel) -> None:
         hook = self.on_frame_hook
         if hook is not None and self.running:
@@ -268,6 +296,7 @@ class ViewerController:
                     "name": ch.name,
                     "addr": ch.addr,
                     **({"auth": ch.auth} if ch.auth else {}),
+                    **({"cert_fp": ch.cert_fp} if ch.cert_fp else {}),
                 }
                 for ch in self.channels
                 if not ch.ephemeral
@@ -330,7 +359,14 @@ class ViewerController:
         ch.switch_source(target)
         return target
 
-    def add_channel(self, name: str, addr: str, *, auto_start: bool = True) -> int:
+    def add_channel(
+        self,
+        name: str,
+        addr: str,
+        *,
+        cert_fp: str = "",
+        auto_start: bool = True,
+    ) -> int:
         cleaned_addr = (addr or "").strip()
         if not cleaned_addr:
             raise ValueError("频道地址不能为空")
@@ -345,7 +381,14 @@ class ViewerController:
                         raise
                     continue
             label = (name or "").strip() or ("频道%d" % (len(self.channels) + 1))
-            ch = Channel(label, cleaned_addr, owner=self, auto_start=auto_start, active=True)
+            ch = Channel(
+                label,
+                cleaned_addr,
+                cert_fp=cert_fp,
+                owner=self,
+                auto_start=auto_start,
+                active=True,
+            )
             self.channels.append(ch)
             idx = len(self.channels) - 1
             self.active_idx = idx

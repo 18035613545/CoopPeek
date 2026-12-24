@@ -1033,6 +1033,7 @@ class HostConsoleWindow(QWidget):
             self._on_save_room_info()
         addr = self._public_addr_in.text().strip()
         room = self._room_name_in.text().strip()
+        cert_fp = self.runtime.get_cert_fingerprint() if self.runtime is not None else ""
         if not addr:
             self._show_invite_warning(
                 "尚未填写公网或局域网地址，无法生成可供好友连接的邀请码。"
@@ -1041,7 +1042,7 @@ class HostConsoleWindow(QWidget):
             self.set_status("请先设置局域网或公网地址，再复制 CP3 邀请码", error=True)
             return
         try:
-            code = make_invite(addr, room_name=room)
+            code = make_invite(addr, room_name=room, cert_fp=cert_fp)
         except InviteError as exc:
             self.set_status("无法生成邀请码：%s" % exc, error=True)
             return

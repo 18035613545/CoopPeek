@@ -84,6 +84,19 @@ def accounts_path() -> str:
     return os.path.join(data_dir() or exe_dir(), "accounts.json")
 
 
+def certs_dir() -> str:
+    """主机 TLS 证书与私钥存储目录（位于共享数据目录下，已被 .gitignore 排除）。"""
+    return os.path.join(data_dir() or exe_dir(), "certs")
+
+
+def host_cert_path() -> str:
+    return os.path.join(certs_dir(), "host.crt")
+
+
+def host_key_path() -> str:
+    return os.path.join(certs_dir(), "host.key")
+
+
 def logs_dir() -> str | None:
     base = data_dir()
     choices = [os.path.join(base, "logs")] if base else []

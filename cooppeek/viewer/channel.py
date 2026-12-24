@@ -52,6 +52,11 @@ from cooppeek.protocol.messages import (
     parse_feedback,
     parse_room_state,
 )
+from cooppeek.protocol.tls import (
+    CertificatePinError,
+    normalize_fingerprint,
+    wrap_client_socket,
+)
 from cooppeek.viewer.port import CredResult, ViewerPort
 
 _LATENCY_RING_MAX = 1800
@@ -110,6 +115,7 @@ class Channel:
         addr: str,
         *,
         auth: dict[str, Any] | None = None,
+        cert_fp: str = "",
         owner: ViewerPort | None = None,
         ephemeral: bool = False,
         auto_start: bool = True,
@@ -118,6 +124,12 @@ class Channel:
         self.name = name
         self.addr = addr
         self.auth: dict[str, Any] = dict(auth) if isinstance(auth, dict) else {}
+        raw_fp = cert_fp.strip() if isinstance(cert_fp, str) else ""
+        try:
+            self.cert_fp = normalize_fingerprint(raw_fp)
+        except ValueError:
+            # 保留非法非空指纹以在握手阶段 fail-closed，绝不静默降级为 TOFU。
+            self.cert_fp = raw_fp
         self.owner = owner
         self.ephemeral = bool(ephemeral)
         self._active = bool(active)
@@ -775,16 +787,85 @@ class Channel:
         except OSError:
             pass
 
-    def _open_and_handshake(self, host: str, port: int) -> socket.socket:
-        """建立 TCP 连接并完成 v3.0 握手，失败时自动关闭套接字。"""
-        sock = socket.create_connection((host, port), timeout=10.0)
+    def _ask_tofu_confirm(self, peer_fp: str) -> bool:
+        """首次手工直连时向界面确认主机证书指纹（无交互界面时自动 TOFU 固定）。"""
+        owner = self.owner
+        if owner is None or not getattr(owner, "has_cert_confirm_ui", False):
+            return True
+        enqueue = getattr(owner, "enqueue_cert_confirm", None)
+        if not callable(enqueue):
+            return True
+        if not self._active or time.monotonic() < self._prompt_blocked_until:
+            return False
+        deadline = time.monotonic() + 60.0
+        while not owner.mainloop_ready.is_set():
+            if not self._running or self._stop_evt.is_set() or time.monotonic() >= deadline:
+                return False
+            if self._stop_evt.wait(0.1):
+                return False
+        box: dict[str, Any] = {}
+        done = threading.Event()
+        enqueue(self, peer_fp, done, box)
+        waited = 0.0
+        while not done.is_set():
+            if done.wait(0.5):
+                break
+            if not self._running or self._stop_evt.is_set() or waited >= 120.0:
+                box["trusted"] = False
+                done.set()
+                return False
+            waited += 0.5
+        trusted = bool(box.get("trusted"))
+        if not trusted and not box.get("deferred"):
+            self._prompt_blocked_until = time.monotonic() + 30.0
+        return trusted
+
+    def _connect_tls(self, host: str, port: int, expected_fp: str) -> tuple[socket.socket, str]:
+        """建立 TCP 连接并完成强制 TLS 1.3 握手与证书指纹校验，失败自动关闭套接字。"""
+        raw_sock = socket.create_connection((host, port), timeout=10.0)
         try:
-            tune_socket(sock, rcvbuf=self._rcvbuf, keepalive=True, keepalive_idle=60)
+            tune_socket(raw_sock, rcvbuf=self._rcvbuf, keepalive=True, keepalive_idle=60)
+            return wrap_client_socket(raw_sock, expected_fp=expected_fp, timeout=10.0)
+        except BaseException:
+            self._close_sock(raw_sock)
+            raise
+
+    def _open_and_handshake(self, host: str, port: int) -> socket.socket:
+        """建立强制 TLS 1.3 连接、校验/固定主机证书指纹并完成 v3.0 握手，失败自动关闭套接字。"""
+        sock, peer_fp = self._connect_tls(host, port, self.cert_fp)
+        try:
+            if not self.cert_fp:
+                interactive = bool(
+                    self.owner is not None and getattr(self.owner, "has_cert_confirm_ui", False)
+                )
+                if interactive:
+                    # 弹窗确认前先关闭首次探测 TLS 连接，避免用户确认期间占用服务端未认证槽位。
+                    self._close_sock(sock)
+                    if not self._ask_tofu_confirm(peer_fp):
+                        raise CertificatePinError("未信任主机证书，已拒绝连接")
+                    self.cert_fp = peer_fp
+                    if self.owner is not None:
+                        try:
+                            self.owner.save_channels()
+                        except Exception as exc:
+                            get_logger().warning("频道[%s] 证书指纹持久化失败: %s", self.name, exc)
+                    sock, _recheck_fp = self._connect_tls(host, port, self.cert_fp)
+                else:
+                    self.cert_fp = peer_fp
+                    get_logger().info(
+                        "频道[%s] 首次连接已通过 TOFU 固定主机证书指纹（%s…）",
+                        self.name, peer_fp[:16],
+                    )
+                    if self.owner is not None:
+                        try:
+                            self.owner.save_channels()
+                        except Exception as exc:
+                            get_logger().warning("频道[%s] 证书指纹持久化失败: %s", self.name, exc)
             try:
                 client_handshake(sock, deadline=time.monotonic() + 10.0)
             except Exception as exc:
                 raise ConnectionError(
-                    "%s · TCP 已通但握手未响应，请确认共享端已启动且隧道端口正确" % exc
+                    "%s · TLS 已通但 CP03 握手未响应，请确认共享端已启动且隧道端口正确" % exc
                 ) from exc
             return sock
         except BaseException:
@@ -1299,6 +1380,12 @@ class Channel:
                     on_message=_on_message,
                     on_batch=_on_batch,
                 )
+            except CertificatePinError as exc:
+                self._active_sock = None
+                self.status = "auth"
+                self.auth_msg = str(exc)
+                self._auth_error_text = str(exc)
+                log.warning("频道[%s] TLS 证书校验失败（已阻止连接）: %s", self.name, exc)
             except Exception as exc:
                 self._active_sock = None
                 log.warning("频道[%s] 连接断开: %s", self.name, exc)

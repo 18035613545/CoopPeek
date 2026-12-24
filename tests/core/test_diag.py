@@ -123,3 +123,27 @@ class TestDiagnosticArchive(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 diag.build_report_zip(self.dest, config={})
         self.assertEqual(list(self.dest.iterdir()), [result])
+
+    def test_private_keys_excluded_and_redacted_from_diag_zip(self) -> None:
+        certs = self.root / "certs"
+        certs.mkdir()
+        key_pem = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEG\n-----END PRIVATE KEY-----"
+        (certs / "host.key").write_text(key_pem, encoding="utf-8")
+        log_file = self._log(77, data=("normal line\n" + key_pem + "\nafter\n").encode("utf-8"))
+        with mock.patch.object(time, "time", return_value=self.now):
+            result = diag.build_report_zip(
+                self.dest,
+                config={"host": {"tls_private_key": "SHOULD_REDACT"}},
+                logs_dir=self.logs,
+                pid=77,
+                extra_text="附注:\n" + key_pem,
+            )
+        with zipfile.ZipFile(result) as archive:
+            names = archive.namelist()
+            self.assertFalse(any(name.endswith(".key") or "certs/" in name for name in names))
+            for name in names:
+                text = archive.read(name).decode("utf-8")
+                self.assertNotIn("BEGIN PRIVATE KEY", text)
+                self.assertNotIn("MIGHAgEAMBMGByqGSM49AgEG", text)
+                self.assertNotIn("SHOULD_REDACT", text)
+            self.assertIn("logs/" + log_file.name, names)

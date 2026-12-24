@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import socket
+import ssl
 import threading
 import time
 from collections import deque
@@ -20,6 +21,7 @@ from cooppeek.media.capture import MonitorRect
 from cooppeek.media.codec import VideoEncoder
 from cooppeek.protocol.auth import AccountStore
 from cooppeek.protocol.messages import RoomMember, build_room_state
+from cooppeek.protocol.tls import build_server_ssl_context, ensure_host_certificate
 
 #: 区分"参数未传"与"显式传 None（清空局部区域回全屏）"的哨兵。
 UNSET: Any = object()
@@ -236,6 +238,7 @@ class HostRuntime:
         *,
         accounts: AccountStore | None = None,
         capture_factory: Callable[[str, int, MonitorRect | None], Any] | None = None,
+        cert_dir: str | None = None,
     ) -> None:
         self.cfg = cfg
         self.stop_event = threading.Event()
@@ -344,6 +347,26 @@ class HostRuntime:
         self.startup_error: str | None = None
         self.bound_addr = ""
         self.listen_dual_loopback = False
+        self._cert_dir = cert_dir
+        self._tls_lock = threading.Lock()
+        self._ssl_ctx: ssl.SSLContext | None = None
+        self._cert_fp = ""
+
+    def ensure_tls(self) -> tuple[ssl.SSLContext, str]:
+        """懒加载并缓存主机 TLS 1.3 服务端上下文与 DER SHA-256 指纹。"""
+        with self._tls_lock:
+            if self._ssl_ctx is not None and self._cert_fp:
+                return self._ssl_ctx, self._cert_fp
+            cert_path, key_path, fp = ensure_host_certificate(self._cert_dir)
+            ctx = build_server_ssl_context(cert_path, key_path)
+            self._ssl_ctx = ctx
+            self._cert_fp = fp
+            return ctx, fp
+
+    def get_cert_fingerprint(self) -> str:
+        """返回本机 TLS 证书的 64 位小写十六进制 SHA-256 指纹（必要时自动生成持久化证书）。"""
+        _ctx, fp = self.ensure_tls()
+        return fp
 
     def start_server(self) -> None:
         from cooppeek.host.server import run_server
@@ -673,6 +696,7 @@ class HostRuntime:
             "bound_addr": self.bound_addr or "0.0.0.0",
             "startup_error": self.startup_error,
             "net_status": net_status,
+            "cert_fingerprint": self._cert_fp,
         }
 
     def shutdown(self) -> None:

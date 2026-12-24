@@ -28,6 +28,11 @@ from cooppeek.protocol.framing import (
     server_handshake,
 )
 from cooppeek.protocol.messages import Act, RoomMember, RoomState
+from cooppeek.protocol.tls import (
+    build_server_ssl_context,
+    ensure_host_certificate,
+    wrap_server_socket,
+)
 from cooppeek.viewer.channel import Channel
 
 
@@ -342,10 +347,16 @@ class TestChannelUnit(unittest.TestCase):
 
         received_actions: list[str] = []
         server_done = threading.Event()
+        cert_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(cert_tmp.cleanup)
+        cert_path, key_path, cert_fp = ensure_host_certificate(cert_tmp.name)
+        srv_ssl_ctx = build_server_ssl_context(cert_path, key_path)
 
         def _fake_host() -> None:
-            conn, _ = srv.accept()
+            raw_conn, _ = srv.accept()
+            conn: socket.socket = raw_conn
             try:
+                conn = wrap_server_socket(raw_conn, srv_ssl_ctx, timeout=3.0)
                 conn.settimeout(3.0)
                 server_handshake(conn, deadline=time.monotonic() + 3.0)
                 probe = recv_msg(conn, deadline=time.monotonic() + 3.0)
@@ -391,7 +402,14 @@ class TestChannelUnit(unittest.TestCase):
             patch.object(Channel, "_decode_video_batch", autospec=True) as spy_vdec,
             patch("cooppeek.viewer.channel.cv2.imdecode", wraps=cv2.imdecode) as spy_jpeg,
         ):
-            ch = Channel("后台频道", "127.0.0.1:%d" % port, owner=owner, auto_start=True, active=False)
+            ch = Channel(
+                "后台频道",
+                "127.0.0.1:%d" % port,
+                cert_fp=cert_fp,
+                owner=owner,
+                auto_start=True,
+                active=False,
+            )
             self.addCleanup(ch.stop)
 
             deadline = time.monotonic() + 3.0
