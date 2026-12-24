@@ -5,10 +5,10 @@ import base64
 import binascii
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from cooppeek.core.constants import APP_NAME_EN, ROOM_MEMBER_NAME_MAX
-from cooppeek.core.win32 import _split_addr, canonical_addr
+from cooppeek.core.win32 import _split_addr, canonical_addr, format_addr, parse_addr
 from cooppeek.protocol.tls import normalize_fingerprint
 
 INVITE_PREFIX = "CP3:"
@@ -22,6 +22,16 @@ class InviteError(ValueError):
 
 
 @dataclass(frozen=True)
+class FrpcConfig:
+    token: str = field(repr=False)
+    tunnel_ids: str
+    local_port: int
+    remote_port: int
+    server_addr: str
+    public_addr: str
+
+
+@dataclass(frozen=True)
 class InviteInfo:
     addr: str
     room_name: str = ""
@@ -32,6 +42,73 @@ class InviteInfo:
 def _clean(text: str) -> str:
     # 网页/记事本复制的零宽字符会让合法 key 或前缀无法识别。
     return text.translate(_INVISIBLE).strip() if isinstance(text, str) else ""
+
+
+def _port(text: str, fallback: int) -> int:
+    if text.isascii() and text.isdecimal() and len(text) <= 5 and 1 <= int(text) <= 65535:
+        return int(text)
+    return fallback
+
+
+def _sections(text: str) -> list[tuple[str, dict[str, str]]]:
+    sections: list[tuple[str, dict[str, str]]] = [("", {})]
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith(("#", ";")):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            sections.append((line.strip("[]").strip().lower(), {}))
+        else:
+            key, sep, value = line.partition("=")
+            value = value.strip()
+            if sep and key.strip():
+                if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+                    value = value[1:-1]
+                sections[-1][1][key.strip().lower()] = value
+    return sections
+
+
+def _get(row: dict[str, str], *names: str) -> str:
+    return next((row[name] for name in names if row.get(name)), "")
+
+
+def parse_frpc_config(text: str) -> FrpcConfig:
+    sections = _sections(_clean(text))
+    common: dict[str, str] = {}
+    proxy: dict[str, str] | None = None
+    for label, row in sections:
+        if label == "auth":
+            if row.get("token"):
+                common["auth.token"] = row["token"]
+        elif label in ("", "common"):
+            common.update(row)
+        elif proxy is None and (label == "proxies" or any(
+            name in row for name in ("remote_port", "remoteport", "local_port", "localport", "name", "tunnel_id")
+        )):
+            # 从同一条代理记录取全部端口，不能把两个代理拼成一个公网地址。
+            proxy = row
+    entry = proxy if proxy is not None else common
+    token = _get(common, "auth.token", "token")
+    tunnel = _get(entry, "name", "tunnel_id", "tunnel")
+    local = _port(_get(entry, "local_port", "localport"), 5700)
+    remote = _port(_get(entry, "remote_port", "remoteport"), 0)
+    server = _get(common, "server_addr", "serveraddr", "server")
+    public = ""
+    if server and remote:
+        try:
+            # frp 的 serverAddr 可直接是 IPv6 字面量；其服务端口不等于转发端口。
+            from ipaddress import IPv6Address
+
+            try:
+                host = str(IPv6Address(server))
+            except ValueError:
+                host, _ = parse_addr(server)
+            public = format_addr(host, remote)
+        except ValueError:
+            pass
+    if not any((token, tunnel, remote)):
+        raise InviteError("未找到可用隧道信息，需要 token、隧道名或远端端口")
+    return FrpcConfig(token, tunnel, local, remote, server, public)
 
 
 def _explicit_addr(addr: str) -> str:

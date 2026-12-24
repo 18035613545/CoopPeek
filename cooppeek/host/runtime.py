@@ -243,6 +243,7 @@ class HostRuntime:
         self.cfg = cfg
         self.stop_event = threading.Event()
         self.clients: dict[socket.socket, ClientInfo] = {}
+        self._sharers_by_id: dict[str, tuple[socket.socket, ClientInfo]] = {}
         self.clients_lock = threading.Lock()
         self.capture_factory = capture_factory
 
@@ -338,6 +339,9 @@ class HostRuntime:
         self._next_viewer_id = 0
         self._server: socket.socket | None = None
         self._servers: list[socket.socket] = []
+        self._listener_lock = threading.Lock()
+        self._listener_gen = 0
+        self._rebind_event = threading.Event()
         self._server_thread: threading.Thread | None = None
         self._selfcheck_thread: threading.Thread | None = None
         self.startup_error: str | None = None
@@ -373,6 +377,20 @@ class HostRuntime:
             target=run_server, args=(self,), name="host-server", daemon=True,
         )
         self._server_thread.start()
+
+    def rebind_listener(self, listen_host: str, port: int) -> tuple[bool, str]:
+        """在线切换监听地址与端口并落盘，不重启进程且失败时不主动踢掉已认证客户端。"""
+        from cooppeek.host.server import rebind_listener as _rebind_listener
+
+        ok, msg = _rebind_listener(self, listen_host, port)
+        if (
+            ok
+            and not self.stop_event.is_set()
+            and self._server_thread is not None
+            and not self._server_thread.is_alive()
+        ):
+            self.start_server()
+        return ok, msg
 
     def acquire_conn(self) -> bool:
         with self._conn_lock:
@@ -451,9 +469,28 @@ class HostRuntime:
             info.share_id = "peer:%d" % self._next_share_id
             info.last_up_at = time.monotonic()
             share_id = info.share_id
+            for sock, client in self.clients.items():
+                if client is info:
+                    self._sharers_by_id[share_id] = (sock, info)
+                    break
         self.broadcast_room_state()
         get_logger().info("共享成员 %s 上线：%s（%s）", info.addr, share_id, info.username or "-")
         return share_id
+
+    def get_sharer(self, share_id: str) -> tuple[socket.socket | None, ClientInfo | None]:
+        """按 share_id 进行 O(1) 查找活跃共享者（兼容测试直接赋值 info.share_id 的回退扫描）。"""
+        with self.clients_lock:
+            entry = self._sharers_by_id.get(share_id)
+            if entry is not None:
+                sock, info = entry
+                if self.clients.get(sock) is info and info.share_id == share_id:
+                    return sock, info
+                self._sharers_by_id.pop(share_id, None)
+            for sock, info in self.clients.items():
+                if info.share_id == share_id:
+                    self._sharers_by_id[share_id] = (sock, info)
+                    return sock, info
+        return None, None
 
     def sync_local_demand(self) -> bool:
         """同步本地媒体流订阅需求：无 local 观众时暂停流水线，0→1 上升沿立即请求关键帧并唤醒。"""
@@ -484,6 +521,7 @@ class HostRuntime:
                 return False
             share_id = info.share_id
             info.share_id = None
+            self._sharers_by_id.pop(share_id, None)
             # 共享者下线后，立刻把订阅他的观众切回房主画面并要求关键帧，避免空等
             for other in self.clients.values():
                 if other.watch_source == share_id:
@@ -502,6 +540,8 @@ class HostRuntime:
         """幂等移除客户端并释放连接资源。"""
         with self.clients_lock:
             removed = self.clients.pop(sock, None)
+            if removed is not None and removed.share_id is not None:
+                self._sharers_by_id.pop(removed.share_id, None)
             remaining = len(self.clients)
         if removed is None:
             return False
@@ -640,7 +680,10 @@ class HostRuntime:
                 "region": self.slot["region"],
                 "backend": self.slot["backend"],
             }
+        raw_listen = host_cfg.get("listen_host")
+        listen_host = raw_listen.strip() if isinstance(raw_listen, str) and raw_listen.strip() else "127.0.0.1"
         return {
+            "listen_host": listen_host,
             "port": safe_int(host_cfg.get("port", 5700), 5700, 1, 65535, clamp=False),
             "room_name": self.room_name(),
             "public_addr": str(cfg_section(host_cfg, "frp").get("public_addr", "") or ""),
@@ -661,16 +704,19 @@ class HostRuntime:
         self.local_demand_evt.set()
         self.raw_evt.set()
         self.enc_evt.set()
-        listeners = list(self._servers)
-        if self._server is not None and self._server not in listeners:
-            listeners.append(self._server)
+        self._rebind_event.set()
+        with self._listener_lock:
+            listeners = list(self._servers)
+            if self._server is not None and self._server not in listeners:
+                listeners.append(self._server)
+            self._servers = []
+            self._server = None
+            self._listener_gen += 1
         for srv in listeners:
             try:
                 srv.close()
             except OSError:
                 pass
-        self._servers = []
-        self._server = None
         with self.clients_lock:
             pairs = list(self.clients.items())
         for sock, info in pairs:

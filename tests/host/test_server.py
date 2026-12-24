@@ -22,7 +22,7 @@ from cooppeek.core.constants import (
     PROTOCOL_VERSION,
     VIDEO_FLAG_KEY,
 )
-from cooppeek.host.client import ClientInfo
+from cooppeek.host.client import ClientInfo, client_sender_loop
 from cooppeek.host.runtime import HostRuntime
 from cooppeek.host.server import (
     _accept_loop,
@@ -33,8 +33,13 @@ from cooppeek.host.server import (
     _perf_tick,
     _send_loop,
     bind_listener,
+    detect_lan_ipv4,
     handle_client,
+    is_loopback_addr,
+    is_loopback_host,
+    is_private_lan_addr,
     listen_target,
+    rebind_listener,
     route_frame,
 )
 from cooppeek.media.pipeline import EncodedFrame, FrameEncoder, PipelineParams
@@ -85,6 +90,142 @@ class TestListenTarget(unittest.TestCase):
             self.addCleanup(srv.close)
         self.assertGreaterEqual(len(servers), 1)
         self.assertEqual(servers[0].getsockname()[1], free_port)
+
+    def test_loopback_and_private_lan_addr_helpers(self) -> None:
+        for addr in (
+            "127.0.0.1:5700",
+            "localhost:5700",
+            "[::1]:5700",
+            "0.0.0.0:5700",
+            "[::]:5700",
+            "[::ffff:127.0.0.1]:5700",
+        ):
+            with self.subTest(loopback=addr):
+                self.assertTrue(is_loopback_addr(addr))
+                self.assertFalse(is_private_lan_addr(addr))
+
+        for addr in ("192.168.1.20:5700", "10.0.0.5:5700", "172.16.0.8:5700"):
+            with self.subTest(lan=addr):
+                self.assertFalse(is_loopback_addr(addr))
+                self.assertTrue(is_private_lan_addr(addr))
+
+        self.assertFalse(is_loopback_addr("frp.example.com:20001"))
+        self.assertFalse(is_private_lan_addr("frp.example.com:20001"))
+        self.assertTrue(is_loopback_host("127.0.0.1"))
+        self.assertFalse(is_loopback_host("0.0.0.0"))
+
+    def test_detect_lan_ipv4_returns_valid_non_loopback_or_none(self) -> None:
+        class _FakeUdp:
+            def connect(self, _addr: tuple[str, int]) -> None:
+                return None
+
+            def getsockname(self) -> tuple[str, int]:
+                return ("192.168.50.12", 54321)
+
+            def close(self) -> None:
+                return None
+
+        with patch("cooppeek.host.server.socket.socket", return_value=_FakeUdp()):
+            self.assertEqual(detect_lan_ipv4(), "192.168.50.12")
+
+    def test_live_rebind_switches_port_and_accept_loop_serves_new_listener(self) -> None:
+        p1 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        p1.bind(("127.0.0.1", 0))
+        port1 = p1.getsockname()[1]
+
+        p2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        p2.bind(("127.0.0.1", 0))
+        port2 = p2.getsockname()[1]
+        p1.close()
+        p2.close()
+        self.assertNotEqual(port1, port2)
+
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["host"]["listen_host"] = "127.0.0.1"
+        cfg["host"]["port"] = port1
+        rt = HostRuntime(cfg, accounts=None)
+        self.addCleanup(rt.shutdown)
+        servers = bind_listener(rt)
+        self.assertIsNotNone(servers)
+        assert servers is not None
+
+        accepted: list[tuple[str, int]] = []
+
+        def _capture_spawn(s: socket.socket, a: object, _rt: HostRuntime) -> None:
+            if isinstance(a, tuple):
+                accepted.append((str(a[0]), int(a[1])))
+            s.close()
+            _rt.release_pending(a)
+            _rt.release_conn()
+
+        accept_th = threading.Thread(
+            target=_accept_loop, args=(servers, rt, _capture_spawn), daemon=True,
+        )
+        accept_th.start()
+        self.addCleanup(accept_th.join, 2.0)
+        self.addCleanup(rt.stop_event.set)
+
+        with patch("cooppeek.host.server.save_config", return_value=True) as mock_save:
+            ok, msg = rebind_listener(rt, "0.0.0.0", port2)
+        self.assertTrue(ok, msg)
+        mock_save.assert_called_once()
+        self.assertEqual(rt.cfg["host"]["listen_host"], "0.0.0.0")
+        self.assertEqual(rt.cfg["host"]["port"], port2)
+        self.assertEqual(rt.bound_addr, "0.0.0.0")
+        self.assertIsNone(rt.startup_error)
+        self.assertTrue(accept_th.is_alive())
+
+        # 旧端口不再监听，新端口可正常接通并由同一个 _accept_loop 处理
+        with self.assertRaises(OSError):
+            socket.create_connection(("127.0.0.1", port1), timeout=0.5).close()
+
+        cli = socket.create_connection(("127.0.0.1", port2), timeout=2.0)
+        self.addCleanup(cli.close)
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not accepted:
+            time.sleep(0.01)
+        self.assertEqual(len(accepted), 1)
+
+    def test_rebind_failure_restores_previous_listener_and_keeps_clients(self) -> None:
+        p1 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        p1.bind(("127.0.0.1", 0))
+        port1 = p1.getsockname()[1]
+        p1.close()
+
+        # 占用另一个端口制造绑定冲突
+        blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        blocker.bind(("127.0.0.1", 0))
+        blocker.listen(1)
+        busy_port = blocker.getsockname()[1]
+        self.addCleanup(blocker.close)
+
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["host"]["listen_host"] = "127.0.0.1"
+        cfg["host"]["port"] = port1
+        rt = HostRuntime(cfg, accounts=None)
+        self.addCleanup(rt.shutdown)
+        self.assertIsNotNone(bind_listener(rt))
+
+        # 模拟一个已认证在线客户端，验证重绑失败时不会被断开
+        s_srv, s_cli = socket.socketpair()
+        self.addCleanup(s_srv.close)
+        self.addCleanup(s_cli.close)
+        info = ClientInfo(("127.0.0.1", 43210), "alice")
+        with rt.clients_lock:
+            rt.clients[s_srv] = info
+
+        with patch("cooppeek.host.server.save_config", return_value=True) as mock_save:
+            ok, msg = rebind_listener(rt, "127.0.0.1", busy_port)
+        self.assertFalse(ok)
+        self.assertIn("已恢复原监听", msg)
+        mock_save.assert_not_called()
+        self.assertEqual(rt.cfg["host"]["port"], port1)
+        self.assertEqual(rt.bound_addr, "127.0.0.1")
+        self.assertIsNone(rt.startup_error)
+        self.assertEqual(len(rt._servers), 1 if not rt.listen_dual_loopback else 2)
+        with rt.clients_lock:
+            self.assertIn(s_srv, rt.clients)
+        self.assertGreaterEqual(s_srv.fileno(), 0)
 
 
 class TestServerAuthAndRouting(unittest.TestCase):
@@ -526,6 +667,133 @@ class TestServerAuthAndRouting(unittest.TestCase):
         self.assertEqual(delivered, 1)
         self.assertEqual(info1.send_queue.qsize(), 1)
         self.assertEqual(info2.send_queue.qsize(), 0)
+
+    def test_route_frame_dispatches_peer_keyframe_async_when_sharer_stalled(self) -> None:
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["host"]["auth"]["required"] = False
+        rt = HostRuntime(cfg, accounts=None)
+        self.addCleanup(rt.shutdown)
+
+        sharer_s, sharer_c = socket.socketpair()
+        slow_s, slow_c = socket.socketpair()
+        healthy_pairs = [socket.socketpair() for _ in range(3)]
+        for s in (sharer_s, sharer_c, slow_s, slow_c):
+            self.addCleanup(s.close)
+        for hs, hc in healthy_pairs:
+            self.addCleanup(hs.close)
+            self.addCleanup(hc.close)
+        sharer_c.settimeout(3.0)
+
+        sharer_info = ClientInfo(("127.0.0.1", 5210), username="sharer")
+        sharer_info.sender_active = True
+
+        slow_info = ClientInfo(("127.0.0.1", 5211), username="slow")
+        slow_info.sender_active = True
+        slow_info.need_key = False
+
+        healthy_infos: list[ClientInfo] = []
+        with rt.clients_lock:
+            rt.clients[sharer_s] = sharer_info
+            rt.clients[slow_s] = slow_info
+            for idx, (hs, _hc) in enumerate(healthy_pairs):
+                hi = ClientInfo(("127.0.0.1", 5220 + idx), username=f"healthy-{idx}")
+                hi.sender_active = True
+                hi.need_key = False
+                rt.clients[hs] = hi
+                healthy_infos.append(hi)
+
+        # 注册共享者（屏蔽 room_state 广播干扰测试 socket 队列）
+        with patch.object(rt, "broadcast_room_state", return_value=None):
+            share_id = rt.register_sharer(sharer_info)
+        slow_info.watch_source = share_id
+        for hi in healthy_infos:
+            hi.watch_source = share_id
+
+        # 预填慢观众容量-1 发送队列，使下一次非关键帧路由触发丢帧并请求队友关键帧
+        slow_info.enqueue_frame(pack_video(b"stale", keyframe=False, seq=1))
+
+        # 模拟共享者控制写入暂时阻塞 0.25s，再放行真正写入 socket
+        unblock_evt = threading.Event()
+        send_entered = threading.Event()
+        orig_send_ctrl = sharer_info.send_ctrl
+
+        def _slow_send_ctrl(sock: socket.socket, obj: dict, send_timeout: float = 2.0) -> None:
+            send_entered.set()
+            unblock_evt.wait(timeout=2.0)
+            orig_send_ctrl(sock, obj, send_timeout=send_timeout)
+
+        sender_th = threading.Thread(
+            target=client_sender_loop,
+            args=(sharer_s, sharer_info, rt),
+            daemon=True,
+        )
+        with patch.object(sharer_info, "send_ctrl", side_effect=_slow_send_ctrl):
+            sender_th.start()
+            try:
+                delta = pack_video(b"delta", keyframe=False, seq=2)
+                t0 = time.monotonic()
+                delivered = route_frame(rt, share_id, delta, is_key=False)
+                elapsed_ms = (time.monotonic() - t0) * 1000.0
+
+                # route_frame 不得被共享者阻塞，须在 50ms 内返回并投递给全部健康观众
+                self.assertEqual(delivered, 4)
+                self.assertLess(elapsed_ms, 50.0)
+                self.assertTrue(slow_info.need_key)
+                self.assertEqual(slow_info.send_queue.get_nowait(), delta)
+                for hi in healthy_infos:
+                    self.assertEqual(hi.send_queue.qsize(), 1)
+                    self.assertEqual(hi.send_queue.get_nowait(), delta)
+
+                # 独立发送线程已异步进入 send_ctrl；放行后共享者对端应收到 REQ_KEYFRAME
+                self.assertTrue(send_entered.wait(timeout=1.0))
+                unblock_evt.set()
+                msg = recv_msg(sharer_c, deadline=time.monotonic() + 2.0)
+                self.assertEqual(msg.get("action"), Act.REQ_KEYFRAME.value)
+            finally:
+                unblock_evt.set()
+                sharer_info.stop_sender()
+                sender_th.join(timeout=2.0)
+
+        # 验证彻底卡死（OSError）时仅淘汰该共享者，不影响其他健康观众存活
+        sharer2_s, sharer2_c = socket.socketpair()
+        self.addCleanup(sharer2_s.close)
+        self.addCleanup(sharer2_c.close)
+        sharer2_info = ClientInfo(("127.0.0.1", 5230), username="stalled-sharer")
+        sharer2_info.sender_active = True
+        with rt.clients_lock:
+            rt.clients[sharer2_s] = sharer2_info
+        with patch.object(rt, "broadcast_room_state", return_value=None):
+            share_id2 = rt.register_sharer(sharer2_info)
+        slow_info.watch_source = share_id2
+        slow_info.need_key = False
+        slow_info.enqueue_frame(pack_video(b"stale2", keyframe=False, seq=3))
+        for hi in healthy_infos:
+            hi.watch_source = share_id2
+            hi.need_key = False
+
+        sender2_th = threading.Thread(
+            target=client_sender_loop,
+            args=(sharer2_s, sharer2_info, rt),
+            daemon=True,
+        )
+        with (
+            patch.object(rt, "broadcast_room_state", return_value=None),
+            patch.object(sharer2_info, "send_ctrl", side_effect=OSError("send timed out")),
+        ):
+            sender2_th.start()
+            t1 = time.monotonic()
+            route_frame(rt, share_id2, pack_video(b"delta2", keyframe=False, seq=4), is_key=False)
+            self.assertLess((time.monotonic() - t1) * 1000.0, 50.0)
+            sender2_th.join(timeout=2.0)
+
+        self.assertFalse(sender2_th.is_alive())
+        with rt.clients_lock:
+            self.assertNotIn(sharer2_s, rt.clients)
+            for hs, _hc in healthy_pairs:
+                self.assertIn(hs, rt.clients)
+        self.assertEqual(rt.get_sharer(share_id2), (None, None))
+        for hi in healthy_infos:
+            self.assertEqual(hi.watch_source, "local")
 
     def test_perf_tick_prefers_scale_down_when_decode_bound(self) -> None:
         cfg = copy.deepcopy(DEFAULT_CONFIG)

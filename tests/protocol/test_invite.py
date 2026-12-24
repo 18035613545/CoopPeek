@@ -7,9 +7,11 @@ import unittest
 
 from cooppeek.core.constants import ROOM_MEMBER_NAME_MAX
 from cooppeek.protocol.invite import (
+    FrpcConfig,
     InviteError,
     InviteInfo,
     make_invite,
+    parse_frpc_config,
     parse_invite,
 )
 
@@ -65,6 +67,49 @@ class TestInvite(unittest.TestCase):
                     parse_invite(self._coded_payload({"a": "example.test:5700", "fp": bad_fp}))
         with self.assertRaises(InviteError):
             parse_invite(self._coded_payload({"a": "example.test:5700", "fp": 12345}))
+
+    def test_frpc_ini_and_toml_style_entries(self) -> None:
+        ini = """
+            [common]
+            server_addr = relay.example.test:7000
+            token = 'unit-test-token'
+            [coop]
+            local_port = 5701
+            remote_port = 65535
+            [secondary]
+            local_port = 5702
+            remote_port = 12000
+        """
+        config = FrpcConfig(
+            "unit-test-token", "", 5701, 65535, "relay.example.test:7000", "relay.example.test:65535",
+        )
+        self.assertEqual(parse_frpc_config(ini), config)
+        self.assertNotIn(config.token, repr(config))
+
+        toml = """
+            serverAddr = "2001:db8::1"
+            [auth]
+            token = "unit-test-token"
+            [[proxies]]
+            name = "coop"
+            remotePort = 12000
+            [[proxies]]
+            name = "secondary"
+            localPort = 6000
+        """
+        # 第一条代理缺失本地端口时取默认值，不能借用第二条代理的端口。
+        self.assertEqual(
+            parse_frpc_config(toml),
+            FrpcConfig("unit-test-token", "coop", 5700, 12000, "2001:db8::1", "[2001:db8::1]:12000"),
+        )
+
+    def test_frpc_rejects_missing_tunnel_info_and_defaults_invalid_ports(self) -> None:
+        with self.assertRaises(InviteError):
+            parse_frpc_config("serverAddr = relay.example.test\nremotePort = 65536")
+        self.assertEqual(
+            parse_frpc_config("name=coop\nlocalPort=0\nremotePort=６０００"),
+            FrpcConfig("", "coop", 5700, 0, "", ""),
+        )
 
     @staticmethod
     def _coded_payload(payload: object) -> str:

@@ -17,7 +17,13 @@ from PySide6.QtWidgets import QApplication
 from cooppeek.core.constants import APP_VERSION
 from cooppeek.core.diag import build_report_text
 from cooppeek.core.logging import get_logger
-from cooppeek.core.update import extract_url, hint_headline, open_url, start_background_check
+from cooppeek.core.update import (
+    RELEASES_URL,
+    extract_url,
+    hint_headline,
+    open_url,
+    start_background_check,
+)
 from cooppeek.ui.dialogs import (
     AboutDialog,
     CertConfirmDialog,
@@ -827,7 +833,7 @@ class ViewerApp(QObject):
     def _on_open_about(self) -> None:
         dlg = AboutDialog(
             version=APP_VERSION,
-            links=[("GitHub 发布页", "https://github.com/dly2303/teamview/releases")],
+            links=[("GitHub 发布页", RELEASES_URL)],
             parent=self.panel,
         )
         dlg.exec()
