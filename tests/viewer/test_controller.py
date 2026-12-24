@@ -191,6 +191,89 @@ class TestViewerController(unittest.TestCase):
         saved = load_config(cfg_path)
         self.assertEqual(len(saved["viewer"]["channels"]), 1)
 
+    def test_fresh_default_config_starts_with_zero_channels(self) -> None:
+        self.assertEqual(DEFAULT_CONFIG["viewer"]["server_addr"], "")
+        self.assertFalse(DEFAULT_CONFIG["viewer"]["wizard_done"])
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg_path = os.path.join(tmp.name, "config.json")
+        cfg = load_config(cfg_path)
+        ctrl = ViewerController(cfg, auto_start_channels=False, config_path=cfg_path)
+        self.addCleanup(ctrl.shutdown)
+
+        self.assertEqual(ctrl.channels, [])
+        self.assertIsNone(ctrl.active_channel)
+
+    def test_legacy_server_addr_migration_and_wizard_done_gating(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg_path = os.path.join(tmp.name, "config.json")
+
+        # 1) 旧版 v2 配置（无 channels、wizard_done=False、自定义 server_addr）应迁移一次
+        legacy_cfg = copy.deepcopy(DEFAULT_CONFIG)
+        legacy_cfg["viewer"]["channels"] = []
+        legacy_cfg["viewer"]["server_addr"] = "10.0.0.5:5700"
+        legacy_cfg["viewer"]["wizard_done"] = False
+        ctrl = ViewerController(legacy_cfg, auto_start_channels=False, config_path=cfg_path)
+        self.addCleanup(ctrl.shutdown)
+        self.assertEqual(len(ctrl.channels), 1)
+        self.assertEqual(ctrl.channels[0].name, "默认频道")
+        self.assertEqual(ctrl.channels[0].addr, "10.0.0.5:5700")
+
+        # 2) 移除唯一频道后写盘清空 server_addr，重启不会复活旧地址
+        removed = ctrl.remove_channel(0)
+        self.assertIsNotNone(removed)
+        self.assertEqual(ctrl.channels, [])
+        self.assertIsNone(ctrl.active_channel)
+        disk_after_remove = load_config(cfg_path)
+        self.assertEqual(disk_after_remove["viewer"]["channels"], [])
+        self.assertEqual(disk_after_remove["viewer"]["server_addr"], "")
+
+        ctrl_restarted = ViewerController(
+            disk_after_remove, auto_start_channels=False, config_path=cfg_path
+        )
+        self.addCleanup(ctrl_restarted.shutdown)
+        self.assertEqual(ctrl_restarted.channels, [])
+        self.assertIsNone(ctrl_restarted.active_channel)
+
+        # 3) wizard_done=True 时即便残留 server_addr 也不得回退生成默认频道
+        done_cfg = copy.deepcopy(DEFAULT_CONFIG)
+        done_cfg["viewer"]["channels"] = []
+        done_cfg["viewer"]["server_addr"] = "10.0.0.5:5700"
+        done_cfg["viewer"]["wizard_done"] = True
+        ctrl_done = ViewerController(done_cfg, auto_start_channels=False, config_path=cfg_path)
+        self.addCleanup(ctrl_done.shutdown)
+        self.assertEqual(ctrl_done.channels, [])
+        self.assertIsNone(ctrl_done.active_channel)
+
+        # 4) 首次添加频道会标记 wizard_done=True 并清空 server_addr
+        ctrl_restarted.add_channel("开黑房", "10.0.0.8:5700", auto_start=False)
+        disk_after_add = load_config(cfg_path)
+        self.assertTrue(disk_after_add["viewer"]["wizard_done"])
+        self.assertEqual(disk_after_add["viewer"]["server_addr"], "")
+        self.assertEqual(len(disk_after_add["viewer"]["channels"]), 1)
+        self.assertEqual(disk_after_add["viewer"]["channels"][0]["addr"], "10.0.0.8:5700")
+
+    def test_addr_override_startup_on_empty_config(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg_path = os.path.join(tmp.name, "config.json")
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        ctrl = ViewerController(
+            cfg,
+            addr_override="127.0.0.1:5799",
+            auto_start_channels=False,
+            config_path=cfg_path,
+        )
+        self.addCleanup(ctrl.shutdown)
+
+        self.assertEqual(len(ctrl.channels), 1)
+        self.assertIsNotNone(ctrl.active_channel)
+        assert ctrl.active_channel is not None
+        self.assertEqual(ctrl.active_channel.addr, "127.0.0.1:5799")
+        self.assertTrue(ctrl.active_channel.ephemeral)
+        self.assertTrue(ctrl.active_channel.is_active)
+
 
 if __name__ == "__main__":
     unittest.main()
