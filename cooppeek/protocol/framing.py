@@ -16,6 +16,7 @@ from cooppeek.core.constants import (
     CODEC_HEVC,
     MAGIC_CLIENT,
     MAGIC_SERVER,
+    MAX_CTRL_PAYLOAD,
     MAX_PAYLOAD,
     MSG_CTRL,
     MSG_FRAME,
@@ -49,9 +50,13 @@ def _timestamp(ts: int | None) -> int:
     return time.time_ns() // 1000 if ts is None else ts
 
 
+def _max_payload_for(kind: int) -> int:
+    return MAX_CTRL_PAYLOAD if kind == MSG_CTRL else MAX_PAYLOAD
+
+
 def _pack(kind: int, prefix: bytes, body: bytes | memoryview) -> bytes:
     size = len(prefix) + memoryview(body).nbytes
-    if not 0 < size <= MAX_PAYLOAD:
+    if not 0 < size <= _max_payload_for(kind):
         raise ValueError("非法消息长度：%d" % size)
     return b"".join((_HEADER.pack(kind, size), prefix, body))
 
@@ -142,7 +147,7 @@ def recv_exact(sock: socket.socket, n: int, deadline: float | None = None) -> by
 
 def recv_msg(sock: socket.socket, deadline: float | None = None) -> dict[str, Any]:
     kind, length = _HEADER.unpack(recv_exact(sock, _HEADER.size, deadline))
-    if kind != MSG_CTRL or not 0 < length <= MAX_PAYLOAD:
+    if kind != MSG_CTRL or not 0 < length <= MAX_CTRL_PAYLOAD:
         raise ConnectionError("非法控制消息头：类型 %d，长度 %d" % (kind, length))
     data = json.loads(recv_exact(sock, length, deadline).decode("utf-8"))
     if not isinstance(data, dict):
@@ -210,7 +215,7 @@ def _parse(buf: BytesLike, offset: int, raw: bool) -> ParsedMessage:
     if available < _HEADER.size:
         return 0, None, None
     kind, length = _HEADER.unpack_from(buf, offset)
-    if kind not in _KINDS or not 0 < length <= MAX_PAYLOAD:
+    if kind not in _KINDS or not 0 < length <= _max_payload_for(kind):
         raise ValueError("非法消息头：类型 %d，长度 %d" % (kind, length))
     consumed = _HEADER.size + length
     if available < consumed:
