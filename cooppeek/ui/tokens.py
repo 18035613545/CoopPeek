@@ -21,6 +21,14 @@ BORDER_INPUT = "#2E3446"
 BORDER_FOCUS = "#7C6AF2"
 DIVIDER = "#202430"
 
+# ------------------------------- 焦点指示器（WCAG 2.2 SC 2.4.7 / 1.4.11） -------------------------------
+# 焦点环统一由令牌驱动：暗色表面用 BORDER_FOCUS（3.54:1~4.81:1），实心强调/危险按钮用白边（>= 4.87:1）。
+FOCUS_RING_WIDTH = 2
+FOCUS_RING_OFFSET = 2
+FOCUS_RING_COLOR = BORDER_FOCUS
+FOCUS_RING_ON_FILL = "#FFFFFF"
+FOCUS_CONTRAST_MIN = 3.0
+
 # ------------------------------- 文字层级 -------------------------------
 FG_PRIMARY = "#F0F2F8"    # 正文主色（>= 12:1）
 FG_SECONDARY = "#A6ACBE"  # 次要说明（>= 5.5:1）

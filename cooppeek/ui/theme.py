@@ -11,6 +11,8 @@ from cooppeek.ui import tokens as T
 
 def pick_ui_font_family() -> str:
     """从候选字体链里挑选系统已安装的第一个无衬线中文字体。"""
+    if QApplication.instance() is None:
+        return T.FONT_FAMILIES[0]
     try:
         available = set(QFontDatabase.families())
     except Exception:
@@ -23,6 +25,8 @@ def pick_ui_font_family() -> str:
 
 def pick_mono_font_family() -> str:
     """挑选系统已安装的第一个等宽字体。"""
+    if QApplication.instance() is None:
+        return T.FONT_MONO_FAMILIES[0]
     try:
         available = set(QFontDatabase.families())
     except Exception:
@@ -154,7 +158,7 @@ QFrame[role="row"], QAbstractButton[role="row"] {{
     background-color: transparent;
     border: 1px solid transparent;
     border-radius: {T.RADIUS_SM}px;
-    outline: none;
+    padding: 1px;
 }}
 
 QFrame[role="row"]:hover, QAbstractButton[role="row"]:hover {{
@@ -166,17 +170,22 @@ QAbstractButton[role="row"][selected="true"],
 QAbstractButton[role="row"]:checked {{
     background-color: {T.ACCENT_MUTED};
     border: 1px solid {T.BORDER_FOCUS};
+    padding: 1px;
 }}
 
+QFrame[role="row"]:focus,
 QAbstractButton[role="row"]:focus {{
     background-color: {T.BG_HOVER};
-    border: 2px solid {T.BORDER_FOCUS};
+    border: {T.FOCUS_RING_WIDTH}px solid {T.FOCUS_RING_COLOR};
+    padding: 0px;
 }}
 
+QFrame[role="row"][selected="true"]:focus,
 QAbstractButton[role="row"][selected="true"]:focus,
 QAbstractButton[role="row"]:checked:focus {{
     background-color: {T.ACCENT_MUTED};
-    border: 2px solid {T.BORDER_FOCUS};
+    border: {T.FOCUS_RING_WIDTH}px solid {T.FOCUS_RING_ON_FILL};
+    padding: 0px;
 }}
 
 QFrame[role="divider"] {{
@@ -207,6 +216,11 @@ QPushButton:disabled {{
     background-color: {T.BG_RAISED};
     color: {T.FG_DISABLED};
     border-color: {T.DIVIDER};
+}}
+
+QPushButton:focus {{
+    border: {T.FOCUS_RING_WIDTH}px solid {T.FOCUS_RING_COLOR};
+    padding: 5px 11px;
 }}
 
 QPushButton[variant="primary"] {{
@@ -246,6 +260,12 @@ QPushButton[variant="danger"]:pressed {{
     background-color: {T.DANGER_PRESSED};
 }}
 
+QPushButton[variant="primary"]:focus,
+QPushButton[variant="danger"]:focus {{
+    border: {T.FOCUS_RING_WIDTH}px solid {T.FOCUS_RING_ON_FILL};
+    padding: 5px 11px;
+}}
+
 QPushButton[variant="ghost"] {{
     background-color: transparent;
     color: {T.FG_SECONDARY};
@@ -256,6 +276,51 @@ QPushButton[variant="ghost"] {{
 QPushButton[variant="ghost"]:hover {{
     background-color: {T.BG_HOVER};
     color: {T.FG_PRIMARY};
+}}
+
+QPushButton[variant="ghost"]:focus {{
+    border: {T.FOCUS_RING_WIDTH}px solid {T.FOCUS_RING_COLOR};
+    padding: 3px 7px;
+}}
+
+QPushButton[variant="row-action"] {{
+    background-color: transparent;
+    color: {T.ACCENT_TEXT};
+    border: 1px solid transparent;
+    border-radius: {T.RADIUS_XS}px;
+    padding: 3px 8px;
+    font-size: {T.FS_SMALL}px;
+    font-weight: 500;
+}}
+
+QPushButton[variant="row-action"]:hover {{
+    background-color: {T.BG_HOVER};
+    color: {T.FG_PRIMARY};
+}}
+
+QPushButton[variant="row-action"]:focus {{
+    border: {T.FOCUS_RING_WIDTH}px solid {T.FOCUS_RING_COLOR};
+    padding: 2px 7px;
+}}
+
+QPushButton[variant="overlay-quick"] {{
+    background-color: {T.BG_HOVER};
+    color: {T.FG_PRIMARY};
+    border: 1px solid transparent;
+    border-radius: {T.RADIUS_XS}px;
+    padding: 1px 6px;
+    font-size: {T.FS_TINY}px;
+    font-weight: 500;
+}}
+
+QPushButton[variant="overlay-quick"]:hover {{
+    background-color: {T.BG_ACTIVE};
+    border-color: {T.BORDER_INPUT};
+}}
+
+QPushButton[variant="overlay-quick"]:focus {{
+    border: {T.FOCUS_RING_WIDTH}px solid {T.FOCUS_RING_COLOR};
+    padding: 0px 5px;
 }}
 
 QPushButton[variant="pill"] {{
@@ -278,6 +343,16 @@ QPushButton[variant="pill"][active="true"] {{
     font-weight: 600;
 }}
 
+QPushButton[variant="pill"]:focus {{
+    border: {T.FOCUS_RING_WIDTH}px solid {T.FOCUS_RING_COLOR};
+    padding: 4px 9px;
+}}
+
+QPushButton[variant="pill"][active="true"]:focus {{
+    border: {T.FOCUS_RING_WIDTH}px solid {T.FOCUS_RING_ON_FILL};
+    padding: 4px 9px;
+}}
+
 QPushButton[variant="nav"] {{
     background-color: transparent;
     color: {T.FG_SECONDARY};
@@ -298,6 +373,16 @@ QPushButton[variant="nav"][active="true"] {{
     color: {T.ACCENT_TEXT};
     border: 1px solid {T.BORDER_FOCUS};
     font-weight: 600;
+}}
+
+QPushButton[variant="nav"]:focus {{
+    border: {T.FOCUS_RING_WIDTH}px solid {T.FOCUS_RING_COLOR};
+    padding: 7px 11px;
+}}
+
+QPushButton[variant="nav"][active="true"]:focus {{
+    border: {T.FOCUS_RING_WIDTH}px solid {T.FOCUS_RING_ON_FILL};
+    padding: 7px 11px;
 }}
 
 QPushButton[variant="rail-icon"] {{
@@ -323,15 +408,12 @@ QPushButton[variant="rail-icon"][active="true"] {{
     border-radius: 12px;
 }}
 
-QPushButton:focus,
-QPushButton[variant="primary"]:focus,
-QPushButton[variant="danger"]:focus,
-QPushButton[variant="ghost"]:focus,
-QPushButton[variant="pill"]:focus,
-QPushButton[variant="nav"]:focus,
 QPushButton[variant="rail-icon"]:focus {{
-    border: 2px solid {T.BORDER_FOCUS};
-    outline: none;
+    border: {T.FOCUS_RING_WIDTH}px solid {T.FOCUS_RING_COLOR};
+}}
+
+QPushButton[variant="rail-icon"][active="true"]:focus {{
+    border: {T.FOCUS_RING_WIDTH}px solid {T.FOCUS_RING_ON_FILL};
 }}
 
 QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox, QPlainTextEdit {{
@@ -345,7 +427,8 @@ QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox, QPlainTextEdit {{
 }}
 
 QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus, QPlainTextEdit:focus {{
-    border: 1px solid {T.BORDER_FOCUS};
+    border: {T.FOCUS_RING_WIDTH}px solid {T.FOCUS_RING_COLOR};
+    padding: 5px 9px;
 }}
 
 QLineEdit:disabled, QSpinBox:disabled, QComboBox:disabled {{
@@ -364,6 +447,11 @@ QPlainTextEdit[role="log"] {{
     padding: 6px 8px;
 }}
 
+QPlainTextEdit[role="log"]:focus {{
+    border: {T.FOCUS_RING_WIDTH}px solid {T.FOCUS_RING_COLOR};
+    padding: 5px 7px;
+}}
+
 QComboBox::drop-down {{
     border: none;
     width: 24px;
@@ -375,7 +463,45 @@ QComboBox QAbstractItemView {{
     border: 1px solid {T.BORDER_INPUT};
     selection-background-color: {T.ACCENT_MUTED};
     selection-color: {T.ACCENT_TEXT};
-    outline: none;
+}}
+
+QComboBox QAbstractItemView:focus {{
+    border: {T.FOCUS_RING_WIDTH}px solid {T.FOCUS_RING_COLOR};
+}}
+
+QComboBox QAbstractItemView::item:selected {{
+    background-color: {T.ACCENT_MUTED};
+    color: {T.ACCENT_TEXT};
+    border: 1px solid {T.FOCUS_RING_COLOR};
+}}
+
+QListWidget {{
+    background-color: {T.BG_INPUT};
+    color: {T.FG_PRIMARY};
+    border: 1px solid {T.BORDER_INPUT};
+    border-radius: {T.RADIUS_SM}px;
+    padding: 4px;
+}}
+
+QListWidget:focus {{
+    border: {T.FOCUS_RING_WIDTH}px solid {T.FOCUS_RING_COLOR};
+    padding: 3px;
+}}
+
+QListWidget::item {{
+    padding: 6px 8px;
+    border: 1px solid transparent;
+    border-radius: {T.RADIUS_XS}px;
+}}
+
+QListWidget::item:hover {{
+    background-color: {T.BG_HOVER};
+}}
+
+QListWidget::item:selected {{
+    background-color: {T.ACCENT_MUTED};
+    color: {T.ACCENT_TEXT};
+    border: 1px solid {T.FOCUS_RING_COLOR};
 }}
 
 QCheckBox {{
@@ -401,8 +527,12 @@ QCheckBox::indicator:checked {{
     border-color: {T.ACCENT};
 }}
 
-QCheckBox:focus::indicator {{
-    border: 2px solid {T.BORDER_FOCUS};
+QCheckBox::indicator:focus {{
+    border: {T.FOCUS_RING_WIDTH}px solid {T.FOCUS_RING_COLOR};
+}}
+
+QCheckBox::indicator:checked:focus {{
+    border: {T.FOCUS_RING_WIDTH}px solid {T.FOCUS_RING_ON_FILL};
 }}
 
 QSlider::groove:horizontal {{
@@ -432,7 +562,7 @@ QSlider::handle:horizontal:hover {{
 
 QSlider::handle:horizontal:focus {{
     background-color: {T.FG_ON_ACCENT};
-    border: 2px solid {T.BORDER_FOCUS};
+    border: {T.FOCUS_RING_WIDTH}px solid {T.FOCUS_RING_COLOR};
 }}
 
 QScrollArea {{
@@ -498,6 +628,13 @@ QTabBar::tab:selected {{
     background-color: {T.BG_RAISED};
     color: {T.ACCENT_TEXT};
     font-weight: 600;
+}}
+
+QTabBar::tab:focus,
+QTabBar::tab:selected:focus {{
+    border: {T.FOCUS_RING_WIDTH}px solid {T.FOCUS_RING_COLOR};
+    border-bottom: none;
+    padding: 5px 15px 6px 15px;
 }}
 
 QToolTip {{

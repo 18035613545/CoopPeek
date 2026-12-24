@@ -80,7 +80,7 @@ class OverlayWindow(QWidget):
         )
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setStyleSheet(
-            f"background-color: {T.BG_DEEP}; border: 1px solid {T.BORDER_SUBTLE};"
+            f"OverlayWindow {{ background-color: {T.BG_DEEP}; border: 1px solid {T.BORDER_SUBTLE}; }}"
         )
 
         self._display_width = 480
@@ -107,9 +107,11 @@ class OverlayWindow(QWidget):
 
         # 底部紧凑 HUD 状态条
         self.hud_bar = QFrame(self)
+        self.hud_bar.setObjectName("overlay-hud")
         self.hud_bar.setFixedHeight(26)
         self.hud_bar.setStyleSheet(
-            f"background-color: {T.BG_DEEP}; border-top: 1px solid {T.DIVIDER}; border-left: none; border-right: none; border-bottom: none;"
+            f"QFrame#overlay-hud {{ background-color: {T.BG_DEEP}; border-top: 1px solid {T.DIVIDER}; "
+            "border-left: none; border-right: none; border-bottom: none; }"
         )
         hud_lay = QHBoxLayout(self.hud_bar)
         hud_lay.setContentsMargins(8, 2, 8, 2)
@@ -127,7 +129,10 @@ class OverlayWindow(QWidget):
 
         # 非穿透模式下悬停才浮现的快捷工具条
         self._quick_box = QWidget(self.hud_bar)
-        self._quick_box.setStyleSheet("background: transparent; border: none;")
+        self._quick_box.setObjectName("overlay-quick-box")
+        self._quick_box.setStyleSheet(
+            "QWidget#overlay-quick-box { background: transparent; border: none; }"
+        )
         qb_lay = QHBoxLayout(self._quick_box)
         qb_lay.setContentsMargins(0, 0, 0, 0)
         qb_lay.setSpacing(4)
@@ -139,11 +144,8 @@ class OverlayWindow(QWidget):
             if cb is None:
                 continue
             b = QPushButton(text, self._quick_box)
+            b.setProperty("variant", "overlay-quick")
             b.setCursor(Qt.CursorShape.PointingHandCursor)
-            b.setStyleSheet(
-                f"background-color: {T.BG_HOVER}; color: {T.FG_PRIMARY}; border: none; "
-                f"border-radius: 4px; padding: 1px 6px; font-size: {T.FS_TINY}px;"
-            )
             b.clicked.connect(cb)
             qb_lay.addWidget(b)
         self._quick_box.setVisible(False)
