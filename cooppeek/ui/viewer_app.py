@@ -20,7 +20,7 @@ from cooppeek.ui.overlay import OverlayWindow
 from cooppeek.ui.splash import SplashWindow
 from cooppeek.ui.theme import apply_theme
 from cooppeek.ui.viewer_panel import ViewerPanelWindow
-from cooppeek.viewer.channel import Channel
+from cooppeek.viewer.channel import Channel, ChannelSnapshot
 from cooppeek.viewer.controller import ViewerController, compute_panel_geometry
 from cooppeek.viewer.hotkeys import HotkeyManager
 
@@ -221,9 +221,10 @@ class ViewerApp(QObject):
         self._process_cred_requests()
         active = self.controller.active_channel
         if active is not None:
-            if not active.check_share_health():
+            err = active.check_share_health()
+            if err:
                 self.panel.set_share_state(False)
-                self.panel.set_status("本机屏幕共享已停止，请检查采集源或网络", error=True)
+                self.panel.set_status("本机屏幕共享已停止：%s" % err, error=True)
             self._render_active_frame(active)
         self._refresh_channels_and_overlay_text()
 
@@ -251,14 +252,21 @@ class ViewerApp(QObject):
         return "频道 %s 未连接，自动重连中…" % ch.name
 
     def _refresh_channels_and_overlay_text(self) -> None:
-        snaps = self.controller.get_snapshots()
-        self.panel.set_channels(snaps, self.controller.active_idx)
+        panel_active = self.panel.isVisible() and not self.panel.isMinimized()
+        snaps: list[ChannelSnapshot] | None = None
+        if panel_active:
+            snaps = self.controller.get_snapshots()
+            self.panel.set_channels(snaps, self.controller.active_idx)
         active = self.controller.active_channel
         if active is None:
             self.overlay.show_text("请先在控制面板加入一个房间")
             self.overlay.update_status("未加入房间", "—")
             return
-        snap = active.snapshot()
+        idx = self.controller.active_idx
+        if snaps is not None and 0 <= idx < len(snaps):
+            snap = snaps[idx]
+        else:
+            snap = active.snapshot()
         src_name = "房主" if snap.watch_source == "local" else snap.watch_source
         if snap.fps > 0:
             lat_txt = "%.0fms" % snap.latency_ms if snap.latency_ms > 0 else "—"
@@ -528,6 +536,7 @@ class ViewerApp(QObject):
             self.panel.hide()
         else:
             self.panel.show()
+            self._refresh_all_views()
             self.panel.raise_()
             self.panel.activateWindow()
 

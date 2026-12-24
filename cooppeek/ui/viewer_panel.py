@@ -83,8 +83,10 @@ class ViewerPanelWindow(QWidget):
         self._active_idx = 0
         self._channel_count = 0
         self._share_enabled = False
+        self._last_share_state: bool | None = None
         self._preset_buttons: dict[str, QPushButton] = {}
         self._rail_buttons: list[ChannelRailButton] = []
+        self._rail_keys: list[tuple[str, str]] = []
         self._last_announced_status_key: tuple[str, str] | None = None
 
         root = QVBoxLayout(self)
@@ -493,21 +495,28 @@ class ViewerPanelWindow(QWidget):
         self._channel_count = len(snapshots)
         self._active_idx = max(0, min(active_idx, max(0, len(snapshots) - 1)))
 
-        _clear_layout(self._rail_box)
-        self._rail_buttons.clear()
-        for i, snap in enumerate(snapshots):
-            tip = "%s\n%s · %s" % (snap.name, snap.addr, snap.status)
-            btn = ChannelRailButton(
-                snap.name,
-                tooltip=tip,
-                status=snap.status,
-                active=(i == self._active_idx),
-                parent=self,
-            )
-            btn.clicked.connect(lambda idx=i: self.sig_select_channel.emit(idx))
-            self._rail_box.addWidget(btn, alignment=Qt.AlignmentFlag.AlignHCenter)
-            self._rail_buttons.append(btn)
-        self._rail_box.addStretch(1)
+        keys = [(snap.name, snap.addr) for snap in snapshots]
+        if keys != self._rail_keys or len(self._rail_buttons) != len(snapshots):
+            _clear_layout(self._rail_box)
+            self._rail_buttons.clear()
+            for i, snap in enumerate(snapshots):
+                tip = "%s\n%s · %s" % (snap.name, snap.addr, snap.status)
+                btn = ChannelRailButton(
+                    snap.name,
+                    tooltip=tip,
+                    status=snap.status,
+                    active=(i == self._active_idx),
+                    parent=self,
+                )
+                btn.clicked.connect(lambda idx=i: self.sig_select_channel.emit(idx))
+                self._rail_box.addWidget(btn, alignment=Qt.AlignmentFlag.AlignHCenter)
+                self._rail_buttons.append(btn)
+            self._rail_box.addStretch(1)
+            self._rail_keys = keys
+        else:
+            for i, (btn, snap) in enumerate(zip(self._rail_buttons, snapshots, strict=True)):
+                tip = "%s\n%s · %s" % (snap.name, snap.addr, snap.status)
+                btn.set_state(snap.status, active=(i == self._active_idx), tooltip=tip)
 
         has_any = bool(snapshots)
         self._stage_stack.setCurrentIndex(1 if has_any else 0)
@@ -640,7 +649,11 @@ class ViewerPanelWindow(QWidget):
             self._members_box.addWidget(mrow)
 
     def set_share_state(self, enabled: bool) -> None:
-        self._share_enabled = bool(enabled)
+        enabled_flag = bool(enabled)
+        if enabled_flag == self._last_share_state:
+            return
+        self._last_share_state = enabled_flag
+        self._share_enabled = enabled_flag
         if self._share_enabled:
             self._share_btn.setText("停止共享我的屏幕")
             self._share_btn.setProperty("variant", "danger")
