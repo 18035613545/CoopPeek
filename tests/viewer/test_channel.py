@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Channel 状态统计、延迟分位数、积压重同步与控制指令处理测试。"""
 
+import copy
 import json
 import os
 import socket
@@ -14,7 +15,7 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 
-from cooppeek.core.constants import CODEC_H264, DEFAULT_CONFIG, VIDEO_FLAG_KEY
+from cooppeek.core.constants import CODEC_H264, DEFAULT_CONFIG, MAX_USERNAME_LEN, VIDEO_FLAG_KEY
 from cooppeek.host.runtime import HostRuntime
 from cooppeek.host.server import handle_client
 from cooppeek.media.codec import VideoDecoder, VideoEncoder
@@ -33,7 +34,8 @@ from cooppeek.protocol.tls import (
     ensure_host_certificate,
     wrap_server_socket,
 )
-from cooppeek.viewer.channel import Channel
+from cooppeek.viewer.channel import _SHARE_INVITE_COOLDOWN_S, Channel
+from cooppeek.viewer.controller import ViewerController
 
 
 class _FakeOwner:
@@ -451,6 +453,115 @@ class TestChannelUnit(unittest.TestCase):
         ch_fb._maybe_send_feedback(c_sock)
         fb_msg = recv_msg(s_sock, deadline=time.monotonic() + 1.0)
         self.assertEqual(fb_msg.get("action"), Act.FEEDBACK)
+
+    def test_share_invite_rate_limit_active_share_and_sanitization(self) -> None:
+        owner = _FakeOwner()
+        ch = Channel("节流测试", "127.0.0.1:5700", owner=owner, auto_start=False)
+
+        # 1) 已开启共享时应直接忽略邀请
+        ch.share_enabled = True
+        ch._handle_ctrl(json.dumps({"action": Act.SHARE_INVITE.value, "from": "队友1"}).encode("utf-8"))
+        self.assertEqual(owner.invites, [])
+
+        # 2) 关闭共享后：去除不可打印控制字符、截断至 MAX_USERNAME_LEN，并在冷却窗口内丢弃突发邀请
+        ch.share_enabled = False
+        clock = [100.0]
+        with patch("cooppeek.viewer.channel.time.monotonic", side_effect=lambda: clock[0]):
+            ch._handle_ctrl(
+                json.dumps(
+                    {"action": Act.SHARE_INVITE.value, "from": "\x00\x1b" + "A" * 16384}
+                ).encode("utf-8")
+            )
+            for i in range(10):
+                clock[0] += 0.5
+                ch._handle_ctrl(
+                    json.dumps({"action": Act.SHARE_INVITE.value, "from": f"peer-{i}"}).encode("utf-8")
+                )
+            self.assertEqual(len(owner.invites), 1)
+            self.assertEqual(len(owner.invites[0][1]), MAX_USERNAME_LEN)
+            self.assertTrue(owner.invites[0][1].endswith("…"))
+            self.assertTrue(all(c.isprintable() for c in owner.invites[0][1]))
+
+            # 3) 超过冷却窗口后允许下一次邀请；空白/纯控制字符回退为默认「队友」
+            clock[0] = 100.0 + _SHARE_INVITE_COOLDOWN_S + 0.1
+            ch._handle_ctrl(
+                json.dumps(
+                    {
+                        "action": Act.SHARE_INVITE.value,
+                        "from": " \x00\x07\x1b\t\r\n ",
+                        "from_addr": "\x01\x02  ",
+                    }
+                ).encode("utf-8")
+            )
+            self.assertEqual(len(owner.invites), 2)
+            self.assertEqual(owner.invites[1][1], "队友")
+
+    def test_share_invite_burst_throttled_over_loopback_tcp(self) -> None:
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        self.addCleanup(srv.close)
+        port = srv.getsockname()[1]
+
+        cert_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(cert_tmp.cleanup)
+        cert_path, key_path, cert_fp = ensure_host_certificate(cert_tmp.name)
+        srv_ssl_ctx = build_server_ssl_context(cert_path, key_path)
+        all_sent = threading.Event()
+        stop_srv = threading.Event()
+
+        def _mock_host() -> None:
+            raw_conn, _ = srv.accept()
+            conn: socket.socket = raw_conn
+            try:
+                conn = wrap_server_socket(raw_conn, srv_ssl_ctx, timeout=3.0)
+                conn.settimeout(3.0)
+                server_handshake(conn, deadline=time.monotonic() + 3.0)
+                recv_msg(conn, deadline=time.monotonic() + 3.0)
+                send_msg(conn, {"ok": True})
+                for i in range(20):
+                    send_msg(conn, {"action": Act.SHARE_INVITE.value, "from": f"peer-{i}"})
+                send_msg(conn, {"action": Act.SHARE_INVITE.value, "from": "A" * 16384})
+                all_sent.set()
+                stop_srv.wait(timeout=2.0)
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+        th = threading.Thread(target=_mock_host, daemon=True)
+        th.start()
+
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["viewer"]["channels"] = [
+            {"name": "回环测压", "addr": "127.0.0.1:%d" % port, "cert_fp": cert_fp},
+        ]
+        ctrl = ViewerController(cfg, auto_start_channels=False)
+        ctrl.mainloop_ready.set()
+        self.addCleanup(ctrl.shutdown)
+
+        received: list[str] = []
+        ctrl.on_share_invite_hook = lambda _ch, req: received.append(req)
+        ch = ctrl.channels[0]
+        ch.start()
+
+        self.assertTrue(all_sent.wait(timeout=3.0))
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            ctrl.drain_ui_queue()
+            if received:
+                break
+            time.sleep(0.02)
+        # 再等待一小段时间并再次排空队列，确认突发后续帧均被丢弃
+        time.sleep(0.15)
+        ctrl.drain_ui_queue()
+        stop_srv.set()
+        th.join(timeout=2.0)
+
+        self.assertEqual(len(received), 1)
+        max_len = max((len(r) for r in received), default=0)
+        self.assertLessEqual(max_len, MAX_USERNAME_LEN)
 
 
 if __name__ == "__main__":

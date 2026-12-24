@@ -41,6 +41,9 @@ from cooppeek.viewer.channel import Channel, ChannelSnapshot
 from cooppeek.viewer.controller import ViewerController, compute_panel_geometry
 from cooppeek.viewer.hotkeys import HotkeyManager
 
+#: 同时保留在屏幕上的共享邀请悬浮条上限，防止多频道并发邀请堆积占用内存与遮挡界面
+_MAX_ACTIVE_INVITE_TOASTS = 3
+
 
 def ensure_qt_app(argv: list[str] | None = None) -> QApplication:
     """获取或创建进程唯一 QApplication，并应用 v3 主题。"""
@@ -111,6 +114,8 @@ class ViewerApp(QObject):
         self._last_drawn_serial: tuple[int, int] = (-1, -1)
         self._update_url = ""
         self._invite_toasts: list[ShareInviteToast] = []
+        self._invite_by_channel: dict[int, Callable[[], None]] = {}
+        self._invite_cleanups: dict[ShareInviteToast, Callable[[], None]] = {}
         self._invite_seq = 0
         self._cred_modal_open = False
         self._cert_modal_open = False
@@ -389,12 +394,19 @@ class ViewerApp(QObject):
         self._telemetry_timer.stop()
         if self._hotkeys is not None:
             self._hotkeys.stop()
+        for cleanup in list(self._invite_cleanups.values()):
+            try:
+                cleanup()
+            except Exception:
+                pass
         for toast in list(self._invite_toasts):
             try:
                 toast.close()
             except Exception:
                 pass
         self._invite_toasts.clear()
+        self._invite_cleanups.clear()
+        self._invite_by_channel.clear()
         self.panel.clear_share_invites()
         self.controller.shutdown()
         self._worker_pool.shutdown(wait=False, cancel_futures=True)
@@ -801,20 +813,53 @@ class ViewerApp(QObject):
         self.panel.set_status(msg, error=error)
 
     def _show_share_invite(self, ch: Channel, requester: str) -> None:
+        if self._shutting_down:
+            return
+        ch_key = id(ch)
+        existing_cleanup = self._invite_by_channel.pop(ch_key, None)
+        if existing_cleanup is not None:
+            existing_cleanup()
+        while len(self._invite_toasts) >= _MAX_ACTIVE_INVITE_TOASTS:
+            oldest = self._invite_toasts[0]
+            oldest_cleanup = self._invite_cleanups.get(oldest)
+            if oldest_cleanup is not None:
+                oldest_cleanup()
+            else:
+                try:
+                    self._invite_toasts.remove(oldest)
+                except ValueError:
+                    pass
+                try:
+                    oldest.close()
+                    oldest.deleteLater()
+                except RuntimeError:
+                    pass
+
         self._invite_seq += 1
         invite_id = "invite:%d" % self._invite_seq
         settled = False
+        cleaned = False
         toast_ref: list[ShareInviteToast] = []
 
         def _cleanup() -> None:
+            nonlocal cleaned
+            if cleaned:
+                return
+            cleaned = True
             self.panel.dismiss_share_invite(invite_id)
+            if self._invite_by_channel.get(ch_key) is _cleanup:
+                self._invite_by_channel.pop(ch_key, None)
             if toast_ref:
                 toast = toast_ref[0]
-                if toast in self._invite_toasts:
+                self._invite_cleanups.pop(toast, None)
+                try:
                     self._invite_toasts.remove(toast)
+                except ValueError:
+                    pass
                 try:
                     toast.close()
-                except Exception:
+                    toast.deleteLater()
+                except RuntimeError:
                     pass
 
         def _accept() -> None:
@@ -835,9 +880,11 @@ class ViewerApp(QObject):
 
         # 同步在控制台镜像可聚焦横幅，确保不抢游戏焦点的同时支持纯键盘响应
         self.panel.add_share_invite(invite_id, requester, ch.name, _accept, _decline)
-        toast = ShareInviteToast(requester, ch.name, _accept, _decline)
+        toast = ShareInviteToast(requester, ch.name, _accept, _decline, on_closed=_cleanup)
         toast_ref.append(toast)
         self._invite_toasts.append(toast)
+        self._invite_cleanups[toast] = _cleanup
+        self._invite_by_channel[ch_key] = _cleanup
         toast.show_corner()
 
     def _on_hotkeys_ready(self, registered: set[str], failed: list[str]) -> None:
@@ -893,6 +940,9 @@ class ViewerApp(QObject):
         if removed is None:
             return
         ch_id = id(removed)
+        stale_invite = self._invite_by_channel.pop(ch_id, None)
+        if stale_invite is not None:
+            stale_invite()
         remove_key = ("remove", ch_id)
         with self._io_lock:
             if remove_key in self._in_flight_actions:
