@@ -3,11 +3,16 @@
 
 import copy
 import os
+import socket
 import tempfile
+import time
 import unittest
+from unittest.mock import patch
 
 from cooppeek.core.config import load_config
 from cooppeek.core.constants import DEFAULT_CONFIG
+from cooppeek.protocol.framing import recv_msg
+from cooppeek.protocol.messages import Act
 from cooppeek.viewer.controller import (
     ALPHA_MAX,
     ALPHA_MIN,
@@ -98,6 +103,70 @@ class TestViewerController(unittest.TestCase):
         self.assertEqual(wakes, 1)
         self.assertEqual(ctrl.drain_ui_queue(), 1)
         self.assertEqual(ran, [42])
+
+    def test_active_channel_gating_on_init_switch_add_remove(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg_path = os.path.join(tmp.name, "config.json")
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["viewer"]["channels"] = [
+            {"name": "一号房", "addr": "127.0.0.1:5700"},
+            {"name": "二号房", "addr": "127.0.0.1:5701"},
+            {"name": "三号房", "addr": "127.0.0.1:5702"},
+        ]
+        ctrl = ViewerController(cfg, auto_start_channels=False, config_path=cfg_path)
+        self.addCleanup(ctrl.shutdown)
+
+        # 初始化时仅 active_channel(0) 激活
+        self.assertEqual([ch.is_active for ch in ctrl.channels], [True, False, False])
+
+        # addr_override 存在时仅临时频道 0 激活
+        ctrl_ov = ViewerController(
+            copy.deepcopy(cfg),
+            addr_override="127.0.0.1:5799",
+            auto_start_channels=False,
+            config_path=cfg_path,
+        )
+        self.addCleanup(ctrl_ov.shutdown)
+        self.assertEqual([ch.is_active for ch in ctrl_ov.channels], [True, False, False, False])
+
+        # 为三个频道挂载 socketpair，验证 switch/add/remove 时 reset 与 REQ_KEYFRAME
+        peers: list[socket.socket] = []
+        for ch in ctrl.channels:
+            c_sock, s_sock = socket.socketpair()
+            self.addCleanup(c_sock.close)
+            self.addCleanup(s_sock.close)
+            s_sock.settimeout(1.0)
+            ch._active_sock = c_sock
+            peers.append(s_sock)
+
+        ch0, ch1, ch2 = ctrl.channels
+        with (
+            patch.object(ch0._decoder, "reset", wraps=ch0._decoder.reset) as r0,
+            patch.object(ch1._decoder, "reset", wraps=ch1._decoder.reset) as r1,
+            patch.object(ch2._decoder, "reset", wraps=ch2._decoder.reset) as r2,
+        ):
+            # 1) switch_channel(1): ch0 停用，ch1 激活并 reset + 发 REQ_KEYFRAME
+            ctrl.switch_channel(1)
+            self.assertEqual([ch.is_active for ch in ctrl.channels], [False, True, False])
+            self.assertEqual(r0.call_count, 0)
+            self.assertEqual(r1.call_count, 1)
+            self.assertEqual(r2.call_count, 0)
+            msg1 = recv_msg(peers[1], deadline=time.monotonic() + 1.0)
+            self.assertEqual(msg1.get("action"), Act.REQ_KEYFRAME)
+
+            # 2) add_channel: 新频道激活，旧激活频道 ch1 停用
+            idx = ctrl.add_channel("四号房", "127.0.0.1:5703", auto_start=False)
+            self.assertEqual(idx, 3)
+            self.assertEqual([ch.is_active for ch in ctrl.channels], [False, False, False, True])
+
+            # 3) remove_channel(3) 删除当前激活频道：active_idx 回退到 2，ch2 激活并 reset + 发 REQ_KEYFRAME
+            ctrl.remove_channel(3)
+            self.assertEqual(ctrl.active_idx, 2)
+            self.assertEqual([ch.is_active for ch in ctrl.channels], [False, False, True])
+            self.assertEqual(r2.call_count, 1)
+            msg2 = recv_msg(peers[2], deadline=time.monotonic() + 1.0)
+            self.assertEqual(msg2.get("action"), Act.REQ_KEYFRAME)
 
 
 if __name__ == "__main__":
