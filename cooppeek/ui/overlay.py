@@ -13,7 +13,6 @@ from PySide6.QtGui import QEnterEvent, QGuiApplication, QMouseEvent
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
-    QLabel,
     QPushButton,
     QSizePolicy,
     QVBoxLayout,
@@ -23,7 +22,7 @@ from PySide6.QtWidgets import (
 from cooppeek.core.logging import get_logger
 from cooppeek.media.capture import FrameBGR
 from cooppeek.ui import tokens as T
-from cooppeek.ui.widgets import PillBadge, VideoCanvas
+from cooppeek.ui.widgets import PillBadge, VideoCanvas, plain_label
 
 #: 贴边余量（px）
 EDGE_MARGIN = 12
@@ -118,8 +117,7 @@ class OverlayWindow(QWidget):
         hud_lay.setContentsMargins(8, 4, 8, 4)
         hud_lay.setSpacing(6)
 
-        self.status_label = QLabel("—", self.hud_bar)
-        self.status_label.setProperty("role", "mono")
+        self.status_label = plain_label("—", self.hud_bar, role="mono")
         self.status_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.status_label.setStyleSheet(
             f"color: {T.FG_PRIMARY}; font-size: {T.FS_SMALL}px; border: none; background: transparent;"

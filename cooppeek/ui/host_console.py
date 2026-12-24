@@ -14,7 +14,6 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFrame,
     QHBoxLayout,
-    QLabel,
     QLineEdit,
     QPlainTextEdit,
     QPushButton,
@@ -48,6 +47,7 @@ from cooppeek.ui.widgets import (
     ToggleSwitch,
     bind_accessible_label,
     get_announcer,
+    plain_label,
 )
 
 _MAX_LOG_LINES = 400
@@ -112,8 +112,7 @@ class HostConsoleWindow(QWidget):
         tb_lay.setSpacing(10)
 
         self._srv_dot = StatusDot("busy", size=8, parent=topbar, accessible_prefix="共享服务")
-        self._srv_lbl = QLabel("共享端初始化中…", topbar)
-        self._srv_lbl.setProperty("role", "heading")
+        self._srv_lbl = plain_label("共享端初始化中…", topbar, role="heading")
         tb_lay.addWidget(self._srv_dot)
         tb_lay.addWidget(self._srv_lbl)
 
@@ -151,8 +150,7 @@ class HostConsoleWindow(QWidget):
         nav_lay.setContentsMargins(10, 14, 10, 12)
         nav_lay.setSpacing(4)
 
-        nav_cap = QLabel("控制台", nav)
-        nav_cap.setProperty("role", "section-cap")
+        nav_cap = plain_label("控制台", nav, role="section-cap")
         nav_cap.setContentsMargins(8, 0, 0, 4)
         nav_lay.addWidget(nav_cap)
 
@@ -304,8 +302,11 @@ class HostConsoleWindow(QWidget):
         cli_card.header_row.addWidget(self._clients_count_pill)
         self._clients_box = QVBoxLayout()
         self._clients_box.setSpacing(4)
-        self._empty_clients_lbl = QLabel("暂无队友连接，点击右上角「复制 CP3 邀请码」发给好友即可加入。", cli_card)
-        self._empty_clients_lbl.setProperty("role", "muted")
+        self._empty_clients_lbl = plain_label(
+            "暂无队友连接，点击右上角「复制 CP3 邀请码」发给好友即可加入。",
+            cli_card,
+            role="muted",
+        )
         self._clients_box.addWidget(self._empty_clients_lbl)
         cli_card.body.addLayout(self._clients_box)
         lay.addWidget(cli_card)
@@ -477,8 +478,11 @@ class HostConsoleWindow(QWidget):
         r2.addWidget(self._reg_h)
         card.body.addLayout(r2)
 
-        hint = QLabel("宽高为 0 表示采集整个显示器；填入具体像素后仅推送局部区域。", card)
-        hint.setProperty("role", "hint")
+        hint = plain_label(
+            "宽高为 0 表示采集整个显示器；填入具体像素后仅推送局部区域。",
+            card,
+            role="hint",
+        )
         card.body.addWidget(hint)
 
         btn_row = QHBoxLayout()
