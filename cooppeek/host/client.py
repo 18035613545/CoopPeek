@@ -12,7 +12,7 @@ from typing import Any
 
 from cooppeek.core.logging import get_logger
 from cooppeek.protocol.framing import send_msg
-from cooppeek.protocol.messages import QualityFeedback
+from cooppeek.protocol.messages import Act, QualityFeedback
 
 #: 速率滑动窗口历史保留时长（覆盖 3 秒 ABR 均速窗口）。
 _RATE_KEEP_S = 3.5
@@ -40,6 +40,8 @@ class ClientInfo:
         self.last_send_ms = 0.0
         self.last_send_at = 0.0
         self._stop = threading.Event()
+        self._wake_evt = threading.Event()
+        self._pending_keyframe = False
         self.sender_active = False
 
         self.watch_source = "local"
@@ -183,7 +185,22 @@ class ClientInfo:
                 self.send_queue.put_nowait(frame)
             except queue.Full:
                 pass
-            return dropped
+        self._wake_evt.set()
+        return dropped
+
+    def request_keyframe(self) -> None:
+        """记录待发关键帧请求并唤醒独立发送线程（多次请求自动合并）。"""
+        with self._lock:
+            self._pending_keyframe = True
+        self._wake_evt.set()
+
+    def consume_keyframe_request(self) -> bool:
+        """原子取出并清除待发关键帧请求标记。"""
+        with self._lock:
+            if not self._pending_keyframe:
+                return False
+            self._pending_keyframe = False
+            return True
 
     def record_sent(self, nbytes: int, now: float | None = None, send_ms: float = 0.0) -> None:
         cur = time.monotonic() if now is None else now
@@ -227,6 +244,7 @@ class ClientInfo:
 
     def stop_sender(self) -> None:
         self._stop.set()
+        self._wake_evt.set()
 
     @property
     def send_stop(self) -> threading.Event:
@@ -242,8 +260,26 @@ def client_sender_loop(
     """单个客户端的独立发送线程：慢客户端只淘汰自己，不拖累其他观众。"""
     try:
         while not info.send_stop.is_set() and not runtime.stop_event.is_set():
+            info._wake_evt.wait(timeout=0.2)
+            # 先清唤醒事件再读取待发标记与队列，避免并发写入导致的丢失唤醒
+            info._wake_evt.clear()
+            if info.send_stop.is_set() or runtime.stop_event.is_set():
+                break
+            if info.consume_keyframe_request():
+                try:
+                    info.send_ctrl(
+                        sock,
+                        {"action": Act.REQ_KEYFRAME.value},
+                        send_timeout=send_timeout,
+                    )
+                except OSError as exc:
+                    get_logger().debug("异步发送关键帧请求失败: %s", exc)
+                    runtime.drop_client(sock, info, "控制消息写入失败")
+                    return
+            if info.send_stop.is_set() or runtime.stop_event.is_set():
+                break
             try:
-                frame = info.send_queue.get(timeout=0.2)
+                frame = info.send_queue.get_nowait()
             except queue.Empty:
                 continue
             try:

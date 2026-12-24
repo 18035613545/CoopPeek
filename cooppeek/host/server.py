@@ -119,11 +119,8 @@ def _find_member_sock(runtime: HostRuntime, member_id: str) -> tuple[socket.sock
 
 
 def _sharer_sock(runtime: HostRuntime, share_id: str) -> socket.socket | None:
-    with runtime.clients_lock:
-        for sock, info in runtime.clients.items():
-            if info.share_id == share_id:
-                return sock
-    return None
+    sock, _info = runtime.get_sharer(share_id)
+    return sock
 
 
 def _live_share_ids(runtime: HostRuntime) -> set[str]:
@@ -154,7 +151,13 @@ def _request_peer_keyframe(runtime: HostRuntime, share_id: str) -> bool:
         if now - runtime._peer_key_at.get(share_id, 0.0) < _PEER_KEY_COOLDOWN_S:
             return False
         runtime._peer_key_at[share_id] = now
-    return _send_ctrl_safe(runtime, _sharer_sock(runtime, share_id), {"action": Act.REQ_KEYFRAME.value})
+    sharer_sock, sharer_info = runtime.get_sharer(share_id)
+    if sharer_sock is None or sharer_info is None:
+        return False
+    if sharer_info.sender_active:
+        sharer_info.request_keyframe()
+        return True
+    return _send_ctrl_safe(runtime, sharer_sock, {"action": Act.REQ_KEYFRAME.value})
 
 
 def _do_handshake(sock: socket.socket, addr: Any, net_cfg: dict[str, Any]) -> bool:
@@ -440,6 +443,7 @@ def route_frame(
             if not is_jpeg and is_key:
                 info.need_key = False
             targets.append((sock, info))
+    need_peer_key = False
     for sock, info in targets:
         if info.sender_active:
             dropped = info.enqueue_frame(frame)
@@ -450,13 +454,15 @@ def route_frame(
                         runtime.force_key = True
                     runtime.raw_evt.set()
                 elif source.startswith("peer:"):
-                    _request_peer_keyframe(runtime, source)
+                    need_peer_key = True
         else:
             try:
                 info.send_raw_sync(sock, frame, send_timeout=send_timeout)
                 info.record_sent(len(frame))
             except OSError:
                 runtime.drop_client(sock, info, "发送失败")
+    if need_peer_key:
+        _request_peer_keyframe(runtime, source)
     return len(targets)
 
 
