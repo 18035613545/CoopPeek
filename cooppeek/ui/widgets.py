@@ -878,10 +878,12 @@ class MemberRow(QFrame):
         *,
         action_text: str = "",
         on_action: Callable[[str], None] | None = None,
+        action_enabled: bool = True,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.member_id = member_id
+        self.action_btn: QPushButton | None = None
         self.setProperty("role", "row")
 
         lay = QHBoxLayout(self)
@@ -905,8 +907,10 @@ class MemberRow(QFrame):
             btn.setProperty("variant", "row-action")
             btn.setMinimumSize(T.MIN_TARGET_SIZE, T.MIN_TARGET_SIZE)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setEnabled(bool(action_enabled))
             btn.clicked.connect(lambda: on_action(member_id))
             lay.addWidget(btn)
+            self.action_btn = btn
 
 
 class ToggleSwitch(QCheckBox):

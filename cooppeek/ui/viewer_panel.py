@@ -3,9 +3,10 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QCloseEvent, QResizeEvent
 from PySide6.QtWidgets import (
     QBoxLayout,
@@ -61,6 +62,8 @@ def _clear_layout(lay: QVBoxLayout) -> None:
 class ViewerPanelWindow(QWidget):
     """三栏式观看端控制台，纯信号驱动、零阻塞 I/O。"""
 
+    MEMBER_REQUEST_COOLDOWN_S: float = 5.0
+
     sig_select_channel = Signal(int)
     sig_add_channel = Signal()
     sig_remove_channel = Signal(int)
@@ -93,7 +96,14 @@ class ViewerPanelWindow(QWidget):
         self._active_idx = 0
         self._channel_count = 0
         self._share_enabled = False
-        self._last_share_state: bool | None = None
+        self._share_pending = False
+        self._last_share_state: tuple[bool, bool] | None = None
+        self._member_request_cooldown_s = self.MEMBER_REQUEST_COOLDOWN_S
+        self._member_request_cooldowns: dict[tuple[int, str], float] = {}
+        self._member_request_buttons: dict[str, QPushButton] = {}
+        self._member_cooldown_timer = QTimer(self)
+        self._member_cooldown_timer.setSingleShot(True)
+        self._member_cooldown_timer.timeout.connect(self._refresh_member_request_cooldowns)
         self._hide_to_tray_enabled = False
         self._force_close = False
         self._preset_buttons: dict[str, QPushButton] = {}
@@ -557,13 +567,53 @@ class ViewerPanelWindow(QWidget):
             self.hide()
             self.sig_hidden_to_tray.emit()
             return
+        self._member_cooldown_timer.stop()
         self.sig_closing.emit()
         super().closeEvent(event)
 
     # ------------------------- 内部控件事件 -------------------------
 
     def _on_share_clicked(self) -> None:
+        if self._share_pending:
+            return
         self.sig_toggle_share.emit(not self._share_enabled)
+
+    def _on_member_share_requested(self, member_id: str) -> None:
+        """为单个成员的「请他共享」按钮施加短冷却，防止连续点击触发邀请刷屏。"""
+        now = time.monotonic()
+        key = (self._active_idx, member_id)
+        expiry = self._member_request_cooldowns.get(key, 0.0)
+        if now < expiry:
+            return
+        self._member_request_cooldowns[key] = now + max(0.0, float(self._member_request_cooldown_s))
+        btn = self._member_request_buttons.get(member_id)
+        if btn is not None:
+            btn.setText("已邀请…")
+            btn.setEnabled(False)
+        self._schedule_member_cooldown_timer()
+        self.sig_request_member_share.emit(member_id)
+
+    def _schedule_member_cooldown_timer(self) -> None:
+        now = time.monotonic()
+        remaining = [exp - now for exp in self._member_request_cooldowns.values() if exp > now]
+        if not remaining:
+            self._member_cooldown_timer.stop()
+            return
+        delay_ms = max(20, int(min(remaining) * 1000.0) + 10)
+        self._member_cooldown_timer.start(delay_ms)
+
+    def _refresh_member_request_cooldowns(self) -> None:
+        now = time.monotonic()
+        expired_keys = [k for k, exp in self._member_request_cooldowns.items() if exp <= now]
+        for key in expired_keys:
+            self._member_request_cooldowns.pop(key, None)
+            ch_idx, member_id = key
+            if ch_idx == self._active_idx:
+                btn = self._member_request_buttons.get(member_id)
+                if btn is not None:
+                    btn.setText("请他共享")
+                    btn.setEnabled(True)
+        self._schedule_member_cooldown_timer()
 
     def _on_width_slider(self, value: int) -> None:
         self._width_val.setText("%d px" % value)
@@ -624,7 +674,7 @@ class ViewerPanelWindow(QWidget):
         has_any = bool(snapshots)
         self._stage_stack.setCurrentIndex(1 if has_any else 0)
         self._remove_btn.setEnabled(has_any)
-        self._share_btn.setEnabled(has_any)
+        self._share_btn.setEnabled(has_any and not self._share_pending)
         if not has_any:
             self._room_title.setText("未加入房间")
             self._last_announced_status_key = None
@@ -698,7 +748,8 @@ class ViewerPanelWindow(QWidget):
 
         self._badge_codec.setText(cur.codec_name or "—")
         self._badge_codec.set_tone("accent" if cur.codec_name and cur.codec_name != "—" else "neutral")
-        self.set_share_state(cur.sharing)
+        if not self._share_pending:
+            self.set_share_state(cur.sharing)
 
     def set_room(
         self,
@@ -737,12 +788,14 @@ class ViewerPanelWindow(QWidget):
                 self._sources_box.addWidget(row)
 
         _clear_layout(self._members_box)
+        self._member_request_buttons.clear()
         if not members:
             empty_m = plain_label("房间暂无其他在线队友", self, role="hint")
             empty_m.setContentsMargins(8, 4, 8, 4)
             self._members_box.addWidget(empty_m)
             return
 
+        now = time.monotonic()
         name_map = {m.id: (m.name or m.addr or m.id) for m in members}
         for m in members:
             raw_name = m.name or m.addr or m.id
@@ -756,13 +809,21 @@ class ViewerPanelWindow(QWidget):
                 sub = "观看 %s" % watch_label
             action_text = ""
             on_action = None
+            action_enabled = True
             if not m.is_self:
                 if m.sharing:
+                    self._member_request_cooldowns.pop((self._active_idx, m.id), None)
                     action_text = "观看"
                     on_action = self.sig_select_source.emit
                 else:
-                    action_text = "请他共享"
-                    on_action = self.sig_request_member_share.emit
+                    cooldown_exp = self._member_request_cooldowns.get((self._active_idx, m.id), 0.0)
+                    if now < cooldown_exp:
+                        action_text = "已邀请…"
+                        action_enabled = False
+                    else:
+                        self._member_request_cooldowns.pop((self._active_idx, m.id), None)
+                        action_text = "请他共享"
+                    on_action = self._on_member_share_requested
             mrow = MemberRow(
                 m.id,
                 "%s%s" % (raw_name, tag),
@@ -770,28 +831,46 @@ class ViewerPanelWindow(QWidget):
                 sub,
                 action_text=action_text,
                 on_action=on_action,
+                action_enabled=action_enabled,
                 parent=self,
             )
+            if not m.is_self and not m.sharing and mrow.action_btn is not None:
+                self._member_request_buttons[m.id] = mrow.action_btn
             self._members_box.addWidget(mrow)
 
     def set_share_busy(self, busy: bool) -> None:
         """在共享启停后台执行期间禁用按钮，防止重复点击。"""
-        self._share_btn.setEnabled(not busy)
+        self._share_pending = bool(busy)
+        self._share_btn.setEnabled(not self._share_pending)
 
-    def set_share_state(self, enabled: bool) -> None:
+    def set_share_state(self, enabled: bool, *, pending: bool = False) -> None:
         enabled_flag = bool(enabled)
-        if enabled_flag == self._last_share_state:
+        pending_flag = bool(pending)
+        state_key = (enabled_flag, pending_flag)
+        if state_key == self._last_share_state:
             return
-        self._last_share_state = enabled_flag
-        self._share_enabled = enabled_flag
-        if self._share_enabled:
-            self._share_btn.setText("停止共享我的屏幕")
-            self._share_btn.setProperty("variant", "danger")
-            self._share_hint.setText("正在向当前房间推送你的桌面画面")
+        self._last_share_state = state_key
+        self._share_pending = pending_flag
+        if pending_flag:
+            self._share_btn.setEnabled(False)
+            if enabled_flag:
+                self._share_btn.setText("正在开启共享…")
+                self._share_hint.setText("正在与服务端确认共享能力，请稍候…")
+            else:
+                self._share_btn.setText("正在停止共享…")
+                self._share_hint.setText("正在停止本机屏幕共享…")
+            self._share_btn.setProperty("variant", "ghost")
         else:
-            self._share_btn.setText("共享我的屏幕")
-            self._share_btn.setProperty("variant", "primary")
-            self._share_hint.setText("开启后房间内队友可直接切到你的视角")
+            self._share_enabled = enabled_flag
+            self._share_btn.setEnabled(True)
+            if self._share_enabled:
+                self._share_btn.setText("停止共享我的屏幕")
+                self._share_btn.setProperty("variant", "danger")
+                self._share_hint.setText("正在向当前房间推送你的桌面画面")
+            else:
+                self._share_btn.setText("共享我的屏幕")
+                self._share_btn.setProperty("variant", "primary")
+                self._share_hint.setText("开启后房间内队友可直接切到你的视角")
         self._share_btn.style().unpolish(self._share_btn)
         self._share_btn.style().polish(self._share_btn)
 

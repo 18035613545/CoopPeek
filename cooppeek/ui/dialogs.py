@@ -629,11 +629,26 @@ class ShareInviteToast(QWidget):
             cb()
         super().closeEvent(event)
 
-    def show_corner(self) -> None:
+    def move_to_corner(self, *, bottom_offset: int = 16, right_offset: int = 16) -> None:
+        """按指定的右下角偏移定位通知条，供多条邀请纵向堆叠与重排使用。"""
         self.adjustSize()
         screen = QGuiApplication.primaryScreen()
         if screen is not None:
             geo = screen.availableGeometry()
-            self.move(geo.right() - self.width() - 16, geo.bottom() - self.height() - 16)
+            w = max(self.width(), self.sizeHint().width())
+            h = max(self.height(), self.sizeHint().height())
+            x = max(geo.left() + 16, geo.right() - w - right_offset)
+            y = max(geo.top() + 16, geo.bottom() - h - bottom_offset)
+            self.move(x, y)
+
+    def show_corner(
+        self,
+        *,
+        bottom_offset: int = 16,
+        right_offset: int = 16,
+        announce: bool = True,
+    ) -> None:
+        self.move_to_corner(bottom_offset=bottom_offset, right_offset=right_offset)
         self.show()
-        get_announcer().announce(self, self._announce_text, urgency="polite")
+        if announce:
+            get_announcer().announce(self, self._announce_text, urgency="polite")
