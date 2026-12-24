@@ -43,9 +43,11 @@ from cooppeek.ui.widgets import (
     LabeledField,
     PillBadge,
     SectionCard,
+    StatusBarMessage,
     StatusDot,
     ToggleSwitch,
     bind_accessible_label,
+    get_announcer,
 )
 
 _MAX_LOG_LINES = 400
@@ -94,6 +96,9 @@ class HostConsoleWindow(QWidget):
         self._client_rows: list[ClientMetricRow] = []
         self._log_handler: BoundedLogQueueHandler | None = None
         self._monitors = monitors if monitors is not None else self._probe_monitors()
+        self._last_server_status: tuple[str, str] | None = None
+        self._last_net_status: tuple[str, str] | None = None
+        self._last_frp_running: bool | None = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -106,14 +111,14 @@ class HostConsoleWindow(QWidget):
         tb_lay.setContentsMargins(16, 10, 16, 10)
         tb_lay.setSpacing(10)
 
-        self._srv_dot = StatusDot("busy", size=8, parent=topbar)
+        self._srv_dot = StatusDot("busy", size=8, parent=topbar, accessible_prefix="共享服务")
         self._srv_lbl = QLabel("共享端初始化中…", topbar)
         self._srv_lbl.setProperty("role", "heading")
         tb_lay.addWidget(self._srv_dot)
         tb_lay.addWidget(self._srv_lbl)
 
         self._perf_pill = PillBadge("0 fps · 0 KB/s", tone="neutral", parent=topbar)
-        self._net_pill = PillBadge("未自检", tone="neutral", parent=topbar)
+        self._net_pill = PillBadge("未自检", tone="neutral", show_tone_marker=True, parent=topbar)
         self._frp_pill = PillBadge("隧道未启动", tone="neutral", parent=topbar)
         tb_lay.addWidget(self._perf_pill)
         tb_lay.addWidget(self._net_pill)
@@ -225,8 +230,7 @@ class HostConsoleWindow(QWidget):
         sbar.setFixedHeight(28)
         sb_lay = QHBoxLayout(sbar)
         sb_lay.setContentsMargins(14, 0, 14, 0)
-        self._status_lbl = QLabel("就绪", sbar)
-        self._status_lbl.setProperty("role", "muted")
+        self._status_lbl = StatusBarMessage("就绪", parent=sbar)
         sb_lay.addWidget(self._status_lbl, 1)
         root.addWidget(sbar)
 
@@ -670,25 +674,49 @@ class HostConsoleWindow(QWidget):
     # ------------------------- 公开更新方法（也供截图脚本直接调用） -------------------------
 
     def set_server_status(self, text: str, state: str = "ok") -> None:
+        key = (text, state)
+        if key == self._last_server_status:
+            return
+        self._last_server_status = key
         self._srv_lbl.setText(text)
         self._srv_dot.set_state(state)
+        get_announcer().announce(
+            self._srv_lbl,
+            text,
+            urgency="assertive" if state == "error" else "polite",
+        )
 
     def set_perf_text(self, text: str, tone: str = "online") -> None:
         self._perf_pill.setText(text)
         self._perf_pill.set_tone(tone)
 
     def set_net_status(self, text: str, state: str = "neutral") -> None:
+        key = (text, state)
+        if key == self._last_net_status:
+            return
+        self._last_net_status = key
         self._net_pill.setText(text)
         tone = {"ok": "online", "busy": "busy", "error": "error"}.get(state, "neutral")
         self._net_pill.set_tone(tone)
+        get_announcer().announce(
+            self._net_pill,
+            "网络状态：%s" % text,
+            urgency="assertive" if state == "error" else "polite",
+        )
 
     def set_frp_status(self, running: bool) -> None:
-        self._frp_pill.setText("隧道运行中" if running else "隧道未启动")
-        self._frp_pill.set_tone("online" if running else "neutral")
-        self._frp_toggle_btn.setText("停止隧道" if running else "启动隧道")
-        self._frp_toggle_btn.setProperty("variant", "danger" if running else "primary")
+        running_flag = bool(running)
+        if running_flag == self._last_frp_running:
+            return
+        self._last_frp_running = running_flag
+        text = "隧道运行中" if running_flag else "隧道未启动"
+        self._frp_pill.setText(text)
+        self._frp_pill.set_tone("online" if running_flag else "neutral")
+        self._frp_toggle_btn.setText("停止隧道" if running_flag else "启动隧道")
+        self._frp_toggle_btn.setProperty("variant", "danger" if running_flag else "primary")
         self._frp_toggle_btn.style().unpolish(self._frp_toggle_btn)
         self._frp_toggle_btn.style().polish(self._frp_toggle_btn)
+        get_announcer().announce(self._frp_pill, text, urgency="polite")
 
     def set_room_fields(self, room_name: str, public_addr: str) -> None:
         self._room_name_in.setText(room_name)
@@ -714,11 +742,7 @@ class HostConsoleWindow(QWidget):
         self._log_view.appendPlainText(line)
 
     def set_status(self, msg: str, *, error: bool = False) -> None:
-        self._status_lbl.setText(msg)
-        self._status_lbl.setStyleSheet(
-            f"color: {T.STATUS_ERROR if error else T.FG_SECONDARY}; "
-            f"font-size: {T.FS_SMALL}px; background: transparent;"
-        )
+        self._status_lbl.set_message(msg, error=error)
 
     # ------------------------- 定时同步 HostRuntime -------------------------
 

@@ -25,8 +25,13 @@ from cooppeek.core.constants import APP_NAME, APP_VERSION, PROTOCOL_VERSION
 from cooppeek.core.update import open_url
 from cooppeek.protocol.auth import AccountStore
 from cooppeek.protocol.invite import InviteError, parse_invite
-from cooppeek.ui import tokens as T
-from cooppeek.ui.widgets import LabeledField, PillBadge, bind_accessible_label
+from cooppeek.ui.widgets import (
+    LabeledField,
+    PillBadge,
+    ValidationBanner,
+    bind_accessible_label,
+    get_announcer,
+)
 
 
 class LoginDialog(QDialog):
@@ -58,13 +63,7 @@ class LoginDialog(QDialog):
         sub.setProperty("role", "mono")
         lay.addWidget(sub)
 
-        self._err = QLabel(error_text, self)
-        self._err.setWordWrap(True)
-        self._err.setStyleSheet(
-            f"background-color: {T.TONE_ERROR_BG}; color: {T.STATUS_ERROR}; "
-            f"border-radius: {T.RADIUS_SM}px; padding: 8px 10px; font-size: {T.FS_SMALL}px;"
-        )
-        self._err.setVisible(bool(error_text))
+        self._err = ValidationBanner(self)
         lay.addWidget(self._err)
 
         self._tabs = QTabWidget(self)
@@ -143,6 +142,9 @@ class LoginDialog(QDialog):
         self._tabs.addTab(reg_tab, "注册新账号")
         lay.addWidget(self._tabs)
 
+        if error_text:
+            self._err.show_error(error_text, target=self._login_user, focus_target=False)
+
         btns = QHBoxLayout()
         btns.addStretch(1)
         cancel = QPushButton("取消", self)
@@ -155,17 +157,20 @@ class LoginDialog(QDialog):
         btns.addWidget(ok)
         lay.addLayout(btns)
 
-    def _show_error(self, msg: str) -> None:
-        self._err.setText(msg)
-        self._err.setVisible(True)
+    def _show_error(self, msg: str, *, target: QWidget | None = None) -> None:
+        self._err.show_error(msg, target=target)
 
     def _on_submit(self) -> None:
         if self._tabs.currentIndex() == 0:
             user = self._login_user.text().strip()
             pwd = self._login_pwd.text()
-            if not user or not pwd:
-                self._show_error("请输入用户名和密码")
+            if not user:
+                self._show_error("用户名不能为空，请输入用户名", target=self._login_user)
                 return
+            if not pwd:
+                self._show_error("密码不能为空，请输入密码", target=self._login_pwd)
+                return
+            self._err.clear_message()
             self.result_creds = ("login", user, pwd)
             self.accept()
             return
@@ -173,12 +178,19 @@ class LoginDialog(QDialog):
         user = self._reg_user.text().strip()
         pwd = self._reg_pwd.text()
         pwd2 = self._reg_pwd2.text()
-        if not user or not pwd:
-            self._show_error("请完整填写用户名和密码")
+        if not user:
+            self._show_error("用户名不能为空，请设置新用户名", target=self._reg_user)
+            return
+        if not pwd:
+            self._show_error("密码不能为空，请设置密码", target=self._reg_pwd)
+            return
+        if not pwd2:
+            self._show_error("确认密码不能为空，请再次输入密码", target=self._reg_pwd2)
             return
         if pwd != pwd2:
-            self._show_error("两次输入的密码不一致")
+            self._show_error("确认密码与密码不一致，请重新输入", target=self._reg_pwd2)
             return
+        self._err.clear_message()
         self.result_creds = ("register", user, pwd)
         self.accept()
 
@@ -220,6 +232,7 @@ class QuickJoinDialog(QDialog):
 
         self._preview = QLabel("", self)
         self._preview.setProperty("role", "mono")
+        self._preview.setAccessibleName("邀请码解析预览")
         self._preview.setVisible(False)
         lay.addWidget(self._preview)
 
@@ -235,12 +248,7 @@ class QuickJoinDialog(QDialog):
         )
         lay.addWidget(self._name)
 
-        self._err = QLabel("", self)
-        self._err.setStyleSheet(
-            f"background-color: {T.TONE_ERROR_BG}; color: {T.STATUS_ERROR}; "
-            f"border-radius: {T.RADIUS_SM}px; padding: 7px 10px; font-size: {T.FS_SMALL}px;"
-        )
-        self._err.setVisible(False)
+        self._err = ValidationBanner(self)
         lay.addWidget(self._err)
 
         row = QHBoxLayout()
@@ -266,7 +274,7 @@ class QuickJoinDialog(QDialog):
                 self._input.setText(txt)
 
     def _on_input_changed(self, text: str) -> None:
-        self._err.setVisible(False)
+        self._err.clear_message()
         raw = text.strip()
         if not raw:
             self._preview.setVisible(False)
@@ -275,14 +283,19 @@ class QuickJoinDialog(QDialog):
             try:
                 info = parse_invite(raw)
             except InviteError as exc:
-                self._preview.setText("邀请码格式待核对：%s" % exc)
+                msg = "邀请码格式待核对：%s" % exc
+                self._preview.setText(msg)
                 self._preview.setVisible(True)
+                get_announcer().announce(self._preview, msg, urgency="polite")
                 return
             room_hint = info.room_name or info.display_name
-            self._preview.setText(
-                "已解析邀请码 → 地址 %s%s" % (info.addr, (" · 房间 " + room_hint) if room_hint else "")
+            msg = "已解析邀请码 → 地址 %s%s" % (
+                info.addr,
+                (" · 房间 " + room_hint) if room_hint else "",
             )
+            self._preview.setText(msg)
             self._preview.setVisible(True)
+            get_announcer().announce(self._preview, msg, urgency="polite")
             if room_hint and not self._name.text().strip():
                 self._name.setText(room_hint)
         else:
@@ -291,8 +304,10 @@ class QuickJoinDialog(QDialog):
     def _on_submit(self) -> None:
         raw = self._input.text().strip()
         if not raw:
-            self._err.setText("请粘贴邀请码或填写服务器地址")
-            self._err.setVisible(True)
+            self._err.show_error(
+                "邀请码或地址不能为空，请粘贴邀请码或填写服务器地址",
+                target=self._input,
+            )
             return
         addr = raw
         room = ""
@@ -300,11 +315,11 @@ class QuickJoinDialog(QDialog):
             try:
                 info = parse_invite(raw)
             except InviteError as exc:
-                self._err.setText("邀请码无效：%s" % exc)
-                self._err.setVisible(True)
+                self._err.show_error("邀请码或地址无效：%s" % exc, target=self._input)
                 return
             addr = info.addr
             room = info.room_name or info.display_name
+        self._err.clear_message()
         name = self._name.text().strip() or room or addr
         self.result_channel = (name, addr)
         self.accept()
@@ -361,8 +376,7 @@ class AccountsDialog(QDialog):
         add_row.addWidget(add_btn, 0, Qt.AlignmentFlag.AlignBottom)
         lay.addLayout(add_row)
 
-        self._msg = QLabel("", self)
-        self._msg.setProperty("role", "muted")
+        self._msg = ValidationBanner(self)
         lay.addWidget(self._msg)
 
         foot = QHBoxLayout()
@@ -387,23 +401,37 @@ class AccountsDialog(QDialog):
             self._list.addItem(item)
 
     def _on_add(self) -> None:
-        ok, msg = self._store.register(self._user_in.text().strip(), self._pwd_in.text())
-        self._msg.setText(msg)
+        user = self._user_in.text().strip()
+        pwd = self._pwd_in.text()
+        if not user:
+            self._msg.show_error("用户名不能为空，请输入用户名", target=self._user_in)
+            return
+        if not pwd:
+            self._msg.show_error("密码不能为空，请输入密码", target=self._pwd_in)
+            return
+        ok, msg = self._store.register(user, pwd)
         if ok:
             self._user_in.clear()
             self._pwd_in.clear()
             self.refresh()
+            self._msg.show_success("账号「%s」已添加：%s" % (user, msg))
+            return
+        target = self._pwd_in if "密码" in msg else self._user_in
+        field_name = "密码" if target is self._pwd_in else "用户名"
+        self._msg.show_error("添加账号失败（%s）：%s" % (field_name, msg), target=target)
 
     def _on_delete(self) -> None:
         item = self._list.currentItem()
         if item is None:
-            self._msg.setText("请先选择要删除的账号")
+            self._msg.show_error("账号列表未选中账号，请先选择要删除的账号", target=self._list)
             return
         user = str(item.data(Qt.ItemDataRole.UserRole) or "")
         ok, msg = self._store.remove(user)
-        self._msg.setText(msg)
         if ok:
             self.refresh()
+            self._msg.show_success("已删除账号「%s」：%s" % (user, msg))
+            return
+        self._msg.show_error("删除账号「%s」失败：%s" % (user, msg), target=self._list)
 
 
 class AboutDialog(QDialog):
@@ -488,6 +516,11 @@ class ShareInviteToast(QWidget):
         )
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setFixedWidth(340)
+        self._announce_text = "队友请求看你的画面：%s 在频道「%s」中邀请你开启屏幕共享。" % (
+            requester,
+            channel_name,
+        )
+        self.setAccessibleName(self._announce_text)
 
         card = QFrame(self)
         card.setProperty("role", "card")
@@ -535,3 +568,4 @@ class ShareInviteToast(QWidget):
             geo = screen.availableGeometry()
             self.move(geo.right() - self.width() - 16, geo.bottom() - self.height() - 16)
         self.show()
+        get_announcer().announce(self, self._announce_text, urgency="polite")
