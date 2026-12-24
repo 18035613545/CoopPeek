@@ -75,6 +75,7 @@ class TestServerAuthAndRouting(unittest.TestCase):
     def _start_single_handler(
         self,
         rt: HostRuntime,
+        addr: tuple[str, int] = ("127.0.0.1", 40000),
     ) -> tuple[socket.socket, threading.Thread]:
         s_srv, s_cli = socket.socketpair()
         self.addCleanup(s_srv.close)
@@ -82,11 +83,33 @@ class TestServerAuthAndRouting(unittest.TestCase):
         s_cli.settimeout(3.0)
         th = threading.Thread(
             target=handle_client,
-            args=(s_srv, ("127.0.0.1", 40000), rt),
+            args=(s_srv, addr, rt),
             daemon=True,
         )
         th.start()
         return s_cli, th
+
+    def _login_once(
+        self,
+        sock: socket.socket,
+        user: str,
+        password: str | None,
+    ) -> dict:
+        proto = list(PROTOCOL_VERSION)
+        send_msg(sock, {"action": Act.CHAL.value, "mode": "login", "user": user, "proto": proto})
+        chal = recv_msg(sock, deadline=time.monotonic() + 3.0)
+        if chal.get("action") != Act.CHAL.value:
+            return chal
+        if password is None:
+            proof = b"\x00" * 32
+        else:
+            dk = derive_dk(password, chal["salt"], int(chal["iter"]))
+            proof = challenge_mac(dk, b64d(chal["nonce"]), user)
+        send_msg(
+            sock,
+            {"action": Act.AUTH_PROOF.value, "user": user, "proof": b64e(proof), "proto": proto},
+        )
+        return recv_msg(sock, deadline=time.monotonic() + 3.0)
 
     def test_v3_challenge_response_register_and_login(self) -> None:
         tmp = tempfile.TemporaryDirectory()
@@ -271,6 +294,153 @@ class TestServerAuthAndRouting(unittest.TestCase):
         for th in threads:
             th.join(timeout=2.0)
         self.assertEqual(rt._pending_count, 0)
+
+    def test_login_succeeds_after_typos_and_resets_failure_counter(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = AccountStore(os.path.join(tmp.name, "accounts.json"))
+        ok_reg, msg_reg = store.register("alice", "alice-pass")
+        self.assertTrue(ok_reg, msg_reg)
+
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["host"]["auth"]["enabled"] = True
+        rt = HostRuntime(cfg, accounts=store)
+        self.addCleanup(rt.shutdown)
+
+        # 连续 2 次误输密码后第 3 次输入正确凭据应正常登录并重置失败计数
+        cli1, th1 = self._start_single_handler(rt, ("127.0.0.1", 42001))
+        client_handshake(cli1)
+        for _ in range(2):
+            res_bad = self._login_once(cli1, "alice", None)
+            self.assertEqual(res_bad["action"], Act.AUTH_RESULT.value)
+            self.assertFalse(res_bad["ok"])
+            self.assertEqual(res_bad["msg"], "用户名或密码错误")
+
+        res_ok = self._login_once(cli1, "alice", "alice-pass")
+        self.assertTrue(res_ok["ok"], res_ok)
+        cli1.close()
+        th1.join(timeout=2.0)
+
+        # 登录成功后计数已清零，新连接再失败 4 次仍不会提前触发 5 次阈值锁定
+        cli2, th2 = self._start_single_handler(rt, ("127.0.0.1", 42002))
+        client_handshake(cli2)
+        for _ in range(4):
+            res_bad = self._login_once(cli2, "alice", None)
+            self.assertEqual(res_bad["action"], Act.AUTH_RESULT.value)
+            self.assertFalse(res_bad["ok"])
+            self.assertEqual(res_bad["msg"], "用户名或密码错误")
+        cli2.close()
+        th2.join(timeout=2.0)
+
+    def test_login_lockout_across_connections_and_recovery_after_cooldown(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = AccountStore(os.path.join(tmp.name, "accounts.json"))
+        self.assertTrue(store.register("alice", "alice-pass")[0])
+        self.assertTrue(store.register("bob", "bob-pass")[0])
+
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["host"]["auth"]["enabled"] = True
+        rt = HostRuntime(cfg, accounts=store)
+        self.addCleanup(rt.shutdown)
+
+        clock = [1000.0]
+        with patch("cooppeek.host.runtime.time.monotonic", side_effect=lambda: clock[0]):
+            # 连接 1 连续 4 次失败
+            cli1, th1 = self._start_single_handler(rt, ("127.0.0.1", 43001))
+            client_handshake(cli1)
+            for _ in range(4):
+                res = self._login_once(cli1, "alice", None)
+                self.assertFalse(res["ok"])
+                self.assertEqual(res["msg"], "用户名或密码错误")
+            cli1.close()
+            th1.join(timeout=2.0)
+
+            # 连接 2 第 5 次失败触发冷却锁定，随后同一连接的 CHAL 被拒绝并关闭连接
+            cli2, th2 = self._start_single_handler(rt, ("127.0.0.1", 43002))
+            client_handshake(cli2)
+            res5 = self._login_once(cli2, "alice", None)
+            self.assertFalse(res5["ok"])
+            self.assertEqual(res5["msg"], "用户名或密码错误")
+
+            res6 = self._login_once(cli2, "alice", None)
+            self.assertEqual(res6["action"], Act.AUTH_RESULT.value)
+            self.assertFalse(res6["ok"])
+            self.assertEqual(res6["msg"], "登录尝试过于频繁，请稍后再试")
+            self.assertEqual(cli2.recv(16), b"")
+            cli2.close()
+            th2.join(timeout=2.0)
+
+            # 新连接以 IPv4-mapped IPv6 地址尝试 alice 同样被拒绝
+            cli3, th3 = self._start_single_handler(rt, ("::ffff:127.0.0.1", 43003))
+            client_handshake(cli3)
+            res7 = self._login_once(cli3, "alice", "alice-pass")
+            self.assertEqual(res7["action"], Act.AUTH_RESULT.value)
+            self.assertFalse(res7["ok"])
+            self.assertEqual(res7["msg"], "登录尝试过于频繁，请稍后再试")
+            self.assertEqual(cli3.recv(16), b"")
+            cli3.close()
+            th3.join(timeout=2.0)
+
+            # 同回环地址（如 SakuraFrp 隧道）上的其他正常用户 bob 仍可登录
+            cli_bob, th_bob = self._start_single_handler(rt, ("127.0.0.1", 43004))
+            client_handshake(cli_bob)
+            res_bob = self._login_once(cli_bob, "bob", "bob-pass")
+            self.assertTrue(res_bob["ok"], res_bob)
+            cli_bob.close()
+            th_bob.join(timeout=2.0)
+
+            # 冷却窗口（15s）过期后，alice 恢复正常登录
+            clock[0] += 16.0
+            cli4, th4 = self._start_single_handler(rt, ("127.0.0.1", 43005))
+            client_handshake(cli4)
+            res_ok = self._login_once(cli4, "alice", "alice-pass")
+            self.assertTrue(res_ok["ok"], res_ok)
+            cli4.close()
+            th4.join(timeout=2.0)
+
+    def test_auth_proof_blocked_when_lockout_triggered_after_challenge(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = AccountStore(os.path.join(tmp.name, "accounts.json"))
+        self.assertTrue(store.register("alice", "alice-pass")[0])
+
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["host"]["auth"]["enabled"] = True
+        rt = HostRuntime(cfg, accounts=store)
+        self.addCleanup(rt.shutdown)
+
+        proto = list(PROTOCOL_VERSION)
+        cli, th = self._start_single_handler(rt, ("127.0.0.1", 44001))
+        client_handshake(cli)
+        # 在触发锁定前先拿到挑战
+        send_msg(cli, {"action": Act.CHAL.value, "mode": "login", "user": "alice", "proto": proto})
+        chal = recv_msg(cli, deadline=time.monotonic() + 3.0)
+        self.assertEqual(chal["action"], Act.CHAL.value)
+
+        # 另一并发路径触发锁定
+        for _ in range(5):
+            rt.auth_limiter.record_failure(("127.0.0.1", 44002), "alice")
+
+        # 已持有挑战的 AUTH_PROOF 须在调用 verify_login_proof 前即被拒绝并关闭连接
+        with patch.object(store, "verify_login_proof", wraps=store.verify_login_proof) as spy_verify:
+            send_msg(
+                cli,
+                {
+                    "action": Act.AUTH_PROOF.value,
+                    "user": "alice",
+                    "proof": b64e(b"\x00" * 32),
+                    "proto": proto,
+                },
+            )
+            res = recv_msg(cli, deadline=time.monotonic() + 3.0)
+            self.assertEqual(res["action"], Act.AUTH_RESULT.value)
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["msg"], "登录尝试过于频繁，请稍后再试")
+            self.assertEqual(cli.recv(16), b"")
+            self.assertEqual(spy_verify.call_count, 0)
+        cli.close()
+        th.join(timeout=2.0)
 
     def test_watch_reject_and_share_request_to_viewer_id(self) -> None:
         cfg = copy.deepcopy(DEFAULT_CONFIG)
@@ -586,6 +756,68 @@ class TestAcceptLoopQuotas(unittest.TestCase):
         self.assertEqual(rt.conn_count(), 0)
         self.assertEqual(rt._pending_count, 0)
         self.assertEqual(accepted_socks[0].fileno(), -1)
+
+    def test_rapid_brute_force_across_six_tcp_connections_is_throttled(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = AccountStore(os.path.join(tmp.name, "accounts.json"))
+        self.assertTrue(store.register("alice", "alice-pass")[0])
+
+        rt, servers, port = self._make_runtime_and_listener(max_clients=8)
+        rt.accounts = store
+        accept_th = threading.Thread(
+            target=_accept_loop,
+            args=(servers, rt),
+            name="host-accept-test",
+            daemon=True,
+        )
+        accept_th.start()
+        self.addCleanup(accept_th.join, 2.0)
+        self.addCleanup(rt.stop_event.set)
+
+        throttled_msgs: list[str] = []
+        with patch.object(store, "verify_login_proof", wraps=store.verify_login_proof) as spy_verify:
+            for _conn_idx in range(6):
+                sock = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+                try:
+                    client_handshake(sock, deadline=time.monotonic() + 5.0)
+                    for _ in range(4):
+                        send_msg(
+                            sock,
+                            {
+                                "action": Act.CHAL.value,
+                                "mode": "login",
+                                "user": "alice",
+                                "proto": list(PROTOCOL_VERSION),
+                            },
+                        )
+                        chal = recv_msg(sock, deadline=time.monotonic() + 5.0)
+                        if chal.get("action") != Act.CHAL.value:
+                            self.assertEqual(chal.get("action"), Act.AUTH_RESULT.value)
+                            self.assertFalse(chal.get("ok"))
+                            throttled_msgs.append(str(chal.get("msg", "")))
+                            break
+                        send_msg(
+                            sock,
+                            {
+                                "action": Act.AUTH_PROOF.value,
+                                "user": "alice",
+                                "proof": b64e(b"\x00" * 32),
+                                "proto": list(PROTOCOL_VERSION),
+                            },
+                        )
+                        res = recv_msg(sock, deadline=time.monotonic() + 5.0)
+                        self.assertEqual(res.get("action"), Act.AUTH_RESULT.value)
+                        self.assertFalse(res.get("ok"))
+                finally:
+                    sock.close()
+                # 等待服务端回收当前短连接的 pending 槽位，避免触发并发连接配额而非登录限流
+                self.assertTrue(self._wait_until(lambda: rt._pending_count == 0))
+
+            # 24 次快速爆破尝试中，仅前 5 次到达 verify_login_proof，其余 5 轮连接均被限流拒绝
+            self.assertEqual(spy_verify.call_count, 5)
+            self.assertEqual(len(throttled_msgs), 5)
+            self.assertTrue(all(m == "登录尝试过于频繁，请稍后再试" for m in throttled_msgs))
 
 
 if __name__ == "__main__":

@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from cooppeek.core.constants import DEFAULT_CONFIG
 from cooppeek.host.client import ClientInfo
-from cooppeek.host.runtime import HostRuntime
+from cooppeek.host.runtime import AuthRateLimiter, HostRuntime
 
 
 class TestHostRuntime(unittest.TestCase):
@@ -135,6 +135,99 @@ class TestHostRuntime(unittest.TestCase):
         self.assertIn("bitrate_kbps", snap["perf"])
         self.assertIn("codec_name", snap["perf"])
         self.assertIn("net_status", snap)
+
+
+class TestAuthRateLimiter(unittest.TestCase):
+    def test_sliding_window_progressive_backoff_and_recovery(self) -> None:
+        limiter = AuthRateLimiter(
+            window_s=60.0,
+            user_max_failures=5,
+            ip_max_failures=15,
+            base_cooldown_s=15.0,
+            max_cooldown_s=60.0,
+        )
+        addr = ("198.51.100.7", 51000)
+
+        for idx in range(4):
+            self.assertFalse(limiter.record_failure(addr, "alice", now=100.0 + idx))
+            self.assertFalse(limiter.is_blocked(addr, "alice", now=100.0 + idx))
+
+        # 第 5 次失败触发首轮 15s 冷却
+        self.assertTrue(limiter.record_failure(addr, "alice", now=104.0))
+        self.assertTrue(limiter.is_blocked(addr, "alice", now=118.9))
+        self.assertAlmostEqual(limiter.retry_after(addr, "alice", now=104.0), 15.0)
+
+        # 冷却结束后恢复允许尝试
+        self.assertFalse(limiter.is_blocked(addr, "alice", now=119.0))
+        self.assertEqual(limiter.retry_after(addr, "alice", now=119.0), 0.0)
+
+        # 窗口内再次失败进入渐进退避：30s -> 60s
+        self.assertTrue(limiter.record_failure(addr, "alice", now=119.0))
+        self.assertAlmostEqual(limiter.retry_after(addr, "alice", now=119.0), 30.0)
+        self.assertTrue(limiter.record_failure(addr, "alice", now=149.0))
+        self.assertAlmostEqual(limiter.retry_after(addr, "alice", now=149.0), 60.0)
+
+        # 继续在窗口内失败仍受 max_cooldown_s 封顶约束（不会无限指数增长）
+        self.assertTrue(limiter.record_failure(addr, "alice", now=150.0))
+        self.assertAlmostEqual(limiter.retry_after(addr, "alice", now=150.0), 60.0)
+
+        # 静默超过冷却与滑动窗口后状态被裁剪，重新开始计数
+        self.assertFalse(limiter.is_blocked(addr, "alice", now=280.0))
+        self.assertNotIn("alice", limiter._user_buckets)
+
+    def test_ipv4_mapped_normalization_and_shared_loopback_isolation(self) -> None:
+        limiter = AuthRateLimiter(
+            window_s=60.0,
+            user_max_failures=5,
+            ip_max_failures=15,
+            base_cooldown_s=15.0,
+            max_cooldown_s=60.0,
+        )
+        # 5 次失败锁定 alice，但同在 127.0.0.1（如 SakuraFrp 隧道）的 bob 不受阻断
+        for idx in range(5):
+            addr = ("::ffff:127.0.0.1" if idx % 2 else "127.0.0.1", 50000 + idx)
+            limiter.record_failure(addr, "alice", now=200.0 + idx)
+
+        self.assertTrue(limiter.is_blocked(("127.0.0.1", 50100), "alice", now=205.0))
+        self.assertTrue(limiter.is_blocked(("::ffff:127.0.0.1", 50101), "alice", now=205.0))
+        self.assertFalse(limiter.is_blocked(("127.0.0.1", 50102), "bob", now=205.0))
+
+        # 同一 IP 对大量不同用户名继续喷洒试探，达到单 IP 上限 15 次后触发 IP 级锁定
+        for idx in range(10):
+            limiter.record_failure(("::FFFF:127.0.0.1", 50200 + idx), f"spray_{idx}", now=206.0)
+        self.assertTrue(limiter.is_blocked(("127.0.0.1", 50300), "charlie", now=206.5))
+        self.assertTrue(limiter.is_blocked(("::ffff:127.0.0.1", 50301), "charlie", now=206.5))
+
+    def test_success_resets_user_counter_without_laundering_other_users(self) -> None:
+        limiter = AuthRateLimiter(
+            window_s=60.0,
+            user_max_failures=5,
+            ip_max_failures=15,
+            base_cooldown_s=15.0,
+            max_cooldown_s=60.0,
+        )
+        addr = ("127.0.0.1", 52000)
+
+        # alice 误输 2 次后成功登录，用户名与对应 IP 计数均清零
+        limiter.record_failure(addr, "alice", now=300.0)
+        limiter.record_failure(addr, "alice", now=301.0)
+        limiter.record_success(addr, "alice", now=302.0)
+        self.assertNotIn("alice", limiter._user_buckets)
+        self.assertNotIn("127.0.0.1", limiter._ip_buckets)
+
+        # 对 alice 失败 4 次后，其他账号 bob 登录成功不能洗白 alice 或其产生的 IP 失败计数
+        for idx in range(4):
+            limiter.record_failure(addr, "alice", now=310.0 + idx)
+        limiter.record_success(addr, "bob", now=315.0)
+        self.assertIn("alice", limiter._user_buckets)
+        self.assertEqual(len(limiter._ip_buckets["127.0.0.1"].failures), 4)
+
+    def test_memory_is_bounded_under_random_username_and_ip_flood(self) -> None:
+        limiter = AuthRateLimiter(max_keys=4)
+        for idx in range(20):
+            limiter.record_failure((f"198.51.100.{idx}", 50000), f"user_{idx}", now=400.0 + idx)
+        self.assertLessEqual(len(limiter._user_buckets), 4)
+        self.assertLessEqual(len(limiter._ip_buckets), 4)
 
 
 if __name__ == "__main__":
