@@ -9,6 +9,7 @@ import secrets
 import select
 import socket
 import ssl
+import statistics
 import sys
 import threading
 import time
@@ -21,6 +22,8 @@ from cooppeek.core.constants import (
     AUTH_TIMEOUT_DEFAULT_S,
     AUTH_TIMEOUT_MIN_S,
     FB_MAX_AGE_S,
+    FB_STUCK_BACKLOG_MS,
+    FB_STUCK_DROP_PCT,
     MAX_USERNAME_LEN,
     MSG_FRAME,
     MSG_VIDEO,
@@ -518,27 +521,137 @@ def _forward_upstream_frame(
     route_frame(runtime, share_id, wire, is_key=is_key, is_jpeg=is_jpeg)
 
 
+def _median_or_none(vals: list[float]) -> float | None:
+    if not vals:
+        return None
+    return float(statistics.median(vals))
+
+
+def _aggregate_feedback(
+    samples: list[QualityFeedback],
+    *,
+    stuck_quorum: bool,
+    decode_bound_quorum: bool,
+    decode_bound_fbs: list[QualityFeedback],
+) -> QualityFeedback:
+    """按中位数汇总多观众体验反馈，避免单个异常或伪造样本绑架全房间 ABR 决策。"""
+    backlog = _median_or_none([fb.backlog_ms for fb in samples if fb.backlog_ms is not None])
+    drop = _median_or_none([fb.drop_pct for fb in samples if fb.drop_pct is not None])
+    lat = _median_or_none([fb.lat_ms for fb in samples if fb.lat_ms is not None])
+    rtt = _median_or_none([fb.rtt_ms for fb in samples if fb.rtt_ms is not None])
+    if stuck_quorum and (backlog or 0.0) < FB_STUCK_BACKLOG_MS and (drop or 0.0) < FB_STUCK_DROP_PCT:
+        # 多数派同时包含“仅高积压”与“仅高丢帧”两类卡顿时，分别取中位数可能双双落到阈值以下，回退取峰值保真。
+        max_backlog = max((fb.backlog_ms for fb in samples if fb.backlog_ms is not None), default=None)
+        max_drop = max((fb.drop_pct for fb in samples if fb.drop_pct is not None), default=None)
+        if max_backlog is not None and max_backlog >= FB_STUCK_BACKLOG_MS:
+            backlog = max_backlog
+        elif max_drop is not None and max_drop >= FB_STUCK_DROP_PCT:
+            drop = max_drop
+    if decode_bound_quorum and decode_bound_fbs:
+        fps = _median_or_none([fb.fps for fb in decode_bound_fbs if fb.fps is not None])
+        src_fps = _median_or_none([fb.src_fps for fb in decode_bound_fbs if fb.src_fps is not None])
+        decode_ms = _median_or_none([fb.decode_ms for fb in decode_bound_fbs if fb.decode_ms is not None])
+        agg = QualityFeedback(
+            fps=fps,
+            src_fps=src_fps,
+            lat_ms=lat,
+            rtt_ms=rtt,
+            backlog_ms=backlog,
+            drop_pct=drop,
+            decode_ms=decode_ms,
+        )
+        if not feedback_is_decode_bound(agg, fps=agg.src_fps):
+            # 异构帧率组合导致中位数乘积低于阈值时，取解码负载居中的代表样本。
+            ordered = sorted(
+                decode_bound_fbs,
+                key=lambda item: (item.decode_ms or 0.0) * (item.src_fps or item.fps or 0.0),
+            )
+            rep = ordered[len(ordered) // 2]
+            return QualityFeedback(
+                fps=rep.fps,
+                src_fps=rep.src_fps,
+                lat_ms=lat,
+                rtt_ms=rtt,
+                backlog_ms=backlog,
+                drop_pct=drop,
+                decode_ms=rep.decode_ms,
+            )
+        return agg
+    fps = _median_or_none([fb.fps for fb in samples if fb.fps is not None])
+    src_fps = _median_or_none([fb.src_fps for fb in samples if fb.src_fps is not None])
+    return QualityFeedback(
+        fps=fps,
+        src_fps=src_fps,
+        lat_ms=lat,
+        rtt_ms=rtt,
+        backlog_ms=backlog,
+        drop_pct=drop,
+        decode_ms=0.0,
+    )
+
+
 def _forward_feedback_to_peer(
     runtime: HostRuntime,
     source: str,
     fb: QualityFeedback,
     addr: Any,
     cooldown: float = 2.0,
+    *,
+    sender: ClientInfo | None = None,
+    now_mono: float | None = None,
 ) -> bool:
     if not feedback_is_stuck(fb) or not source.startswith("peer:"):
         return False
-    now = time.monotonic()
+    now = time.monotonic() if now_mono is None else now_mono
+    with runtime.clients_lock:
+        subscribers = [c for c in runtime.clients.values() if c.watch_source == source]
+    if not subscribers:
+        return False
+    stuck_fbs: list[QualityFeedback] = []
+    affected = 0
+    for sub in subscribers:
+        sub_fb, sub_at = sub.latest_feedback()
+        fresh_stuck = (
+            sub_fb is not None
+            and sub_at > 0.0
+            and (now - sub_at) <= FB_MAX_AGE_S
+            and feedback_is_stuck(sub_fb)
+        )
+        if fresh_stuck and sub_fb is not None:
+            stuck_fbs.append(sub_fb)
+        if fresh_stuck or sub.has_recent_drop(now):
+            affected += 1
+    # 多数派订阅者报告卡顿或出现服务端出站丢帧时才转达共享者降码率，防单个异常/伪造观众拖垮全员。
+    if affected * 2 <= len(subscribers):
+        return False
+    if sender is not None and not sender.allow_peer_fb_forward(now, min_interval=cooldown):
+        return False
     with runtime._peer_fb_lock:
         if now - runtime._peer_fb_at.get(source, 0.0) < cooldown:
             return False
         runtime._peer_fb_at[source] = now
+    agg_fb = (
+        _aggregate_feedback(
+            stuck_fbs,
+            stuck_quorum=True,
+            decode_bound_quorum=False,
+            decode_bound_fbs=[],
+        )
+        if stuck_fbs
+        else fb
+    )
     payload: dict[str, Any] = {"action": Act.FB_ADJUST.value}
-    payload.update(feedback_to_dict(fb))
+    payload.update(feedback_to_dict(agg_fb))
     sent = _send_ctrl_safe(runtime, _sharer_sock(runtime, source), payload)
     if sent:
         get_logger().info(
-            "客户端 %s 反馈队友流 %s 卡顿（积压 %.0f ms / 丢帧 %.1f%%），已转达调档",
-            addr, source, fb.backlog_ms or 0.0, fb.drop_pct or 0.0,
+            "客户端 %s 反馈队友流 %s 卡顿（多数派 %d/%d，积压 %.0f ms / 丢帧 %.1f%%），已转达调档",
+            addr,
+            source,
+            affected,
+            len(subscribers),
+            agg_fb.backlog_ms or 0.0,
+            agg_fb.drop_pct or 0.0,
         )
     return sent
 
@@ -620,12 +733,16 @@ def _dispatch_ctrl(
                 return "控制消息写入失败"
             return None
         accepted = False
+        switched = False
         with runtime.clients_lock:
             if src == "local" or any(c.share_id == src for c in runtime.clients.values()):
+                switched = info.watch_source != src
                 info.watch_source = src
                 info.need_key = True
                 accepted = True
         if accepted:
+            if switched:
+                info.clear_feedback()
             runtime.sync_local_demand()
             if src == "local":
                 _request_local_keyframe(runtime)
@@ -652,11 +769,13 @@ def _dispatch_ctrl(
             _request_local_keyframe(runtime)
         return None
     if action == Act.FEEDBACK:
+        if not info.allow_feedback():
+            return None
         fb = parse_feedback(msg)
         if fb is not None:
             info.note_feedback(fb)
             if info.watch_source.startswith("peer:"):
-                _forward_feedback_to_peer(runtime, info.watch_source, fb, addr)
+                _forward_feedback_to_peer(runtime, info.watch_source, fb, addr, sender=info)
         return None
     if action == Act.SHARE_REQUEST:
         _ctrl_share_request(info, runtime, msg, addr)
@@ -1695,26 +1814,54 @@ def _worst_local_feedback(
     runtime: HostRuntime,
     now_mono: float | None = None,
 ) -> tuple[QualityFeedback | None, int]:
+    """按严格多数派仲裁本地观看端的体验反馈，避免单个伪造或慢观众拉低全员画质。"""
     now = time.monotonic() if now_mono is None else now_mono
-    worst: QualityFeedback | None = None
-    worst_stuck = False
-    count = 0
     with runtime.clients_lock:
-        infos = list(runtime.clients.values())
-    for info in infos:
-        if info.watch_source != "local":
-            continue
+        local_infos = [c for c in runtime.clients.values() if c.watch_source == "local"]
+    total_local = len(local_infos)
+    if total_local <= 0:
+        return None, 0
+    fresh_fbs: list[QualityFeedback] = []
+    stuck_fbs: list[QualityFeedback] = []
+    healthy_fbs: list[QualityFeedback] = []
+    decode_bound_fbs: list[QualityFeedback] = []
+    for info in local_infos:
         fb, at = info.latest_feedback()
         if fb is None or at <= 0.0 or (now - at) > FB_MAX_AGE_S:
             continue
-        count += 1
-        stuck = feedback_is_stuck(fb)
-        backlog = fb.backlog_ms or 0.0
-        if worst is None or (stuck and not worst_stuck):
-            worst, worst_stuck = fb, stuck
-        elif stuck == worst_stuck and backlog > (worst.backlog_ms or 0.0):
-            worst = fb
-    return worst, count
+        fresh_fbs.append(fb)
+        if feedback_is_stuck(fb):
+            stuck_fbs.append(fb)
+        else:
+            healthy_fbs.append(fb)
+        if feedback_is_decode_bound(fb, fps=fb.src_fps):
+            decode_bound_fbs.append(fb)
+    count = len(fresh_fbs)
+    if count == 0:
+        return None, 0
+    # 单观众时 1*2 > 1 仍允许正常降档；多观众时需超过半数报告卡顿才视为全房间拥塞。
+    if len(stuck_fbs) * 2 > total_local:
+        decode_quorum = len(decode_bound_fbs) * 2 > total_local
+        return (
+            _aggregate_feedback(
+                stuck_fbs,
+                stuck_quorum=True,
+                decode_bound_quorum=decode_quorum,
+                decode_bound_fbs=decode_bound_fbs,
+            ),
+            count,
+        )
+    if healthy_fbs:
+        return (
+            _aggregate_feedback(
+                healthy_fbs,
+                stuck_quorum=False,
+                decode_bound_quorum=False,
+                decode_bound_fbs=[],
+            ),
+            count,
+        )
+    return None, count
 
 
 def _perf_tick(runtime: HostRuntime, params: PipelineParams) -> None:
