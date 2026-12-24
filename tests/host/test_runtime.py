@@ -4,12 +4,15 @@
 import copy
 import socket
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
 from cooppeek.core.constants import DEFAULT_CONFIG
-from cooppeek.host.client import ClientInfo
+from cooppeek.host.client import ClientInfo, client_sender_loop
 from cooppeek.host.runtime import AuthRateLimiter, HostRuntime
+from cooppeek.protocol.framing import recv_msg
+from cooppeek.protocol.messages import Act, parse_room_state
 
 
 class TestHostRuntime(unittest.TestCase):
@@ -154,6 +157,108 @@ class TestHostRuntime(unittest.TestCase):
         self.assertGreaterEqual(len(sent), 1)
         self.assertEqual(sent[-1]["action"], "room_state")
         self.assertEqual(sent[-1]["self_id"], "viewer:3")
+
+    def test_broadcast_room_state_does_not_block_healthy_clients_when_one_stalls(self) -> None:
+        rt = self._make_runtime()
+        rt.cfg["host"]["room_name"] = "squad-room"
+
+        stalled_s, stalled_c = socket.socketpair()
+        self.addCleanup(stalled_s.close)
+        self.addCleanup(stalled_c.close)
+        stalled_info = ClientInfo(("127.0.0.1", 5100), username="stalled")
+        stalled_info.viewer_id = "viewer:1"
+        stalled_info.sender_active = True
+
+        healthy_pairs: list[tuple[socket.socket, socket.socket, ClientInfo]] = []
+        for idx in range(4):
+            hs, hc = socket.socketpair()
+            self.addCleanup(hs.close)
+            self.addCleanup(hc.close)
+            hc.settimeout(2.0)
+            hi = ClientInfo(("127.0.0.1", 5101 + idx), username=f"healthy-{idx}")
+            hi.viewer_id = f"viewer:{idx + 2}"
+            hi.sender_active = True
+            healthy_pairs.append((hs, hc, hi))
+
+        # 将卡死客户端放在 clients 首位，若回退为同步顺序写入必触发队头阻塞
+        with rt.clients_lock:
+            rt.clients[stalled_s] = stalled_info
+            for hs, _hc, hi in healthy_pairs:
+                rt.clients[hs] = hi
+
+        stalled_entered = threading.Event()
+        release_stalled = threading.Event()
+
+        def _stalled_send_ctrl(_sock: socket.socket, _obj: dict, send_timeout: float = 2.0) -> None:
+            stalled_entered.set()
+            release_stalled.wait(timeout=2.0)
+            raise OSError("stalled socket write timed out")
+
+        sender_threads: list[threading.Thread] = []
+        stalled_th = threading.Thread(
+            target=client_sender_loop,
+            args=(stalled_s, stalled_info, rt),
+            daemon=True,
+        )
+        sender_threads.append(stalled_th)
+        for hs, _hc, hi in healthy_pairs:
+            sender_threads.append(
+                threading.Thread(
+                    target=client_sender_loop,
+                    args=(hs, hi, rt),
+                    daemon=True,
+                )
+            )
+
+        with patch.object(stalled_info, "send_ctrl", side_effect=_stalled_send_ctrl):
+            for th in sender_threads:
+                th.start()
+            try:
+                t0 = time.monotonic()
+                rt.broadcast_room_state()
+                broadcast_ms = (time.monotonic() - t0) * 1000.0
+                self.assertLess(broadcast_ms, 50.0)
+
+                # 所有健康观众必须在 200ms 内收到完整 ROOM_STATE（不被卡死客户端阻塞）
+                for _hs, hc, hi in healthy_pairs:
+                    raw_msg = recv_msg(hc, deadline=time.monotonic() + 1.0)
+                    state = parse_room_state(raw_msg)
+                    self.assertIsNotNone(state)
+                    assert state is not None
+                    self.assertEqual(raw_msg["action"], Act.ROOM_STATE.value)
+                    self.assertEqual(state.room_name, "squad-room")
+                    self.assertEqual(state.self_id, hi.member_id)
+                    self.assertEqual(len(state.members), 5)
+                delivery_ms = (time.monotonic() - t0) * 1000.0
+                self.assertLess(delivery_ms, 200.0)
+
+                # 放行卡死客户端使其触发写入失败：仅淘汰卡死客户端，健康观众继续收到最新成员表
+                self.assertTrue(stalled_entered.wait(timeout=1.0))
+                release_stalled.set()
+                stalled_th.join(timeout=2.0)
+                self.assertFalse(stalled_th.is_alive())
+                self.assertFalse(stalled_info.sender_active)
+
+                with rt.clients_lock:
+                    self.assertNotIn(stalled_s, rt.clients)
+                    for hs, _hc, _hi in healthy_pairs:
+                        self.assertIn(hs, rt.clients)
+
+                for _hs, hc, hi in healthy_pairs:
+                    updated_msg = recv_msg(hc, deadline=time.monotonic() + 1.0)
+                    updated_state = parse_room_state(updated_msg)
+                    self.assertIsNotNone(updated_state)
+                    assert updated_state is not None
+                    self.assertEqual(updated_state.self_id, hi.member_id)
+                    self.assertEqual(len(updated_state.members), 4)
+                    self.assertNotIn("viewer:1", {m.id for m in updated_state.members})
+            finally:
+                release_stalled.set()
+                stalled_info.stop_sender()
+                for _hs, _hc, hi in healthy_pairs:
+                    hi.stop_sender()
+                for th in sender_threads:
+                    th.join(timeout=2.0)
 
     def test_update_capture_allows_explicit_none_region_reset(self) -> None:
         rt = self._make_runtime()

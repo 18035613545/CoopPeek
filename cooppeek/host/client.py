@@ -40,7 +40,8 @@ class ClientInfo:
         self.last_send_ms = 0.0
         self.last_send_at = 0.0
         self._stop = threading.Event()
-        self._wake_evt = threading.Event()
+        self._send_cond = threading.Condition(self._lock)
+        self._pending_room_state: dict[str, Any] | None = None
         self._pending_keyframe = False
         self.sender_active = False
 
@@ -172,7 +173,7 @@ class ClientInfo:
 
     def enqueue_frame(self, frame: bytes) -> bool:
         """原子替换容量 1 发送队列中的最新帧；返回是否因队列满丢弃了旧帧。"""
-        with self._lock:
+        with self._send_cond:
             dropped = False
             try:
                 self.send_queue.get_nowait()
@@ -185,14 +186,35 @@ class ClientInfo:
                 self.send_queue.put_nowait(frame)
             except queue.Full:
                 pass
-        self._wake_evt.set()
+            self._send_cond.notify()
         return dropped
+
+    def consume_frame(self) -> bytes | None:
+        """原子取出待发最新视频帧，避免与 enqueue_frame 替换窗口竞态。"""
+        with self._lock:
+            try:
+                return self.send_queue.get_nowait()
+            except queue.Empty:
+                return None
+
+    def enqueue_room_state(self, msg: dict[str, Any]) -> None:
+        """原子覆写待发房间状态最新快照并立即唤醒发送线程（不计入丢帧与 ABR 码率统计）。"""
+        with self._send_cond:
+            self._pending_room_state = msg
+            self._send_cond.notify()
+
+    def consume_room_state(self) -> dict[str, Any] | None:
+        """原子取出并清除待发房间状态快照。"""
+        with self._lock:
+            msg = self._pending_room_state
+            self._pending_room_state = None
+            return msg
 
     def request_keyframe(self) -> None:
         """记录待发关键帧请求并唤醒独立发送线程（多次请求自动合并）。"""
-        with self._lock:
+        with self._send_cond:
             self._pending_keyframe = True
-        self._wake_evt.set()
+            self._send_cond.notify()
 
     def consume_keyframe_request(self) -> bool:
         """原子取出并清除待发关键帧请求标记。"""
@@ -201,6 +223,25 @@ class ClientInfo:
                 return False
             self._pending_keyframe = False
             return True
+
+    def _has_pending_work_locked(self) -> bool:
+        return (
+            self._pending_room_state is not None
+            or self._pending_keyframe
+            or not self.send_queue.empty()
+        )
+
+    def wait_send_work(self, stop_event: threading.Event, timeout: float = 0.2) -> bool:
+        """在条件变量上等待控制快照或视频帧，避免轮询延迟与丢失唤醒。"""
+        with self._send_cond:
+            if self._stop.is_set() or stop_event.is_set():
+                return False
+            if self._has_pending_work_locked():
+                return True
+            self._send_cond.wait(timeout=timeout)
+            if self._stop.is_set() or stop_event.is_set():
+                return False
+            return self._has_pending_work_locked()
 
     def record_sent(self, nbytes: int, now: float | None = None, send_ms: float = 0.0) -> None:
         cur = time.monotonic() if now is None else now
@@ -244,7 +285,8 @@ class ClientInfo:
 
     def stop_sender(self) -> None:
         self._stop.set()
-        self._wake_evt.set()
+        with self._send_cond:
+            self._send_cond.notify_all()
 
     @property
     def send_stop(self) -> threading.Event:
@@ -260,9 +302,18 @@ def client_sender_loop(
     """单个客户端的独立发送线程：慢客户端只淘汰自己，不拖累其他观众。"""
     try:
         while not info.send_stop.is_set() and not runtime.stop_event.is_set():
-            info._wake_evt.wait(timeout=0.2)
-            # 先清唤醒事件再读取待发标记与队列，避免并发写入导致的丢失唤醒
-            info._wake_evt.clear()
+            if not info.wait_send_work(runtime.stop_event, timeout=0.2):
+                continue
+            if info.send_stop.is_set() or runtime.stop_event.is_set():
+                break
+            room_state = info.consume_room_state()
+            if room_state is not None:
+                try:
+                    info.send_ctrl(sock, room_state, send_timeout=send_timeout)
+                except OSError as exc:
+                    get_logger().debug("异步推送房间状态失败: %s", exc)
+                    runtime.drop_client(sock, info, "控制消息写入失败")
+                    return
             if info.send_stop.is_set() or runtime.stop_event.is_set():
                 break
             if info.consume_keyframe_request():
@@ -278,9 +329,8 @@ def client_sender_loop(
                     return
             if info.send_stop.is_set() or runtime.stop_event.is_set():
                 break
-            try:
-                frame = info.send_queue.get_nowait()
-            except queue.Empty:
+            frame = info.consume_frame()
+            if frame is None:
                 continue
             try:
                 start = time.perf_counter()

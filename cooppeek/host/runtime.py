@@ -579,8 +579,13 @@ class HostRuntime:
                     members = self.build_members_locked()
                 rname = self.room_name()
                 for sock, info in snapshot:
+                    if info.send_stop.is_set():
+                        continue
+                    msg = build_room_state(rname, info.member_id, members)
+                    if info.sender_active:
+                        info.enqueue_room_state(msg)
+                        continue
                     try:
-                        msg = build_room_state(rname, info.member_id, members)
                         info.send_ctrl(sock, msg)
                     except OSError as exc:
                         get_logger().debug("向 %s 推送房间状态失败: %s", info.addr, exc)

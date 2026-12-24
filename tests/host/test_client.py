@@ -206,6 +206,118 @@ class TestClientInfo(unittest.TestCase):
         self.assertFalse(info.sender_active)
         self.assertEqual(dropped, [(s1, info, "控制消息写入失败")])
 
+    def test_sender_loop_prioritizes_and_coalesces_room_state_ahead_of_video(self) -> None:
+        s1, s2 = self._make_pair()
+        info = ClientInfo(("127.0.0.1", 10007))
+        info.sender_active = True
+        dropped: list[str] = []
+
+        class _StubRuntime:
+            stop_event = threading.Event()
+
+            def drop_client(self, _s: socket.socket, _i: ClientInfo, reason: str) -> bool:
+                dropped.append(reason)
+                return True
+
+        # 先入队视频帧，再连续入队 3 份 ROOM_STATE；发送线程应优先发最新 ROOM_STATE，再发视频帧
+        video_frame = pack_video(b"vid-payload", keyframe=True, seq=42)
+        info.enqueue_frame(video_frame)
+        info.enqueue_room_state({"action": Act.ROOM_STATE.value, "room_name": "v1", "self_id": "viewer:1", "members": []})
+        info.enqueue_room_state({"action": Act.ROOM_STATE.value, "room_name": "v2", "self_id": "viewer:1", "members": []})
+        latest_state = {"action": Act.ROOM_STATE.value, "room_name": "v3", "self_id": "viewer:1", "members": []}
+        info.enqueue_room_state(latest_state)
+
+        # ROOM_STATE 合并覆写不得计入视频丢帧
+        self.assertEqual(info.dropped_frames, 0)
+
+        th = threading.Thread(
+            target=client_sender_loop,
+            args=(s1, info, _StubRuntime()),
+            daemon=True,
+        )
+        t0 = time.monotonic()
+        th.start()
+        try:
+            buf = RecvBuffer()
+            got: list[tuple[int, bytes]] = []
+            deadline = time.monotonic() + 2.0
+            while len(got) < 2 and time.monotonic() < deadline:
+                chunk = s2.recv(4096)
+                self.assertTrue(chunk)
+                buf.extend(chunk)
+                while True:
+                    item = buf.pop()
+                    if item is None:
+                        break
+                    kind, payload, _raw = item
+                    got.append((kind, bytes(payload)))
+
+            self.assertLess(time.monotonic() - t0, 0.15)
+            self.assertEqual(len(got), 2)
+            # 第一条必须是合并后的最新 ROOM_STATE，第二条才是视频帧
+            self.assertEqual(got[0][0], MSG_CTRL)
+            self.assertEqual(json.loads(got[0][1].decode("utf-8")), latest_state)
+            self.assertEqual(got[1][0], MSG_VIDEO)
+            self.assertIn(b"vid-payload", got[1][1])
+            # 累计发送字节只统计视频帧，不包含 ROOM_STATE 控制帧
+            self.assertEqual(info.bytes_sent, len(video_frame))
+            self.assertEqual(info.dropped_frames, 0)
+
+            # 空闲等待中追加 ROOM_STATE 也应通过条件变量立即唤醒，且不计入 bytes_sent
+            time.sleep(0.03)
+            t1 = time.monotonic()
+            follow_state = {"action": Act.ROOM_STATE.value, "room_name": "v4", "self_id": "viewer:1", "members": []}
+            info.enqueue_room_state(follow_state)
+            got2: list[dict[str, object]] = []
+            deadline = time.monotonic() + 2.0
+            while not got2 and time.monotonic() < deadline:
+                chunk = s2.recv(4096)
+                self.assertTrue(chunk)
+                buf.extend(chunk)
+                while True:
+                    item = buf.pop()
+                    if item is None:
+                        break
+                    kind, payload, _raw = item
+                    self.assertEqual(kind, MSG_CTRL)
+                    got2.append(json.loads(bytes(payload).decode("utf-8")))
+            self.assertLess(time.monotonic() - t1, 0.15)
+            self.assertEqual(got2, [follow_state])
+            self.assertEqual(info.bytes_sent, len(video_frame))
+        finally:
+            info.stop_sender()
+            th.join(timeout=2.0)
+        self.assertFalse(th.is_alive())
+        self.assertFalse(info.sender_active)
+        self.assertEqual(dropped, [])
+
+    def test_sender_loop_drops_stalled_client_on_room_state_oserror(self) -> None:
+        s1, _s2 = self._make_pair()
+        info = ClientInfo(("127.0.0.1", 10008))
+        info.sender_active = True
+        dropped: list[tuple[socket.socket, ClientInfo, str]] = []
+
+        class _StubRuntime:
+            stop_event = threading.Event()
+
+            def drop_client(self, sock: socket.socket, target: ClientInfo, reason: str) -> bool:
+                dropped.append((sock, target, reason))
+                return True
+
+        with patch.object(info, "send_ctrl", side_effect=OSError("stalled room_state write")):
+            info.enqueue_room_state({"action": Act.ROOM_STATE.value, "room_name": "r", "self_id": "viewer:1", "members": []})
+            th = threading.Thread(
+                target=client_sender_loop,
+                args=(s1, info, _StubRuntime()),
+                daemon=True,
+            )
+            th.start()
+            th.join(timeout=2.0)
+
+        self.assertFalse(th.is_alive())
+        self.assertFalse(info.sender_active)
+        self.assertEqual(dropped, [(s1, info, "控制消息写入失败")])
+
 
 if __name__ == "__main__":
     unittest.main()
