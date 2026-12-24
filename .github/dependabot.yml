@@ -1,0 +1,7 @@
+# 自动定期更新已钉到 commit SHA 的 GitHub Actions，兼顾供应链安全与版本时效
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
