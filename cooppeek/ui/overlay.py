@@ -9,7 +9,7 @@ import time
 from collections.abc import Callable
 
 from PySide6.QtCore import QPoint, QRect, Qt
-from PySide6.QtGui import QEnterEvent, QGuiApplication, QMouseEvent
+from PySide6.QtGui import QEnterEvent, QGuiApplication, QMouseEvent, QMoveEvent, QShowEvent
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -93,6 +93,14 @@ class OverlayWindow(QWidget):
         self._draw_fails = 0
         self._draw_fail_warn_at = 0.0
         self._last_pos_size: tuple[int, int] | None = None
+        self._screen_geo_valid = False
+        self._cached_screen_geo: QRect | None = None
+        self._cached_max_height: int | None = None
+        self._cached_screen_pos: QPoint | None = None
+        self._cached_layout_key: tuple[int, int, int, int, object] | None = None
+        self._cached_layout_size: tuple[int, int] | None = None
+        self._internal_positioning = False
+        self._connected_window_handle: object | None = None
         self._last_text: str | None = None
         self._last_status_text: str | None = None
         self.has_frame = False
@@ -161,6 +169,7 @@ class OverlayWindow(QWidget):
 
     def set_display_width(self, value: int) -> None:
         self._display_width = max(160, int(value))
+        self._invalidate_geometry_cache()
         self.setMinimumWidth(self._display_width)
 
     def display_width(self) -> int:
@@ -197,6 +206,7 @@ class OverlayWindow(QWidget):
         """清除用户拖拽锁并贴回右上角。"""
         self._user_moved = False
         self._last_pos_size = None
+        self._invalidate_geometry_cache()
         self.position_top_right()
 
     def nudge_position(self, dx: int, dy: int) -> QPoint:
@@ -218,28 +228,69 @@ class OverlayWindow(QWidget):
         self.move(target)
         self._user_moved = True
         self._last_pos_size = None
+        self._invalidate_geometry_cache()
         return target
 
     # ------------------------- 多屏与限高 -------------------------
+
+    def _invalidate_geometry_cache(self) -> None:
+        self._screen_geo_valid = False
+        self._cached_screen_geo = None
+        self._cached_max_height = None
+        self._cached_screen_pos = None
+        self._cached_layout_key = None
+        self._cached_layout_size = None
+
+    def _ensure_screen_changed_hook(self) -> None:
+        handle = self.windowHandle()
+        if handle is None or handle is self._connected_window_handle:
+            return
+        try:
+            handle.screenChanged.connect(self._on_screen_changed)
+            self._connected_window_handle = handle
+        except Exception:
+            pass
+
+    def _on_screen_changed(self, _screen: object = None) -> None:
+        self._invalidate_geometry_cache()
 
     def _screen_geometry(self) -> QRect | None:
         screen = QGuiApplication.screenAt(self.pos()) or QGuiApplication.primaryScreen()
         return screen.availableGeometry() if screen is not None else None
 
+    def _cached_screen_geometry(self) -> QRect | None:
+        cur_pos = self.pos()
+        if not self._screen_geo_valid or self._cached_screen_pos != cur_pos:
+            self._cached_screen_geo = self._screen_geometry()
+            self._cached_screen_pos = cur_pos
+            self._screen_geo_valid = True
+            self._cached_max_height = None
+        return self._cached_screen_geo
+
     def float_max_height(self) -> int:
-        geo = self._screen_geometry()
+        cur_pos = self.pos()
+        if self._cached_max_height is not None and self._cached_screen_pos == cur_pos:
+            return self._cached_max_height
+        geo = self._cached_screen_geometry()
         if geo is None:
             return 10000
-        return max(120, geo.height() - SCREEN_H_RESERVE)
+        max_h = max(120, geo.height() - SCREEN_H_RESERVE)
+        self._cached_max_height = max_h
+        return max_h
 
     def position_top_right(self) -> None:
-        geo = self._screen_geometry()
+        geo = self._cached_screen_geometry()
         if geo is None:
             return
         w = max(self.width(), self._display_width, self.hud_bar.sizeHint().width())
         x = geo.right() - w - EDGE_MARGIN
         y = geo.top() + EDGE_MARGIN
-        self.move(int(x), int(y))
+        self._internal_positioning = True
+        try:
+            self.move(int(x), int(y))
+        finally:
+            self._internal_positioning = False
+        self._cached_screen_pos = self.pos()
         self._last_pos_size = None
 
     def float_rect(self) -> tuple[int, int, int, int] | None:
@@ -258,25 +309,36 @@ class OverlayWindow(QWidget):
                 return False
 
             hud_h = self.hud_bar.height()
-            max_canvas_h = max(90, self.float_max_height() - hud_h)
-            disp_w = int(self._display_width)
-            new_h = max(1, int(round(h * disp_w / float(w))))
+            cur_pos = self.pos()
+            if self._cached_screen_pos is not None and self._cached_screen_pos != cur_pos:
+                self._invalidate_geometry_cache()
 
-            if new_h > max_canvas_h:
-                fit = max_canvas_h / float(new_h)
-                disp_w = max(64, int(disp_w * fit))
+            layout_key = (w, h, self._display_width, hud_h, self.screen())
+            if layout_key == self._cached_layout_key and self._cached_layout_size is not None:
+                want_w, want_h = self._cached_layout_size
+            else:
+                max_canvas_h = max(90, self.float_max_height() - hud_h)
+                disp_w = int(self._display_width)
                 new_h = max(1, int(round(h * disp_w / float(w))))
-                while new_h > max_canvas_h and disp_w > 1:
-                    disp_w = max(1, int(disp_w * 0.95))
+
+                if new_h > max_canvas_h:
+                    fit = max_canvas_h / float(new_h)
+                    disp_w = max(64, int(disp_w * fit))
                     new_h = max(1, int(round(h * disp_w / float(w))))
+                    while new_h > max_canvas_h and disp_w > 1:
+                        disp_w = max(1, int(disp_w * 0.95))
+                        new_h = max(1, int(round(h * disp_w / float(w))))
+
+                want_w = max(64, int(disp_w))
+                want_h = int(new_h) + hud_h
+                self._cached_layout_key = layout_key
+                self._cached_layout_size = (want_w, want_h)
 
             if not self.canvas.set_frame(frame_bgr):
                 return False
 
             self.has_frame = True
             self._last_text = None
-            want_w = max(64, int(disp_w))
-            want_h = int(new_h) + hud_h
             if (want_w, want_h) != (self.width(), self.height()):
                 self.setMinimumWidth(want_w)
                 self.resize(want_w, want_h)
@@ -337,6 +399,16 @@ class OverlayWindow(QWidget):
     def resizeEvent(self, event: object) -> None:
         super().resizeEvent(event)  # type: ignore[arg-type]
         self._sync_hud_compact_visibility()
+
+    def moveEvent(self, event: QMoveEvent) -> None:
+        super().moveEvent(event)
+        if not self._internal_positioning:
+            self._invalidate_geometry_cache()
+
+    def showEvent(self, event: QShowEvent) -> None:
+        super().showEvent(event)
+        self._invalidate_geometry_cache()
+        self._ensure_screen_changed_hook()
 
     def enterEvent(self, event: QEnterEvent) -> None:
         if not self._click_through:

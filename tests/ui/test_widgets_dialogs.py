@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import numpy as np
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QAccessible, QAccessibleEvent, QColor
+from PySide6.QtGui import QAccessible, QAccessibleEvent, QColor, QImage, QPainter
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QApplication,
@@ -57,6 +57,7 @@ from cooppeek.ui.widgets import (
     StatusDot,
     ToggleSwitch,
     ValidationBanner,
+    VideoCanvas,
     bind_accessible_label,
     get_announcer,
 )
@@ -926,6 +927,79 @@ class TestFocusRingRendering(unittest.TestCase):
         slider.show()
         QApplication.processEvents()
         self.assertGreaterEqual(slider.height(), T.MIN_TARGET_SIZE)
+
+
+class TestVideoCanvasSharingAndPainting(unittest.TestCase):
+    def test_set_image_shares_reference_and_rejects_null(self) -> None:
+        canvas = VideoCanvas(placeholder="无画面", keep_aspect=True)
+        self.addCleanup(canvas.close)
+        self.assertFalse(canvas.set_image(QImage()))
+        self.assertFalse(canvas.has_frame)
+        self.assertIsNone(canvas.current_image())
+
+        img = QImage(32, 24, QImage.Format.Format_BGR888)
+        img.fill(QColor(12, 34, 56))
+        self.assertTrue(canvas.set_image(img))
+        self.assertTrue(canvas.has_frame)
+        self.assertIs(canvas.current_image(), img)
+        self.assertEqual(canvas._img_shape, (32, 24))
+
+        panel = ViewerPanelWindow()
+        self.addCleanup(panel.close)
+        panel.set_preview_image(img)
+        self.assertTrue(panel.preview_canvas.has_frame)
+        self.assertIs(panel.preview_canvas.current_image(), img)
+
+        panel.set_preview_image(None, placeholder="等待连接")
+        self.assertFalse(panel.preview_canvas.has_frame)
+        self.assertIsNone(panel.preview_canvas.current_image())
+        self.assertEqual(panel.preview_canvas._placeholder, "等待连接")
+
+    def test_paint_event_skips_fill_rect_for_opaque_full_rect_frame(self) -> None:
+        counts = {"fill": 0, "draw": 0}
+
+        class _SpyPainter(QPainter):
+            def fillRect(self, *args: object, **kwargs: object) -> None:  # type: ignore[override]
+                counts["fill"] += 1
+                super().fillRect(*args, **kwargs)  # type: ignore[call-overload]
+
+            def drawImage(self, *args: object, **kwargs: object) -> None:  # type: ignore[override]
+                counts["draw"] += 1
+                super().drawImage(*args, **kwargs)  # type: ignore[call-overload]
+
+        img = QImage(64, 36, QImage.Format.Format_BGR888)
+        img.fill(QColor(20, 120, 220))
+
+        # 1. keep_aspect=False 且有有效帧：跳过 fillRect，直接全区域 drawImage
+        opaque_canvas = VideoCanvas(placeholder="占位", keep_aspect=False, rounded=False)
+        opaque_canvas.resize(160, 90)
+        self.addCleanup(opaque_canvas.close)
+        opaque_canvas.set_image(img)
+        with patch("cooppeek.ui.widgets.QPainter", _SpyPainter):
+            opaque_canvas.grab()
+        self.assertEqual(counts["fill"], 0)
+        self.assertGreaterEqual(counts["draw"], 1)
+
+        # 2. keep_aspect=True 且有有效帧：保留背景 fillRect（信箱黑边）
+        counts["fill"] = 0
+        counts["draw"] = 0
+        aspect_canvas = VideoCanvas(placeholder="占位", keep_aspect=True, rounded=True)
+        aspect_canvas.resize(160, 90)
+        self.addCleanup(aspect_canvas.close)
+        aspect_canvas.set_image(img)
+        with patch("cooppeek.ui.widgets.QPainter", _SpyPainter):
+            aspect_canvas.grab()
+        self.assertGreaterEqual(counts["fill"], 1)
+        self.assertGreaterEqual(counts["draw"], 1)
+
+        # 3. 无帧占位态：必须调用 fillRect 清底
+        counts["fill"] = 0
+        counts["draw"] = 0
+        opaque_canvas.set_placeholder("已断开")
+        with patch("cooppeek.ui.widgets.QPainter", _SpyPainter):
+            opaque_canvas.grab()
+        self.assertGreaterEqual(counts["fill"], 1)
+        self.assertEqual(counts["draw"], 0)
 
 
 if __name__ == "__main__":

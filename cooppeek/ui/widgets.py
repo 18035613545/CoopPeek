@@ -1380,6 +1380,16 @@ class VideoCanvas(QWidget):
         self.update()
         return True
 
+    def set_image(self, image: QImage) -> bool:
+        """直接复用已有 QImage 引用并触发重绘（零像素字节拷贝）。"""
+        if image.isNull() or image.width() <= 0 or image.height() <= 0:
+            return False
+        self._image = image
+        self._img_shape = (image.width(), image.height())
+        self.has_frame = True
+        self.update()
+        return True
+
     def set_placeholder(self, text: str) -> None:
         """清空视频帧并显示居中提示文字。"""
         changed = self.has_frame or text != self._placeholder
@@ -1395,11 +1405,10 @@ class VideoCanvas(QWidget):
     def paintEvent(self, _event: QPaintEvent) -> None:
         p = QPainter(self)
         rect = self.rect()
-        p.fillRect(rect, QColor(T.BG_DEEP))
 
         if self.has_frame and self._image is not None and not self._image.isNull():
-            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
             if self._keep_aspect:
+                p.fillRect(rect, QColor(T.BG_DEEP))
                 iw, ih = self._image.width(), self._image.height()
                 if iw > 0 and ih > 0 and rect.width() > 0 and rect.height() > 0:
                     scale = min(rect.width() / float(iw), rect.height() / float(ih))
@@ -1412,8 +1421,10 @@ class VideoCanvas(QWidget):
                     target = rect
             else:
                 target = rect
+            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
             p.drawImage(target, self._image)
         else:
+            p.fillRect(rect, QColor(T.BG_DEEP))
             p.setPen(QColor(T.FG_SECONDARY))
             p.drawText(
                 rect.adjusted(12, 8, -12, -8),
