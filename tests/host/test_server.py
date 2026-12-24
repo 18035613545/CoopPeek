@@ -47,6 +47,7 @@ from cooppeek.protocol.framing import (
     send_msg,
 )
 from cooppeek.protocol.messages import Act, QualityFeedback
+from cooppeek.protocol.tls import wrap_client_socket
 
 
 class TestListenTarget(unittest.TestCase):
@@ -94,7 +95,6 @@ class TestServerAuthAndRouting(unittest.TestCase):
     ) -> tuple[socket.socket, threading.Thread]:
         s_srv, s_cli = socket.socketpair()
         self.addCleanup(s_srv.close)
-        self.addCleanup(s_cli.close)
         s_cli.settimeout(3.0)
         th = threading.Thread(
             target=handle_client,
@@ -102,7 +102,10 @@ class TestServerAuthAndRouting(unittest.TestCase):
             daemon=True,
         )
         th.start()
-        return s_cli, th
+        tls_cli, _fp = wrap_client_socket(s_cli, expected_fp=rt.get_cert_fingerprint(), timeout=3.0)
+        self.addCleanup(tls_cli.close)
+        tls_cli.settimeout(3.0)
+        return tls_cli, th
 
     def _login_once(
         self,
@@ -287,6 +290,11 @@ class TestServerAuthAndRouting(unittest.TestCase):
             daemon=True,
         )
         legit_th.start()
+        legit_cli, _fp = wrap_client_socket(
+            legit_cli, expected_fp=rt.get_cert_fingerprint(), timeout=3.0,
+        )
+        self.addCleanup(legit_cli.close)
+        legit_cli.settimeout(3.0)
 
         proto = list(PROTOCOL_VERSION)
         client_handshake(legit_cli)
@@ -793,8 +801,12 @@ class TestAcceptLoopQuotas(unittest.TestCase):
         throttled_msgs: list[str] = []
         with patch.object(store, "verify_login_proof", wraps=store.verify_login_proof) as spy_verify:
             for _conn_idx in range(6):
-                sock = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+                raw_sock = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+                sock: socket.socket = raw_sock
                 try:
+                    sock, _fp = wrap_client_socket(
+                        raw_sock, expected_fp=rt.get_cert_fingerprint(), timeout=5.0,
+                    )
                     client_handshake(sock, deadline=time.monotonic() + 5.0)
                     for _ in range(4):
                         send_msg(

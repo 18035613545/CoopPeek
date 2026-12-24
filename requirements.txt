@@ -20,6 +20,8 @@ pillow>=10.0.0,<13          # 实测 12.3.0
 pywin32>=306,<400           # 实测 312
 # H.264 视频编码（host.codec.encoder!="jpeg"）：NVENC 硬件/x264 软件，带宽比 JPEG 降 5-20 倍
 av>=12.0.0,<18              # 实测 17.1.0
+# CP03 强制 TLS 1.3 传输层自签名主机证书生成（ECDSA P-256 + X.509，跨平台免外部 openssl 二进制）
+cryptography>=42.0,<52
 # 可选 DXGI 硬件采集后端（host.capture.backend="dxgi"）：dxcam **不从 PyPI 装**。
 # PyPI 上的 dxcam 只有滞后的 0.0.5，与项目实测/已 vendor 的 0.3.0（GitHub ra1nty/DXcam）
 # 不是同一个东西；`pip install dxcam` 会把错的 0.0.5 装进 conda。dxcam 与其依赖 comtypes

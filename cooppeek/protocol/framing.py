@@ -270,12 +270,15 @@ def message_pump(
     buf = RecvBuffer()
     raw_set = frozenset(raw_kinds)
     while not should_stop():
-        ready, _, _ = select.select([sock], [], [], 1.0)
-        if not ready:
-            idle_reason = on_idle(time.monotonic(), buf)
-            if idle_reason is not None:
-                return idle_reason
-            continue
+        pending_fn = getattr(sock, "pending", None)
+        has_pending = bool(callable(pending_fn) and pending_fn() > 0)
+        if not has_pending:
+            ready, _, _ = select.select([sock], [], [], 1.0)
+            if not ready:
+                idle_reason = on_idle(time.monotonic(), buf)
+                if idle_reason is not None:
+                    return idle_reason
+                continue
         try:
             data = sock.recv(65536)
         except OSError as exc:

@@ -9,6 +9,7 @@ from dataclasses import dataclass
 
 from cooppeek.core.constants import APP_NAME_EN, ROOM_MEMBER_NAME_MAX
 from cooppeek.core.win32 import _split_addr, canonical_addr
+from cooppeek.protocol.tls import normalize_fingerprint
 
 INVITE_PREFIX = "CP3:"
 _INVISIBLE = str.maketrans("", "", "﻿​‌‍　")
@@ -25,6 +26,7 @@ class InviteInfo:
     addr: str
     room_name: str = ""
     display_name: str = ""
+    cert_fp: str = ""
 
 
 def _clean(text: str) -> str:
@@ -46,11 +48,30 @@ def _label(value: object) -> str:
     return value.strip()[:ROOM_MEMBER_NAME_MAX] if isinstance(value, str) else ""
 
 
-def make_invite(addr: str, room_name: str = "", display_name: str = "") -> str:
+def _parse_fp(value: object) -> str:
+    if value is None or value == "":
+        return ""
+    if not isinstance(value, str):
+        raise InviteError("邀请码中的证书指纹无效")
+    try:
+        return normalize_fingerprint(_clean(value))
+    except ValueError:
+        raise InviteError("邀请码中的证书指纹无效") from None
+
+
+def make_invite(
+    addr: str,
+    room_name: str = "",
+    display_name: str = "",
+    cert_fp: str = "",
+) -> str:
     payload = {"a": _explicit_addr(_clean(addr))}
     for key, value in (("r", room_name), ("n", display_name)):
         if value:
             payload[key] = _label(value)
+    fp = _parse_fp(cert_fp)
+    if fp:
+        payload["fp"] = fp
     body = base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode("ascii"))
     if len(body.rstrip(b"=")) > _MAX_INVITE_BODY:
         raise InviteError("邀请码内容过长")
@@ -71,4 +92,9 @@ def parse_invite(text: str) -> InviteInfo:
         raise InviteError("邀请码已损坏，内容无法解析") from None
     if not isinstance(payload, dict) or not isinstance(payload.get("a"), str):
         raise InviteError("邀请码里没有地址")
-    return InviteInfo(_explicit_addr(payload["a"]), _label(payload.get("r")), _label(payload.get("n")))
+    return InviteInfo(
+        _explicit_addr(payload["a"]),
+        _label(payload.get("r")),
+        _label(payload.get("n")),
+        _parse_fp(payload.get("fp")),
+    )

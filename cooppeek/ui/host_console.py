@@ -818,8 +818,9 @@ class HostConsoleWindow(QWidget):
             port = cfg_section(self.runtime.cfg, "host").get("port", 5700)
             addr = "127.0.0.1:%s" % port
         room = self._room_name_in.text().strip()
+        cert_fp = self.runtime.get_cert_fingerprint() if self.runtime is not None else ""
         try:
-            code = make_invite(addr, room_name=room)
+            code = make_invite(addr, room_name=room, cert_fp=cert_fp)
         except InviteError as exc:
             self.set_status("无法生成邀请码：%s" % exc, error=True)
             return

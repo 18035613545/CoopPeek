@@ -24,6 +24,7 @@ from cooppeek.core.constants import APP_NAME, APP_VERSION, PROTOCOL_VERSION
 from cooppeek.core.update import open_url
 from cooppeek.protocol.auth import AccountStore
 from cooppeek.protocol.invite import InviteError, parse_invite
+from cooppeek.protocol.tls import format_fingerprint
 from cooppeek.ui.widgets import (
     LabeledField,
     PillBadge,
@@ -206,6 +207,7 @@ class QuickJoinDialog(QDialog):
         self.setWindowTitle("加入房间 / 添加频道")
         self.setMinimumWidth(440)
         self.result_channel: tuple[str, str] | None = None
+        self.result_cert_fp = ""
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(20, 18, 20, 18)
@@ -293,9 +295,10 @@ class QuickJoinDialog(QDialog):
                 get_announcer().announce(self._preview, msg, urgency="polite")
                 return
             room_hint = info.room_name or info.display_name
-            msg = "已解析邀请码 → 地址 %s%s" % (
+            msg = "已解析邀请码 → 地址 %s%s%s" % (
                 info.addr,
                 (" · 房间 " + room_hint) if room_hint else "",
+                " · TLS 指纹已固定" if info.cert_fp else "",
             )
             self._preview.setText(msg)
             self._preview.setVisible(True)
@@ -315,6 +318,7 @@ class QuickJoinDialog(QDialog):
             return
         addr = raw
         room = ""
+        cert_fp = ""
         if raw.upper().startswith("CP3:"):
             try:
                 info = parse_invite(raw)
@@ -323,10 +327,59 @@ class QuickJoinDialog(QDialog):
                 return
             addr = info.addr
             room = info.room_name or info.display_name
+            cert_fp = info.cert_fp
         self._err.clear_message()
         name = self._name.text().strip() or room or addr
         self.result_channel = (name, addr)
+        self.result_cert_fp = cert_fp
         self.accept()
+
+
+class CertConfirmDialog(QDialog):
+    """首次手工连接主机时的 TLS 证书指纹确认对话框（TOFU）。"""
+
+    def __init__(
+        self,
+        channel_name: str,
+        addr: str,
+        fingerprint: str,
+        *,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("确认主机 TLS 证书")
+        self.setMinimumWidth(460)
+        self.setModal(True)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 18, 20, 18)
+        lay.setSpacing(10)
+
+        lay.addWidget(plain_label("首次连接主机证书确认", self, role="title"))
+        lay.addWidget(
+            plain_label(
+                "频道「%s」（%s）未提供邀请码固定指纹。请与房主核对以下 SHA-256 证书指纹，确认后再信任并固定："
+                % (channel_name, addr),
+                self,
+                role="muted",
+                word_wrap=True,
+            )
+        )
+        fp_label = plain_label(format_fingerprint(fingerprint), self, role="mono", word_wrap=True)
+        fp_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        lay.addWidget(fp_label)
+
+        row = QHBoxLayout()
+        row.addStretch(1)
+        reject_btn = QPushButton("拒绝连接", self)
+        reject_btn.clicked.connect(self.reject)
+        trust_btn = QPushButton("信任并固定", self)
+        trust_btn.setProperty("variant", "primary")
+        trust_btn.setDefault(True)
+        trust_btn.clicked.connect(self.accept)
+        row.addWidget(reject_btn)
+        row.addWidget(trust_btn)
+        lay.addLayout(row)
 
 
 class AccountsDialog(QDialog):

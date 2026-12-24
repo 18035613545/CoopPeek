@@ -7,6 +7,7 @@ import json
 import secrets
 import select
 import socket
+import ssl
 import sys
 import threading
 import time
@@ -19,8 +20,6 @@ from cooppeek.core.constants import (
     AUTH_TIMEOUT_DEFAULT_S,
     AUTH_TIMEOUT_MIN_S,
     FB_MAX_AGE_S,
-    MAGIC_CLIENT,
-    MAGIC_SERVER,
     MAX_USERNAME_LEN,
     MSG_FRAME,
     MSG_VIDEO,
@@ -44,6 +43,7 @@ from cooppeek.protocol.auth import b64d, b64e
 from cooppeek.protocol.framing import (
     RecvBuffer,
     SeqCounter,
+    client_handshake,
     message_pump,
     pack_frame,
     pack_video,
@@ -62,6 +62,11 @@ from cooppeek.protocol.messages import (
     feedback_to_dict,
     parse_feedback,
     proto_compatible,
+)
+from cooppeek.protocol.tls import (
+    CertificatePinError,
+    wrap_client_socket,
+    wrap_server_socket,
 )
 
 _LOOPBACK_ALIASES = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -157,18 +162,31 @@ def _request_peer_keyframe(runtime: HostRuntime, share_id: str) -> bool:
     return _send_ctrl_safe(runtime, _sharer_sock(runtime, share_id), {"action": Act.REQ_KEYFRAME.value})
 
 
-def _do_handshake(sock: socket.socket, addr: Any, net_cfg: dict[str, Any]) -> bool:
+def _do_handshake(
+    sock: socket.socket,
+    addr: Any,
+    net_cfg: dict[str, Any],
+    ssl_ctx: ssl.SSLContext,
+) -> ssl.SSLSocket | None:
+    tls_sock: ssl.SSLSocket | None = None
     try:
         sndbuf = safe_int(net_cfg.get("sndbuf_kb", 1024), 1024, 0) * 1024
         rcvbuf = safe_int(net_cfg.get("rcvbuf_kb", 2048), 2048, 0) * 1024
         keepalive = bool(net_cfg.get("keepalive", True))
         idle = safe_int(net_cfg.get("keepalive_idle_s", 60), 60, 1, 3600)
         tune_socket(sock, sndbuf=sndbuf, rcvbuf=rcvbuf, keepalive=keepalive, keepalive_idle=idle)
-        server_handshake(sock, deadline=time.monotonic() + 10.0)
-        return True
+        # 强制先完成 TLS 1.3 握手，再执行 CP03 握手与挑战应答认证，绝不回退明文 TCP。
+        tls_sock = wrap_server_socket(sock, ssl_ctx, timeout=10.0)
+        server_handshake(tls_sock, deadline=time.monotonic() + 10.0)
+        return tls_sock
     except (OSError, TimeoutError) as exc:
-        get_logger().warning("客户端 %s 握手失败: %s", addr, exc)
-        return False
+        get_logger().warning("客户端 %s TLS/CP03 握手失败: %s", addr, exc)
+        target = tls_sock if tls_sock is not None else sock
+        try:
+            target.close()
+        except OSError:
+            pass
+        return None
 
 
 def _register_allowed(runtime: HostRuntime, auth_cfg: dict[str, Any]) -> tuple[bool, str]:
@@ -387,9 +405,12 @@ def _auth_required_phase(
 def _auth_optional_phase(sock: socket.socket, addr: Any) -> tuple[bool, str | None]:
     """准入关闭时的可选探测：收到 PROBE 立即回 ok=True 并携带 proto。"""
     try:
-        ready, _, _ = select.select([sock], [], [], 2.0)
-        if not ready:
-            return True, None
+        pending_fn = getattr(sock, "pending", None)
+        has_pending = bool(callable(pending_fn) and pending_fn() > 0)
+        if not has_pending:
+            ready, _, _ = select.select([sock], [], [], 2.0)
+            if not ready:
+                return True, None
         msg = recv_msg(sock, deadline=time.monotonic() + 5.0)
         compat, _ = proto_compatible(msg)
         if not compat:
@@ -751,25 +772,34 @@ def _handle_client_inner(
         except OSError:
             pass
         return
+    tls_sock: ssl.SSLSocket | None = None
     try:
         host_cfg = cfg_section(runtime.cfg, "host")
         net_cfg = cfg_section(host_cfg, "net")
-        if not _do_handshake(sock, addr, net_cfg):
+        try:
+            ssl_ctx, _fp = runtime.ensure_tls()
+        except Exception as exc:
+            log.error("主机 TLS 上下文初始化失败，拒绝客户端 %s: %s", addr, exc)
             try:
                 sock.close()
             except OSError:
                 pass
             return
-        ok, username = _do_auth(sock, addr, runtime, host_cfg)
+        tls_sock = _do_handshake(sock, addr, net_cfg, ssl_ctx)
+        if tls_sock is None:
+            return
+        ok, username = _do_auth(tls_sock, addr, runtime, host_cfg)
     finally:
         runtime.release_pending(addr)
-    if not ok:
-        try:
-            sock.close()
-        except OSError:
-            pass
+    if not ok or tls_sock is None:
+        if tls_sock is not None:
+            try:
+                tls_sock.close()
+            except OSError:
+                pass
         return
 
+    sock = tls_sock
     try:
         sock.settimeout(None)
     except OSError:
@@ -851,6 +881,15 @@ def _make_listener(
 def bind_listener(runtime: HostRuntime) -> list[socket.socket] | None:
     """绑定监听套接字（支持双栈全网卡与 IPv4+IPv6 双栈回环），失败写 startup_error。"""
     log = get_logger()
+    try:
+        runtime.ensure_tls()
+    except Exception as exc:
+        runtime._server = None
+        runtime._servers = []
+        runtime.listen_dual_loopback = False
+        runtime.startup_error = "TLS 证书初始化失败（%s）" % exc
+        log.error("服务启动失败：%s", runtime.startup_error)
+        return None
     listen_host, port, bind_all = listen_target(runtime.cfg)
     bound_addr = "0.0.0.0" if bind_all else listen_host
     backlog = max(16, min(128, runtime.max_clients * 2))
@@ -1007,24 +1046,26 @@ def start_tunnel_selfcheck(runtime: HostRuntime, port: int, delay: float = 3.0) 
                     return
                 next_delay = 600.0
                 try:
-                    sock = socket.create_connection((pub_host, pub_port), timeout=8.0)
+                    raw_sock = socket.create_connection((pub_host, pub_port), timeout=8.0)
                 except OSError as exc:
                     log.warning("公网隧道自检失败：无法连接 %s:%d（%s）", pub_host, pub_port, exc)
                     runtime.set_net_status("fail", "无法连接 %s:%d（隧道未就绪？）" % (pub_host, pub_port))
                     continue
+                sock: socket.socket = raw_sock
                 try:
-                    sock.settimeout(8.0)
-                    sock.sendall(MAGIC_CLIENT)
-                    got = sock.recv(len(MAGIC_SERVER))
-                    if got == MAGIC_SERVER:
-                        log.info("公网隧道自检通过：%s:%d 回连握手成功", pub_host, pub_port)
-                        runtime.set_net_status("ok", "%s:%d 回连握手成功" % (pub_host, pub_port))
-                    else:
-                        log.warning("公网隧道自检异常：%s:%d 返回 %r", pub_host, pub_port, got)
-                        runtime.set_net_status("fail", "返回非本服务响应（端口映射错误？）")
-                except OSError as exc:
+                    expected_fp = runtime.get_cert_fingerprint()
+                    sock, _peer_fp = wrap_client_socket(
+                        raw_sock, expected_fp=expected_fp, timeout=8.0,
+                    )
+                    client_handshake(sock, deadline=time.monotonic() + 8.0)
+                    log.info("公网隧道自检通过：%s:%d TLS 回连握手成功", pub_host, pub_port)
+                    runtime.set_net_status("ok", "%s:%d TLS 回连握手成功" % (pub_host, pub_port))
+                except CertificatePinError as exc:
+                    log.warning("公网隧道自检证书不匹配（%s:%d）：%s", pub_host, pub_port, exc)
+                    runtime.set_net_status("fail", "返回非本服务证书（端口映射指向了其他服务？）")
+                except (OSError, TimeoutError) as exc:
                     log.warning("公网隧道自检失败（%s:%d -> 本地 %d）：%s", pub_host, pub_port, port, exc)
-                    runtime.set_net_status("fail", "未收到握手（隧道本地端口未指向 %d）" % port)
+                    runtime.set_net_status("fail", "TLS 握手失败（隧道本地端口未指向 %d）" % port)
                 finally:
                     try:
                         sock.close()

@@ -18,6 +18,9 @@ from cooppeek.core.logging import LOG_NAME_RE
 
 _SECRET_PARTS = ("password", "passwd", "token", "secret", "credential", "private")
 _SECRET_KEYS = {"user", "username", "dk", "hash", "proof"}
+_PEM_PRIVATE_KEY_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+)
 _FALLBACK_FILES = 6
 
 
@@ -152,13 +155,16 @@ def build_report_zip(dest_dir: str | os.PathLike[str], *, config: dict[str, Any]
                     data = path.read_bytes()
                 except OSError:
                     continue
+                text = data.decode("utf-8", "surrogateescape")
+                text = _PEM_PRIVATE_KEY_RE.sub("***", text)
                 if pattern is not None:
-                    text = data.decode("utf-8", "surrogateescape")
-                    data = pattern.sub("***", text).encode("utf-8", "surrogateescape")
+                    text = pattern.sub("***", text)
+                data = text.encode("utf-8", "surrogateescape")
                 archive.writestr("logs/" + path.name, data)
                 collected.append(path)
             note = _collection_note(logs_dir, pid, collected)
             report = build_report_text(config, "\n".join(filter(None, (extra_text.rstrip(), note))))
+            report = _PEM_PRIVATE_KEY_RE.sub("***", report)
             if pattern is not None:
                 report = pattern.sub("***", report)
             archive.writestr("report.txt", report.encode("utf-8", "replace"))

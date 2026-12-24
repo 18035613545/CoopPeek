@@ -18,7 +18,13 @@ from cooppeek.core.constants import APP_VERSION
 from cooppeek.core.diag import build_report_text
 from cooppeek.core.logging import get_logger
 from cooppeek.core.update import extract_url, hint_headline, open_url, start_background_check
-from cooppeek.ui.dialogs import AboutDialog, LoginDialog, QuickJoinDialog, ShareInviteToast
+from cooppeek.ui.dialogs import (
+    AboutDialog,
+    CertConfirmDialog,
+    LoginDialog,
+    QuickJoinDialog,
+    ShareInviteToast,
+)
 from cooppeek.ui.overlay import OverlayWindow
 from cooppeek.ui.splash import SplashWindow
 from cooppeek.ui.theme import apply_theme
@@ -71,6 +77,8 @@ class ViewerApp(QObject):
         self._invite_toasts: list[ShareInviteToast] = []
         self._invite_seq = 0
         self._cred_modal_open = False
+        self._cert_modal_open = False
+        self.controller.has_cert_confirm_ui = True
         self._shutting_down = False
         self._io_lock = threading.Lock()
         self._in_flight_actions: set[Any] = set()
@@ -463,6 +471,7 @@ class ViewerApp(QObject):
 
     def _on_ui_wake(self) -> None:
         self.controller.drain_ui_queue()
+        self._process_cert_confirm_requests()
         self._process_cred_requests()
 
     def _on_frame_signal(self, ch_obj: object) -> None:
@@ -481,6 +490,7 @@ class ViewerApp(QObject):
 
     def _on_telemetry_tick(self) -> None:
         self.controller.drain_ui_queue()
+        self._process_cert_confirm_requests()
         self._process_cred_requests()
         active = self.controller.active_channel
         if active is not None:
@@ -561,6 +571,35 @@ class ViewerApp(QObject):
             self._render_active_frame(active)
 
     # ------------------------- 认证与共享邀请弹窗 -------------------------
+
+    def _process_cert_confirm_requests(self) -> None:
+        if self._cert_modal_open or self._cred_modal_open:
+            return
+        while True:
+            try:
+                ch, peer_fp, done, box = self.controller.cert_confirm_requests.get_nowait()
+            except queue.Empty:
+                return
+            if done.is_set():
+                continue
+            if ch is not self.controller.active_channel or not ch.is_active:
+                box["trusted"] = False
+                box["deferred"] = True
+                done.set()
+                continue
+            self._cert_modal_open = True
+            try:
+                dlg = CertConfirmDialog(
+                    ch.name,
+                    ch.addr,
+                    peer_fp,
+                    parent=self.panel if self.panel.isVisible() else None,
+                )
+                box["trusted"] = dlg.exec() == CertConfirmDialog.DialogCode.Accepted
+            finally:
+                done.set()
+                self._cert_modal_open = False
+            return
 
     def _process_cred_requests(self) -> None:
         if self._cred_modal_open:
@@ -674,7 +713,7 @@ class ViewerApp(QObject):
             return
         name, addr = dlg.result_channel
         try:
-            self.controller.add_channel(name, addr)
+            self.controller.add_channel(name, addr, cert_fp=dlg.result_cert_fp)
         except ValueError as exc:
             self.panel.set_status(str(exc), error=True)
             return
