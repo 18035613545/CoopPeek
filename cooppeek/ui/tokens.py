@@ -104,6 +104,10 @@ FONT_MONO_FAMILIES: tuple[str, ...] = (
 # ------------------------------- 布局尺寸 -------------------------------
 ICON_RAIL_W = 60
 SIDEBAR_W = 244
+SIDEBAR_W_COMPACT = 184
+VIEWER_PANEL_MIN_W = 640
+VIEWER_PANEL_MIN_H = 420
+VIEWER_COMPACT_BREAKPOINT = 780
 HOST_SIDEBAR_W = 184
 MAX_CONTENT_W = 760
 ROW_H = 34

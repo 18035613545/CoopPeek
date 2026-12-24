@@ -246,7 +246,7 @@ class OverlayWindow(QWidget):
         g = self.geometry()
         if g.width() <= 0 or g.height() <= 0:
             return None
-        return g.left(), g.top(), g.right(), g.bottom()
+        return g.x(), g.y(), g.width(), g.height()
 
     # ------------------------- 绘制与状态 -------------------------
 

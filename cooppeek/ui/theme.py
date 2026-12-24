@@ -160,6 +160,12 @@ QFrame[role="auth-banner"] {{
     border-radius: {T.RADIUS_MD}px;
 }}
 
+QFrame[role="warning-banner"] {{
+    background-color: {T.TONE_BUSY_BG};
+    border: 1px solid {T.STATUS_BUSY};
+    border-radius: {T.RADIUS_MD}px;
+}}
+
 QFrame[role="row"], QAbstractButton[role="row"] {{
     background-color: transparent;
     border: 1px solid transparent;

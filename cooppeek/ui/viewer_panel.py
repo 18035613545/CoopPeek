@@ -6,13 +6,17 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QCloseEvent, QResizeEvent
 from PySide6.QtWidgets import (
+    QBoxLayout,
     QFrame,
     QHBoxLayout,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSlider,
     QStackedWidget,
+    QSystemTrayIcon,
     QVBoxLayout,
     QWidget,
 )
@@ -26,6 +30,7 @@ from cooppeek.ui.widgets import (
     AuthBanner,
     ChannelRailButton,
     EmptyStateCard,
+    HotkeyConflictBanner,
     IconButton,
     MemberRow,
     PillBadge,
@@ -76,17 +81,21 @@ class ViewerPanelWindow(QWidget):
     sig_open_update = Signal()
     sig_retry_auth = Signal()
     sig_switch_account = Signal()
+    sig_hidden_to_tray = Signal()
+    sig_closing = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle(APP_NAME)
-        self.setMinimumSize(820, 540)
+        self.setMinimumSize(T.VIEWER_PANEL_MIN_W, T.VIEWER_PANEL_MIN_H)
         self.resize(940, 610)
 
         self._active_idx = 0
         self._channel_count = 0
         self._share_enabled = False
         self._last_share_state: bool | None = None
+        self._hide_to_tray_enabled = False
+        self._force_close = False
         self._preset_buttons: dict[str, QPushButton] = {}
         self._rail_buttons: list[ChannelRailButton] = []
         self._rail_keys: list[tuple[str, str]] = []
@@ -162,6 +171,7 @@ class ViewerPanelWindow(QWidget):
         sidebar = QFrame(self)
         sidebar.setProperty("role", "sidebar")
         sidebar.setFixedWidth(T.SIDEBAR_W)
+        self._sidebar = sidebar
         sb_lay = QVBoxLayout(sidebar)
         sb_lay.setContentsMargins(0, 0, 0, 0)
         sb_lay.setSpacing(0)
@@ -172,6 +182,7 @@ class ViewerPanelWindow(QWidget):
         sb_hdr_lay.setContentsMargins(14, 12, 10, 12)
         sb_hdr_lay.setSpacing(6)
         self._room_title = plain_label("未加入房间", sb_hdr, role="heading")
+        self._room_title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         sb_hdr_lay.addWidget(self._room_title, 1)
         self._remove_btn = QPushButton("移除", sb_hdr)
         self._remove_btn.setProperty("variant", "ghost")
@@ -236,6 +247,9 @@ class ViewerPanelWindow(QWidget):
         self.invite_banner = ShareInviteBanner(self)
         stage_col.addWidget(self.invite_banner)
 
+        self.hotkey_banner = HotkeyConflictBanner(self)
+        stage_col.addWidget(self.hotkey_banner)
+
         self._stage_stack = QStackedWidget(self)
         stage_col.addWidget(self._stage_stack, 1)
         body.addLayout(stage_col, 1)
@@ -268,30 +282,29 @@ class ViewerPanelWindow(QWidget):
 
         topbar = QFrame(stage_page)
         topbar.setProperty("role", "topbar")
-        tb_lay = QHBoxLayout(topbar)
-        tb_lay.setContentsMargins(18, 10, 16, 10)
-        tb_lay.setSpacing(10)
+        self._topbar_lay = QBoxLayout(QBoxLayout.Direction.LeftToRight, topbar)
+        self._topbar_lay.setContentsMargins(16, 10, 14, 10)
+        self._topbar_lay.setSpacing(8)
+
+        tb_head_row = QHBoxLayout()
+        tb_head_row.setContentsMargins(0, 0, 0, 0)
+        tb_head_row.setSpacing(8)
 
         title_col = QVBoxLayout()
         title_col.setSpacing(2)
         self._chan_title = plain_label("频道", topbar, role="title")
+        self._chan_title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self._chan_addr = plain_label("—", topbar, role="mono")
+        self._chan_addr.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         title_col.addWidget(self._chan_title)
         title_col.addWidget(self._chan_addr)
-        tb_lay.addLayout(title_col, 1)
-
-        self._badge_status = PillBadge("未连接", tone="neutral", show_tone_marker=True, parent=topbar)
-        self._badge_metrics = PillBadge("— fps · — ms", tone="neutral", parent=topbar)
-        self._badge_codec = PillBadge("—", tone="neutral", parent=topbar)
-        tb_lay.addWidget(self._badge_status)
-        tb_lay.addWidget(self._badge_metrics)
-        tb_lay.addWidget(self._badge_codec)
+        tb_head_row.addLayout(title_col, 1)
 
         self._update_btn = QPushButton("发现新版本", topbar)
         self._update_btn.setProperty("variant", "pill")
         self._update_btn.setVisible(False)
         self._update_btn.clicked.connect(self.sig_open_update.emit)
-        tb_lay.addWidget(self._update_btn)
+        tb_head_row.addWidget(self._update_btn)
 
         self._switch_account_btn = QPushButton("切换账号", topbar)
         self._switch_account_btn.setProperty("variant", "ghost")
@@ -299,13 +312,27 @@ class ViewerPanelWindow(QWidget):
         self._switch_account_btn.setAccessibleName("切换当前频道登录账号")
         self._switch_account_btn.setVisible(False)
         self._switch_account_btn.clicked.connect(self.sig_switch_account.emit)
-        tb_lay.addWidget(self._switch_account_btn)
+        tb_head_row.addWidget(self._switch_account_btn)
 
         diag_btn = QPushButton("复制诊断", topbar)
         diag_btn.setProperty("variant", "ghost")
         diag_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         diag_btn.clicked.connect(self.sig_copy_diag.emit)
-        tb_lay.addWidget(diag_btn)
+        tb_head_row.addWidget(diag_btn)
+
+        tb_badges_row = QHBoxLayout()
+        tb_badges_row.setContentsMargins(0, 0, 0, 0)
+        tb_badges_row.setSpacing(6)
+        self._badge_status = PillBadge("未连接", tone="neutral", show_tone_marker=True, parent=topbar)
+        self._badge_metrics = PillBadge("— fps · — ms", tone="neutral", parent=topbar)
+        self._badge_codec = PillBadge("—", tone="neutral", parent=topbar)
+        tb_badges_row.addWidget(self._badge_status)
+        tb_badges_row.addWidget(self._badge_metrics)
+        tb_badges_row.addWidget(self._badge_codec)
+        self._tb_badges_row = tb_badges_row
+
+        self._topbar_lay.addLayout(tb_head_row, 1)
+        self._topbar_lay.addLayout(tb_badges_row)
         st_lay.addWidget(topbar)
 
         self.auth_banner = AuthBanner(stage_page)
@@ -333,9 +360,10 @@ class ViewerPanelWindow(QWidget):
         preview_card.body.addWidget(self.preview_canvas)
         ci_lay.addWidget(preview_card)
 
-        # 控制卡片两列网格
-        grid = QHBoxLayout()
-        grid.setSpacing(14)
+        # 控制卡片响应式网格（宽屏双列并排，紧凑宽度单列堆叠防止按钮裁剪）
+        self._cards_grid = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        self._cards_grid.setSpacing(14)
+        grid = self._cards_grid
 
         # 左卡：悬浮窗尺寸与透明度
         layout_card = SectionCard("悬浮窗外观", "一键套用常用布局或精细调节", parent=content_inner)
@@ -478,6 +506,59 @@ class ViewerPanelWindow(QWidget):
         root.addWidget(sbar)
 
         self.set_channels([], 0)
+        self._sync_responsive_layout(self.width())
+
+    # ------------------------- 响应式布局与关闭行为 -------------------------
+
+    def _sync_responsive_layout(self, width: int) -> None:
+        """在紧凑窗口宽度下平滑收窄中间侧栏并切换单列卡片/双行顶栏，保证 640px 宽度不溢出、控件可读。"""
+        if width >= T.VIEWER_COMPACT_BREAKPOINT:
+            target_sb_w = T.SIDEBAR_W
+        elif width <= T.VIEWER_PANEL_MIN_W:
+            target_sb_w = T.SIDEBAR_W_COMPACT
+        else:
+            span = max(1, T.VIEWER_COMPACT_BREAKPOINT - T.VIEWER_PANEL_MIN_W)
+            ratio = (width - T.VIEWER_PANEL_MIN_W) / float(span)
+            target_sb_w = int(round(T.SIDEBAR_W_COMPACT + (T.SIDEBAR_W - T.SIDEBAR_W_COMPACT) * ratio))
+        if self._sidebar.width() != target_sb_w:
+            self._sidebar.setFixedWidth(target_sb_w)
+
+        compact_stage = width < 840
+        target_dir = (
+            QBoxLayout.Direction.TopToBottom if compact_stage else QBoxLayout.Direction.LeftToRight
+        )
+        if self._cards_grid.direction() != target_dir:
+            self._cards_grid.setDirection(target_dir)
+        if self._topbar_lay.direction() != target_dir:
+            self._topbar_lay.setDirection(target_dir)
+            self._tb_badges_row.setAlignment(
+                Qt.AlignmentFlag.AlignLeft if compact_stage else Qt.AlignmentFlag.AlignRight
+            )
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        self._sync_responsive_layout(self.width())
+
+    def set_hide_to_tray(self, enabled: bool) -> None:
+        """设置关闭窗口时是否拦截并隐藏至系统托盘。"""
+        self._hide_to_tray_enabled = bool(enabled)
+
+    def allow_close(self) -> None:
+        """允许窗口直接关闭（用于托盘菜单「退出」或应用关停）。"""
+        self._force_close = True
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if (
+            self._hide_to_tray_enabled
+            and not self._force_close
+            and QSystemTrayIcon.isSystemTrayAvailable()
+        ):
+            event.ignore()
+            self.hide()
+            self.sig_hidden_to_tray.emit()
+            return
+        self.sig_closing.emit()
+        super().closeEvent(event)
 
     # ------------------------- 内部控件事件 -------------------------
 
@@ -746,6 +827,10 @@ class ViewerPanelWindow(QWidget):
 
     def set_status(self, msg: str, *, error: bool = False) -> None:
         self._status_bar_label.set_message(msg, error=error)
+
+    def set_hotkey_conflicts(self, failed: list[str]) -> None:
+        """设置或清除全局热键冲突常驻内联提示（不受状态栏后续消息影响）。"""
+        self.hotkey_banner.set_conflicts(failed)
 
     def set_update_available(self, version: str) -> None:
         if version:
