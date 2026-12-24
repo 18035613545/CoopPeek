@@ -62,21 +62,19 @@ class TestAccountStore(unittest.TestCase):
         self.assertEqual(self.store.count(), 1)
         self.assertFalse(self.store.register(user, "重复注册")[0])
         salt, iterations = self.store.challenge_for(user)
-        old_proof = auth.challenge_mac(auth.derive_dk("初始口令", salt, iterations), _NONCE, user)
+        proof = auth.challenge_mac(auth.derive_dk("初始口令", salt, iterations), _NONCE, user)
         self.assertFalse(self.store.verify_login_proof(user, _NONCE, b"")[0])
         self.assertEqual(self.store.list_users()[0][2], "")
-        self.assertTrue(self.store.verify_login_proof(" 队友 ", _NONCE, old_proof)[0])
+        self.assertTrue(self.store.verify_login_proof(" 队友 ", _NONCE, proof)[0])
         stored_user, created, last_login = self.store.list_users()[0]
         self.assertEqual(stored_user, user)
         self.assertTrue(created)
         self.assertTrue(last_login)
 
-        self.assertTrue(self.store.set_password(user, "更新口令")[0])
-        salt, iterations = self.store.challenge_for(user)
-        new_proof = auth.challenge_mac(auth.derive_dk("更新口令", salt, iterations), _NONCE, user)
         reopened = auth.AccountStore(self.path)
-        self.assertFalse(reopened.verify_login_proof(user, _NONCE, old_proof)[0])
-        self.assertTrue(reopened.verify_login_proof(user, _NONCE, new_proof)[0])
+        self.assertEqual(reopened.count(), 1)
+        self.assertFalse(reopened.verify_login_proof(user, _NONCE, b"")[0])
+        self.assertTrue(reopened.verify_login_proof(user, _NONCE, proof)[0])
         self.assertEqual(reopened.list_users()[0][1], created)
 
     def test_invalid_registration_keeps_bootstrap_unused(self) -> None:

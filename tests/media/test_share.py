@@ -11,7 +11,7 @@ import numpy as np
 
 from cooppeek.core.constants import MSG_VIDEO
 from cooppeek.media.share import ScreenShareSession
-from cooppeek.protocol.framing import parse_message, parse_video
+from cooppeek.protocol.framing import RecvBuffer, parse_video
 from cooppeek.protocol.messages import QualityFeedback
 
 
@@ -61,9 +61,14 @@ class ShareSessionTests(unittest.TestCase):
         out = sess._encode_send(frame, 100_000, force_key=True)
         self.assertIsNotNone(out)
         self.assertEqual(len(sock.sent), 1)
-        consumed, kind, payload = parse_message(sock.sent[0])
-        self.assertGreater(consumed, 0)
-        if kind == MSG_VIDEO and payload is not None:
+        buf = RecvBuffer()
+        buf.extend(sock.sent[0])
+        item = buf.pop()
+        self.assertIsNotNone(item)
+        assert item is not None
+        kind, payload, _ = item
+        self.assertEqual(len(buf), 0)
+        if kind == MSG_VIDEO:
             pkt = parse_video(payload)
             self.assertEqual(pkt.seq, 1)
             self.assertTrue(pkt.is_keyframe)
