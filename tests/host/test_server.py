@@ -33,8 +33,13 @@ from cooppeek.host.server import (
     _perf_tick,
     _send_loop,
     bind_listener,
+    detect_lan_ipv4,
     handle_client,
+    is_loopback_addr,
+    is_loopback_host,
+    is_private_lan_addr,
     listen_target,
+    rebind_listener,
     route_frame,
 )
 from cooppeek.media.pipeline import EncodedFrame, FrameEncoder, PipelineParams
@@ -84,6 +89,142 @@ class TestListenTarget(unittest.TestCase):
             self.addCleanup(srv.close)
         self.assertGreaterEqual(len(servers), 1)
         self.assertEqual(servers[0].getsockname()[1], free_port)
+
+    def test_loopback_and_private_lan_addr_helpers(self) -> None:
+        for addr in (
+            "127.0.0.1:5700",
+            "localhost:5700",
+            "[::1]:5700",
+            "0.0.0.0:5700",
+            "[::]:5700",
+            "[::ffff:127.0.0.1]:5700",
+        ):
+            with self.subTest(loopback=addr):
+                self.assertTrue(is_loopback_addr(addr))
+                self.assertFalse(is_private_lan_addr(addr))
+
+        for addr in ("192.168.1.20:5700", "10.0.0.5:5700", "172.16.0.8:5700"):
+            with self.subTest(lan=addr):
+                self.assertFalse(is_loopback_addr(addr))
+                self.assertTrue(is_private_lan_addr(addr))
+
+        self.assertFalse(is_loopback_addr("frp.example.com:20001"))
+        self.assertFalse(is_private_lan_addr("frp.example.com:20001"))
+        self.assertTrue(is_loopback_host("127.0.0.1"))
+        self.assertFalse(is_loopback_host("0.0.0.0"))
+
+    def test_detect_lan_ipv4_returns_valid_non_loopback_or_none(self) -> None:
+        class _FakeUdp:
+            def connect(self, _addr: tuple[str, int]) -> None:
+                return None
+
+            def getsockname(self) -> tuple[str, int]:
+                return ("192.168.50.12", 54321)
+
+            def close(self) -> None:
+                return None
+
+        with patch("cooppeek.host.server.socket.socket", return_value=_FakeUdp()):
+            self.assertEqual(detect_lan_ipv4(), "192.168.50.12")
+
+    def test_live_rebind_switches_port_and_accept_loop_serves_new_listener(self) -> None:
+        p1 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        p1.bind(("127.0.0.1", 0))
+        port1 = p1.getsockname()[1]
+
+        p2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        p2.bind(("127.0.0.1", 0))
+        port2 = p2.getsockname()[1]
+        p1.close()
+        p2.close()
+        self.assertNotEqual(port1, port2)
+
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["host"]["listen_host"] = "127.0.0.1"
+        cfg["host"]["port"] = port1
+        rt = HostRuntime(cfg, accounts=None)
+        self.addCleanup(rt.shutdown)
+        servers = bind_listener(rt)
+        self.assertIsNotNone(servers)
+        assert servers is not None
+
+        accepted: list[tuple[str, int]] = []
+
+        def _capture_spawn(s: socket.socket, a: object, _rt: HostRuntime) -> None:
+            if isinstance(a, tuple):
+                accepted.append((str(a[0]), int(a[1])))
+            s.close()
+            _rt.release_pending(a)
+            _rt.release_conn()
+
+        accept_th = threading.Thread(
+            target=_accept_loop, args=(servers, rt, _capture_spawn), daemon=True,
+        )
+        accept_th.start()
+        self.addCleanup(accept_th.join, 2.0)
+        self.addCleanup(rt.stop_event.set)
+
+        with patch("cooppeek.host.server.save_config", return_value=True) as mock_save:
+            ok, msg = rebind_listener(rt, "0.0.0.0", port2)
+        self.assertTrue(ok, msg)
+        mock_save.assert_called_once()
+        self.assertEqual(rt.cfg["host"]["listen_host"], "0.0.0.0")
+        self.assertEqual(rt.cfg["host"]["port"], port2)
+        self.assertEqual(rt.bound_addr, "0.0.0.0")
+        self.assertIsNone(rt.startup_error)
+        self.assertTrue(accept_th.is_alive())
+
+        # 旧端口不再监听，新端口可正常接通并由同一个 _accept_loop 处理
+        with self.assertRaises(OSError):
+            socket.create_connection(("127.0.0.1", port1), timeout=0.5).close()
+
+        cli = socket.create_connection(("127.0.0.1", port2), timeout=2.0)
+        self.addCleanup(cli.close)
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not accepted:
+            time.sleep(0.01)
+        self.assertEqual(len(accepted), 1)
+
+    def test_rebind_failure_restores_previous_listener_and_keeps_clients(self) -> None:
+        p1 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        p1.bind(("127.0.0.1", 0))
+        port1 = p1.getsockname()[1]
+        p1.close()
+
+        # 占用另一个端口制造绑定冲突
+        blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        blocker.bind(("127.0.0.1", 0))
+        blocker.listen(1)
+        busy_port = blocker.getsockname()[1]
+        self.addCleanup(blocker.close)
+
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["host"]["listen_host"] = "127.0.0.1"
+        cfg["host"]["port"] = port1
+        rt = HostRuntime(cfg, accounts=None)
+        self.addCleanup(rt.shutdown)
+        self.assertIsNotNone(bind_listener(rt))
+
+        # 模拟一个已认证在线客户端，验证重绑失败时不会被断开
+        s_srv, s_cli = socket.socketpair()
+        self.addCleanup(s_srv.close)
+        self.addCleanup(s_cli.close)
+        info = ClientInfo(("127.0.0.1", 43210), "alice")
+        with rt.clients_lock:
+            rt.clients[s_srv] = info
+
+        with patch("cooppeek.host.server.save_config", return_value=True) as mock_save:
+            ok, msg = rebind_listener(rt, "127.0.0.1", busy_port)
+        self.assertFalse(ok)
+        self.assertIn("已恢复原监听", msg)
+        mock_save.assert_not_called()
+        self.assertEqual(rt.cfg["host"]["port"], port1)
+        self.assertEqual(rt.bound_addr, "127.0.0.1")
+        self.assertIsNone(rt.startup_error)
+        self.assertEqual(len(rt._servers), 1 if not rt.listen_dual_loopback else 2)
+        with rt.clients_lock:
+            self.assertIn(s_srv, rt.clients)
+        self.assertGreaterEqual(s_srv.fileno(), 0)
 
 
 class TestServerAuthAndRouting(unittest.TestCase):

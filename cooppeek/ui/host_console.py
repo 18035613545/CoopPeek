@@ -37,9 +37,17 @@ from cooppeek.core.update import (
     open_url,
     start_background_check,
 )
+from cooppeek.host.frp import sanitize_secret
 from cooppeek.host.runtime import HostRuntime
+from cooppeek.host.server import (
+    detect_lan_ipv4,
+    is_loopback_addr,
+    is_loopback_host,
+    is_private_lan_addr,
+    listen_target,
+)
 from cooppeek.media.capture import list_monitor_rects
-from cooppeek.protocol.invite import InviteError, make_invite
+from cooppeek.protocol.invite import InviteError, make_invite, parse_frpc_config
 from cooppeek.ui import tokens as T
 from cooppeek.ui.dialogs import AboutDialog, AccountsDialog
 from cooppeek.ui.splash import SplashWindow
@@ -108,6 +116,9 @@ class HostConsoleWindow(QWidget):
         self._last_server_status: tuple[str, str] | None = None
         self._last_net_status: tuple[str, str] | None = None
         self._last_frp_running: bool | None = None
+        self._loading_forms = False
+        self._detected_lan_ip: str | None = None
+        self._pending_frp_local_port: int | None = None
         self._shutting_down = False
         self._frp_toggle_in_flight = False
         self._worker_pool = concurrent.futures.ThreadPoolExecutor(
@@ -285,13 +296,17 @@ class HostConsoleWindow(QWidget):
         lay.setContentsMargins(18, 16, 18, 16)
         lay.setSpacing(14)
 
-        room_card = SectionCard("房间与外网地址", "填写公网隧道地址后即可一键生成 CP3 邀请码", parent=page)
+        room_card = SectionCard(
+            "房间、监听与连接地址",
+            "可在线切换局域网监听与端口，填入局域网或公网地址后一键生成 CP3 邀请码",
+            parent=page,
+        )
         row1 = QHBoxLayout()
         row1.setSpacing(10)
         self._room_name_in = QLineEdit(room_card)
         self._room_name_in.setPlaceholderText("如：周末开黑小队")
         self._public_addr_in = QLineEdit(room_card)
-        self._public_addr_in.setPlaceholderText("如 frp.example.com:20001")
+        self._public_addr_in.setPlaceholderText("如 192.168.1.20:5700 或 frp.example.com:20001")
         room_field = LabeledField(
             "房间名",
             self._room_name_in,
@@ -301,7 +316,7 @@ class HostConsoleWindow(QWidget):
         addr_field = LabeledField(
             "公网或局域网地址",
             self._public_addr_in,
-            description="供好友连接的公网或局域网地址，如 frp.example.com:20001",
+            description="供好友连接的公网或局域网地址，如 192.168.1.20:5700 或 frp.example.com:20001",
             parent=room_card,
         )
         save_room_btn = QPushButton("保存并同步", room_card)
@@ -313,6 +328,62 @@ class HostConsoleWindow(QWidget):
         row1.addWidget(save_room_btn, 0, Qt.AlignmentFlag.AlignBottom)
         row1.addWidget(probe_btn, 0, Qt.AlignmentFlag.AlignBottom)
         room_card.body.addLayout(row1)
+
+        listen_row = QHBoxLayout()
+        listen_row.setSpacing(10)
+        self._lan_mode_chk = ToggleSwitch("局域网模式（监听 0.0.0.0，关闭则仅本机 127.0.0.1）", room_card)
+        self._lan_mode_chk.toggled.connect(self._on_lan_mode_toggled)
+        listen_row.addWidget(self._lan_mode_chk)
+        listen_row.addSpacing(12)
+        self._port_spin = QSpinBox(room_card)
+        self._port_spin.setRange(1, 65535)
+        self._port_spin.setValue(5700)
+        listen_row.addWidget(
+            bind_accessible_label(
+                "监听端口",
+                self._port_spin,
+                description="共享端 TCP 监听端口，范围 1~65535",
+                parent=room_card,
+            )
+        )
+        listen_row.addWidget(self._port_spin)
+        self._apply_listen_btn = QPushButton("应用监听设置", room_card)
+        self._apply_listen_btn.clicked.connect(self._on_apply_listen)
+        listen_row.addWidget(self._apply_listen_btn)
+        listen_row.addStretch(1)
+        room_card.body.addLayout(listen_row)
+
+        lan_row = QHBoxLayout()
+        lan_row.setSpacing(10)
+        self._lan_ip_lbl = plain_label("", room_card, role="mono")
+        self._fill_lan_btn = QPushButton("填入局域网地址", room_card)
+        self._fill_lan_btn.clicked.connect(self._on_fill_lan_addr)
+        lan_row.addWidget(self._lan_ip_lbl)
+        lan_row.addWidget(self._fill_lan_btn)
+        lan_row.addStretch(1)
+        room_card.body.addLayout(lan_row)
+        self._refresh_detected_lan_ip()
+
+        self._invite_warn_frame = QFrame(room_card)
+        self._invite_warn_frame.setProperty("role", "auth-banner")
+        self._invite_warn_frame.setVisible(False)
+        warn_lay = QVBoxLayout(self._invite_warn_frame)
+        warn_lay.setContentsMargins(12, 10, 12, 10)
+        warn_lay.setSpacing(8)
+        self._invite_warn_lbl = plain_label("", self._invite_warn_frame, word_wrap=True)
+        warn_lay.addWidget(self._invite_warn_lbl)
+        warn_btns = QHBoxLayout()
+        warn_btns.setSpacing(8)
+        self._warn_enable_lan_btn = QPushButton("开启局域网模式并填入本机 IP", self._invite_warn_frame)
+        self._warn_enable_lan_btn.setProperty("variant", "primary")
+        self._warn_enable_lan_btn.clicked.connect(self._on_quick_enable_lan)
+        self._warn_open_frp_btn = QPushButton("前往内网穿透 (FRP)", self._invite_warn_frame)
+        self._warn_open_frp_btn.clicked.connect(self._make_nav_handler(3))
+        warn_btns.addWidget(self._warn_enable_lan_btn)
+        warn_btns.addWidget(self._warn_open_frp_btn)
+        warn_btns.addStretch(1)
+        warn_lay.addLayout(warn_btns)
+        room_card.body.addWidget(self._invite_warn_frame)
         lay.addWidget(room_card)
 
         cli_card = SectionCard("在线观看者", "实时查看每个队友的码率与健康度", parent=page)
@@ -524,6 +595,46 @@ class HostConsoleWindow(QWidget):
         lay.setContentsMargins(18, 16, 18, 16)
         lay.setSpacing(14)
 
+        import_card = SectionCard(
+            "一键粘贴导入 frpc 配置",
+            "粘贴 SakuraFrp 的 frpc.ini 或 frpc.toml 片段，自动填充访问密钥、隧道 ID 与公网地址",
+            parent=page,
+        )
+        self._frp_paste_in = QPlainTextEdit(import_card)
+        self._frp_paste_in.setPlaceholderText("粘贴 frpc.ini 或 frpc.toml 配置文本，点击下方按钮即可自动解析填充…")
+        self._frp_paste_in.setFixedHeight(88)
+        import_card.body.addWidget(
+            bind_accessible_label(
+                "frpc 配置片段",
+                self._frp_paste_in,
+                description="粘贴 frpc.ini 或 frpc.toml 文本以一键填充 FRP 参数",
+                parent=import_card,
+            )
+        )
+        import_card.body.addWidget(self._frp_paste_in)
+        irow = QHBoxLayout()
+        self._frp_import_btn = QPushButton("解析并填充配置", import_card)
+        self._frp_import_btn.setProperty("variant", "primary")
+        self._frp_import_btn.clicked.connect(self._on_import_frpc_config)
+        irow.addWidget(self._frp_import_btn)
+        irow.addStretch(1)
+        import_card.body.addLayout(irow)
+
+        self._frp_port_warn_frame = QFrame(import_card)
+        self._frp_port_warn_frame.setProperty("role", "auth-banner")
+        self._frp_port_warn_frame.setVisible(False)
+        pw_lay = QHBoxLayout(self._frp_port_warn_frame)
+        pw_lay.setContentsMargins(12, 8, 12, 8)
+        pw_lay.setSpacing(10)
+        self._frp_port_warn_lbl = plain_label("", self._frp_port_warn_frame, word_wrap=True)
+        self._frp_align_port_btn = QPushButton("一键对齐监听端口", self._frp_port_warn_frame)
+        self._frp_align_port_btn.setProperty("variant", "primary")
+        self._frp_align_port_btn.clicked.connect(self._on_align_frp_port)
+        pw_lay.addWidget(self._frp_port_warn_lbl, 1)
+        pw_lay.addWidget(self._frp_align_port_btn)
+        import_card.body.addWidget(self._frp_port_warn_frame)
+        lay.addWidget(import_card)
+
         card = SectionCard("SakuraFrp 内网穿透", "配置访问密钥与隧道 ID，可一键启停内置 frpc", parent=page)
 
         self._frp_token_in = QLineEdit(card)
@@ -533,6 +644,8 @@ class HostConsoleWindow(QWidget):
         self._frp_tunnels_in.setPlaceholderText("隧道 ID（多个用逗号分隔，如 123456）")
         self._frp_path_in = QLineEdit(card)
         self._frp_path_in.setPlaceholderText("frpc.exe 路径（留空自动查找同目录或樱花启动器）")
+        self._frp_browse_btn = QPushButton("浏览…", card)
+        self._frp_browse_btn.clicked.connect(self._on_browse_frpc)
         self._frp_auto_chk = ToggleSwitch("启动共享端时自动拉起 frpc", card)
 
         card.body.addWidget(
@@ -561,7 +674,11 @@ class HostConsoleWindow(QWidget):
                 parent=card,
             )
         )
-        card.body.addWidget(self._frp_path_in)
+        path_row = QHBoxLayout()
+        path_row.setSpacing(8)
+        path_row.addWidget(self._frp_path_in, 1)
+        path_row.addWidget(self._frp_browse_btn)
+        card.body.addLayout(path_row)
         card.body.addWidget(self._frp_auto_chk)
 
         brow = QHBoxLayout()
@@ -650,48 +767,55 @@ class HostConsoleWindow(QWidget):
     def _load_config_into_forms(self) -> None:
         if self.runtime is None:
             return
-        host = cfg_section(self.runtime.cfg, "host")
-        frp = cfg_section(host, "frp")
-        cap = cfg_section(host, "capture")
-        codec = cfg_section(host, "codec")
-        perf = cfg_section(host, "perf")
-        auth = cfg_section(host, "auth")
+        self._loading_forms = True
+        try:
+            host = cfg_section(self.runtime.cfg, "host")
+            frp = cfg_section(host, "frp")
+            cap = cfg_section(host, "capture")
+            codec = cfg_section(host, "codec")
+            perf = cfg_section(host, "perf")
+            auth = cfg_section(host, "auth")
 
-        self._room_name_in.setText(str(host.get("room_name", "") or ""))
-        self._public_addr_in.setText(str(frp.get("public_addr", "") or ""))
+            self._room_name_in.setText(str(host.get("room_name", "") or ""))
+            self._public_addr_in.setText(str(frp.get("public_addr", "") or ""))
+            _listen_host, listen_port, bind_all = listen_target(self.runtime.cfg)
+            self._lan_mode_chk.setChecked(bind_all)
+            self._port_spin.setValue(listen_port)
 
-        self._fps_spin.setValue(safe_int(host.get("fps", 30), 30, 5, 120, warn=False))
-        self._scale_spin.setValue(safe_float(host.get("scale", 0.75), 0.75, 0.25, 1.0, warn=False))
-        enc = str(codec.get("encoder", "auto") or "auto")
-        eidx = self._enc_combo.findText(enc)
-        if eidx >= 0:
-            self._enc_combo.setCurrentIndex(eidx)
-        self._br_spin.setValue(safe_int(codec.get("bitrate_kbps", 2000), 2000, 300, 12000, warn=False))
-        self._abr_chk.setChecked(bool(perf.get("adaptive", True)))
+            self._fps_spin.setValue(safe_int(host.get("fps", 30), 30, 5, 120, warn=False))
+            self._scale_spin.setValue(safe_float(host.get("scale", 0.75), 0.75, 0.25, 1.0, warn=False))
+            enc = str(codec.get("encoder", "auto") or "auto")
+            eidx = self._enc_combo.findText(enc)
+            if eidx >= 0:
+                self._enc_combo.setCurrentIndex(eidx)
+            self._br_spin.setValue(safe_int(codec.get("bitrate_kbps", 2000), 2000, 300, 12000, warn=False))
+            self._abr_chk.setChecked(bool(perf.get("adaptive", True)))
 
-        mon = safe_int(cap.get("monitor", 1), 1, 0, max(0, self._mon_combo.count() - 1), warn=False)
-        if 0 <= mon < self._mon_combo.count():
-            self._mon_combo.setCurrentIndex(mon)
-        bidx = self._backend_combo.findText(str(cap.get("backend", "dxgi") or "dxgi"))
-        if bidx >= 0:
-            self._backend_combo.setCurrentIndex(bidx)
-        reg = cap.get("region")
-        if isinstance(reg, dict):
-            self._reg_x.setValue(safe_int(reg.get("left", 0), 0, 0, 8192, warn=False))
-            self._reg_y.setValue(safe_int(reg.get("top", 0), 0, 0, 8192, warn=False))
-            self._reg_w.setValue(safe_int(reg.get("width", 0), 0, 0, 8192, warn=False))
-            self._reg_h.setValue(safe_int(reg.get("height", 0), 0, 0, 8192, warn=False))
+            mon = safe_int(cap.get("monitor", 1), 1, 0, max(0, self._mon_combo.count() - 1), warn=False)
+            if 0 <= mon < self._mon_combo.count():
+                self._mon_combo.setCurrentIndex(mon)
+            bidx = self._backend_combo.findText(str(cap.get("backend", "dxgi") or "dxgi"))
+            if bidx >= 0:
+                self._backend_combo.setCurrentIndex(bidx)
+            reg = cap.get("region")
+            if isinstance(reg, dict):
+                self._reg_x.setValue(safe_int(reg.get("left", 0), 0, 0, 8192, warn=False))
+                self._reg_y.setValue(safe_int(reg.get("top", 0), 0, 0, 8192, warn=False))
+                self._reg_w.setValue(safe_int(reg.get("width", 0), 0, 0, 8192, warn=False))
+                self._reg_h.setValue(safe_int(reg.get("height", 0), 0, 0, 8192, warn=False))
 
-        self._frp_token_in.setText(str(frp.get("token", "") or ""))
-        self._frp_tunnels_in.setText(str(frp.get("tunnel_ids", "") or ""))
-        self._frp_path_in.setText(str(frp.get("frpc_path", "frpc.exe") or ""))
-        self._frp_auto_chk.setChecked(bool(frp.get("auto_start", False)))
+            self._frp_token_in.setText(str(frp.get("token", "") or ""))
+            self._frp_tunnels_in.setText(str(frp.get("tunnel_ids", "") or ""))
+            self._frp_path_in.setText(str(frp.get("frpc_path", "frpc.exe") or ""))
+            self._frp_auto_chk.setChecked(bool(frp.get("auto_start", False)))
 
-        self._auth_en_chk.setChecked(bool(auth.get("enabled", True)))
-        pol = register_policy(auth)
-        pidx = self._reg_policy_combo.findData(pol)
-        if pidx >= 0:
-            self._reg_policy_combo.setCurrentIndex(pidx)
+            self._auth_en_chk.setChecked(bool(auth.get("enabled", True)))
+            pol = register_policy(auth)
+            pidx = self._reg_policy_combo.findData(pol)
+            if pidx >= 0:
+                self._reg_policy_combo.setCurrentIndex(pidx)
+        finally:
+            self._loading_forms = False
 
     # ------------------------- 公开更新方法（也供截图脚本直接调用） -------------------------
 
@@ -818,21 +942,142 @@ class HostConsoleWindow(QWidget):
 
     # ------------------------- 表单交互动作 -------------------------
 
+    def _refresh_detected_lan_ip(self) -> str | None:
+        self._detected_lan_ip = detect_lan_ipv4()
+        if self._detected_lan_ip:
+            self._lan_ip_lbl.setText("检测到本机局域网 IP：%s" % self._detected_lan_ip)
+            self._fill_lan_btn.setEnabled(True)
+        else:
+            self._lan_ip_lbl.setText("未检测到局域网 IPv4（可手动填写）")
+            self._fill_lan_btn.setEnabled(True)
+        return self._detected_lan_ip
+
+    def _sync_listen_controls(self) -> None:
+        if self.runtime is None:
+            return
+        self._loading_forms = True
+        try:
+            _listen_host, listen_port, bind_all = listen_target(self.runtime.cfg)
+            self._lan_mode_chk.setChecked(bind_all)
+            self._port_spin.setValue(listen_port)
+        finally:
+            self._loading_forms = False
+
+    def _apply_listen_target(self, target_host: str, target_port: int) -> bool:
+        if self.runtime is None:
+            self.set_server_status("预览模式 · %s:%d" % (target_host, target_port), "ok")
+            self.set_status("已切换监听目标为 %s:%d" % (target_host, target_port))
+            return True
+        ok, msg = self.runtime.rebind_listener(target_host, target_port)
+        self._sync_listen_controls()
+        snap = self.runtime.get_snapshot()
+        err = snap.get("startup_error")
+        if err:
+            self.set_server_status("启动失败 · %s" % err, "error")
+        elif ok and snap.get("server_up"):
+            self.set_server_status("运行中 · %s:%s" % (snap["bound_addr"], snap["port"]), "ok")
+        elif not ok:
+            self.set_server_status("重绑失败 · %s" % msg, "error")
+        self.set_status(msg, error=not ok)
+        if ok:
+            if self._pending_frp_local_port is not None and self._pending_frp_local_port == target_port:
+                self._pending_frp_local_port = None
+                self._frp_port_warn_frame.setVisible(False)
+            if target_host in ("0.0.0.0", "::"):
+                self._invite_warn_frame.setVisible(False)
+        return ok
+
+    def _on_lan_mode_toggled(self, _checked: bool) -> None:
+        if self._loading_forms:
+            return
+        self._on_apply_listen()
+
+    def _on_apply_listen(self) -> None:
+        target_host = "0.0.0.0" if self._lan_mode_chk.isChecked() else "127.0.0.1"
+        target_port = int(self._port_spin.value())
+        self._apply_listen_target(target_host, target_port)
+
+    def _on_fill_lan_addr(self) -> None:
+        lan_ip = self._detected_lan_ip or self._refresh_detected_lan_ip()
+        if not lan_ip:
+            self.set_status("未检测到可用的局域网 IPv4 地址，请手动填写", error=True)
+            return
+        addr = "%s:%d" % (lan_ip, int(self._port_spin.value()))
+        self._public_addr_in.setText(addr)
+        self._invite_warn_frame.setVisible(False)
+        self.set_status("已填入局域网地址：%s" % addr)
+
+    def _show_invite_warning(self, message: str, *, show_frp_btn: bool = True) -> None:
+        self._invite_warn_lbl.setText(message)
+        self._warn_open_frp_btn.setVisible(show_frp_btn)
+        self._invite_warn_frame.setVisible(True)
+        self._select_page(0)
+
+    def _on_quick_enable_lan(self) -> None:
+        port = int(self._port_spin.value())
+        ok = self._apply_listen_target("0.0.0.0", port)
+        if not ok:
+            return
+        cur_addr = self._public_addr_in.text().strip()
+        if not cur_addr or is_loopback_addr(cur_addr):
+            lan_ip = self._detected_lan_ip or self._refresh_detected_lan_ip()
+            if lan_ip:
+                self._public_addr_in.setText("%s:%d" % (lan_ip, port))
+        if self.runtime is not None:
+            self._on_save_room_info()
+        self._invite_warn_frame.setVisible(False)
+        self.set_status("已开启局域网监听（0.0.0.0:%d），现在可以复制 CP3 邀请码" % port)
+
     def _on_copy_invite(self) -> None:
+        if self.runtime is not None:
+            self._on_save_room_info()
         addr = self._public_addr_in.text().strip()
-        if not addr and self.runtime is not None:
-            port = cfg_section(self.runtime.cfg, "host").get("port", 5700)
-            addr = "127.0.0.1:%s" % port
         room = self._room_name_in.text().strip()
+        if not addr:
+            self._show_invite_warning(
+                "尚未填写公网或局域网地址，无法生成可供好友连接的邀请码。"
+                "请点击下方「开启局域网模式并填入本机 IP」或前往「内网穿透 (FRP)」配置公网地址。"
+            )
+            self.set_status("请先设置局域网或公网地址，再复制 CP3 邀请码", error=True)
+            return
         try:
             code = make_invite(addr, room_name=room)
         except InviteError as exc:
             self.set_status("无法生成邀请码：%s" % exc, error=True)
             return
+        if is_loopback_addr(addr):
+            self._show_invite_warning(
+                "当前地址（%s）是本机回环地址，其他设备无法通过该地址连接。"
+                "请改用局域网 IP（需开启局域网模式）或内网穿透公网地址。" % addr
+            )
+            self.set_status("已阻止复制本机回环地址邀请码（%s），请改用局域网或公网地址" % addr, error=True)
+            return
+
+        if self.runtime is not None:
+            cur_listen = listen_target(self.runtime.cfg)[0]
+            listen_is_loopback = is_loopback_host(cur_listen)
+        else:
+            cur_listen = "0.0.0.0" if self._lan_mode_chk.isChecked() else "127.0.0.1"
+            listen_is_loopback = not self._lan_mode_chk.isChecked()
+
         cb = QGuiApplication.clipboard()
         if cb is not None:
             cb.setText(code)
-            self.set_status("已复制 CP3 邀请码（目标 %s）" % addr)
+
+        if is_private_lan_addr(addr) and listen_is_loopback:
+            self._show_invite_warning(
+                "当前地址（%s）是局域网地址，但服务仍仅监听本机回环（%s），局域网队友将无法连接。"
+                "请点击下方按钮开启局域网监听（0.0.0.0）。" % (addr, cur_listen),
+                show_frp_btn=False,
+            )
+            self.set_status(
+                "已复制邀请码（%s），但服务仍仅监听 %s，局域网好友无法连入" % (addr, cur_listen),
+                error=True,
+            )
+            return
+
+        self._invite_warn_frame.setVisible(False)
+        self.set_status("已复制 CP3 邀请码（目标 %s）" % addr)
 
     def _on_save_room_info(self) -> None:
         if self.runtime is None:
@@ -894,6 +1139,93 @@ class HostConsoleWindow(QWidget):
         self._reg_w.setValue(0)
         self._reg_h.setValue(0)
         self._on_apply_capture()
+
+    def _on_browse_frpc(self) -> None:
+        selected, _ = QFileDialog.getOpenFileName(
+            self,
+            "选择 frpc 可执行文件",
+            self._frp_path_in.text().strip() or "",
+            "可执行文件 (*.exe);;所有文件 (*)",
+        )
+        if selected:
+            self._frp_path_in.setText(selected)
+            self.set_status("已选择 frpc 程序路径")
+
+    def _on_import_frpc_config(self) -> None:
+        raw = self._frp_paste_in.toPlainText()
+        if not raw.strip():
+            self.set_status("请先粘贴 frpc.ini 或 frpc.toml 配置内容", error=True)
+            return
+        try:
+            parsed = parse_frpc_config(raw)
+        except InviteError as exc:
+            self.set_status("解析 frpc 配置失败：%s" % exc, error=True)
+            return
+
+        if parsed.token:
+            self._frp_token_in.setText(parsed.token)
+        if parsed.tunnel_ids:
+            self._frp_tunnels_in.setText(parsed.tunnel_ids)
+        if parsed.public_addr:
+            self._public_addr_in.setText(parsed.public_addr)
+            self._invite_warn_frame.setVisible(False)
+
+        if self.runtime is not None:
+            host = cfg_section(self.runtime.cfg, "host")
+            frp = cfg_section(host, "frp")
+            frp["token"] = self._frp_token_in.text().strip()
+            frp["tunnel_ids"] = self._frp_tunnels_in.text().strip()
+            frp["public_addr"] = self._public_addr_in.text().strip()
+            host["frp"] = frp
+            self.runtime.cfg["host"] = host
+            save_config(self.runtime.cfg, "host")
+
+        # 导入成功后清空明文粘贴框，避免 token 长时间停留在可见输入框中。
+        self._frp_paste_in.clear()
+
+        current_port = (
+            listen_target(self.runtime.cfg)[1]
+            if self.runtime is not None
+            else int(self._port_spin.value())
+        )
+        if parsed.local_port != current_port:
+            self._pending_frp_local_port = parsed.local_port
+            self._frp_port_warn_lbl.setText(
+                "检测到 frpc 本地端口为 %d，与当前监听端口 %d 不一致，隧道将无法转发流量。"
+                % (parsed.local_port, current_port)
+            )
+            self._frp_align_port_btn.setText("一键改为监听端口 %d 并生效" % parsed.local_port)
+            self._frp_port_warn_frame.setVisible(True)
+            self.set_status(
+                "已导入 frpc 配置，但本地端口 %d 与当前监听端口 %d 不一致"
+                % (parsed.local_port, current_port),
+                error=True,
+            )
+            return
+
+        self._pending_frp_local_port = None
+        self._frp_port_warn_frame.setVisible(False)
+        parts: list[str] = []
+        if parsed.tunnel_ids:
+            parts.append("隧道 %s" % parsed.tunnel_ids)
+        if parsed.public_addr:
+            parts.append("公网 %s" % parsed.public_addr)
+        detail = " · ".join(parts) if parts else "参数已填充"
+        self.set_status(sanitize_secret("已导入 frpc 配置（%s）" % detail, parsed.token))
+
+    def _on_align_frp_port(self) -> None:
+        if self._pending_frp_local_port is None:
+            return
+        target_port = self._pending_frp_local_port
+        cur_host = (
+            listen_target(self.runtime.cfg)[0]
+            if self.runtime is not None
+            else ("0.0.0.0" if self._lan_mode_chk.isChecked() else "127.0.0.1")
+        )
+        self._port_spin.setValue(target_port)
+        if self._apply_listen_target(cur_host, target_port):
+            self._pending_frp_local_port = None
+            self._frp_port_warn_frame.setVisible(False)
 
     def _on_save_frp(self) -> None:
         if self.runtime is None:

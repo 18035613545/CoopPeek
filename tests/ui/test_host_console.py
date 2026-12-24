@@ -1,0 +1,176 @@
+# -*- coding: utf-8 -*-
+"""HostConsoleWindow 局域网监听控件、邀请码防呆与 FRP 一键导入回归测试。"""
+
+from __future__ import annotations
+
+import copy
+import socket
+import unittest
+from unittest.mock import patch
+
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QGuiApplication
+from PySide6.QtWidgets import QApplication
+
+from cooppeek.core.constants import DEFAULT_CONFIG
+from cooppeek.host.runtime import HostRuntime
+from cooppeek.host.server import bind_listener
+from cooppeek.protocol.invite import parse_invite
+from cooppeek.ui.host_console import HostConsoleWindow
+
+
+def setUpModule() -> None:
+    if QApplication.instance() is None:
+        QApplication([])
+
+
+def _free_port() -> int:
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+    return port
+
+
+class TestHostConsoleLanAndFrp(unittest.TestCase):
+    def _make_console(
+        self,
+        *,
+        listen_host: str = "127.0.0.1",
+        port: int | None = None,
+        public_addr: str = "",
+        room_name: str = "",
+        lan_ip: str | None = "192.168.1.25",
+    ) -> tuple[HostRuntime, HostConsoleWindow]:
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["host"]["listen_host"] = listen_host
+        cfg["host"]["port"] = _free_port() if port is None else port
+        cfg["host"]["room_name"] = room_name
+        cfg["host"]["frp"]["public_addr"] = public_addr
+        rt = HostRuntime(cfg, accounts=None)
+        self.addCleanup(rt.shutdown)
+        self.assertIsNotNone(bind_listener(rt))
+
+        with patch("cooppeek.ui.host_console.detect_lan_ipv4", return_value=lan_ip):
+            win = HostConsoleWindow(runtime=rt, monitors=["0: 全部屏幕 (1920x1080)"])
+        win.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        self.addCleanup(win.close)
+        return rt, win
+
+    def test_overview_lan_toggle_port_rebind_and_lan_ip_fill(self) -> None:
+        rt, win = self._make_console(lan_ip="192.168.1.42")
+        self.assertFalse(win._lan_mode_chk.isChecked())
+        self.assertIn("192.168.1.42", win._lan_ip_lbl.text())
+
+        new_port = _free_port()
+        with patch("cooppeek.host.server.save_config", return_value=True):
+            win._port_spin.setValue(new_port)
+            win._lan_mode_chk.setChecked(True)
+        self.assertEqual(rt.cfg["host"]["listen_host"], "0.0.0.0")
+        self.assertEqual(rt.cfg["host"]["port"], new_port)
+        self.assertEqual(rt.bound_addr, "0.0.0.0")
+        self.assertIn("0.0.0.0:%d" % new_port, win._srv_lbl.text())
+
+        # 一键填入局域网地址应使用 <lan_ip>:<port>
+        win._on_fill_lan_addr()
+        self.assertEqual(win._public_addr_in.text(), "192.168.1.42:%d" % new_port)
+
+    def test_copy_invite_persists_dirty_edits_and_blocks_empty_or_loopback(self) -> None:
+        rt, win = self._make_console(listen_host="127.0.0.1", public_addr="")
+        cb = QGuiApplication.clipboard()
+        assert cb is not None
+        cb.setText("SENTINEL")
+
+        # 1) 空地址：保存脏房间名，但拒绝静默回退到 127.0.0.1，不改写剪贴板
+        win._room_name_in.setText("周末开黑房")
+        with patch("cooppeek.ui.host_console.save_config", return_value=True) as mock_save:
+            win._on_copy_invite()
+        mock_save.assert_called_once()
+        self.assertEqual(rt.cfg["host"]["room_name"], "周末开黑房")
+        self.assertEqual(cb.text(), "SENTINEL")
+        self.assertFalse(win._invite_warn_frame.isHidden())
+        self.assertTrue(win._status_lbl.is_error())
+
+        # 2) 回环地址（127.0.0.1 / localhost / [::1]）：同样拒绝复制
+        for bad_addr in ("127.0.0.1:5700", "localhost:5700", "[::1]:5700"):
+            with self.subTest(bad_addr=bad_addr):
+                cb.setText("SENTINEL")
+                win._public_addr_in.setText(bad_addr)
+                with patch("cooppeek.ui.host_console.save_config", return_value=True):
+                    win._on_copy_invite()
+                self.assertEqual(cb.text(), "SENTINEL")
+                self.assertFalse(win._invite_warn_frame.isHidden())
+                self.assertTrue(win._status_lbl.is_error())
+
+        # 3) 局域网地址但仍仅监听 127.0.0.1：发出可操作告警提示
+        win._public_addr_in.setText("192.168.1.25:5700")
+        with patch("cooppeek.ui.host_console.save_config", return_value=True):
+            win._on_copy_invite()
+        self.assertEqual(rt.cfg["host"]["frp"]["public_addr"], "192.168.1.25:5700")
+        self.assertFalse(win._invite_warn_frame.isHidden())
+        self.assertTrue(win._status_lbl.is_error())
+        info = parse_invite(cb.text())
+        self.assertEqual(info.addr, "192.168.1.25:5700")
+        self.assertEqual(info.room_name, "周末开黑房")
+
+        # 4) 切到局域网模式后复制：无告警且正常复制
+        with (
+            patch("cooppeek.host.server.save_config", return_value=True),
+            patch("cooppeek.ui.host_console.save_config", return_value=True),
+        ):
+            win._lan_mode_chk.setChecked(True)
+            win._on_copy_invite()
+        self.assertTrue(win._invite_warn_frame.isHidden())
+        self.assertFalse(win._status_lbl.is_error())
+
+    def test_frp_paste_import_port_mismatch_align_and_file_picker(self) -> None:
+        start_port = _free_port()
+        aligned_port = _free_port()
+        rt, win = self._make_console(port=start_port)
+
+        secret_token = "sakura-super-secret-token-999"
+        snippet = f"""
+            serverAddr = "frp.example.test"
+            [auth]
+            token = "{secret_token}"
+            [[proxies]]
+            name = "123456"
+            localPort = {aligned_port}
+            remotePort = 25001
+        """
+        win._frp_paste_in.setPlainText(snippet)
+        with patch("cooppeek.ui.host_console.save_config", return_value=True):
+            win._on_import_frpc_config()
+
+        # token、tunnel_ids、Overview 的 public_addr 全部自动填充，且明文粘贴框已清空
+        self.assertEqual(win._frp_token_in.text(), secret_token)
+        self.assertEqual(win._frp_tunnels_in.text(), "123456")
+        self.assertEqual(win._public_addr_in.text(), "frp.example.test:25001")
+        self.assertEqual(win._frp_paste_in.toPlainText(), "")
+
+        # 状态栏与告警横幅均不得泄露明文 token
+        self.assertNotIn(secret_token, win._status_lbl.text())
+        self.assertNotIn(secret_token, win._frp_port_warn_lbl.text())
+
+        # local_port 与当前 host.port 不一致：显示对齐提示并支持一键对齐重绑
+        self.assertFalse(win._frp_port_warn_frame.isHidden())
+        self.assertEqual(win._pending_frp_local_port, aligned_port)
+        with patch("cooppeek.host.server.save_config", return_value=True):
+            win._on_align_frp_port()
+        self.assertEqual(rt.cfg["host"]["port"], aligned_port)
+        self.assertEqual(win._port_spin.value(), aligned_port)
+        self.assertTrue(win._frp_port_warn_frame.isHidden())
+        self.assertIsNone(win._pending_frp_local_port)
+
+        # 文件选择器按钮：打开 QFileDialog 并回填 _frp_path_in
+        with patch(
+            "cooppeek.ui.host_console.QFileDialog.getOpenFileName",
+            return_value=("C:/SakuraFrp/frpc.exe", "可执行文件 (*.exe)"),
+        ) as mock_dlg:
+            win._on_browse_frpc()
+        mock_dlg.assert_called_once()
+        self.assertEqual(win._frp_path_in.text(), "C:/SakuraFrp/frpc.exe")
+
+
+if __name__ == "__main__":
+    unittest.main()
