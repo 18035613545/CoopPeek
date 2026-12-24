@@ -128,6 +128,8 @@ class HostRuntime:
         self.slot_lock = threading.Lock()
         self.raw_evt = threading.Event()
         self.enc_evt = threading.Event()
+        self.local_demand_evt = threading.Event()
+        self._local_demand_active = False
         self.force_key = False
 
         self.video_encoder: VideoEncoder | None = None
@@ -254,6 +256,29 @@ class HostRuntime:
         get_logger().info("共享成员 %s 上线：%s（%s）", info.addr, share_id, info.username or "-")
         return share_id
 
+    def sync_local_demand(self) -> bool:
+        """同步本地媒体流订阅需求：无 local 观众时暂停流水线，0→1 上升沿立即请求关键帧并唤醒。"""
+        with self.clients_lock:
+            active = any(info.watch_source == "local" for info in self.clients.values())
+            if not active:
+                self._local_demand_active = False
+                if not self.stop_event.is_set():
+                    self.local_demand_evt.clear()
+                return False
+            rising = not self._local_demand_active or not self.local_demand_evt.is_set()
+            self._local_demand_active = True
+        if rising:
+            with self.slot_lock:
+                self.force_key = True
+        with self.clients_lock:
+            if not self._local_demand_active:
+                return False
+            self.local_demand_evt.set()
+        if rising:
+            self.raw_evt.set()
+            self.enc_evt.set()
+        return True
+
     def unregister_sharer(self, info: ClientInfo) -> bool:
         with self.clients_lock:
             if info.share_id is None:
@@ -270,6 +295,7 @@ class HostRuntime:
         with self._peer_fb_lock:
             self._peer_fb_at.pop(share_id, None)
         self._demand_state.pop(share_id, None)
+        self.sync_local_demand()
         self.broadcast_room_state()
         return True
 
@@ -281,8 +307,11 @@ class HostRuntime:
         if removed is None:
             return False
         if removed.share_id is not None:
-            self.unregister_sharer(removed)
+            if not self.unregister_sharer(removed):
+                self.sync_local_demand()
+                self.broadcast_room_state()
         else:
+            self.sync_local_demand()
             self.broadcast_room_state()
         removed.stop_sender()
         try:
@@ -429,6 +458,7 @@ class HostRuntime:
 
     def shutdown(self) -> None:
         self.stop_event.set()
+        self.local_demand_evt.set()
         self.raw_evt.set()
         self.enc_evt.set()
         listeners = list(self._servers)

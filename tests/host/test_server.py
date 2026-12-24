@@ -11,23 +11,38 @@ import time
 import unittest
 from unittest.mock import patch
 
-from cooppeek.core.constants import DEFAULT_CONFIG, MAX_CTRL_PAYLOAD, MSG_CTRL, PROTOCOL_VERSION
+import numpy as np
+
+from cooppeek.core.constants import (
+    CODEC_H264,
+    DEFAULT_CONFIG,
+    MAX_CTRL_PAYLOAD,
+    MSG_CTRL,
+    MSG_VIDEO,
+    PROTOCOL_VERSION,
+    VIDEO_FLAG_KEY,
+)
 from cooppeek.host.client import ClientInfo
 from cooppeek.host.runtime import HostRuntime
 from cooppeek.host.server import (
     _accept_loop,
+    _capture_loop,
+    _demand_tick,
     _dispatch_ctrl,
+    _encode_loop,
     _perf_tick,
+    _send_loop,
     bind_listener,
     handle_client,
     listen_target,
     route_frame,
 )
-from cooppeek.media.pipeline import PipelineParams
+from cooppeek.media.pipeline import EncodedFrame, FrameEncoder, PipelineParams
 from cooppeek.protocol.auth import AccountStore, b64d, b64e, challenge_mac, derive_dk
 from cooppeek.protocol.framing import (
     client_handshake,
     pack_video,
+    peek_video_header,
     recv_msg,
     send_msg,
 )
@@ -586,6 +601,285 @@ class TestAcceptLoopQuotas(unittest.TestCase):
         self.assertEqual(rt.conn_count(), 0)
         self.assertEqual(rt._pending_count, 0)
         self.assertEqual(accepted_socks[0].fileno(), -1)
+
+
+class _CountingCaptureSource:
+    """用于验证按需采集门控的计数采集源，每帧递增像素以避免静止门控误拦截。"""
+
+    def __init__(self) -> None:
+        self.grabs = 0
+        self._frame = np.zeros((64, 64, 3), dtype=np.uint8)
+
+    def working(self) -> bool:
+        return True
+
+    def set_params(self, _backend: str, _monitor: int, _region: object) -> bool:
+        return True
+
+    def grab(self) -> np.ndarray:
+        self.grabs += 1
+        self._frame[0, 0, 0] = self.grabs % 255
+        return self._frame.copy()
+
+    def close(self) -> None:
+        pass
+
+
+class TestLocalDemandGating(unittest.TestCase):
+    def _wait_until(self, predicate: object, timeout: float = 2.0) -> bool:
+        assert callable(predicate)
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return True
+            time.sleep(0.01)
+        return bool(predicate())
+
+    def _drain_queue(self, info: ClientInfo) -> list[bytes]:
+        items: list[bytes] = []
+        while not info.send_queue.empty():
+            try:
+                items.append(info.send_queue.get_nowait())
+            except Exception:
+                break
+        return items
+
+    def _has_video_keyframe(self, packets: list[bytes]) -> bool:
+        for pkt in packets:
+            if len(pkt) < 5:
+                continue
+            kind, _plen = struct.unpack_from(">BI", pkt, 0)
+            if kind != MSG_VIDEO:
+                continue
+            _ts, _codec, flags, _seq = peek_video_header(pkt[5:])
+            if flags & VIDEO_FLAG_KEY:
+                return True
+        return False
+
+    def test_local_media_loops_pause_when_idle_and_resume_with_keyframe(self) -> None:
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["host"]["fps"] = 30
+        cfg["host"]["auth"]["required"] = False
+        cfg["host"]["perf"]["still"]["enabled"] = False
+        src = _CountingCaptureSource()
+        rt = HostRuntime(cfg, accounts=None, capture_factory=lambda _b, _m, _r: src)
+        self.addCleanup(rt.shutdown)
+        params = PipelineParams.from_config(cfg)
+
+        encode_calls = 0
+        force_key_calls = 0
+        pack_calls = 0
+        keyframes_total = 0
+
+        def _fake_encode(
+            _self: FrameEncoder,
+            raw: np.ndarray,
+            raw_ts: int,
+            *,
+            force_key: bool = False,
+            scale: float = 1.0,
+            quality: int = 80,
+            fps: int | None = None,
+            bitrate: int | None = None,
+        ) -> EncodedFrame:
+            nonlocal encode_calls, force_key_calls, keyframes_total
+            encode_calls += 1
+            if force_key:
+                force_key_calls += 1
+                keyframes_total += 1
+            return EncodedFrame(
+                data=b"\x00\x00\x00\x01\x65idr" if force_key else b"\x00\x00\x00\x01\x41p",
+                is_key=bool(force_key),
+                is_video=True,
+                ts=raw_ts,
+                ms=1.0,
+                frame=raw,
+                w=int(raw.shape[1]),
+                h=int(raw.shape[0]),
+                codec_id=CODEC_H264,
+                bitrate=1_000_000,
+                keyframes=keyframes_total,
+            )
+
+        def _fake_force_idr(
+            _self: FrameEncoder,
+            frame: np.ndarray,
+        ) -> tuple[tuple[bytes, bool, float, int], None]:
+            nonlocal encode_calls, force_key_calls, keyframes_total
+            encode_calls += 1
+            force_key_calls += 1
+            keyframes_total += 1
+            return (b"\x00\x00\x00\x01\x65idr", True, 1.0, time.time_ns() // 1000), None
+
+        orig_pack_video = pack_video
+
+        def _counting_pack_video(*args: object, **kwargs: object) -> bytes:
+            nonlocal pack_calls
+            pack_calls += 1
+            return orig_pack_video(*args, **kwargs)  # type: ignore[arg-type]
+
+        with (
+            patch.object(FrameEncoder, "encode", _fake_encode),
+            patch.object(FrameEncoder, "force_idr", _fake_force_idr),
+            patch("cooppeek.host.server.pack_video", _counting_pack_video),
+        ):
+            media_threads = [
+                threading.Thread(target=_capture_loop, args=(rt, params), name="test-cap", daemon=True),
+                threading.Thread(target=_encode_loop, args=(rt, params), name="test-enc", daemon=True),
+                threading.Thread(target=_send_loop, args=(rt,), name="test-send", daemon=True),
+            ]
+            for th in media_threads:
+                th.start()
+
+            # 1) 0 个客户端时完全暂停：0 采集、0 编码、0 打包
+            time.sleep(0.25)
+            self.assertFalse(rt.local_demand_evt.is_set())
+            self.assertEqual(src.grabs, 0)
+            self.assertEqual(encode_calls, 0)
+            self.assertEqual(pack_calls, 0)
+
+            # 仅存在 peer:* 观看者时仍保持完全暂停
+            sharer_s, sharer_c = socket.socketpair()
+            viewer_s, viewer_c = socket.socketpair()
+            for s in (sharer_s, sharer_c, viewer_s, viewer_c):
+                self.addCleanup(s.close)
+
+            sharer_info = ClientInfo(("127.0.0.1", 6101), username="sharer")
+            sharer_info.viewer_id = "viewer:1"
+            sharer_info.watch_source = "peer:2"
+            sharer_info.sender_active = True
+
+            viewer_info = ClientInfo(("127.0.0.1", 6102), username="viewer")
+            viewer_info.viewer_id = "viewer:2"
+            viewer_info.watch_source = "peer:1"
+            viewer_info.sender_active = True
+
+            with rt.clients_lock:
+                rt.clients[sharer_s] = sharer_info
+                rt.clients[viewer_s] = viewer_info
+            with (
+                patch.object(sharer_info, "send_ctrl", return_value=None),
+                patch.object(viewer_info, "send_ctrl", return_value=None),
+            ):
+                share_id = rt.register_sharer(sharer_info)
+                self.assertEqual(share_id, "peer:1")
+                rt.sync_local_demand()
+                time.sleep(0.25)
+                self.assertFalse(rt.local_demand_evt.is_set())
+                self.assertEqual(src.grabs, 0)
+                self.assertEqual(encode_calls, 0)
+                self.assertEqual(pack_calls, 0)
+
+                # 2a) 新增 local 观看者立即唤醒流水线、置位 force_key 并投递关键帧
+                local_s, local_c = socket.socketpair()
+                self.addCleanup(local_s.close)
+                self.addCleanup(local_c.close)
+                local_info = ClientInfo(("127.0.0.1", 6103), username="local_viewer")
+                local_info.viewer_id = "viewer:3"
+                local_info.watch_source = "local"
+                local_info.sender_active = True
+                with rt.clients_lock:
+                    rt.clients[local_s] = local_info
+                with patch.object(local_info, "send_ctrl", return_value=None):
+                    self.assertTrue(rt.sync_local_demand())
+                    self.assertTrue(rt.local_demand_evt.is_set())
+                    self.assertTrue(self._wait_until(lambda: not local_info.send_queue.empty()))
+                    pkts = self._drain_queue(local_info)
+                    self.assertTrue(self._has_video_keyframe(pkts))
+                    self.assertGreaterEqual(force_key_calls, 1)
+                    self.assertTrue(
+                        self._wait_until(
+                            lambda: rt.get_snapshot()["perf"]["capture_fps"] > 0.0
+                            and rt.get_snapshot()["perf"]["encode_fps"] > 0.0
+                            and rt.get_snapshot()["perf"]["send_fps"] > 0.0
+                        )
+                    )
+
+                    # 3a) 通过 Act.WATCH 切走最后一个 local 观看者，流水线暂停且快照归零
+                    _dispatch_ctrl(
+                        local_s,
+                        local_info,
+                        rt,
+                        {"action": Act.WATCH.value, "source": share_id},
+                        local_info.addr,
+                        {},
+                    )
+                    self.assertFalse(rt.local_demand_evt.is_set())
+                    self.assertTrue(
+                        self._wait_until(
+                            lambda: rt.get_snapshot()["perf"]["capture_fps"] == 0.0
+                            and rt.get_snapshot()["perf"]["encode_fps"] == 0.0
+                            and rt.get_snapshot()["perf"]["send_fps"] == 0.0
+                            and rt.get_snapshot()["perf"]["avg_send_ms"] == 0.0
+                            and rt.get_snapshot()["perf"]["still"] is False
+                        )
+                    )
+                    g0, e0, p0 = src.grabs, encode_calls, pack_calls
+                    time.sleep(0.25)
+                    self.assertEqual((src.grabs, encode_calls, pack_calls), (g0, e0, p0))
+
+                    # 2b) 通过 Act.WATCH 切回 local 立即唤醒并投递关键帧
+                    self._drain_queue(local_info)
+                    fk_before = force_key_calls
+                    _dispatch_ctrl(
+                        local_s,
+                        local_info,
+                        rt,
+                        {"action": Act.WATCH.value, "source": "local"},
+                        local_info.addr,
+                        {},
+                    )
+                    self.assertTrue(rt.local_demand_evt.is_set())
+                    self.assertTrue(self._wait_until(lambda: not local_info.send_queue.empty()))
+                    pkts_watch = self._drain_queue(local_info)
+                    self.assertTrue(self._has_video_keyframe(pkts_watch))
+                    self.assertGreater(force_key_calls, fk_before)
+
+                    # 3b) 移除最后一个 local 观看者（drop_client），再次暂停并归零快照
+                    self.assertTrue(rt.drop_client(local_s, local_info, "测试断开"))
+                    self.assertFalse(rt.local_demand_evt.is_set())
+                    self.assertTrue(
+                        self._wait_until(
+                            lambda: rt.get_snapshot()["perf"]["capture_fps"] == 0.0
+                            and rt.get_snapshot()["perf"]["encode_fps"] == 0.0
+                            and rt.get_snapshot()["perf"]["send_fps"] == 0.0
+                        )
+                    )
+                    g1, e1, p1 = src.grabs, encode_calls, pack_calls
+                    time.sleep(0.25)
+                    self.assertEqual((src.grabs, encode_calls, pack_calls), (g1, e1, p1))
+
+                    # 2c) unregister_sharer 将观看者回退到 local 时，立即唤醒并投递关键帧
+                    self._drain_queue(viewer_info)
+                    fk_before_unshare = force_key_calls
+                    self.assertTrue(rt.unregister_sharer(sharer_info))
+                    self.assertEqual(viewer_info.watch_source, "local")
+                    self.assertTrue(rt.local_demand_evt.is_set())
+                    self.assertTrue(self._wait_until(lambda: not viewer_info.send_queue.empty()))
+                    pkts_fallback = self._drain_queue(viewer_info)
+                    self.assertTrue(self._has_video_keyframe(pkts_fallback))
+                    self.assertGreater(force_key_calls, fk_before_unshare)
+
+                    # 清空客户端后经 _demand_tick 兜底收敛到暂停态
+                    with rt.clients_lock:
+                        rt.clients.clear()
+                    _demand_tick(rt)
+                    self.assertFalse(rt.local_demand_evt.is_set())
+                    self.assertTrue(
+                        self._wait_until(
+                            lambda: rt.get_snapshot()["perf"]["capture_fps"] == 0.0
+                            and rt.get_snapshot()["perf"]["encode_fps"] == 0.0
+                            and rt.get_snapshot()["perf"]["send_fps"] == 0.0
+                        )
+                    )
+
+            # 4) 暂停态下调用 shutdown()，全部媒体线程须在 1 秒内干净退出
+            t_stop = time.monotonic()
+            rt.shutdown()
+            for th in media_threads:
+                th.join(timeout=1.0)
+                self.assertFalse(th.is_alive())
+            self.assertLess(time.monotonic() - t_stop, 1.0)
 
 
 if __name__ == "__main__":
