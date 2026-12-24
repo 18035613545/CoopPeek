@@ -131,6 +131,57 @@ class TestTokensAndTheme(unittest.TestCase):
         self.assertIn(T.FOCUS_RING_ON_FILL, block)
         self.assertNotIn(T.BORDER_FOCUS, block)
 
+    def test_min_target_size_token_and_qss_rules_meet_wcag_258(self) -> None:
+        self.assertGreaterEqual(T.MIN_TARGET_SIZE, 24)
+        qss = build_qss()
+        px = f"{T.MIN_TARGET_SIZE}px"
+
+        def _rule_block(selector: str) -> str:
+            m = re.search(rf"{re.escape(selector)}\s*\{{([^}}]*)\}}", qss)
+            self.assertIsNotNone(m, "QSS 缺少规则块: %s" % selector)
+            assert m is not None
+            return m.group(1)
+
+        for sel in (
+            "QPushButton",
+            'QPushButton[variant="ghost"]',
+            'QPushButton[variant="row-action"]',
+            'QPushButton[variant="overlay-quick"]',
+        ):
+            block = _rule_block(sel)
+            self.assertIn(f"min-width: {px};", block, "%s 缺少 min-width: %s" % (sel, px))
+            self.assertIn(f"min-height: {px};", block, "%s 缺少 min-height: %s" % (sel, px))
+
+        chk_block = _rule_block("QCheckBox")
+        self.assertIn(f"min-height: {px};", chk_block)
+
+        ind_block = _rule_block("QCheckBox::indicator")
+        ind_w = re.search(r"width:\s*(\d+)px;", ind_block)
+        ind_h = re.search(r"height:\s*(\d+)px;", ind_block)
+        self.assertIsNotNone(ind_w)
+        self.assertIsNotNone(ind_h)
+        assert ind_w is not None and ind_h is not None
+        self.assertGreaterEqual(int(ind_w.group(1)), 18)
+        self.assertGreaterEqual(int(ind_h.group(1)), 18)
+
+        slider_block = _rule_block("QSlider:horizontal")
+        self.assertIn(f"min-height: {px};", slider_block)
+
+        handle_block = _rule_block("QSlider::handle:horizontal")
+        hw = re.search(r"width:\s*(\d+)px;", handle_block)
+        hh = re.search(r"height:\s*(\d+)px;", handle_block)
+        hb = re.search(r"border:\s*(\d+)px\s+solid", handle_block)
+        hr = re.search(r"border-radius:\s*(\d+)px;", handle_block)
+        self.assertIsNotNone(hw)
+        self.assertIsNotNone(hh)
+        self.assertIsNotNone(hb)
+        self.assertIsNotNone(hr)
+        assert hw is not None and hh is not None and hb is not None and hr is not None
+        # 20px 内容 + 两侧 2px 边框 = 24px 总命中区
+        self.assertGreaterEqual(int(hw.group(1)) + 2 * int(hb.group(1)), T.MIN_TARGET_SIZE)
+        self.assertGreaterEqual(int(hh.group(1)) + 2 * int(hb.group(1)), T.MIN_TARGET_SIZE)
+        self.assertGreaterEqual(int(hr.group(1)), 12)
+
 
 if __name__ == "__main__":
     unittest.main()

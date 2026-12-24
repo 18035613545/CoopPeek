@@ -13,6 +13,7 @@ from PySide6.QtGui import QAccessible, QAccessibleEvent, QColor
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QApplication,
+    QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QLabel,
@@ -39,6 +40,7 @@ from cooppeek.ui.dialogs import (
 )
 from cooppeek.ui.host_console import HostConsoleWindow
 from cooppeek.ui.overlay import OverlayWindow
+from cooppeek.ui.theme import build_qss
 from cooppeek.ui.viewer_panel import ViewerPanelWindow
 from cooppeek.ui.widgets import (
     AccessibilityAnnouncer,
@@ -827,6 +829,49 @@ class TestFocusRingRendering(unittest.TestCase):
         self.addCleanup(row.close)
         self.assertEqual(row.focusPolicy(), Qt.FocusPolicy.StrongFocus)
         self.assertEqual(row.property("role"), "row")
+
+    def test_compact_controls_meet_24px_minimum_target_size(self) -> None:
+        qss = build_qss()
+
+        mrow = MemberRow("m1", "小明", "online", "正在共享", action_text="观看", on_action=lambda _mid: None)
+        mrow.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        mrow.setStyleSheet(qss)
+        self.addCleanup(mrow.close)
+        mrow.show()
+        QApplication.processEvents()
+        action_btn = mrow.findChildren(QPushButton)[0]
+        self.assertGreaterEqual(action_btn.minimumWidth(), T.MIN_TARGET_SIZE)
+        self.assertGreaterEqual(action_btn.minimumHeight(), T.MIN_TARGET_SIZE)
+        self.assertGreaterEqual(action_btn.width(), T.MIN_TARGET_SIZE)
+        self.assertGreaterEqual(action_btn.height(), T.MIN_TARGET_SIZE)
+
+        # 无标签 ToggleSwitch 也必须维持 >= 42x26（且 >= 24x24）
+        toggle = ToggleSwitch("")
+        toggle.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        toggle.setStyleSheet(qss)
+        self.addCleanup(toggle.close)
+        toggle.show()
+        QApplication.processEvents()
+        self.assertGreaterEqual(toggle.minimumWidth(), 42)
+        self.assertGreaterEqual(toggle.minimumHeight(), max(26, T.MIN_TARGET_SIZE))
+        self.assertGreaterEqual(toggle.width(), T.MIN_TARGET_SIZE)
+        self.assertGreaterEqual(toggle.height(), T.MIN_TARGET_SIZE)
+
+        chk = QCheckBox("启用选项")
+        chk.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        chk.setStyleSheet(qss)
+        self.addCleanup(chk.close)
+        chk.show()
+        QApplication.processEvents()
+        self.assertGreaterEqual(chk.height(), T.MIN_TARGET_SIZE)
+
+        slider = QSlider(Qt.Orientation.Horizontal)
+        slider.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        slider.setStyleSheet(qss)
+        self.addCleanup(slider.close)
+        slider.show()
+        QApplication.processEvents()
+        self.assertGreaterEqual(slider.height(), T.MIN_TARGET_SIZE)
 
 
 if __name__ == "__main__":

@@ -825,6 +825,7 @@ class MemberRow(QFrame):
         if action_text and on_action is not None:
             btn = QPushButton(action_text, self)
             btn.setProperty("variant", "row-action")
+            btn.setMinimumSize(T.MIN_TARGET_SIZE, T.MIN_TARGET_SIZE)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.clicked.connect(lambda: on_action(member_id))
             lay.addWidget(btn)
@@ -841,7 +842,10 @@ class ToggleSwitch(QCheckBox):
         super().__init__(text, parent)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.setMinimumHeight(self._TRACK_H + 2 * self._RING_PAD)
+        self.setMinimumSize(
+            max(self._TRACK_W + 2 * self._RING_PAD, 42, T.MIN_TARGET_SIZE),
+            max(self._TRACK_H + 2 * self._RING_PAD, 26, T.MIN_TARGET_SIZE),
+        )
 
     def sizeHint(self) -> QSize:
         fm = self.fontMetrics()
