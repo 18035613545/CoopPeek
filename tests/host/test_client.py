@@ -260,6 +260,10 @@ class TestClientInfo(unittest.TestCase):
             self.assertEqual(got[1][0], MSG_VIDEO)
             self.assertIn(b"vid-payload", got[1][1])
             # 累计发送字节只统计视频帧，不包含 ROOM_STATE 控制帧
+            # 对端 recv 返回时发送线程可能尚未从 sendall 返回并执行 record_sent，短轮询等待统计落账
+            stat_deadline = time.monotonic() + 1.0
+            while info.bytes_sent < len(video_frame) and time.monotonic() < stat_deadline:
+                time.sleep(0.002)
             self.assertEqual(info.bytes_sent, len(video_frame))
             self.assertEqual(info.dropped_frames, 0)
 
