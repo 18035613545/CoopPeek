@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import secrets
 import select
@@ -14,7 +15,7 @@ from collections import deque
 from collections.abc import Callable
 from typing import Any
 
-from cooppeek.core.config import cfg_section, register_policy, safe_float, safe_int
+from cooppeek.core.config import cfg_section, register_policy, safe_float, safe_int, save_config
 from cooppeek.core.constants import (
     AUTH_TIMEOUT_DEFAULT_S,
     AUTH_TIMEOUT_MIN_S,
@@ -777,6 +778,105 @@ def _handle_client_inner(
         runtime.drop_client(sock, info, reason)
 
 
+def is_loopback_host(host: str) -> bool:
+    """判断主机名或 IP 字面量是否为本机回环地址（127.0.0.0/8、localhost、::1）。"""
+    clean = host.strip()
+    if clean.startswith("[") and clean.endswith("]"):
+        clean = clean[1:-1]
+    lower = clean.lower()
+    if not lower or lower == "localhost" or lower.endswith(".localhost"):
+        return True
+    try:
+        ip = ipaddress.ip_address(lower.split("%", 1)[0])
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return bool(ip.ipv4_mapped.is_loopback)
+    return bool(ip.is_loopback)
+
+
+def is_loopback_addr(addr: str) -> bool:
+    """判断 host:port 邀请地址是否指向本机回环或未指定地址（0.0.0.0 / :: 同样不可连接）。"""
+    try:
+        host, _ = parse_addr(addr)
+    except ValueError:
+        return False
+    if is_loopback_host(host):
+        return True
+    clean = host.strip()
+    if clean.startswith("[") and clean.endswith("]"):
+        clean = clean[1:-1]
+    try:
+        ip = ipaddress.ip_address(clean.split("%", 1)[0])
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return bool(ip.ipv4_mapped.is_unspecified)
+    return bool(ip.is_unspecified)
+
+
+def is_private_lan_addr(addr: str) -> bool:
+    """判断 host:port 地址是否为非回环的私有/局域网 IP 地址。"""
+    try:
+        host, _ = parse_addr(addr)
+    except ValueError:
+        return False
+    clean = host.strip()
+    if clean.startswith("[") and clean.endswith("]"):
+        clean = clean[1:-1]
+    try:
+        ip = ipaddress.ip_address(clean.split("%", 1)[0])
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if ip.is_loopback or ip.is_unspecified:
+        return False
+    return bool(ip.is_private or ip.is_link_local)
+
+
+def _is_usable_lan_ipv4(text: str) -> bool:
+    try:
+        ip = ipaddress.IPv4Address(text)
+    except ValueError:
+        return False
+    return not (ip.is_loopback or ip.is_unspecified or ip.is_link_local or ip.is_multicast)
+
+
+def detect_lan_ipv4() -> str | None:
+    """探测本机可用于局域网连接的非回环 IPv4 地址；无外发数据包。"""
+    for probe_ip in ("192.0.2.1", "8.8.8.8"):
+        sock: socket.socket | None = None
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.connect((probe_ip, 80))
+            candidate = str(sock.getsockname()[0])
+            if _is_usable_lan_ipv4(candidate):
+                return candidate
+        except OSError:
+            pass
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+    try:
+        infos = socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)
+    except OSError:
+        return None
+    fallback: str | None = None
+    for info in infos:
+        addr = str(info[4][0])
+        if not _is_usable_lan_ipv4(addr):
+            continue
+        if ipaddress.IPv4Address(addr).is_private:
+            return addr
+        if fallback is None:
+            fallback = addr
+    return fallback
+
+
 def listen_target(cfg: dict[str, Any]) -> tuple[str, int, bool]:
     """解析 (listen_host, port, bind_all)，非法/空白 listen_host 按 fail-closed 落到 127.0.0.1。"""
     host_cfg = cfg_section(cfg, "host")
@@ -823,12 +923,27 @@ def _make_listener(
     return server
 
 
-def bind_listener(runtime: HostRuntime) -> list[socket.socket] | None:
-    """绑定监听套接字（支持双栈全网卡与 IPv4+IPv6 双栈回环），失败写 startup_error。"""
+def _close_listeners(servers: list[socket.socket]) -> None:
+    for srv in servers:
+        try:
+            srv.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            srv.close()
+        except OSError:
+            pass
+
+
+def _bind_target_sockets(
+    listen_host: str,
+    port: int,
+    backlog: int,
+) -> tuple[list[socket.socket], str, bool]:
+    """按目标地址与端口创建监听套接字，返回 (servers, bound_addr, dual_loopback)。"""
     log = get_logger()
-    listen_host, port, bind_all = listen_target(runtime.cfg)
+    bind_all = listen_host in ("0.0.0.0", "::")
     bound_addr = "0.0.0.0" if bind_all else listen_host
-    backlog = max(16, min(128, runtime.max_clients * 2))
     servers: list[socket.socket] = []
     loopback_dual = False
     try:
@@ -849,24 +964,125 @@ def bind_listener(runtime: HostRuntime) -> list[socket.socket] | None:
         else:
             family = socket.AF_INET6 if ":" in listen_host else socket.AF_INET
             servers = [_make_listener(family, (listen_host, port), backlog)]
+    except OSError:
+        _close_listeners(servers)
+        raise
+    return servers, bound_addr, loopback_dual
+
+
+def bind_listener(runtime: HostRuntime) -> list[socket.socket] | None:
+    """绑定监听套接字（支持双栈全网卡与 IPv4+IPv6 双栈回环），失败写 startup_error。"""
+    log = get_logger()
+    listen_host, port, bind_all = listen_target(runtime.cfg)
+    bound_addr = "0.0.0.0" if bind_all else listen_host
+    backlog = max(16, min(128, runtime.max_clients * 2))
+    try:
+        servers, bound_addr, loopback_dual = _bind_target_sockets(listen_host, port, backlog)
     except OSError as exc:
-        for srv in servers:
-            try:
-                srv.close()
-            except OSError:
-                pass
-        runtime._server = None
-        runtime._servers = []
-        runtime.listen_dual_loopback = False
-        runtime.startup_error = "无法监听 %s:%d（%s）；端口可能已被占用" % (bound_addr, port, exc)
+        with runtime._listener_lock:
+            runtime._server = None
+            runtime._servers = []
+            runtime.listen_dual_loopback = False
+            runtime.startup_error = "无法监听 %s:%d（%s）；端口可能已被占用" % (bound_addr, port, exc)
+            runtime._listener_gen += 1
+            runtime._rebind_event.set()
         log.error("服务启动失败：%s", runtime.startup_error)
         return None
-    runtime._server = servers[0]
-    runtime._servers = servers
-    runtime.listen_dual_loopback = loopback_dual
-    runtime.startup_error = None
-    runtime.bound_addr = bound_addr
+    with runtime._listener_lock:
+        runtime._server = servers[0]
+        runtime._servers = servers
+        runtime.listen_dual_loopback = loopback_dual
+        runtime.startup_error = None
+        runtime.bound_addr = bound_addr
+        runtime._listener_gen += 1
+        runtime._rebind_event.set()
     return servers
+
+
+def rebind_listener(runtime: HostRuntime, listen_host: str, port: int) -> tuple[bool, str]:
+    """在线重绑监听套接字并持久化配置；关闭旧监听后再绑定，失败时尝试恢复旧监听且不断开已认证客户端。"""
+    log = get_logger()
+    target_host = listen_host.strip() if isinstance(listen_host, str) and listen_host.strip() else "127.0.0.1"
+    if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
+        return False, "监听端口必须在 1~65535 范围内"
+
+    backlog = max(16, min(128, runtime.max_clients * 2))
+    target_display = "0.0.0.0" if target_host in ("0.0.0.0", "::") else target_host
+
+    with runtime._listener_lock:
+        prev_host, prev_port, _ = listen_target(runtime.cfg)
+        had_listeners = bool(runtime._servers)
+        if (
+            had_listeners
+            and runtime.startup_error is None
+            and prev_host == target_host
+            and prev_port == port
+        ):
+            host_cfg = cfg_section(runtime.cfg, "host")
+            host_cfg["listen_host"] = target_host
+            host_cfg["port"] = port
+            runtime.cfg["host"] = host_cfg
+            save_config(runtime.cfg, "host")
+            return True, "当前已监听 %s:%d" % (runtime.bound_addr or target_display, port)
+
+        old_servers = list(runtime._servers)
+        if runtime._server is not None and runtime._server not in old_servers:
+            old_servers.append(runtime._server)
+        runtime._servers = []
+        runtime._server = None
+        runtime._listener_gen += 1
+        runtime._rebind_event.clear()
+
+        # Windows SO_EXCLUSIVEADDRUSE 下必须先彻底关闭旧监听套接字，再绑定同端口新地址。
+        _close_listeners(old_servers)
+
+        try:
+            new_servers, bound_addr, loopback_dual = _bind_target_sockets(target_host, port, backlog)
+        except OSError as exc:
+            bind_err = "无法监听 %s:%d（%s）；端口可能已被占用" % (target_display, port, exc)
+            log.error("在线重绑失败：%s", bind_err)
+            if had_listeners:
+                try:
+                    restored, prev_bound, prev_dual = _bind_target_sockets(prev_host, prev_port, backlog)
+                except OSError as restore_exc:
+                    runtime.listen_dual_loopback = False
+                    runtime.startup_error = bind_err
+                    runtime._listener_gen += 1
+                    runtime._rebind_event.set()
+                    log.error("恢复原监听 %s:%d 同样失败：%s", prev_host, prev_port, restore_exc)
+                    return False, bind_err
+                runtime._servers = restored
+                runtime._server = restored[0]
+                runtime.bound_addr = prev_bound
+                runtime.listen_dual_loopback = prev_dual
+                runtime.startup_error = None
+                runtime._listener_gen += 1
+                runtime._rebind_event.set()
+                return False, "%s；已恢复原监听 %s:%d" % (bind_err, prev_bound, prev_port)
+            runtime.listen_dual_loopback = False
+            runtime.startup_error = bind_err
+            runtime._listener_gen += 1
+            runtime._rebind_event.set()
+            return False, bind_err
+
+        host_cfg = cfg_section(runtime.cfg, "host")
+        host_cfg["listen_host"] = target_host
+        host_cfg["port"] = port
+        runtime.cfg["host"] = host_cfg
+        saved = save_config(runtime.cfg, "host")
+        runtime._servers = new_servers
+        runtime._server = new_servers[0]
+        runtime.bound_addr = bound_addr
+        runtime.listen_dual_loopback = loopback_dual
+        runtime.startup_error = None
+        runtime._listener_gen += 1
+        runtime._rebind_event.set()
+
+    log.info("监听已热切换至 %s:%d", bound_addr, port)
+    if not saved:
+        log.warning("监听配置未能落盘：本次运行内已生效，重启后可能恢复旧值")
+        return True, "已热切换监听至 %s:%d（配置未落盘）" % (bound_addr, port)
+    return True, "已热切换监听至 %s:%d" % (bound_addr, port)
 
 
 def _accept_loop(
@@ -886,12 +1102,28 @@ def _accept_loop(
         ).start()
 
     launcher = spawn or _default_spawn
-    active = list(servers)
+    with runtime._listener_lock:
+        gen = runtime._listener_gen
+        active = list(runtime._servers) if runtime._servers else list(servers)
     fails = 0
-    while active and not runtime.stop_event.is_set():
+    while not runtime.stop_event.is_set():
+        with runtime._listener_lock:
+            if runtime._listener_gen != gen:
+                gen = runtime._listener_gen
+                active = list(runtime._servers)
+                fails = 0
+        if not active:
+            runtime._rebind_event.wait(0.05)
+            continue
         try:
             ready, _, _ = select.select(active, [], [], 0.2)
         except (OSError, ValueError) as exc:
+            with runtime._listener_lock:
+                if runtime._listener_gen != gen:
+                    gen = runtime._listener_gen
+                    active = list(runtime._servers)
+                    fails = 0
+                    continue
             alive = [s for s in active if _sock_alive(s)]
             if len(alive) == len(active):
                 fails += 1
@@ -908,7 +1140,15 @@ def _accept_loop(
             try:
                 sock, addr = srv.accept()
             except OSError as exc:
-                if runtime.stop_event.is_set() or not _sock_alive(srv):
+                if runtime.stop_event.is_set():
+                    return
+                with runtime._listener_lock:
+                    if runtime._listener_gen != gen:
+                        gen = runtime._listener_gen
+                        active = list(runtime._servers)
+                        fails = 0
+                        break
+                if not _sock_alive(srv):
                     active = [s for s in active if s is not srv]
                     continue
                 fails += 1
@@ -1514,7 +1754,9 @@ def run_server(runtime: HostRuntime) -> None:
     """绑定监听并运行完整共享端服务，直到 runtime.stop_event 置位。"""
     log = get_logger()
     params = PipelineParams.from_config(runtime.cfg)
-    servers = bind_listener(runtime)
+    with runtime._listener_lock:
+        existing = list(runtime._servers)
+    servers = existing if existing else bind_listener(runtime)
     if not servers:
         return
     _listen_host, port, _bind_all = listen_target(runtime.cfg)
@@ -1538,11 +1780,16 @@ def run_server(runtime: HostRuntime) -> None:
     except KeyboardInterrupt:
         runtime.stop_event.set()
     finally:
-        for srv in servers:
-            try:
-                srv.close()
-            except OSError:
-                pass
+        with runtime._listener_lock:
+            to_close = list(runtime._servers)
+            for srv in servers:
+                if srv not in to_close:
+                    to_close.append(srv)
+            runtime._servers = []
+            runtime._server = None
+            runtime._listener_gen += 1
+            runtime._rebind_event.set()
+        _close_listeners(to_close)
         deadline = time.monotonic() + 2.0
         for th in threads:
             rem = deadline - time.monotonic()
