@@ -318,27 +318,25 @@ class TestClientInfo(unittest.TestCase):
         self.assertFalse(info.sender_active)
         self.assertEqual(dropped, [(s1, info, "控制消息写入失败")])
 
-    def _make_tcp_pair(self, buf_bytes: int = 16384) -> tuple[socket.socket, socket.socket]:
+    def _make_tcp_pair(self) -> tuple[socket.socket, socket.socket]:
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         srv.bind(("127.0.0.1", 0))
         srv.listen(1)
         port = srv.getsockname()[1]
         cli = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        cli.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, buf_bytes)
-        cli.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, buf_bytes)
+        cli.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         cli.connect(("127.0.0.1", port))
         acc, _ = srv.accept()
         srv.close()
-        acc.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, buf_bytes)
-        acc.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, buf_bytes)
+        acc.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.addCleanup(cli.close)
         self.addCleanup(acc.close)
         return cli, acc
 
     def test_send_ctrl_does_not_block_under_tcp_backpressure_and_preserves_frames(self) -> None:
-        sender_sock, receiver_sock = self._make_tcp_pair(buf_bytes=16384)
-        receiver_sock.settimeout(3.0)
+        sender_sock, receiver_sock = self._make_tcp_pair()
+        receiver_sock.settimeout(5.0)
         info = ClientInfo(("127.0.0.1", 10009))
         info.sender_active = True
         dropped: list[str] = []
@@ -371,7 +369,7 @@ class TestClientInfo(unittest.TestCase):
                 if not self._gated:
                     self._gated = True
                     video_in_flight.set()
-                    release_video.wait(timeout=3.0)
+                    release_video.wait(timeout=5.0)
                 self._inner.sendall(data)
 
             def close(self) -> None:
@@ -379,14 +377,14 @@ class TestClientInfo(unittest.TestCase):
 
         gate_sock = _GateSock(sender_sock)
 
-        # 构造 2 MiB 超大视频帧，在首次 sendall 处模拟背压阻塞（兼容 Windows 回环大缓冲）
-        big_payload = bytes(range(256)) * 8192  # 2 MiB
+        # 构造 256 KiB 跨分片大视频帧，在首次 sendall 处模拟背压阻塞（避免 Windows 小缓冲 Nagle+Delayed-ACK  stalls）
+        big_payload = bytes(range(256)) * 1024  # 256 KiB
         big_video = pack_video(big_payload, keyframe=True, seq=77)
         ctrl_obj = {"action": Act.PONG.value, "t": 987654321}
 
         th = threading.Thread(
             target=client_sender_loop,
-            args=(gate_sock, info, _StubRuntime(), 3.0),
+            args=(gate_sock, info, _StubRuntime(), 5.0),
             daemon=True,
         )
         info.attach_sender_thread(th)

@@ -467,14 +467,12 @@ class TestChannelUnit(unittest.TestCase):
         srv.listen(1)
         port = srv.getsockname()[1]
         cli = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        cli.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 16384)
-        cli.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16384)
+        cli.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         cli.connect(("127.0.0.1", port))
         acc, _ = srv.accept()
         srv.close()
-        acc.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16384)
-        acc.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 16384)
-        acc.settimeout(3.0)
+        acc.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        acc.settimeout(5.0)
         self.addCleanup(cli.close)
         self.addCleanup(acc.close)
 
@@ -503,7 +501,7 @@ class TestChannelUnit(unittest.TestCase):
                 if not self._gated:
                     self._gated = True
                     video_in_flight.set()
-                    release_video.wait(timeout=3.0)
+                    release_video.wait(timeout=5.0)
                 self._inner.sendall(data)
 
             def close(self) -> None:
@@ -514,7 +512,7 @@ class TestChannelUnit(unittest.TestCase):
         ch = Channel("共享拥塞测试", "127.0.0.1:%d" % port, auto_start=False)
         self.addCleanup(ch.stop)
         ch._active_sock = gate_sock  # type: ignore[assignment]
-        ch._start_sender(gate_sock, send_timeout=3.0)  # type: ignore[arg-type]
+        ch._start_sender(gate_sock, send_timeout=5.0)  # type: ignore[arg-type]
         sender_th = ch._sender_thread
         self.assertIsNotNone(sender_th)
 
@@ -526,8 +524,8 @@ class TestChannelUnit(unittest.TestCase):
             send_fn=lambda data: ch._enqueue_video(gate_sock, data),  # type: ignore[arg-type]
         )
 
-        # 用 2 MiB 视频帧触发首次 sendall 阻塞，兼容 Windows 回环大缓冲
-        big_payload = bytes(range(256)) * 8192  # 2 MiB
+        # 用 256 KiB 跨分片视频帧触发首次 sendall 阻塞（避免 Windows 小缓冲 Nagle+Delayed-ACK stalls）
+        big_payload = bytes(range(256)) * 1024  # 256 KiB
         big_video = pack_video(big_payload, keyframe=True, seq=55)
         self.assertTrue(sess._send_msg(big_video))
 
