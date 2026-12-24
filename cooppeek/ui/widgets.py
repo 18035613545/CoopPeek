@@ -436,6 +436,8 @@ class StatusBarMessage(QWidget):
         super().__init__(parent)
         self._announcer = announcer if announcer is not None else get_announcer()
         self._error = False
+        self._last_text: str | None = None
+        self._last_error: bool | None = None
 
         lay = QHBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -453,26 +455,39 @@ class StatusBarMessage(QWidget):
 
     def set_message(self, msg: str, *, error: bool = False, announce: bool = True) -> None:
         """更新状态栏消息；error=True 时自动添加 [错误] 前缀与错误图标，永不抢占焦点。"""
-        self._error = bool(error)
+        err_flag = bool(error)
         raw = msg.strip()
-        if self._error:
+        if err_flag:
             display = raw if raw.startswith("[错误]") else "[错误] %s" % raw
-            icon = "✕"
-            fg = T.STATUS_ERROR
         else:
             display = raw
-            icon = "●"
-            fg = T.FG_SECONDARY
 
-        self._icon_lbl.setText(icon)
-        self._icon_lbl.setStyleSheet(
-            f"color: {fg}; font-size: {T.FS_TINY}px; font-weight: 700; background: transparent;"
-        )
-        self._text_lbl.setText(display)
-        self._text_lbl.setStyleSheet(
-            f"color: {fg}; font-size: {T.FS_SMALL}px; background: transparent;"
-        )
-        self.setAccessibleName(display)
+        error_changed = err_flag != self._last_error
+        text_changed = display != self._last_text
+        if not error_changed and not text_changed:
+            return
+
+        self._error = err_flag
+        if error_changed:
+            self._last_error = err_flag
+            if err_flag:
+                icon = "✕"
+                fg = T.STATUS_ERROR
+            else:
+                icon = "●"
+                fg = T.FG_SECONDARY
+            self._icon_lbl.setText(icon)
+            self._icon_lbl.setStyleSheet(
+                f"color: {fg}; font-size: {T.FS_TINY}px; font-weight: 700; background: transparent;"
+            )
+            self._text_lbl.setStyleSheet(
+                f"color: {fg}; font-size: {T.FS_SMALL}px; background: transparent;"
+            )
+
+        if text_changed:
+            self._last_text = display
+            self._text_lbl.setText(display)
+            self.setAccessibleName(display)
 
         if announce and display:
             self._announcer.announce(
@@ -658,13 +673,14 @@ class ChannelRailButton(QWidget):
     ) -> None:
         super().__init__(parent)
         self.setFixedSize(T.ICON_RAIL_W - 2, 46)
+        self._tooltip = tooltip
         self.setToolTip(tooltip)
 
         self._label = label.strip() or "未命名频道"
         self._status = status
-        self._active = active
+        self._active = bool(active)
         self._indicator = QFrame(self)
-        self._indicator.setFixedSize(3, 24 if active else 0)
+        self._indicator.setFixedSize(3, 24 if self._active else 0)
         self._indicator.move(0, 11)
         self._indicator.setStyleSheet(
             f"background-color: {T.ACCENT_TEXT}; border-radius: 2px;"
@@ -673,7 +689,7 @@ class ChannelRailButton(QWidget):
         monogram = (label.strip()[:2] or "?").upper()
         self._btn = QPushButton(monogram, self)
         self._btn.setProperty("variant", "rail-icon")
-        self._btn.setProperty("active", "true" if active else "false")
+        self._btn.setProperty("active", "true" if self._active else "false")
         self._btn.setFixedSize(38, 38)
         self._btn.move(10, 4)
         self._btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -693,17 +709,28 @@ class ChannelRailButton(QWidget):
         self._btn.setAccessibleName(acc_name)
 
     def set_state(self, status: str, active: bool, tooltip: str = "") -> None:
-        self._status = status
-        self._active = active
-        self._indicator.setFixedHeight(24 if active else 0)
-        self._btn.setProperty("active", "true" if active else "false")
-        self._btn.style().unpolish(self._btn)
-        self._btn.style().polish(self._btn)
-        self._dot.set_state(status)
-        if tooltip:
+        active_flag = bool(active)
+        active_changed = active_flag != self._active
+        status_changed = status != self._status
+
+        if active_changed:
+            self._active = active_flag
+            self._indicator.setFixedHeight(24 if active_flag else 0)
+            self._btn.setProperty("active", "true" if active_flag else "false")
+            self._btn.style().unpolish(self._btn)
+            self._btn.style().polish(self._btn)
+
+        if status_changed:
+            self._status = status
+            self._dot.set_state(status)
+
+        if tooltip and tooltip != self._tooltip:
+            self._tooltip = tooltip
             self.setToolTip(tooltip)
             self._btn.setToolTip(tooltip)
-        self._refresh_accessible_name()
+
+        if active_changed or status_changed:
+            self._refresh_accessible_name()
 
 
 class SourceRow(QAbstractButton):
