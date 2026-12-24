@@ -65,7 +65,7 @@ from cooppeek.protocol.messages import (
 )
 
 _LOOPBACK_ALIASES = frozenset({"127.0.0.1", "localhost", "::1"})
-_AUTH_FIRST_MSG_S = 30.0
+_AUTH_MSG_TIMEOUT_S = 15.0
 _PEER_KEY_COOLDOWN_S = 1.0
 _LOCAL_KEY_COOLDOWN_S = 0.5
 _SHARE_REQ_COOLDOWN_S = 10.0
@@ -191,23 +191,26 @@ def _auth_required_phase(
     log = get_logger()
     timeout_s = max(
         float(AUTH_TIMEOUT_MIN_S),
-        safe_float(auth_cfg.get("auth_timeout", AUTH_TIMEOUT_DEFAULT_S), float(AUTH_TIMEOUT_DEFAULT_S), 10.0, 3600.0),
+        safe_float(
+            auth_cfg.get("auth_timeout", AUTH_TIMEOUT_DEFAULT_S),
+            float(AUTH_TIMEOUT_DEFAULT_S),
+            float(AUTH_TIMEOUT_MIN_S),
+            3600.0,
+        ),
     )
     deadline = time.monotonic() + timeout_s
-    first_deadline = min(deadline, time.monotonic() + _AUTH_FIRST_MSG_S)
-    got_first = False
     pending_nonce: bytes | None = None
     pending_user = ""
     pending_mode = ""
 
     for _ in range(8):
-        cur_deadline = deadline if got_first else first_deadline
+        # 每条认证消息均受单步时限约束，防止发一条 PROBE 后长期空占未认证槽位
+        cur_deadline = min(deadline, time.monotonic() + _AUTH_MSG_TIMEOUT_S)
         try:
             msg = recv_msg(sock, deadline=cur_deadline)
         except (OSError, TimeoutError, ValueError) as exc:
             log.warning("客户端 %s 认证读取失败: %s", addr, exc)
             return False, None
-        got_first = True
 
         compat, _minor_diff = proto_compatible(msg)
         if not compat:
@@ -692,7 +695,7 @@ def handle_client(
     if not _conn_acquired and not runtime.acquire_conn():
         log.warning("连接数已达上限 %d，拒绝来自 %s 的新连接", runtime.max_clients, addr)
         if _pending_acquired:
-            runtime.release_pending()
+            runtime.release_pending(addr)
         try:
             sock.close()
         except OSError:
@@ -712,8 +715,13 @@ def _handle_client_inner(
     _pending_acquired: bool = False,
 ) -> None:
     log = get_logger()
-    if not _pending_acquired and not runtime.acquire_pending():
-        log.warning("未认证连接数已达上限 %d，拒绝 %s", runtime.max_pending_auth, addr)
+    if not _pending_acquired and not runtime.acquire_pending(addr):
+        log.warning(
+            "未认证连接数已达上限（全局 %d / 单 IP %d），拒绝 %s",
+            runtime.max_pending_auth,
+            runtime.max_pending_auth_per_ip,
+            addr,
+        )
         try:
             sock.close()
         except OSError:
@@ -730,7 +738,7 @@ def _handle_client_inner(
             return
         ok, username = _do_auth(sock, addr, runtime, host_cfg)
     finally:
-        runtime.release_pending()
+        runtime.release_pending(addr)
     if not ok:
         try:
             sock.close()
@@ -916,9 +924,14 @@ def _accept_loop(
                 except OSError:
                     pass
                 continue
-            if not runtime.acquire_pending():
+            if not runtime.acquire_pending(addr):
                 runtime.release_conn()
-                log.warning("未认证连接数已达上限 %d，拒绝 %s", runtime.max_pending_auth, addr)
+                log.warning(
+                    "未认证连接数已达上限（全局 %d / 单 IP %d），拒绝 %s",
+                    runtime.max_pending_auth,
+                    runtime.max_pending_auth_per_ip,
+                    addr,
+                )
                 try:
                     sock.close()
                 except OSError:
@@ -927,7 +940,7 @@ def _accept_loop(
             try:
                 launcher(sock, addr, runtime)
             except Exception as exc:
-                runtime.release_pending()
+                runtime.release_pending(addr)
                 runtime.release_conn()
                 try:
                     sock.close()

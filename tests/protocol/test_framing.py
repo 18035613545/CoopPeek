@@ -8,7 +8,14 @@ import time
 import unittest
 from unittest.mock import patch
 
-from cooppeek.core.constants import CODEC_HEVC, MAX_PAYLOAD, MSG_CTRL, MSG_FRAME, MSG_VIDEO
+from cooppeek.core.constants import (
+    CODEC_HEVC,
+    MAX_CTRL_PAYLOAD,
+    MAX_PAYLOAD,
+    MSG_CTRL,
+    MSG_FRAME,
+    MSG_VIDEO,
+)
 from cooppeek.protocol import framing
 
 
@@ -64,16 +71,37 @@ class TestFraming(unittest.TestCase):
         self.assertEqual(buf.pop(), (MSG_CTRL, second[5:], None))
 
     def test_header_validation_and_payload_limit(self) -> None:
-        for kind, size in ((MSG_CTRL, 0), (MSG_CTRL, MAX_PAYLOAD + 1), (0, 1)):
+        for kind, size in (
+            (MSG_CTRL, 0),
+            (MSG_CTRL, MAX_CTRL_PAYLOAD + 1),
+            (MSG_FRAME, MAX_PAYLOAD + 1),
+            (MSG_VIDEO, MAX_PAYLOAD + 1),
+            (0, 1),
+        ):
             with self.subTest(kind=kind, size=size), self.assertRaises(ValueError):
                 framing.parse_message(struct.pack(">BI", kind, size))
-        self.assertEqual(framing.parse_message(struct.pack(">BI", MSG_CTRL, MAX_PAYLOAD)), (0, None, None))
+        self.assertEqual(framing.parse_message(struct.pack(">BI", MSG_CTRL, MAX_CTRL_PAYLOAD)), (0, None, None))
+        self.assertEqual(framing.parse_message(struct.pack(">BI", MSG_FRAME, MAX_PAYLOAD)), (0, None, None))
+        self.assertEqual(framing.parse_message(struct.pack(">BI", MSG_VIDEO, MAX_PAYLOAD)), (0, None, None))
 
         # 缩小上限即可覆盖打包边界，避免为单测分配几十兆字节。
         with patch.object(framing, "MAX_PAYLOAD", 9):
             self.assertEqual(len(framing.pack_frame(b"x", ts=0)), 14)
             with self.assertRaises(ValueError):
                 framing.pack_frame(b"xx", ts=0)
+        with patch.object(framing, "MAX_CTRL_PAYLOAD", 32):
+            self.assertLessEqual(len(framing.pack_msg({"a": 1})), 37)
+            with self.assertRaises(ValueError):
+                framing.pack_msg({"pad": "A" * 40})
+
+    def test_recv_msg_rejects_oversized_control_header_before_reading_body(self) -> None:
+        reader, writer = socket.socketpair()
+        with reader, writer:
+            reader.settimeout(1.0)
+            # 仅写入 5 字节超限控制帧头（不发送 4 MiB 载荷），recv_msg 必须在读 body 前立即拒收。
+            writer.sendall(struct.pack(">BI", MSG_CTRL, MAX_CTRL_PAYLOAD + 1))
+            with self.assertRaises(ConnectionError):
+                framing.recv_msg(reader, deadline=time.monotonic() + 1.0)
 
     def test_video_header_validation_and_sequence_wrap(self) -> None:
         for payload in (bytes(13), struct.pack(">QBBI", 0, 0, 0, 0)):

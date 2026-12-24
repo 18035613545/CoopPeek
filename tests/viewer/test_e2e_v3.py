@@ -84,7 +84,7 @@ class TestE2EV3Loopback(unittest.TestCase):
 
         stop_accept = threading.Event()
 
-        def _accept_once() -> None:
+        def _accept_loop() -> None:
             while not stop_accept.is_set():
                 try:
                     cli, addr = srv.accept()
@@ -97,9 +97,8 @@ class TestE2EV3Loopback(unittest.TestCase):
                     args=(cli, addr, rt),
                     daemon=True,
                 ).start()
-                break
 
-        accept_th = threading.Thread(target=_accept_once, daemon=True)
+        accept_th = threading.Thread(target=_accept_loop, daemon=True)
         accept_th.start()
         self.addCleanup(stop_accept.set)
 

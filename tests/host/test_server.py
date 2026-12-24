@@ -4,13 +4,14 @@
 import copy
 import os
 import socket
+import struct
 import tempfile
 import threading
 import time
 import unittest
 from unittest.mock import patch
 
-from cooppeek.core.constants import DEFAULT_CONFIG, PROTOCOL_VERSION
+from cooppeek.core.constants import DEFAULT_CONFIG, MAX_CTRL_PAYLOAD, MSG_CTRL, PROTOCOL_VERSION
 from cooppeek.host.client import ClientInfo
 from cooppeek.host.runtime import HostRuntime
 from cooppeek.host.server import (
@@ -164,6 +165,113 @@ class TestServerAuthAndRouting(unittest.TestCase):
         cli3.close()
         th3.join(timeout=2.0)
 
+    def test_pre_auth_oversized_ctrl_frame_rejected_without_parsing(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = AccountStore(os.path.join(tmp.name, "accounts.json"))
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["host"]["auth"]["enabled"] = True
+        rt = HostRuntime(cfg, accounts=store)
+        self.addCleanup(rt.shutdown)
+
+        cli, th = self._start_single_handler(rt)
+        client_handshake(cli)
+        # 发送超过 MAX_CTRL_PAYLOAD 的控制帧头，服务端须在读取 body 前直接断开且不触发 json.loads
+        cli.sendall(struct.pack(">BI", MSG_CTRL, MAX_CTRL_PAYLOAD + 1))
+        self.assertEqual(cli.recv(16), b"")
+        th.join(timeout=2.0)
+        self.assertFalse(th.is_alive())
+        self.assertEqual(rt._pending_count, 0)
+
+    def test_post_probe_idle_socket_expires_on_per_message_deadline(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = AccountStore(os.path.join(tmp.name, "accounts.json"))
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["host"]["auth"]["enabled"] = True
+        # 即使配置中残留历史 240 秒总时限，单条认证消息时限仍须及时回收空闲连接
+        cfg["host"]["auth"]["auth_timeout"] = 240
+        rt = HostRuntime(cfg, accounts=store)
+        self.addCleanup(rt.shutdown)
+
+        with patch("cooppeek.host.server._AUTH_MSG_TIMEOUT_S", 0.25):
+            cli, th = self._start_single_handler(rt)
+            client_handshake(cli)
+            send_msg(cli, {"action": Act.PROBE.value, "proto": list(PROTOCOL_VERSION)})
+            reply = recv_msg(cli)
+            self.assertEqual(reply.get("msg"), "需要登录")
+            t0 = time.monotonic()
+            # 探测后保持静默，服务端应在短时限内主动关闭连接并释放 pending 槽位
+            self.assertEqual(cli.recv(16), b"")
+            elapsed = time.monotonic() - t0
+            th.join(timeout=2.0)
+            self.assertFalse(th.is_alive())
+            self.assertLess(elapsed, 2.0)
+            self.assertEqual(rt._pending_count, 0)
+
+    def test_single_ip_idle_probes_cannot_block_other_ip_login(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = AccountStore(os.path.join(tmp.name, "accounts.json"))
+        ok_reg, msg_reg = store.register("alice", "alice-pass")
+        self.assertTrue(ok_reg, msg_reg)
+
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["host"]["auth"]["enabled"] = True
+        rt = HostRuntime(cfg, accounts=store)
+        self.addCleanup(rt.shutdown)
+
+        # 单个恶意来源 IP 尝试发起 8 个空闲 PROBE，仅前 2 个获得 pending 槽位
+        idle_socks: list[socket.socket] = []
+        threads: list[threading.Thread] = []
+        for idx in range(rt.max_pending_auth):
+            s_srv, s_cli = socket.socketpair()
+            self.addCleanup(s_srv.close)
+            self.addCleanup(s_cli.close)
+            s_cli.settimeout(2.0)
+            th = threading.Thread(
+                target=handle_client,
+                args=(s_srv, ("198.51.100.10", 50000 + idx), rt),
+                daemon=True,
+            )
+            th.start()
+            threads.append(th)
+            idle_socks.append(s_cli)
+
+        # 合法客户端从另一 IP 发起登录，必须能够正常通过认证
+        legit_srv, legit_cli = socket.socketpair()
+        self.addCleanup(legit_srv.close)
+        self.addCleanup(legit_cli.close)
+        legit_cli.settimeout(3.0)
+        legit_th = threading.Thread(
+            target=handle_client,
+            args=(legit_srv, ("203.0.113.20", 41000), rt),
+            daemon=True,
+        )
+        legit_th.start()
+
+        proto = list(PROTOCOL_VERSION)
+        client_handshake(legit_cli)
+        send_msg(legit_cli, {"action": Act.CHAL.value, "mode": "login", "user": "alice", "proto": proto})
+        chal = recv_msg(legit_cli)
+        self.assertEqual(chal["action"], Act.CHAL.value)
+        dk = derive_dk("alice-pass", chal["salt"], int(chal["iter"]))
+        proof = challenge_mac(dk, b64d(chal["nonce"]), "alice")
+        send_msg(
+            legit_cli,
+            {"action": Act.AUTH_PROOF.value, "user": "alice", "proof": b64e(proof), "proto": proto},
+        )
+        res = recv_msg(legit_cli)
+        self.assertTrue(res["ok"], res)
+        legit_cli.close()
+        legit_th.join(timeout=2.0)
+
+        for s in idle_socks:
+            s.close()
+        for th in threads:
+            th.join(timeout=2.0)
+        self.assertEqual(rt._pending_count, 0)
+
     def test_watch_reject_and_share_request_to_viewer_id(self) -> None:
         cfg = copy.deepcopy(DEFAULT_CONFIG)
         cfg["host"]["auth"]["required"] = False
@@ -299,6 +407,8 @@ class TestAcceptLoopQuotas(unittest.TestCase):
 
     def test_over_quota_max_clients_spawns_zero_excess_threads(self) -> None:
         rt, servers, port = self._make_runtime_and_listener(max_clients=4)
+        # 放宽单 IP 未认证上限以便在回环上专门验证全局 max_clients 配额
+        rt.max_pending_auth_per_ip = 4
         accept_th = threading.Thread(
             target=_accept_loop,
             args=(servers, rt),
