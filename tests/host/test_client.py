@@ -1,14 +1,17 @@
 # -*- coding: utf-8 -*-
 """ClientInfo 队列丢帧自愈、上行限速令牌桶与控制帧节流测试。"""
 
+import json
 import socket
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 from cooppeek.core.constants import MSG_CTRL, MSG_VIDEO
 from cooppeek.host.client import ClientInfo, client_sender_loop
 from cooppeek.protocol.framing import RecvBuffer, pack_msg, pack_video
+from cooppeek.protocol.messages import Act
 
 
 class TestClientInfo(unittest.TestCase):
@@ -105,6 +108,103 @@ class TestClientInfo(unittest.TestCase):
         self.assertGreater(info.total_sent_mb(), 0.0)
         self.assertEqual(dropped, [])
         self.assertTrue(pack_msg({"action": "pong"}).startswith(bytes([MSG_CTRL])))
+
+    def test_sender_loop_wakes_and_coalesces_keyframe_requests(self) -> None:
+        s1, s2 = self._make_pair()
+        info = ClientInfo(("127.0.0.1", 10005))
+        info.sender_active = True
+        dropped: list[str] = []
+
+        class _StubRuntime:
+            stop_event = threading.Event()
+
+            def drop_client(self, _s: socket.socket, _i: ClientInfo, reason: str) -> bool:
+                dropped.append(reason)
+                return True
+
+        # 1) 启动前连续多次 request_keyframe 应合并为一条 REQ_KEYFRAME 且立即唤醒
+        for _ in range(5):
+            info.request_keyframe()
+
+        th = threading.Thread(
+            target=client_sender_loop,
+            args=(s1, info, _StubRuntime()),
+            daemon=True,
+        )
+        t0 = time.monotonic()
+        th.start()
+        try:
+            buf = RecvBuffer()
+            got: list[dict[str, object]] = []
+            deadline = time.monotonic() + 2.0
+            while not got and time.monotonic() < deadline:
+                chunk = s2.recv(4096)
+                self.assertTrue(chunk)
+                buf.extend(chunk)
+                while True:
+                    item = buf.pop()
+                    if item is None:
+                        break
+                    kind, payload, _raw = item
+                    self.assertEqual(kind, MSG_CTRL)
+                    got.append(json.loads(bytes(payload).decode("utf-8")))
+
+            # 应立即唤醒送达，远低于 0.2s 空闲超时，且 5 次请求合并为 1 条消息
+            self.assertLess(time.monotonic() - t0, 0.15)
+            self.assertEqual(got, [{"action": Act.REQ_KEYFRAME.value}])
+
+            # 2) 运行态空闲等待中调用 request_keyframe 也应立即唤醒
+            time.sleep(0.03)
+            t1 = time.monotonic()
+            info.request_keyframe()
+            got2: list[dict[str, object]] = []
+            deadline = time.monotonic() + 2.0
+            while not got2 and time.monotonic() < deadline:
+                chunk = s2.recv(4096)
+                self.assertTrue(chunk)
+                buf.extend(chunk)
+                while True:
+                    item = buf.pop()
+                    if item is None:
+                        break
+                    kind, payload, _raw = item
+                    self.assertEqual(kind, MSG_CTRL)
+                    got2.append(json.loads(bytes(payload).decode("utf-8")))
+            self.assertLess(time.monotonic() - t1, 0.15)
+            self.assertEqual(got2, [{"action": Act.REQ_KEYFRAME.value}])
+        finally:
+            info.stop_sender()
+            th.join(timeout=2.0)
+        self.assertFalse(th.is_alive())
+        self.assertFalse(info.sender_active)
+        self.assertEqual(dropped, [])
+
+    def test_sender_loop_drops_stalled_client_on_keyframe_oserror(self) -> None:
+        s1, _s2 = self._make_pair()
+        info = ClientInfo(("127.0.0.1", 10006))
+        info.sender_active = True
+        dropped: list[tuple[socket.socket, ClientInfo, str]] = []
+
+        class _StubRuntime:
+            stop_event = threading.Event()
+
+            def drop_client(self, sock: socket.socket, target: ClientInfo, reason: str) -> bool:
+                dropped.append((sock, target, reason))
+                return True
+
+        with patch.object(info, "send_ctrl", side_effect=OSError("stalled write")):
+            info.request_keyframe()
+            th = threading.Thread(
+                target=client_sender_loop,
+                args=(s1, info, _StubRuntime()),
+                daemon=True,
+            )
+            th.start()
+            th.join(timeout=2.0)
+
+        self.assertFalse(th.is_alive())
+        self.assertFalse(info.sender_active)
+        self.assertEqual(dropped, [(s1, info, "控制消息写入失败")])
 
 
 if __name__ == "__main__":

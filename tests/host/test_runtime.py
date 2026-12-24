@@ -92,6 +92,43 @@ class TestHostRuntime(unittest.TestCase):
             self.assertEqual(info2.watch_source, "local")
             self.assertTrue(info2.need_key)
 
+    def test_get_sharer_index_lifecycle_and_fallback(self) -> None:
+        rt = self._make_runtime()
+        s1, c1 = socket.socketpair()
+        s2, c2 = socket.socketpair()
+        for s in (s1, c1, s2, c2):
+            self.addCleanup(s.close)
+
+        info1 = ClientInfo(("127.0.0.1", 5011), username="alice")
+        info2 = ClientInfo(("127.0.0.1", 5012), username="bob")
+        with rt.clients_lock:
+            rt.clients[s1] = info1
+            rt.clients[s2] = info2
+
+        with (
+            patch.object(info1, "send_ctrl", return_value=None),
+            patch.object(info2, "send_ctrl", return_value=None),
+        ):
+            sid1 = rt.register_sharer(info1)
+            self.assertEqual(rt.get_sharer(sid1), (s1, info1))
+            self.assertIn(sid1, rt._sharers_by_id)
+
+            # unregister_sharer 移除索引
+            self.assertTrue(rt.unregister_sharer(info1))
+            self.assertEqual(rt.get_sharer(sid1), (None, None))
+            self.assertNotIn(sid1, rt._sharers_by_id)
+
+            # drop_client 同样移除索引
+            sid2 = rt.register_sharer(info2)
+            self.assertEqual(rt.get_sharer(sid2), (s2, info2))
+            self.assertTrue(rt.drop_client(s2, info2, "断开"))
+            self.assertEqual(rt.get_sharer(sid2), (None, None))
+            self.assertNotIn(sid2, rt._sharers_by_id)
+
+        # 兼容测试直接赋值 info.share_id（未走 register_sharer）的回退扫描
+        info1.share_id = "peer:99"
+        self.assertEqual(rt.get_sharer("peer:99"), (s1, info1))
+
     def test_broadcast_room_state_coalesces_concurrent_calls(self) -> None:
         rt = self._make_runtime()
         s1, c1 = socket.socketpair()
