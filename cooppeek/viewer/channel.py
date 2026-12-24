@@ -60,6 +60,19 @@ _BACKLOG_LAG_MS = 600.0
 _BACKLOG_BATCH_THRESHOLD = 12
 _BACKLOG_RESYNC_GIVEUP_S = 5.0
 _KEY_REQUEST_COOLDOWN_S = 0.5
+#: 服务端认证错误与共享邀请来源名长度上限，防止超长报文撑爆对话框/通知条布局
+_MAX_AUTH_MSG_LEN = 200
+_MAX_INVITE_FROM_LEN = 64
+
+
+def _clamp_ui_text(raw: object, max_len: int, default: str = "") -> str:
+    """将服务端发来的界面展示文案归一为可控长度单行文本（不做 HTML 转义，由 Qt PlainText 负责渲染安全）。"""
+    text = str(raw or "").replace("\r", " ").replace("\n", " ").strip()
+    if not text:
+        return default
+    if len(text) > max_len:
+        return text[: max_len - 1] + "…"
+    return text
 
 
 @dataclass(slots=True)
@@ -714,7 +727,7 @@ class Channel:
                 self._auth_error_text = ""
                 log.info("频道[%s] 匿名接入成功（准入关闭）", self.name)
                 return sock
-            msg_text = str(reply.get("msg") or "")
+            msg_text = _clamp_ui_text(reply.get("msg"), _MAX_AUTH_MSG_LEN)
             if msg_text != "需要登录":
                 self.auth_msg = msg_text or "服务端拒绝连接"
                 return None
@@ -779,7 +792,7 @@ class Channel:
 
         if auth_sock is not sock:
             self._close_sock(auth_sock)
-        err = str(reply.get("msg") or "认证失败")
+        err = _clamp_ui_text(reply.get("msg"), _MAX_AUTH_MSG_LEN, default="认证失败")
         if mode == "register":
             self._auth_error_text = "注册失败：%s" % err
             self.auth_msg = self._auth_error_text
@@ -980,7 +993,10 @@ class Channel:
         elif action == Act.REQ_KEYFRAME:
             self.request_keyframe()
         elif action == Act.SHARE_INVITE:
-            requester = str(msg.get("from") or msg.get("from_addr") or "队友")
+            requester = (
+                _clamp_ui_text(msg.get("from"), _MAX_INVITE_FROM_LEN)
+                or _clamp_ui_text(msg.get("from_addr"), _MAX_INVITE_FROM_LEN, default="队友")
+            )
             invite_owner = self.owner
             if invite_owner is not None:
                 def _ask_invite() -> None:
