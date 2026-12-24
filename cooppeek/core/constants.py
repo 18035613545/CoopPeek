@@ -118,7 +118,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         }
     },
     "viewer": {
-        "server_addr": "127.0.0.1:5700",
+        "server_addr": "",
         "display_width": 480,
         "alpha": 0.9,
         "click_through": True,

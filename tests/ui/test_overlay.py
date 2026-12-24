@@ -1,16 +1,24 @@
 # -*- coding: utf-8 -*-
 """OverlayWindow 与 VideoCanvas 零分配复用缓冲、非对齐宽度像素正确性及 ui-043 限高测试。"""
 
+import copy
+import os
+import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
 import numpy as np
 from PySide6.QtCore import QPoint, QRect, Qt
-from PySide6.QtWidgets import QApplication, QPushButton
+from PySide6.QtWidgets import QApplication, QPushButton, QSystemTrayIcon
 
+from cooppeek.core.config import load_config
+from cooppeek.core.constants import DEFAULT_CONFIG
 from cooppeek.ui import tokens as T
 from cooppeek.ui.overlay import OverlayWindow
 from cooppeek.ui.theme import build_qss
+from cooppeek.ui.viewer_app import ViewerApp
+from cooppeek.viewer.controller import compute_panel_geometry
 
 
 def setUpModule() -> None:
@@ -118,6 +126,121 @@ class TestOverlayWindow(unittest.TestCase):
             self.assertLessEqual(geo.bottom() + 1, ov._quick_box.height())
             prev_right = geo.right()
         self.assertLessEqual(ov._quick_box.geometry().right() + 1, ov.hud_bar.width())
+
+
+class _FakeScreen:
+    def __init__(self, rect: QRect) -> None:
+        self._rect = rect
+
+    def availableGeometry(self) -> QRect:
+        return self._rect
+
+
+class TestViewerAppOverlayVisibility(unittest.TestCase):
+    def _make_viewer_app(
+        self,
+        *,
+        addr_override: str | None = None,
+    ) -> ViewerApp:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg_path = os.path.join(tmp.name, "config.json")
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        with patch.object(QSystemTrayIcon, "isSystemTrayAvailable", return_value=False):
+            vapp = ViewerApp(
+                cfg,
+                addr_override=addr_override,
+                auto_start_channels=False,
+                enable_hotkeys=False,
+            )
+        vapp.controller._config_path = cfg_path
+        vapp.controller._saver._path = cfg_path
+        vapp.panel.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        vapp.overlay.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        self.addCleanup(vapp.shutdown)
+        self.addCleanup(vapp.panel.close)
+        self.addCleanup(vapp.overlay.close)
+        return vapp
+
+    def test_first_run_empty_state_hides_overlay_and_centers_panel(self) -> None:
+        vapp = self._make_viewer_app()
+        fake_geo = QRect(0, 0, 1920, 1080)
+        fake_screen = _FakeScreen(fake_geo)
+        with (
+            patch("cooppeek.ui.viewer_app.QGuiApplication.primaryScreen", return_value=fake_screen),
+            patch.object(vapp.overlay, "_screen_geometry", return_value=fake_geo),
+            patch.object(
+                vapp.overlay, "position_top_right", wraps=vapp.overlay.position_top_right
+            ) as mock_pos,
+        ):
+            vapp._refresh_all_views()
+            vapp._sync_overlay_visibility()
+            vapp.panel.show()
+            vapp._position_windows()
+            QApplication.processEvents()
+
+            self.assertFalse(vapp.overlay.isVisible())
+            self.assertEqual(mock_pos.call_count, 0)
+            self.assertEqual(vapp.panel._stage_stack.currentIndex(), 0)
+
+            exp_x, exp_y, exp_w, exp_h = compute_panel_geometry(
+                (0, 0, 1920, 1080),
+                None,
+                (vapp.panel.width(), vapp.panel.height()),
+                min_panel_w=vapp.panel.minimumWidth(),
+                min_panel_h=vapp.panel.minimumHeight(),
+            )
+            self.assertEqual(
+                (vapp.panel.x(), vapp.panel.y(), vapp.panel.width(), vapp.panel.height()),
+                (exp_x, exp_y, exp_w, exp_h),
+            )
+
+    def test_overlay_shows_on_channel_add_and_hides_on_last_channel_remove(self) -> None:
+        vapp = self._make_viewer_app()
+        fake_geo = QRect(0, 0, 1920, 1080)
+        with patch.object(vapp.overlay, "_screen_geometry", return_value=fake_geo):
+            vapp.panel.show()
+            vapp._refresh_all_views()
+            QApplication.processEvents()
+            self.assertFalse(vapp.overlay.isVisible())
+            self.assertEqual(vapp.panel._stage_stack.currentIndex(), 0)
+
+            # 添加首个频道后悬浮窗显示并定位到右上角，控制台切到活跃频道页
+            with patch.object(
+                vapp.overlay, "position_top_right", wraps=vapp.overlay.position_top_right
+            ) as mock_pos:
+                vapp.controller.add_channel("开黑房", "10.0.0.8:5700", auto_start=False)
+                vapp._refresh_all_views()
+                QApplication.processEvents()
+                self.assertTrue(vapp.overlay.isVisible())
+                self.assertEqual(mock_pos.call_count, 1)
+                self.assertEqual(vapp.panel._stage_stack.currentIndex(), 1)
+
+            # 移除最后一个频道后悬浮窗自动隐藏，控制台回到空态引导页
+            vapp._on_remove_channel(0)
+            QApplication.processEvents()
+            self.assertFalse(vapp.overlay.isVisible())
+            self.assertEqual(vapp.panel._stage_stack.currentIndex(), 0)
+
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                QApplication.processEvents()
+                if not vapp._in_flight_actions:
+                    break
+                time.sleep(0.005)
+            self.assertEqual(vapp._in_flight_actions, set())
+            disk_cfg = load_config(vapp.controller._config_path)
+            self.assertEqual(disk_cfg["viewer"]["channels"], [])
+            self.assertEqual(disk_cfg["viewer"]["server_addr"], "")
+
+    def test_addr_override_shows_overlay_on_startup(self) -> None:
+        vapp = self._make_viewer_app(addr_override="127.0.0.1:5799")
+        fake_geo = QRect(0, 0, 1920, 1080)
+        with patch.object(vapp.overlay, "_screen_geometry", return_value=fake_geo):
+            vapp._refresh_all_views()
+            vapp._sync_overlay_visibility()
+            QApplication.processEvents()
+            self.assertTrue(vapp.overlay.isVisible())
 
 
 if __name__ == "__main__":

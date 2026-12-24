@@ -178,7 +178,7 @@ class ViewerController:
             for entry in raw:
                 if isinstance(entry, dict) and isinstance(entry.get("addr"), str) and entry["addr"].strip():
                     items.append(entry)
-        if not items:
+        if not items and viewer_cfg.get("wizard_done") is not True:
             default_addr = str(viewer_cfg.get("server_addr", "") or "").strip()
             if default_addr:
                 items.append({"name": "默认频道", "addr": default_addr})
@@ -301,6 +301,8 @@ class ViewerController:
                 for ch in self.channels
                 if not ch.ephemeral
             ]
+            # 频道列表落盘后清空旧版单地址回退，避免清空频道后重新复活历史地址。
+            self.cfg["viewer"]["server_addr"] = ""
         save_config(self.cfg, "viewer", self._config_path)
 
     # ---------- 频道与外观业务 ----------
@@ -392,6 +394,7 @@ class ViewerController:
             self.channels.append(ch)
             idx = len(self.channels) - 1
             self.active_idx = idx
+            self.cfg["viewer"]["wizard_done"] = True
         self._sync_active_channels()
         self.save_channels()
         get_logger().info("新增频道[%s] %s", label, cleaned_addr)

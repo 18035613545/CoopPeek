@@ -331,14 +331,29 @@ class ViewerApp(QObject):
             self.panel.show()
             self.panel.move(pos)
 
+    def _sync_overlay_visibility(self) -> None:
+        """仅在存在活跃频道时显示悬浮窗；首次变为可见时贴靠屏幕右上角。"""
+        if self._shutting_down or self._quitting:
+            return
+        if self.controller.active_channel is not None:
+            if not self.overlay.isVisible():
+                self.overlay.show()
+                if not self.overlay._user_moved:
+                    self.overlay.position_top_right()
+        else:
+            if self.overlay.isVisible():
+                self.overlay.hide()
+
     def _position_windows(self) -> None:
-        self.overlay.position_top_right()
+        overlay_visible = self.overlay.isVisible()
+        if overlay_visible:
+            self.overlay.position_top_right()
         screen = QGuiApplication.primaryScreen()
         if screen is None:
             return
         geo = screen.availableGeometry()
         screen_rect = (geo.left(), geo.top(), geo.width(), geo.height())
-        ov_rect = self.overlay.float_rect()
+        ov_rect = self.overlay.float_rect() if overlay_visible else None
         x, y, w, h = compute_panel_geometry(
             screen_rect,
             ov_rect,
@@ -358,7 +373,7 @@ class ViewerApp(QObject):
             self._tray.show()
 
         self._refresh_all_views()
-        self.overlay.show()
+        self._sync_overlay_visibility()
         self.panel.show()
         self._position_windows()
         self._sync_tray_menu()
@@ -687,6 +702,7 @@ class ViewerApp(QObject):
         if panel_active:
             snaps = self.controller.get_snapshots()
             self.panel.set_channels(snaps, self.controller.active_idx)
+        self._sync_overlay_visibility()
         active = self.controller.active_channel
         if active is None:
             self.overlay.show_text("请先在控制面板加入一个房间")
