@@ -104,6 +104,10 @@ class SeqCounter:
             return out
 
 
+def pack_raw_ctrl(payload: bytes | memoryview) -> bytes:
+    return _pack(MSG_CTRL, b"", payload)
+
+
 def pack_msg(obj: dict[str, Any]) -> bytes:
     text = json.dumps(obj, ensure_ascii=False)
     # 对端文本里的游离代理位不应打断广播。
@@ -111,7 +115,7 @@ def pack_msg(obj: dict[str, Any]) -> bytes:
         data = text.encode("utf-8")
     except UnicodeEncodeError:
         data = text.encode("utf-8", "replace")
-    return _pack(MSG_CTRL, b"", data)
+    return pack_raw_ctrl(data)
 
 
 def send_msg(sock: socket.socket, obj: dict[str, Any]) -> None:

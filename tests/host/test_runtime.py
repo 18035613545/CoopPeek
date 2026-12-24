@@ -2,16 +2,18 @@
 """HostRuntime 状态快照、合并广播、连接限额与采源热切换测试。"""
 
 import copy
+import json
 import socket
 import threading
 import time
 import unittest
 from unittest.mock import patch
 
-from cooppeek.core.constants import DEFAULT_CONFIG
+from cooppeek.core.constants import DEFAULT_CONFIG, MSG_CTRL
 from cooppeek.host.client import ClientInfo, client_sender_loop
 from cooppeek.host.runtime import AuthRateLimiter, HostRuntime
-from cooppeek.protocol.framing import recv_msg
+from cooppeek.protocol import messages as protocol_messages
+from cooppeek.protocol.framing import RecvBuffer, recv_msg
 from cooppeek.protocol.messages import Act, parse_room_state
 
 
@@ -75,8 +77,8 @@ class TestHostRuntime(unittest.TestCase):
             rt.clients[s2] = info2
 
         with (
-            patch.object(info1, "send_ctrl", return_value=None),
-            patch.object(info2, "send_ctrl", return_value=None),
+            patch.object(info1, "send_raw_sync", return_value=None),
+            patch.object(info2, "send_raw_sync", return_value=None),
         ):
             sid = rt.register_sharer(info1)
             self.assertTrue(sid.startswith("peer:"))
@@ -109,8 +111,8 @@ class TestHostRuntime(unittest.TestCase):
             rt.clients[s2] = info2
 
         with (
-            patch.object(info1, "send_ctrl", return_value=None),
-            patch.object(info2, "send_ctrl", return_value=None),
+            patch.object(info1, "send_raw_sync", return_value=None),
+            patch.object(info2, "send_raw_sync", return_value=None),
         ):
             sid1 = rt.register_sharer(info1)
             self.assertEqual(rt.get_sharer(sid1), (s1, info1))
@@ -144,10 +146,17 @@ class TestHostRuntime(unittest.TestCase):
 
         sent: list[dict] = []
 
-        def _fake_ctrl(_sock: socket.socket, obj: dict, send_timeout: float = 2.0) -> None:
-            sent.append(obj)
+        def _fake_raw(_sock: socket.socket, frame: bytes, send_timeout: float = 2.0) -> None:
+            buf = RecvBuffer()
+            buf.extend(frame)
+            item = buf.pop()
+            self.assertIsNotNone(item)
+            assert item is not None
+            kind, payload, _raw = item
+            self.assertEqual(kind, MSG_CTRL)
+            sent.append(json.loads(bytes(payload).decode("utf-8")))
 
-        with patch.object(info1, "send_ctrl", side_effect=_fake_ctrl):
+        with patch.object(info1, "send_raw_sync", side_effect=_fake_raw):
             threads = [threading.Thread(target=rt.broadcast_room_state) for _ in range(8)]
             for th in threads:
                 th.start()
@@ -157,6 +166,68 @@ class TestHostRuntime(unittest.TestCase):
         self.assertGreaterEqual(len(sent), 1)
         self.assertEqual(sent[-1]["action"], "room_state")
         self.assertEqual(sent[-1]["self_id"], "viewer:3")
+
+    def test_broadcast_room_state_preserializes_members_once_per_broadcast(self) -> None:
+        rt = self._make_runtime()
+        rt.cfg["host"]["room_name"] = "squad-room"
+
+        # 空房间跳过成员表序列化
+        with patch.object(
+            protocol_messages, "_build_member_rows", wraps=protocol_messages._build_member_rows
+        ) as build_rows:
+            rt.broadcast_room_state()
+            self.assertEqual(build_rows.call_count, 0)
+
+        pairs: list[tuple[socket.socket, ClientInfo]] = []
+        for idx, mid in enumerate(("viewer:1", "viewer:2", "peer:1")):
+            s, c = socket.socketpair()
+            self.addCleanup(s.close)
+            self.addCleanup(c.close)
+            info = ClientInfo(("127.0.0.1", 5200 + idx), username=f"user-{idx}")
+            if mid.startswith("peer:"):
+                info.share_id = mid
+            else:
+                info.viewer_id = mid
+            pairs.append((s, info))
+        with rt.clients_lock:
+            for s, info in pairs:
+                rt.clients[s] = info
+
+        sent_by_id: dict[str, dict] = {}
+
+        def _capture(member_id: str):
+            def _fake_raw(_sock: socket.socket, frame: bytes, send_timeout: float = 2.0) -> None:
+                buf = RecvBuffer()
+                buf.extend(frame)
+                item = buf.pop()
+                self.assertIsNotNone(item)
+                assert item is not None
+                kind, payload, _raw = item
+                self.assertEqual(kind, MSG_CTRL)
+                sent_by_id[member_id] = json.loads(bytes(payload).decode("utf-8"))
+
+            return _fake_raw
+
+        with (
+            patch.object(
+                protocol_messages, "_build_member_rows", wraps=protocol_messages._build_member_rows
+            ) as build_rows,
+            patch.object(pairs[0][1], "send_raw_sync", side_effect=_capture("viewer:1")),
+            patch.object(pairs[1][1], "send_raw_sync", side_effect=_capture("viewer:2")),
+            patch.object(pairs[2][1], "send_raw_sync", side_effect=_capture("peer:1")),
+        ):
+            rt.broadcast_room_state()
+            self.assertEqual(build_rows.call_count, 1)
+
+        self.assertEqual(set(sent_by_id.keys()), {"viewer:1", "viewer:2", "peer:1"})
+        for mid, msg in sent_by_id.items():
+            state = parse_room_state(msg)
+            self.assertIsNotNone(state)
+            assert state is not None
+            self.assertEqual(state.room_name, "squad-room")
+            self.assertEqual(state.self_id, mid)
+            self.assertEqual({m.id for m in state.members}, {"viewer:1", "viewer:2", "peer:1"})
+            self.assertEqual([m.id for m in state.members if m.is_self], [mid])
 
     def test_broadcast_room_state_does_not_block_healthy_clients_when_one_stalls(self) -> None:
         rt = self._make_runtime()
@@ -189,7 +260,7 @@ class TestHostRuntime(unittest.TestCase):
         stalled_entered = threading.Event()
         release_stalled = threading.Event()
 
-        def _stalled_send_ctrl(_sock: socket.socket, _obj: dict, send_timeout: float = 2.0) -> None:
+        def _stalled_send_raw(_sock: socket.socket, _frame: bytes, send_timeout: float = 2.0) -> None:
             stalled_entered.set()
             release_stalled.wait(timeout=2.0)
             raise OSError("stalled socket write timed out")
@@ -210,7 +281,7 @@ class TestHostRuntime(unittest.TestCase):
                 )
             )
 
-        with patch.object(stalled_info, "send_ctrl", side_effect=_stalled_send_ctrl):
+        with patch.object(stalled_info, "send_raw_sync", side_effect=_stalled_send_raw):
             for th in sender_threads:
                 th.start()
             try:
