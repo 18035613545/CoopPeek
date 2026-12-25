@@ -735,6 +735,303 @@ class TestChannelUnit(unittest.TestCase):
         max_len = max((len(r) for r in received), default=0)
         self.assertLessEqual(max_len, MAX_USERNAME_LEN)
 
+    def _start_tls_mock_host(
+        self,
+        handler: Any,
+    ) -> tuple[int, str, threading.Thread]:
+        """启动一个带强制 TLS 1.3 与 CP03 匿名鉴权的本地回环测试服务端。"""
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        self.addCleanup(srv.close)
+        port = srv.getsockname()[1]
+
+        cert_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(cert_tmp.cleanup)
+        cert_path, key_path, cert_fp = ensure_host_certificate(cert_tmp.name)
+        srv_ssl_ctx = build_server_ssl_context(cert_path, key_path)
+
+        def _serve() -> None:
+            raw_conn, _ = srv.accept()
+            conn: socket.socket = raw_conn
+            try:
+                conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                conn = wrap_server_socket(raw_conn, srv_ssl_ctx, timeout=3.0)
+                conn.settimeout(3.0)
+                server_handshake(conn, deadline=time.monotonic() + 3.0)
+                recv_msg(conn, deadline=time.monotonic() + 3.0)
+                send_msg(conn, {"ok": True})
+                handler(conn)
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+        th = threading.Thread(target=_serve, daemon=True)
+        th.start()
+        return port, cert_fp, th
+
+    def test_tls13_video_burst_batches_20_frames_and_triggers_backlog(self) -> None:
+        """20 条 4 KiB MSG_VIDEO TLS 1.3 突发帧应合并为 1 批、触发积压追新且仅转码一次。"""
+        stop_srv = threading.Event()
+        self.addCleanup(stop_srv.set)
+        burst_ready = threading.Event()
+
+        def _handler(conn: socket.socket) -> None:
+            # 紧随认证通过包连续写出 20 条独立 TLS 1.3 记录，确保进入 message_pump 时已全部排队。
+            now_us = time.time_ns() // 1000
+            payload = b"V" * 4096
+            for seq in range(1, 21):
+                conn.sendall(
+                    pack_video(
+                        payload,
+                        ts=now_us + seq * 1000,
+                        keyframe=(seq == 1),
+                        seq=seq,
+                    )
+                )
+            burst_ready.set()
+            stop_srv.wait(timeout=3.0)
+
+        port, cert_fp, th = self._start_tls_mock_host(_handler)
+        owner = _FakeOwner()
+        ch = Channel(
+            "TLS视频突发",
+            "127.0.0.1:%d" % port,
+            owner=owner,
+            auto_start=False,
+            cert_fp=cert_fp,
+        )
+        self.addCleanup(ch.stop)
+
+        bgr_calls = 0
+        decode_calls = 0
+        batch_sizes: list[int] = []
+        resync_after_check: list[bool] = []
+        batch_done = threading.Event()
+
+        class _StubDecoder:
+            available = True
+            needs_keyframe = False
+
+            def set_codec(self, _codec: int) -> None:
+                pass
+
+            def reset(self) -> None:
+                pass
+
+            def close(self) -> None:
+                pass
+
+            def clear_needs_keyframe(self) -> None:
+                self.needs_keyframe = False
+
+            def decode(self, _nal: bytes, convert_to_bgr: bool = True) -> list[Any]:
+                nonlocal decode_calls
+                decode_calls += 1
+                assert not convert_to_bgr
+                return [object()]
+
+            def frame_to_bgr(self, _frame: Any) -> Any:
+                nonlocal bgr_calls
+                bgr_calls += 1
+                batch_done.set()
+                return np.zeros((16, 16, 3), dtype=np.uint8)
+
+        ch._decoder = _StubDecoder()  # type: ignore[assignment]
+        orig_check = ch._check_backlog
+
+        def _spy_check(sock: socket.socket, batch: list[VideoPacket]) -> None:
+            batch_sizes.append(len(batch))
+            orig_check(sock, batch)
+            resync_after_check.append(ch._resync)
+
+        ch._check_backlog = _spy_check  # type: ignore[method-assign]
+        ch.start()
+
+        self.assertTrue(burst_ready.wait(timeout=3.0))
+        self.assertTrue(batch_done.wait(timeout=3.0))
+        stop_srv.set()
+        ch.stop()
+        th.join(timeout=2.0)
+
+        self.assertEqual(batch_sizes, [20])
+        self.assertEqual(resync_after_check, [True])
+        self.assertEqual(decode_calls, 20)
+        self.assertEqual(bgr_calls, 1)
+
+    def test_tls13_jpeg_burst_batches_20_frames_and_decodes_once(self) -> None:
+        """20 条 4 KiB MSG_FRAME JPEG TLS 1.3 突发帧应合并为 1 批且仅调用 1 次 cv2.imdecode。"""
+        img = np.full((64, 64, 3), 120, dtype=np.uint8)
+        ok, enc = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+        self.assertTrue(ok)
+        raw_jpg = enc.tobytes()
+        # 填充尾部注释字节使单帧体积约 4 KiB，同时保持有效 JPEG 图像可被 cv2.imdecode 解码
+        if len(raw_jpg) < 4096:
+            raw_jpg = raw_jpg + b"\x00" * (4096 - len(raw_jpg))
+
+        stop_srv = threading.Event()
+        self.addCleanup(stop_srv.set)
+        burst_ready = threading.Event()
+
+        def _handler(conn: socket.socket) -> None:
+            now_us = time.time_ns() // 1000
+            for seq in range(1, 21):
+                conn.sendall(pack_frame(raw_jpg, ts=now_us + seq * 1000))
+            burst_ready.set()
+            stop_srv.wait(timeout=3.0)
+
+        port, cert_fp, th = self._start_tls_mock_host(_handler)
+        owner = _FakeOwner()
+        ch = Channel(
+            "TLS-JPEG突发",
+            "127.0.0.1:%d" % port,
+            owner=owner,
+            auto_start=False,
+            cert_fp=cert_fp,
+        )
+        self.addCleanup(ch.stop)
+
+        imdecode_calls = 0
+        orig_imdecode = cv2.imdecode
+        got_frame = threading.Event()
+
+        def _counting_imdecode(buf: Any, flags: int) -> Any:
+            nonlocal imdecode_calls
+            imdecode_calls += 1
+            out = orig_imdecode(buf, flags)
+            got_frame.set()
+            return out
+
+        with patch("cooppeek.viewer.channel.cv2.imdecode", side_effect=_counting_imdecode):
+            ch.start()
+            self.assertTrue(burst_ready.wait(timeout=3.0))
+            self.assertTrue(got_frame.wait(timeout=3.0))
+            time.sleep(0.05)
+            stop_srv.set()
+            ch.stop()
+            th.join(timeout=2.0)
+
+        self.assertEqual(imdecode_calls, 1)
+
+    def test_tls13_concurrent_send_and_receive_drain_stress(self) -> None:
+        """接收端高频 TLS 1.3 排空突发期间，_sender_loop 并发写入不得因 BlockingIOError/SSLWantWriteError 断连。"""
+        import select as _select
+
+        from cooppeek.core.constants import MSG_CTRL, MSG_VIDEO
+        from cooppeek.protocol.framing import RecvBuffer
+
+        stop_srv = threading.Event()
+        self.addCleanup(stop_srv.set)
+        srv_done = threading.Event()
+        srv_received_msgs = 0
+        srv_errors: list[str] = []
+
+        def _handler(conn: socket.socket) -> None:
+            nonlocal srv_received_msgs
+            # 同时收发：服务端连续发送 12 轮 20 帧突发，并并发读取观看端发来的控制帧与上行视频帧
+            reader_stop = threading.Event()
+
+            def _srv_reader() -> None:
+                nonlocal srv_received_msgs
+                rbuf = RecvBuffer()
+                while not reader_stop.is_set() and not stop_srv.is_set():
+                    try:
+                        r, _, _ = _select.select([conn], [], [], 0.05)
+                    except (OSError, ValueError):
+                        break
+                    if not r and getattr(conn, "pending", lambda: 0)() == 0:
+                        continue
+                    try:
+                        chunk = conn.recv(65536)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    rbuf.extend(chunk)
+                    while rbuf.pop() is not None:
+                        srv_received_msgs += 1
+
+            rth = threading.Thread(target=_srv_reader, daemon=True)
+            rth.start()
+            try:
+                payload = b"X" * 4096
+                seq = 1
+                for _burst in range(12):
+                    if stop_srv.is_set():
+                        break
+                    for _ in range(20):
+                        conn.sendall(pack_video(payload, ts=seq, keyframe=(seq == 1), seq=seq))
+                        seq += 1
+                    time.sleep(0.005)
+                srv_done.set()
+                stop_srv.wait(timeout=2.0)
+            except OSError as exc:
+                srv_errors.append(repr(exc))
+            finally:
+                reader_stop.set()
+                rth.join(timeout=1.0)
+
+        port, cert_fp, th = self._start_tls_mock_host(_handler)
+        owner = _FakeOwner()
+        ch = Channel(
+            "TLS并发压测",
+            "127.0.0.1:%d" % port,
+            owner=owner,
+            auto_start=False,
+            cert_fp=cert_fp,
+        )
+        self.addCleanup(ch.stop)
+
+        received_frames = 0
+        all_rx = threading.Event()
+
+        def _noop_decode(_sock: socket.socket, batch: list[VideoPacket]) -> None:
+            nonlocal received_frames
+            received_frames += len(batch)
+            if received_frames >= 240:
+                all_rx.set()
+
+        ch._decode_video_batch = _noop_decode  # type: ignore[method-assign]
+        ch._check_backlog = lambda _sock, _batch: None  # type: ignore[method-assign]
+        ch.start()
+
+        # 等待建连进入 receiving，随后并发通过 _sender_loop 推送控制消息与 16 KiB 视频帧
+        wait_deadline = time.monotonic() + 3.0
+        while ch.status != "receiving" and time.monotonic() < wait_deadline:
+            time.sleep(0.01)
+        self.assertEqual(ch.status, "receiving")
+        sock = ch._active_sock
+        self.assertIsNotNone(sock)
+        assert sock is not None
+
+        upload_frame = pack_video(b"U" * 16384, keyframe=True, seq=1)
+        send_errors: list[str] = []
+        for i in range(40):
+            try:
+                ch._send_locked(sock, {"action": Act.PING.value, "t": i + 1})
+                ch._enqueue_video(sock, upload_frame)
+            except OSError as exc:
+                send_errors.append(repr(exc))
+                break
+            time.sleep(0.002)
+
+        self.assertTrue(srv_done.wait(timeout=4.0))
+        self.assertTrue(all_rx.wait(timeout=4.0))
+        self.assertEqual(send_errors, [])
+        self.assertEqual(srv_errors, [])
+        self.assertEqual(ch.status, "receiving")
+        self.assertTrue(ch._sender_active)
+
+        stop_srv.set()
+        ch.stop()
+        th.join(timeout=2.0)
+
+        self.assertGreaterEqual(received_frames, 240)
+        self.assertGreaterEqual(srv_received_msgs, 20)
+        _ = (MSG_CTRL, MSG_VIDEO)
+
 
 if __name__ == "__main__":
     unittest.main()
