@@ -14,10 +14,11 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from cooppeek.core.config import load_config
 from cooppeek.core.constants import DEFAULT_CONFIG
+from cooppeek.core.win32 import restrict_file_to_current_user as real_restrict_file
 from cooppeek.host.runtime import HostRuntime
 from cooppeek.host.server import _accept_loop, bind_listener, handle_client, start_tunnel_selfcheck
 from cooppeek.protocol.auth import AccountStore
@@ -127,6 +128,87 @@ class TestTlsCertAndPinning(unittest.TestCase):
             _cert3, _key3, fp3 = ensure_host_certificate(tmp)
             self.assertEqual(len(fp3), 64)
             self.assertNotEqual(fp3, fp1)
+
+    def test_host_key_restricts_temp_before_write_and_final_key_but_not_cert(self) -> None:
+        """私钥须在写入前先收紧临时文件权限，替换后与复用校验时亦收紧 host.key，且不影响 host.crt。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            recorded: list[tuple[str, int]] = []
+
+            def _record_and_restrict(path: str) -> bool:
+                recorded.append((path, os.path.getsize(path)))
+                return real_restrict_file(path)
+
+            with patch(
+                "cooppeek.protocol.tls.restrict_file_to_current_user",
+                side_effect=_record_and_restrict,
+            ):
+                cert_path, key_path, fp1 = ensure_host_certificate(tmp)
+
+            self.assertEqual(len(recorded), 2)
+            tmp_call_path, tmp_size_at_call = recorded[0]
+            final_call_path, final_size_at_call = recorded[1]
+            self.assertTrue(tmp_call_path.startswith(key_path + "."))
+            self.assertTrue(tmp_call_path.endswith(".tmp"))
+            self.assertEqual(tmp_size_at_call, 0)
+            self.assertEqual(final_call_path, key_path)
+            self.assertGreater(final_size_at_call, 0)
+            for call_path, _ in recorded:
+                self.assertNotIn(os.path.basename(cert_path), os.path.basename(call_path))
+            if sys.platform != "win32":
+                self.assertEqual(stat.S_IMODE(os.stat(key_path).st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE(os.stat(cert_path).st_mode), 0o644)
+
+            # 再次调用复用已有证书时，须对既有 host.key 再次收紧权限
+            recorded.clear()
+            with patch(
+                "cooppeek.protocol.tls.restrict_file_to_current_user",
+                side_effect=_record_and_restrict,
+            ):
+                cert2, key2, fp2 = ensure_host_certificate(tmp)
+            self.assertEqual((cert2, key2, fp2), (cert_path, key_path, fp1))
+            self.assertEqual([p for p, _ in recorded], [key_path])
+
+    def test_host_key_acl_failure_fails_closed_and_cleans_temp_file(self) -> None:
+        """临时文件或最终密钥路径 ACL 收紧失败时须 fail-closed 抛 OSError 且不残留 .tmp 文件。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            with (
+                patch("cooppeek.protocol.tls.restrict_file_to_current_user", return_value=False),
+                self.assertRaises(OSError),
+            ):
+                ensure_host_certificate(tmp)
+            remaining = os.listdir(tmp)
+            self.assertFalse(any(name.endswith(".tmp") for name in remaining), remaining)
+            self.assertNotIn("host.key", remaining)
+            self.assertNotIn("host.crt", remaining)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with (
+                patch(
+                    "cooppeek.protocol.tls.restrict_file_to_current_user",
+                    side_effect=[True, False],
+                ),
+                self.assertRaises(OSError),
+            ):
+                ensure_host_certificate(tmp)
+            remaining = os.listdir(tmp)
+            self.assertFalse(any(name.endswith(".tmp") for name in remaining), remaining)
+            self.assertNotIn("host.crt", remaining)
+
+    def test_existing_cert_valid_logs_warning_when_key_acl_tightening_fails(self) -> None:
+        """既有证书有效但收紧 host.key ACL 失败时记录告警且不轮换已有指纹。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            cert1, key1, fp1 = ensure_host_certificate(tmp)
+            logger = Mock()
+            with (
+                patch(
+                    "cooppeek.protocol.tls.restrict_file_to_current_user", return_value=False
+                ) as mock_restrict,
+                patch("cooppeek.protocol.tls.get_logger", return_value=logger),
+            ):
+                cert2, key2, fp2 = ensure_host_certificate(tmp)
+            self.assertEqual((cert2, key2, fp2), (cert1, key1, fp1))
+            mock_restrict.assert_called_once_with(key1)
+            logger.warning.assert_called_once()
 
     def test_tls13_handshake_pinning_and_mismatch_rejection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
