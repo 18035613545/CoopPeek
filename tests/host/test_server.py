@@ -28,6 +28,7 @@ from cooppeek.core.constants import (
 from cooppeek.host.client import FEEDBACK_MIN_INTERVAL_S, ClientInfo, client_sender_loop
 from cooppeek.host.runtime import HostRuntime
 from cooppeek.host.server import (
+    _LOCAL_KEY_COOLDOWN_S,
     _accept_loop,
     _auth_required_phase,
     _capture_loop,
@@ -39,6 +40,7 @@ from cooppeek.host.server import (
     _forward_feedback_to_peer,
     _fps_from_window,
     _perf_tick,
+    _request_local_keyframe,
     _send_auth_result,
     _send_loop,
     _worst_local_feedback,
@@ -58,6 +60,7 @@ from cooppeek.media.pipeline import EncodedFrame, FrameEncoder, PipelineParams
 from cooppeek.protocol.auth import AccountStore, b64d, b64e, challenge_mac, derive_dk
 from cooppeek.protocol.framing import (
     client_handshake,
+    pack_frame,
     pack_video,
     peek_video_header,
     recv_msg,
@@ -1329,6 +1332,176 @@ class TestServerAuthAndRouting(unittest.TestCase):
         self.assertEqual(rt.get_sharer(share_id2), (None, None))
         for hi in healthy_infos:
             self.assertEqual(hi.watch_source, "local")
+
+    def test_route_frame_coalesces_local_drops_through_request_local_keyframe(self) -> None:
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["host"]["auth"]["required"] = False
+        rt = HostRuntime(cfg, accounts=None)
+        self.addCleanup(rt.shutdown)
+
+        slow_pairs = [socket.socketpair() for _ in range(3)]
+        healthy_pairs = [socket.socketpair() for _ in range(2)]
+        for s, c in slow_pairs + healthy_pairs:
+            self.addCleanup(s.close)
+            self.addCleanup(c.close)
+
+        slow_infos: list[ClientInfo] = []
+        healthy_infos: list[ClientInfo] = []
+        with rt.clients_lock:
+            for idx, (ss, _sc) in enumerate(slow_pairs):
+                si = ClientInfo(("127.0.0.1", 5300 + idx), username=f"slow-{idx}")
+                si.watch_source = "local"
+                si.sender_active = True
+                si.need_key = False
+                si.enqueue_frame(pack_video(b"stale", keyframe=False, seq=1))
+                rt.clients[ss] = si
+                slow_infos.append(si)
+            for idx, (hs, _hc) in enumerate(healthy_pairs):
+                hi = ClientInfo(("127.0.0.1", 5310 + idx), username=f"healthy-{idx}")
+                hi.watch_source = "local"
+                hi.sender_active = True
+                hi.need_key = False
+                rt.clients[hs] = hi
+                healthy_infos.append(hi)
+
+        rt.force_key = False
+        rt.raw_evt.clear()
+        clock = [100.0]
+
+        clients_lock_held_in_req: list[bool] = []
+        clients_lock_held_in_enqueue: list[bool] = []
+
+        def _spy_request_local_keyframe(runtime: HostRuntime) -> bool:
+            acquired = runtime.clients_lock.acquire(blocking=False)
+            if acquired:
+                runtime.clients_lock.release()
+            clients_lock_held_in_req.append(not acquired)
+            return _request_local_keyframe(runtime)
+
+        orig_enqueue = slow_infos[0].enqueue_frame
+
+        def _spy_enqueue(frame: bytes) -> bool:
+            acquired = rt.clients_lock.acquire(blocking=False)
+            if acquired:
+                rt.clients_lock.release()
+            clients_lock_held_in_enqueue.append(not acquired)
+            return orig_enqueue(frame)
+
+        with (
+            patch("cooppeek.host.server.time.monotonic", side_effect=lambda: clock[0]),
+            patch(
+                "cooppeek.host.server._request_local_keyframe",
+                side_effect=_spy_request_local_keyframe,
+            ) as mock_req_key,
+            patch.object(rt.raw_evt, "set", wraps=rt.raw_evt.set) as spy_raw_set,
+            patch.object(slow_infos[0], "enqueue_frame", side_effect=_spy_enqueue),
+        ):
+            # 1) 三个慢观众在同一广播轮次同时丢帧：须合并为单次 _request_local_keyframe 调用
+            delta1 = pack_video(b"delta-1", keyframe=False, seq=2)
+            delivered = route_frame(rt, "local", delta1, is_key=False)
+            self.assertEqual(delivered, 5)
+            self.assertEqual(mock_req_key.call_count, 1)
+            self.assertEqual(spy_raw_set.call_count, 1)
+            self.assertTrue(rt.force_key)
+            self.assertTrue(rt.raw_evt.is_set())
+            self.assertEqual(clients_lock_held_in_req, [False])
+            self.assertEqual(clients_lock_held_in_enqueue, [False])
+            for si in slow_infos:
+                self.assertTrue(si.need_key)
+            for hi in healthy_infos:
+                self.assertFalse(hi.need_key)
+                self.assertEqual(hi.send_queue.get_nowait(), delta1)
+
+            # 模拟编码线程消费掉本次 force_key
+            with rt.slot_lock:
+                rt.force_key = False
+            rt.raw_evt.clear()
+
+            # 2) 冷却期内后续非关键帧：已置 need_key 的慢观众应跳过投递
+            clock[0] += 0.2
+            delta2 = pack_video(b"delta-2", keyframe=False, seq=3)
+            delivered2 = route_frame(rt, "local", delta2, is_key=False)
+            self.assertEqual(delivered2, 2)
+            self.assertEqual(mock_req_key.call_count, 1)
+            self.assertEqual(spy_raw_set.call_count, 1)
+            self.assertFalse(rt.force_key)
+            for hi in healthy_infos:
+                self.assertEqual(hi.send_queue.get_nowait(), delta2)
+
+            # 3) 冷却期内又有新观众丢帧：走 _request_local_keyframe 但被 0.5s 冷却拦截，不唤醒编码器
+            clock[0] += 0.1
+            healthy_infos[0].enqueue_frame(pack_video(b"stale-h0", keyframe=False, seq=4))
+            delta3 = pack_video(b"delta-3", keyframe=False, seq=5)
+            delivered3 = route_frame(rt, "local", delta3, is_key=False)
+            self.assertEqual(delivered3, 2)
+            self.assertEqual(mock_req_key.call_count, 2)
+            self.assertEqual(spy_raw_set.call_count, 1)
+            self.assertFalse(rt.force_key)
+            self.assertFalse(rt.raw_evt.is_set())
+            self.assertTrue(healthy_infos[0].need_key)
+            self.assertFalse(healthy_infos[1].need_key)
+            self.assertEqual(healthy_infos[1].send_queue.get_nowait(), delta3)
+
+            # 4) 超过 _LOCAL_KEY_COOLDOWN_S 后再发生丢帧：允许再次请求关键帧
+            clock[0] += _LOCAL_KEY_COOLDOWN_S
+            healthy_infos[1].enqueue_frame(pack_video(b"stale-h1", keyframe=False, seq=6))
+            delta4 = pack_video(b"delta-4", keyframe=False, seq=7)
+            delivered4 = route_frame(rt, "local", delta4, is_key=False)
+            self.assertEqual(delivered4, 1)
+            self.assertEqual(mock_req_key.call_count, 3)
+            self.assertEqual(spy_raw_set.call_count, 2)
+            self.assertTrue(rt.force_key)
+            self.assertTrue(rt.raw_evt.is_set())
+            self.assertTrue(healthy_infos[1].need_key)
+
+            # 5) 关键帧到达后清除全部观众的 need_key，后续增量帧恢复投递
+            for info in slow_infos + healthy_infos:
+                while not info.send_queue.empty():
+                    info.send_queue.get_nowait()
+            key_pkt = pack_video(b"idr", keyframe=True, seq=8)
+            self.assertEqual(route_frame(rt, "local", key_pkt, is_key=True), 5)
+            for info in slow_infos + healthy_infos:
+                self.assertFalse(info.need_key)
+                self.assertEqual(info.send_queue.get_nowait(), key_pkt)
+            delta5 = pack_video(b"delta-5", keyframe=False, seq=9)
+            self.assertEqual(route_frame(rt, "local", delta5, is_key=False), 5)
+
+    def test_route_frame_local_drop_semantics_unchanged_for_jpeg_and_keyframe(self) -> None:
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["host"]["auth"]["required"] = False
+        rt = HostRuntime(cfg, accounts=None)
+        self.addCleanup(rt.shutdown)
+
+        s, c = socket.socketpair()
+        self.addCleanup(s.close)
+        self.addCleanup(c.close)
+
+        slow_info = ClientInfo(("127.0.0.1", 5320), username="slow-local")
+        slow_info.watch_source = "local"
+        slow_info.sender_active = True
+        slow_info.need_key = False
+        with rt.clients_lock:
+            rt.clients[s] = slow_info
+
+        rt.force_key = False
+        rt.raw_evt.clear()
+        with patch(
+            "cooppeek.host.server._request_local_keyframe", wraps=_request_local_keyframe
+        ) as mock_req_key:
+            slow_info.enqueue_frame(pack_frame(b"old-jpeg", 1))
+            jpeg_pkt = pack_frame(b"new-jpeg", 2)
+            self.assertEqual(route_frame(rt, "local", jpeg_pkt, is_jpeg=True), 1)
+            self.assertFalse(slow_info.need_key)
+            self.assertEqual(mock_req_key.call_count, 0)
+            self.assertFalse(rt.force_key)
+            self.assertFalse(rt.raw_evt.is_set())
+
+            key_pkt = pack_video(b"new-idr", keyframe=True, seq=3)
+            self.assertEqual(route_frame(rt, "local", key_pkt, is_key=True), 1)
+            self.assertFalse(slow_info.need_key)
+            self.assertEqual(mock_req_key.call_count, 0)
+            self.assertFalse(rt.force_key)
+            self.assertFalse(rt.raw_evt.is_set())
 
     def test_perf_tick_prefers_scale_down_when_decode_bound(self) -> None:
         cfg = copy.deepcopy(DEFAULT_CONFIG)
