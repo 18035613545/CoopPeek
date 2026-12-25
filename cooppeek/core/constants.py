@@ -66,7 +66,14 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "fps": 30,
         "jpeg_quality": 80,
         "scale": 1.0,
-        "capture": {"monitor": 1, "region": None, "backend": "dxgi"},
+        "capture": {
+            "mode": "monitor",
+            "monitor": 1,
+            "region": None,
+            "backend": "dxgi",
+            "window_hwnd": 0,
+            "window_title": "",
+        },
         "net": {
             "sndbuf_kb": 1024,
             "rcvbuf_kb": 2048,
@@ -128,5 +135,15 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "ping_interval_s": 2.0,
         "feedback_interval_s": 3.0,
         "reconnect": {"base_s": 1.0, "max_s": 30.0, "factor": 2.0},
+        "share": {
+            "source_type": "monitor",
+            "monitor": 1,
+            "window_hwnd": 0,
+            "window_title": "",
+            "backend": "mss",
+            "fps": 30,
+            "target_width": 1280,
+            "bitrate_kbps": 2500,
+        },
     },
 }

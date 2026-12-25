@@ -18,6 +18,7 @@ from PySide6.QtWidgets import QApplication
 from cooppeek.core.constants import DEFAULT_CONFIG
 from cooppeek.protocol.messages import RoomMember
 from cooppeek.ui.share_controller import ShareInviteManager
+from cooppeek.ui.share_picker import ShareSelection
 from cooppeek.ui.viewer_app import ViewerApp
 from cooppeek.ui.viewer_panel import ViewerPanelWindow
 from cooppeek.ui.widgets import get_announcer
@@ -171,9 +172,14 @@ class TestShareControllerAndInvites(unittest.TestCase):
         active._cap_event.clear()
 
         # 真实调用 Channel.set_share（内部等待 _cap_event.wait(timeout=2.0)），验证主线程不阻塞
-        t0 = time.perf_counter()
-        vapp._on_toggle_share(True)
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        with patch.object(
+            vapp,
+            "_open_share_picker",
+            return_value=ShareSelection(source_type="monitor", monitor=1),
+        ):
+            t0 = time.perf_counter()
+            vapp._on_toggle_share(True)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
         self.assertLess(elapsed_ms, 50.0, "主线程被阻塞 %.2fms（应 < 50ms）" % elapsed_ms)
 
         # 立即进入待确认状态并禁用按钮防止重复点击
@@ -211,7 +217,12 @@ class TestShareControllerAndInvites(unittest.TestCase):
             return True, "已开始共享屏幕"
 
         ch0.set_share = _slow_share  # type: ignore[method-assign]
-        vapp._on_toggle_share(True)
+        with patch.object(
+            vapp,
+            "_open_share_picker",
+            return_value=ShareSelection(source_type="monitor", monitor=1),
+        ):
+            vapp._on_toggle_share(True)
         self.assertTrue(started.wait(timeout=1.0))
         self.assertTrue(vapp.panel._share_pending)
 
@@ -485,7 +496,12 @@ class TestShareControllerAndInvites(unittest.TestCase):
             vapp._show_share_invite(ch1, "队友B")
 
         self.assertEqual(vapp.panel.invite_banner.pending_count(), 1)
-        vapp.panel.invite_banner.accept_btn.click()
+        with patch.object(
+            vapp,
+            "_open_share_picker",
+            return_value=ShareSelection(source_type="monitor", monitor=1),
+        ):
+            vapp.panel.invite_banner.accept_btn.click()
         self.assertTrue(
             _pump_until(
                 lambda: ch1.set_share.call_count == 1 and not vapp._share_controller.has_in_flight()

@@ -197,3 +197,92 @@ class ShareSessionTests(unittest.TestCase):
         dead_cap.close.assert_called_once()
         rebuilt_cap.close.assert_called_once()
         self.assertIn(0.5, dead_sleeps)
+
+    def test_viewer_share_config_isolated_from_host_defaults_and_passes_window_hwnd(self) -> None:
+        sock = _FakeSock()
+        cfg = {
+            "host": {
+                "fps": 60,
+                "capture": {"backend": "dxgi", "monitor": 2, "window_hwnd": 0},
+                "codec": {"encoder": "nvenc", "target_width": 1920, "bitrate_kbps": 6000},
+            },
+            "viewer": {
+                "share": {
+                    "source_type": "window",
+                    "monitor": 1,
+                    "window_hwnd": 4242,
+                    "window_title": "Hollow Knight",
+                    "backend": "mss",
+                    "fps": 30,
+                    "target_width": 1280,
+                }
+            },
+        }
+        sess = ScreenShareSession(sock, threading.Lock(), cfg, "peer-win")
+        self.assertEqual(sess._fps, 30)
+        self.assertEqual(sess._target_width, 1280)
+        self.assertEqual(sess._backend, "mss")
+        self.assertEqual(sess._monitor, 1)
+        self.assertEqual(sess._window_hwnd, 4242)
+        self.assertEqual(sess._window_title, "Hollow Knight")
+        # 宿主机配置原封不动
+        self.assertEqual(cfg["host"]["fps"], 60)
+        self.assertEqual(cfg["host"]["capture"]["monitor"], 2)
+
+        fake_src = MagicMock()
+        fake_src.working.return_value = False
+        with patch.object(share, "CaptureSource", return_value=fake_src) as ctor:
+            sess._run()
+        args, kwargs = ctor.call_args
+        self.assertEqual(args[0], "mss")
+        self.assertEqual(kwargs["window_hwnd"], 4242)
+
+    def test_tracked_window_minimized_pauses_and_closed_exits_with_actionable_reason(self) -> None:
+        sock = _FakeSock()
+        share_cfg = {
+            "source_type": "window",
+            "monitor": 1,
+            "window_hwnd": 7777,
+            "window_title": "Valorant",
+            "backend": "mss",
+            "fps": 30,
+            "target_width": 1280,
+        }
+        sess = ScreenShareSession(sock, threading.Lock(), {}, "peer-track", share_config=share_cfg)
+
+        states = iter(
+            [
+                ("minimized", "目标窗口已最小化，画面暂时冻结"),
+                ("closed", "共享窗口已关闭，请重新选择共享源"),
+            ]
+        )
+        observed_statuses: list[str] = []
+
+        fake_src = MagicMock()
+        fake_src.working.return_value = True
+        fake_src.effective.return_value = "mss"
+
+        def _next_grab() -> None:
+            st, msg = next(states)
+            fake_src.window_state = st
+            fake_src.window_status_message = msg
+            if st == "minimized":
+                observed_statuses.append(msg)
+            return None
+
+        fake_src.grab.side_effect = _next_grab
+        fake_src.window_state = "ok"
+        fake_src.window_status_message = ""
+
+        with (
+            patch.object(share, "CaptureSource", return_value=fake_src),
+            patch.object(share.time, "sleep", return_value=None),
+        ):
+            sess._run()
+
+        self.assertEqual(observed_statuses, ["目标窗口已最小化，画面暂时冻结"])
+        self.assertEqual(sess.window_state, "closed")
+        self.assertIsNotNone(sess.exit_reason)
+        assert sess.exit_reason is not None
+        self.assertIn("已关闭", sess.exit_reason)
+        self.assertIn("重新选择", sess.exit_reason)
