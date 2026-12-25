@@ -31,6 +31,7 @@ AUTH_TIMEOUT_MIN_S = 15
 MAX_PENDING_AUTH_PER_IP = 2
 MAX_USERNAME_LEN = 32
 REGISTER_POLICIES = ("open", "bootstrap", "closed")
+CONNECTION_MODES = ("local", "lan", "frp")
 
 ROOM_MEMBER_NAME_MAX = 64
 ROOM_MAX_MEMBERS = 1024
@@ -57,6 +58,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "logs": {"level": "info"},
     "update_check": {"enabled": False},
     "host": {
+        "connection_mode": "local",
         "listen_host": "127.0.0.1",
         "port": 5700,
         "room_name": "",

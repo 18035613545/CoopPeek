@@ -49,6 +49,7 @@ _STATUS_COLOR: dict[str, str] = {
     "error": T.STATUS_ERROR,
     "offline": T.STATUS_OFFLINE,
     "disconnected": T.STATUS_OFFLINE,
+    "local": T.STATUS_OFFLINE,
 }
 
 _STATUS_A11Y_LABEL: dict[str, str] = {
@@ -62,6 +63,7 @@ _STATUS_A11Y_LABEL: dict[str, str] = {
     "error": "状态：错误",
     "offline": "状态：离线",
     "disconnected": "状态：已断开",
+    "local": "状态：仅本机",
 }
 
 _PILL_STYLE: dict[str, tuple[str, str]] = {

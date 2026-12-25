@@ -21,6 +21,7 @@ from cooppeek.core.config import cfg_section, register_policy, safe_float, safe_
 from cooppeek.core.constants import (
     AUTH_TIMEOUT_DEFAULT_S,
     AUTH_TIMEOUT_MIN_S,
+    CONNECTION_MODES,
     FB_MAX_AGE_S,
     FB_STUCK_BACKLOG_MS,
     FB_STUCK_DROP_PCT,
@@ -1057,16 +1058,22 @@ def _is_usable_lan_ipv4(text: str) -> bool:
     return not (ip.is_loopback or ip.is_unspecified or ip.is_link_local or ip.is_multicast)
 
 
-def detect_lan_ipv4() -> str | None:
-    """探测本机可用于局域网连接的非回环 IPv4 地址；无外发数据包。"""
+def detect_lan_ipv4_list() -> list[str]:
+    """探测本机可用于局域网连接的非回环 IPv4 地址列表（优先默认路由与私网地址）；无外发数据包。"""
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def _add(candidate: str) -> None:
+        if candidate not in seen and _is_usable_lan_ipv4(candidate):
+            seen.add(candidate)
+            found.append(candidate)
+
     for probe_ip in ("192.0.2.1", "8.8.8.8"):
         sock: socket.socket | None = None
         try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             sock.connect((probe_ip, 80))
-            candidate = str(sock.getsockname()[0])
-            if _is_usable_lan_ipv4(candidate):
-                return candidate
+            _add(str(sock.getsockname()[0]))
         except OSError:
             pass
         finally:
@@ -1078,17 +1085,50 @@ def detect_lan_ipv4() -> str | None:
     try:
         infos = socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)
     except OSError:
-        return None
-    fallback: str | None = None
+        infos = []
+    private_extra: list[str] = []
+    other_extra: list[str] = []
     for info in infos:
         addr = str(info[4][0])
-        if not _is_usable_lan_ipv4(addr):
+        if addr in seen or not _is_usable_lan_ipv4(addr):
             continue
         if ipaddress.IPv4Address(addr).is_private:
-            return addr
-        if fallback is None:
-            fallback = addr
-    return fallback
+            private_extra.append(addr)
+        else:
+            other_extra.append(addr)
+    for addr in private_extra:
+        _add(addr)
+    if not found:
+        for addr in other_extra:
+            _add(addr)
+    return found
+
+
+def detect_lan_ipv4() -> str | None:
+    """探测本机可用于局域网连接的非回环 IPv4 地址；无外发数据包。"""
+    ips = detect_lan_ipv4_list()
+    return ips[0] if ips else None
+
+
+def normalize_connection_mode(cfg: dict[str, Any]) -> str:
+    """解析连接模式（local / lan / frp）；旧配置无该字段时按监听与 FRP 参数推断。"""
+    host_cfg = cfg_section(cfg, "host")
+    raw_mode = host_cfg.get("connection_mode")
+    if isinstance(raw_mode, str):
+        clean = raw_mode.strip().lower()
+        if clean in CONNECTION_MODES:
+            return clean
+    raw_host = host_cfg.get("listen_host")
+    listen_host = raw_host.strip() if isinstance(raw_host, str) else ""
+    if listen_host in ("0.0.0.0", "::"):
+        return "lan"
+    frp_cfg = cfg_section(host_cfg, "frp")
+    pub = str(frp_cfg.get("public_addr", "") or "").strip()
+    if bool(frp_cfg.get("auto_start", False)):
+        return "frp"
+    if pub and not is_loopback_addr(pub) and not is_private_lan_addr(pub):
+        return "frp"
+    return "local"
 
 
 def listen_target(cfg: dict[str, Any]) -> tuple[str, int, bool]:
@@ -1231,7 +1271,13 @@ def bind_listener(runtime: HostRuntime) -> list[socket.socket] | None:
     return servers
 
 
-def rebind_listener(runtime: HostRuntime, listen_host: str, port: int) -> tuple[bool, str]:
+def rebind_listener(
+    runtime: HostRuntime,
+    listen_host: str,
+    port: int,
+    *,
+    connection_mode: str | None = None,
+) -> tuple[bool, str]:
     """在线重绑监听套接字并持久化配置；关闭旧监听后再绑定，失败时尝试恢复旧监听且不断开已认证客户端。"""
     log = get_logger()
     target_host = (
@@ -1239,6 +1285,11 @@ def rebind_listener(runtime: HostRuntime, listen_host: str, port: int) -> tuple[
     )
     if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
         return False, "监听端口必须在 1~65535 范围内"
+    valid_mode = (
+        connection_mode.strip().lower()
+        if isinstance(connection_mode, str) and connection_mode.strip().lower() in CONNECTION_MODES
+        else None
+    )
 
     backlog = max(16, min(128, runtime.max_clients * 2))
     target_display = "0.0.0.0" if target_host in ("0.0.0.0", "::") else target_host
@@ -1255,6 +1306,8 @@ def rebind_listener(runtime: HostRuntime, listen_host: str, port: int) -> tuple[
             host_cfg = cfg_section(runtime.cfg, "host")
             host_cfg["listen_host"] = target_host
             host_cfg["port"] = port
+            if valid_mode is not None:
+                host_cfg["connection_mode"] = valid_mode
             runtime.cfg["host"] = host_cfg
             save_config(runtime.cfg, "host")
             return True, "当前已监听 %s:%d" % (runtime.bound_addr or target_display, port)
@@ -1306,6 +1359,8 @@ def rebind_listener(runtime: HostRuntime, listen_host: str, port: int) -> tuple[
         host_cfg = cfg_section(runtime.cfg, "host")
         host_cfg["listen_host"] = target_host
         host_cfg["port"] = port
+        if valid_mode is not None:
+            host_cfg["connection_mode"] = valid_mode
         runtime.cfg["host"] = host_cfg
         saved = save_config(runtime.cfg, "host")
         runtime._servers = new_servers

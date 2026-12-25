@@ -53,6 +53,7 @@ class TestHostConsoleLanAndFrp(unittest.TestCase):
         self,
         *,
         listen_host: str = "127.0.0.1",
+        connection_mode: str | None = None,
         port: int | None = None,
         public_addr: str = "",
         room_name: str = "",
@@ -60,6 +61,10 @@ class TestHostConsoleLanAndFrp(unittest.TestCase):
     ) -> tuple[HostRuntime, HostConsoleWindow]:
         cfg = copy.deepcopy(DEFAULT_CONFIG)
         cfg["host"]["listen_host"] = listen_host
+        if connection_mode is not None:
+            cfg["host"]["connection_mode"] = connection_mode
+        elif listen_host in ("0.0.0.0", "::"):
+            cfg["host"]["connection_mode"] = "lan"
         cfg["host"]["port"] = _free_port() if port is None else port
         cfg["host"]["room_name"] = room_name
         cfg["host"]["frp"]["public_addr"] = public_addr
@@ -74,32 +79,75 @@ class TestHostConsoleLanAndFrp(unittest.TestCase):
         self.addCleanup(win.close)
         return rt, win
 
-    def test_overview_lan_toggle_port_rebind_and_lan_ip_fill(self) -> None:
-        rt, win = self._make_console(lan_ip="192.168.1.42")
-        self.assertFalse(win._lan_mode_chk.isChecked())
-        self.assertIn("192.168.1.42", win._lan_ip_lbl.text())
+    @staticmethod
+    def _select_mode(win: HostConsoleWindow, mode: str) -> None:
+        idx = win._conn_mode_combo.findData(mode)
+        assert idx >= 0, f"missing mode {mode}"
+        win._conn_mode_combo.setCurrentIndex(idx)
 
+    def test_overview_connection_mode_rebind_lan_ip_dropdown_and_topbar_badges(self) -> None:
+        rt, win = self._make_console(lan_ip="192.168.1.42")
+        self.assertEqual(win._current_connection_mode(), "local")
+        self.assertTrue(win._lan_helper_frame.isHidden())
+        self.assertTrue(win._frp_helper_frame.isHidden())
+
+        # 默认本机测试模式下，顶栏应显示中性本地状态而非绿色就绪
+        win._on_poll()
+        self.assertEqual(win._srv_dot._state, "local")
+        self.assertIn("仅本机", win._srv_lbl.text())
+
+        # 切换到局域网模式：热重绑 0.0.0.0:<port>、持久化 connection_mode、显示 LAN 候选与防火墙提示
         new_port = _free_port()
-        with patch("cooppeek.host.server.save_config", return_value=True):
+        with (
+            patch("cooppeek.host.server.save_config", return_value=True),
+            patch(
+                "cooppeek.ui.host_console.detect_lan_ipv4_list",
+                return_value=["192.168.1.42", "10.0.0.9"],
+            ),
+        ):
             win._port_spin.setValue(new_port)
-            win._lan_mode_chk.setChecked(True)
-            self.assertTrue(_pump_until(lambda: not win._rebind_in_flight))
+            self._select_mode(win, "lan")
+            self.assertTrue(
+                _pump_until(lambda: not win._rebind_in_flight and not win._lan_probe_in_flight)
+            )
         self.assertEqual(rt.cfg["host"]["listen_host"], "0.0.0.0")
+        self.assertEqual(rt.cfg["host"]["connection_mode"], "lan")
         self.assertEqual(rt.cfg["host"]["port"], new_port)
         self.assertEqual(rt.bound_addr, "0.0.0.0")
+        self.assertEqual(win._srv_dot._state, "ok")
         self.assertIn("0.0.0.0:%d" % new_port, win._srv_lbl.text())
+        self.assertFalse(win._lan_helper_frame.isHidden())
+        self.assertFalse(win._lan_fw_hint.isHidden())
+        self.assertEqual(win._lan_ip_combo.count(), 2)
+        self.assertEqual(win._lan_ip_combo.currentText(), "192.168.1.42:%d" % new_port)
 
         # 一键填入局域网地址应使用 <lan_ip>:<port>
         win._on_fill_lan_addr()
         self.assertEqual(win._public_addr_in.text(), "192.168.1.42:%d" % new_port)
 
-    def test_copy_invite_persists_dirty_edits_and_blocks_empty_or_loopback(self) -> None:
+        # 切换回 SakuraFrp 模式：热重绑回 127.0.0.1:<port> 并更新 config；未启动隧道时显示引导与非绿色状态
+        with patch("cooppeek.host.server.save_config", return_value=True):
+            self._select_mode(win, "frp")
+            self.assertTrue(_pump_until(lambda: not win._rebind_in_flight))
+        self.assertEqual(rt.cfg["host"]["listen_host"], "127.0.0.1")
+        self.assertEqual(rt.cfg["host"]["connection_mode"], "frp")
+        self.assertEqual(rt.bound_addr, "127.0.0.1")
+        self.assertEqual(win._srv_dot._state, "warn")
+        self.assertFalse(win._frp_helper_frame.isHidden())
+
+        # 若隧道运行中，顶栏切换为绿色隧道就绪状态
+        with patch.object(rt.frp, "is_running", return_value=True):
+            win._on_poll()
+        self.assertEqual(win._srv_dot._state, "ok")
+        self.assertIn("隧道就绪", win._srv_lbl.text())
+
+    def test_copy_invite_guardrails_across_modes_and_live_mismatch_detection(self) -> None:
         rt, win = self._make_console(listen_host="127.0.0.1", public_addr="")
         cb = QGuiApplication.clipboard()
         assert cb is not None
         cb.setText("SENTINEL")
 
-        # 1) 空地址：保存脏房间名，但拒绝静默回退到 127.0.0.1，不改写剪贴板
+        # 1) 首次启动默认本机测试且空地址：保存脏房间名，不静默复制 127.0.0.1，提供显式本机复制入口
         win._room_name_in.setText("周末开黑房")
         with patch("cooppeek.ui.host_console.save_config", return_value=True) as mock_save:
             win._on_copy_invite()
@@ -108,43 +156,60 @@ class TestHostConsoleLanAndFrp(unittest.TestCase):
         self.assertEqual(rt.cfg["host"]["room_name"], "周末开黑房")
         self.assertEqual(cb.text(), "SENTINEL")
         self.assertFalse(win._invite_warn_frame.isHidden())
+        self.assertFalse(win._warn_copy_local_btn.isHidden())
         self.assertTrue(win._status_lbl.is_error())
 
-        # 2) 回环地址（127.0.0.1 / localhost / [::1]）：同样拒绝复制
-        for bad_addr in ("127.0.0.1:5700", "localhost:5700", "[::1]:5700"):
-            with self.subTest(bad_addr=bad_addr):
-                cb.setText("SENTINEL")
-                win._public_addr_in.setText(bad_addr)
-                with patch("cooppeek.ui.host_console.save_config", return_value=True):
-                    win._on_copy_invite()
-                    self.assertTrue(_pump_until(lambda: win._pending_config_saves == 0))
-                self.assertEqual(cb.text(), "SENTINEL")
-                self.assertFalse(win._invite_warn_frame.isHidden())
-                self.assertTrue(win._status_lbl.is_error())
-
-        # 3) 局域网地址但仍仅监听 127.0.0.1：发出可操作告警提示
-        win._public_addr_in.setText("192.168.1.25:5700")
+        # 2) 本机测试模式下显式填入回环地址：允许复制但必须给出清晰的仅本机警告
+        win._public_addr_in.setText("127.0.0.1:5700")
         with patch("cooppeek.ui.host_console.save_config", return_value=True):
             win._on_copy_invite()
             self.assertTrue(_pump_until(lambda: win._pending_config_saves == 0))
-        self.assertEqual(rt.cfg["host"]["frp"]["public_addr"], "192.168.1.25:5700")
-        self.assertFalse(win._invite_warn_frame.isHidden())
-        self.assertTrue(win._status_lbl.is_error())
-        info = parse_invite(cb.text())
-        self.assertEqual(info.addr, "192.168.1.25:5700")
-        self.assertEqual(info.room_name, "周末开黑房")
+        local_info = parse_invite(cb.text())
+        self.assertEqual(local_info.addr, "127.0.0.1:5700")
+        self.assertIn("仅限本机", win._status_lbl.text())
 
-        # 4) 切到局域网模式后复制：无告警且正常复制
+        # 3) 局域网与 SakuraFrp 模式下：严格阻止复制回环地址（127.0.0.1 / localhost / [::1]）
+        for mode in ("lan", "frp"):
+            with patch("cooppeek.host.server.save_config", return_value=True):
+                self._select_mode(win, mode)
+                self.assertTrue(_pump_until(lambda: not win._rebind_in_flight))
+            for bad_addr in ("127.0.0.1:5700", "localhost:5700", "[::1]:5700"):
+                with self.subTest(mode=mode, bad_addr=bad_addr):
+                    cb.setText("SENTINEL")
+                    win._public_addr_in.setText(bad_addr)
+                    with patch("cooppeek.ui.host_console.save_config", return_value=True):
+                        win._on_copy_invite()
+                        self.assertTrue(_pump_until(lambda: win._pending_config_saves == 0))
+                    self.assertEqual(cb.text(), "SENTINEL")
+                    self.assertFalse(win._invite_warn_frame.isHidden())
+                    self.assertTrue(win._status_lbl.is_error())
+
+        # 4) 实时绑定冲突检测：在 127.0.0.1 且 FRP 未启动时输入局域网 IP，立即显示冲突提示并可一键切到局域网模式
+        win._public_addr_in.setText("192.168.1.25:5700")
+        self.assertFalse(win._invite_warn_frame.isHidden())
+        self.assertFalse(win._warn_enable_lan_btn.isHidden())
+        self.assertIn("不匹配", win._invite_warn_lbl.text())
+
         with (
             patch("cooppeek.host.server.save_config", return_value=True),
             patch("cooppeek.ui.host_console.save_config", return_value=True),
         ):
-            win._lan_mode_chk.setChecked(True)
+            win._on_quick_enable_lan()
             self.assertTrue(_pump_until(lambda: not win._rebind_in_flight))
+            self.assertTrue(_pump_until(lambda: win._pending_config_saves == 0))
+        self.assertEqual(win._current_connection_mode(), "lan")
+        self.assertEqual(rt.bound_addr, "0.0.0.0")
+        self.assertTrue(win._invite_warn_frame.isHidden())
+
+        # 5) 局域网模式下复制局域网地址：无告警且正常复制
+        with patch("cooppeek.ui.host_console.save_config", return_value=True):
             win._on_copy_invite()
             self.assertTrue(_pump_until(lambda: win._pending_config_saves == 0))
         self.assertTrue(win._invite_warn_frame.isHidden())
         self.assertFalse(win._status_lbl.is_error())
+        info = parse_invite(cb.text())
+        self.assertEqual(info.addr, "192.168.1.25:5700")
+        self.assertEqual(info.room_name, "周末开黑房")
 
     def test_frp_paste_import_port_mismatch_align_and_file_picker(self) -> None:
         start_port = _free_port()

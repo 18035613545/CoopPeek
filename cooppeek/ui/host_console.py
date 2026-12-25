@@ -49,14 +49,17 @@ from cooppeek.core.update import (
     open_url,
     start_background_check,
 )
+from cooppeek.core.win32 import format_addr, parse_addr
 from cooppeek.host.frp import sanitize_secret
 from cooppeek.host.runtime import HostRuntime
 from cooppeek.host.server import (
     detect_lan_ipv4,
+    detect_lan_ipv4_list,
     is_loopback_addr,
     is_loopback_host,
     is_private_lan_addr,
     listen_target,
+    normalize_connection_mode,
 )
 from cooppeek.media.capture import list_monitor_rects
 from cooppeek.protocol.invite import InviteError, make_invite, parse_frpc_config
@@ -79,6 +82,7 @@ from cooppeek.ui.widgets import (
 
 _MAX_LOG_LINES = 400
 _LOG_FMT = logging.Formatter("%(asctime)s %(levelname)-5s %(message)s", "%H:%M:%S")
+_SERVER_DETECT_LAN_IPV4 = detect_lan_ipv4
 
 
 def _format_uptime(seconds: float) -> str:
@@ -134,6 +138,8 @@ class HostConsoleWindow(QWidget):
         self._last_frp_running: bool | None = None
         self._loading_forms = False
         self._detected_lan_ip: str | None = None
+        self._detected_lan_ips: list[str] = []
+        self._warn_banner_source = ""
         self._pending_frp_local_port: int | None = None
         self._shutting_down = False
         self._frp_toggle_in_flight = False
@@ -336,8 +342,8 @@ class HostConsoleWindow(QWidget):
         lay.setSpacing(14)
 
         room_card = SectionCard(
-            "房间、监听与连接地址",
-            "可在线切换局域网监听与端口，填入局域网或公网地址后一键生成 CP3 邀请码",
+            "房间、连接模式与邀请地址",
+            "选择本机测试、局域网或 SakuraFrp 穿透模式，在线热切监听并生成可用 CP3 邀请码",
             parent=page,
         )
         row1 = QHBoxLayout()
@@ -346,6 +352,7 @@ class HostConsoleWindow(QWidget):
         self._room_name_in.setPlaceholderText("如：周末开黑小队")
         self._public_addr_in = QLineEdit(room_card)
         self._public_addr_in.setPlaceholderText("如 192.168.1.20:5700 或 frp.example.com:20001")
+        self._public_addr_in.textChanged.connect(self._on_public_addr_changed)
         room_field = LabeledField(
             "房间名",
             self._room_name_in,
@@ -370,15 +377,28 @@ class HostConsoleWindow(QWidget):
 
         listen_row = QHBoxLayout()
         listen_row.setSpacing(10)
-        self._lan_mode_chk = ToggleSwitch(
-            "局域网模式（监听 0.0.0.0，关闭则仅本机 127.0.0.1）", room_card
+        self._conn_mode_combo = QComboBox(room_card)
+        self._conn_mode_combo.addItem("本机测试（仅本机 127.0.0.1）", "local")
+        self._conn_mode_combo.addItem("局域网（监听 0.0.0.0）", "lan")
+        self._conn_mode_combo.addItem("SakuraFrp 穿透（监听 127.0.0.1）", "frp")
+        self._conn_mode_combo.setToolTip(
+            "本机测试仅允许本机回环预览；局域网监听 0.0.0.0 供同网段队友直连；SakuraFrp 保持 127.0.0.1 由隧道转发"
         )
-        self._lan_mode_chk.toggled.connect(self._on_lan_mode_toggled)
-        listen_row.addWidget(self._lan_mode_chk)
-        listen_row.addSpacing(12)
+        self._conn_mode_combo.currentIndexChanged.connect(self._on_conn_mode_changed)
+        listen_row.addWidget(
+            bind_accessible_label(
+                "连接模式",
+                self._conn_mode_combo,
+                description="选择共享端监听与连接模式：本机测试、局域网或 SakuraFrp 穿透",
+                parent=room_card,
+            )
+        )
+        listen_row.addWidget(self._conn_mode_combo)
+        listen_row.addSpacing(10)
         self._port_spin = QSpinBox(room_card)
         self._port_spin.setRange(1, 65535)
         self._port_spin.setValue(5700)
+        self._port_spin.valueChanged.connect(self._on_port_spin_changed)
         listen_row.addWidget(
             bind_accessible_label(
                 "监听端口",
@@ -394,16 +414,55 @@ class HostConsoleWindow(QWidget):
         listen_row.addStretch(1)
         room_card.body.addLayout(listen_row)
 
+        self._lan_helper_frame = QWidget(room_card)
+        self._lan_helper_frame.setProperty("role", "transparent")
+        lan_helper_lay = QVBoxLayout(self._lan_helper_frame)
+        lan_helper_lay.setContentsMargins(0, 0, 0, 0)
+        lan_helper_lay.setSpacing(6)
         lan_row = QHBoxLayout()
         lan_row.setSpacing(10)
-        self._lan_ip_lbl = plain_label("", room_card, role="mono")
-        self._fill_lan_btn = QPushButton("填入局域网地址", room_card)
+        self._lan_ip_lbl = plain_label("", self._lan_helper_frame, role="mono")
+        self._lan_ip_combo = QComboBox(self._lan_helper_frame)
+        self._lan_ip_combo.setMinimumWidth(180)
+        self._lan_ip_combo.setToolTip("检测到的本机局域网 IPv4 地址（已附加当前监听端口）")
+        self._lan_ip_combo_lbl = bind_accessible_label(
+            "局域网候选地址",
+            self._lan_ip_combo,
+            description="选择检测到的本机私网 IPv4 地址并一键填入邀请地址",
+            parent=self._lan_helper_frame,
+        )
+        self._fill_lan_btn = QPushButton("填入局域网地址", self._lan_helper_frame)
         self._fill_lan_btn.clicked.connect(self._on_fill_lan_addr)
         lan_row.addWidget(self._lan_ip_lbl)
+        lan_row.addWidget(self._lan_ip_combo_lbl)
+        lan_row.addWidget(self._lan_ip_combo)
         lan_row.addWidget(self._fill_lan_btn)
         lan_row.addStretch(1)
-        room_card.body.addLayout(lan_row)
+        lan_helper_lay.addLayout(lan_row)
+
+        self._lan_fw_hint = plain_label(
+            "提示：局域网队友连接时，请确认 Windows 防火墙允许 CoopPeek 通过当前端口。",
+            self._lan_helper_frame,
+            role="hint",
+            word_wrap=True,
+        )
+        lan_helper_lay.addWidget(self._lan_fw_hint)
+        room_card.body.addWidget(self._lan_helper_frame)
         self._refresh_detected_lan_ip()
+
+        self._frp_helper_frame = QFrame(room_card)
+        self._frp_helper_frame.setProperty("role", "warning-banner")
+        self._frp_helper_frame.setVisible(False)
+        frp_h_lay = QHBoxLayout(self._frp_helper_frame)
+        frp_h_lay.setContentsMargins(12, 8, 12, 8)
+        frp_h_lay.setSpacing(10)
+        self._frp_helper_lbl = plain_label("", self._frp_helper_frame, word_wrap=True)
+        self._frp_helper_open_btn = QPushButton("前往内网穿透 (SakuraFrp)", self._frp_helper_frame)
+        self._frp_helper_open_btn.setProperty("variant", "primary")
+        self._frp_helper_open_btn.clicked.connect(self._make_nav_handler(3))
+        frp_h_lay.addWidget(self._frp_helper_lbl, 1)
+        frp_h_lay.addWidget(self._frp_helper_open_btn)
+        room_card.body.addWidget(self._frp_helper_frame)
 
         self._invite_warn_frame = QFrame(room_card)
         self._invite_warn_frame.setProperty("role", "auth-banner")
@@ -416,14 +475,20 @@ class HostConsoleWindow(QWidget):
         warn_btns = QHBoxLayout()
         warn_btns.setSpacing(8)
         self._warn_enable_lan_btn = QPushButton(
-            "开启局域网模式并填入本机 IP", self._invite_warn_frame
+            "切换为局域网模式并填入本机 IP", self._invite_warn_frame
         )
         self._warn_enable_lan_btn.setProperty("variant", "primary")
         self._warn_enable_lan_btn.clicked.connect(self._on_quick_enable_lan)
-        self._warn_open_frp_btn = QPushButton("前往内网穿透 (FRP)", self._invite_warn_frame)
+        self._warn_open_frp_btn = QPushButton("前往内网穿透 (SakuraFrp)", self._invite_warn_frame)
         self._warn_open_frp_btn.clicked.connect(self._make_nav_handler(3))
+        self._warn_copy_local_btn = QPushButton(
+            "复制仅本机测试邀请码 (127.0.0.1)", self._invite_warn_frame
+        )
+        self._warn_copy_local_btn.setVisible(False)
+        self._warn_copy_local_btn.clicked.connect(self._on_copy_local_test_invite)
         warn_btns.addWidget(self._warn_enable_lan_btn)
         warn_btns.addWidget(self._warn_open_frp_btn)
+        warn_btns.addWidget(self._warn_copy_local_btn)
         warn_btns.addStretch(1)
         warn_lay.addLayout(warn_btns)
         room_card.body.addWidget(self._invite_warn_frame)
@@ -833,8 +898,11 @@ class HostConsoleWindow(QWidget):
 
             self._room_name_in.setText(str(host.get("room_name", "") or ""))
             self._public_addr_in.setText(str(frp.get("public_addr", "") or ""))
-            _listen_host, listen_port, bind_all = listen_target(self.runtime.cfg)
-            self._lan_mode_chk.setChecked(bind_all)
+            _listen_host, listen_port, _bind_all = listen_target(self.runtime.cfg)
+            mode = normalize_connection_mode(self.runtime.cfg)
+            midx = self._conn_mode_combo.findData(mode)
+            if midx >= 0:
+                self._conn_mode_combo.setCurrentIndex(midx)
             self._port_spin.setValue(listen_port)
 
             self._fps_spin.setValue(safe_int(host.get("fps", 30), 30, 5, 120, warn=False))
@@ -877,6 +945,8 @@ class HostConsoleWindow(QWidget):
                 self._reg_policy_combo.setCurrentIndex(pidx)
         finally:
             self._loading_forms = False
+        self._refresh_lan_ip_options()
+        self._refresh_connection_guidance()
 
     # ------------------------- 公开更新方法（也供截图脚本直接调用） -------------------------
 
@@ -953,6 +1023,26 @@ class HostConsoleWindow(QWidget):
 
     # ------------------------- 定时同步 HostRuntime -------------------------
 
+    @staticmethod
+    def _format_server_status(snap: dict[str, Any]) -> tuple[str, str]:
+        """根据监听绑定地址、连接模式与隧道状态生成顶栏状态文本与语义状态。"""
+        err = snap.get("startup_error")
+        if err:
+            return "启动失败 · %s" % err, "error"
+        if not snap.get("server_up"):
+            return "正在启动监听…", "busy"
+        bound_addr = str(snap.get("bound_addr") or "127.0.0.1")
+        port = snap.get("port", 5700)
+        frp_running = bool(snap.get("frp_running", False))
+        mode = str(snap.get("connection_mode") or "local")
+        if not is_loopback_host(bound_addr):
+            return "局域网就绪 · %s:%s" % (bound_addr, port), "ok"
+        if frp_running:
+            return "隧道就绪 · %s:%s" % (bound_addr, port), "ok"
+        if mode == "frp":
+            return "仅本机（隧道未启动）· %s:%s" % (bound_addr, port), "warn"
+        return "仅本机测试 · %s:%s" % (bound_addr, port), "local"
+
     def _on_poll(self) -> None:
         if self._log_handler is not None:
             for rec in self._log_handler.drain(40):
@@ -960,13 +1050,8 @@ class HostConsoleWindow(QWidget):
         if self.runtime is None:
             return
         snap = self.runtime.get_snapshot()
-        err = snap.get("startup_error")
-        if err:
-            self.set_server_status("启动失败 · %s" % err, "error")
-        elif snap.get("server_up"):
-            self.set_server_status("运行中 · %s:%s" % (snap["bound_addr"], snap["port"]), "ok")
-        else:
-            self.set_server_status("正在启动监听…", "busy")
+        srv_text, srv_state = self._format_server_status(snap)
+        self.set_server_status(srv_text, srv_state)
 
         perf: dict[str, Any] = snap.get("perf", {})
         fps = float(perf.get("send_fps", 0.0))
@@ -987,6 +1072,7 @@ class HostConsoleWindow(QWidget):
 
         if not self._frp_toggle_in_flight:
             self.set_frp_status(bool(snap.get("frp_running", False)))
+        self._refresh_connection_guidance(snap=snap)
 
         rows: list[tuple[str, str, str, str, str, str, bool]] = []
         for cli in snap.get("clients", []):
@@ -1003,8 +1089,19 @@ class HostConsoleWindow(QWidget):
 
     # ------------------------- 表单交互动作 -------------------------
 
+    def _current_connection_mode(self) -> str:
+        data = self._conn_mode_combo.currentData()
+        if isinstance(data, str) and data in ("local", "lan", "frp"):
+            return data
+        return "local"
+
+    def _set_connection_mode_ui(self, mode: str) -> None:
+        idx = self._conn_mode_combo.findData(mode)
+        if idx >= 0 and self._conn_mode_combo.currentIndex() != idx:
+            self._conn_mode_combo.setCurrentIndex(idx)
+
     def _set_listen_controls_enabled(self, enabled: bool) -> None:
-        self._lan_mode_chk.setEnabled(enabled)
+        self._conn_mode_combo.setEnabled(enabled)
         self._port_spin.setEnabled(enabled)
         self._apply_listen_btn.setEnabled(enabled)
         self._warn_enable_lan_btn.setEnabled(enabled)
@@ -1061,22 +1158,52 @@ class HostConsoleWindow(QWidget):
         elif err_msg:
             self.set_status(err_msg, error=True)
 
+    def _refresh_lan_ip_options(self) -> None:
+        port = int(self._port_spin.value())
+        prev_ip = self._lan_ip_combo.currentData()
+        self._lan_ip_combo.blockSignals(True)
+        try:
+            self._lan_ip_combo.clear()
+            for ip in self._detected_lan_ips:
+                self._lan_ip_combo.addItem("%s:%d" % (ip, port), ip)
+            if isinstance(prev_ip, str) and prev_ip:
+                idx = self._lan_ip_combo.findData(prev_ip)
+                if idx >= 0:
+                    self._lan_ip_combo.setCurrentIndex(idx)
+        finally:
+            self._lan_ip_combo.blockSignals(False)
+        has_ips = bool(self._detected_lan_ips)
+        self._lan_ip_combo.setVisible(has_ips)
+        self._lan_ip_combo_lbl.setVisible(has_ips)
+
+    def _on_port_spin_changed(self, _value: int) -> None:
+        self._refresh_lan_ip_options()
+
+    def _on_public_addr_changed(self, _text: str) -> None:
+        if self._loading_forms:
+            return
+        self._refresh_connection_guidance()
+
     def _refresh_detected_lan_ip(self) -> str | None:
         if self._lan_probe_in_flight or self._shutting_down:
             return self._detected_lan_ip
         self._lan_probe_in_flight = True
-        if not self._detected_lan_ip:
+        if not self._detected_lan_ips:
             self._lan_ip_lbl.setText("正在检测本机局域网 IP…")
 
         def _work() -> None:
-            lan_ip: str | None = None
+            ips: list[str] = []
             try:
-                lan_ip = detect_lan_ipv4()
+                if detect_lan_ipv4 is _SERVER_DETECT_LAN_IPV4:
+                    ips = detect_lan_ipv4_list()
+                else:
+                    single = detect_lan_ipv4()
+                    ips = [single] if isinstance(single, str) and single else []
             except Exception:
-                lan_ip = None
+                ips = []
             if not self._shutting_down:
                 try:
-                    self.sig_lan_ip_detected.emit(lan_ip)
+                    self.sig_lan_ip_detected.emit(ips)
                 except RuntimeError:
                     pass
 
@@ -1090,9 +1217,20 @@ class HostConsoleWindow(QWidget):
         self._lan_probe_in_flight = False
         if self._shutting_down:
             return
-        self._detected_lan_ip = lan_ip_obj if isinstance(lan_ip_obj, str) and lan_ip_obj else None
+        if isinstance(lan_ip_obj, list):
+            ips = [x for x in lan_ip_obj if isinstance(x, str) and x]
+        elif isinstance(lan_ip_obj, str) and lan_ip_obj:
+            ips = [lan_ip_obj]
+        else:
+            ips = []
+        self._detected_lan_ips = ips
+        self._detected_lan_ip = ips[0] if ips else None
+        self._refresh_lan_ip_options()
         if self._detected_lan_ip:
-            self._lan_ip_lbl.setText("检测到本机局域网 IP：%s" % self._detected_lan_ip)
+            if len(ips) > 1:
+                self._lan_ip_lbl.setText("检测到 %d 个局域网 IP：" % len(ips))
+            else:
+                self._lan_ip_lbl.setText("检测到本机局域网 IP：%s" % self._detected_lan_ip)
             self._fill_lan_btn.setEnabled(True)
         else:
             self._lan_ip_lbl.setText("未检测到局域网 IPv4（可手动填写）")
@@ -1109,7 +1247,7 @@ class HostConsoleWindow(QWidget):
                 return
             addr = "%s:%d" % (self._detected_lan_ip, int(self._port_spin.value()))
             self._public_addr_in.setText(addr)
-            self._invite_warn_frame.setVisible(False)
+            self._hide_invite_warning()
             if want_fill_save and self.runtime is not None:
                 self._save_room_info(update_status_on_ok=False)
             if want_fill:
@@ -1120,22 +1258,35 @@ class HostConsoleWindow(QWidget):
             return
         self._loading_forms = True
         try:
-            _listen_host, listen_port, bind_all = listen_target(self.runtime.cfg)
-            self._lan_mode_chk.setChecked(bind_all)
+            _listen_host, listen_port, _bind_all = listen_target(self.runtime.cfg)
+            mode = normalize_connection_mode(self.runtime.cfg)
+            self._set_connection_mode_ui(mode)
             self._port_spin.setValue(listen_port)
         finally:
             self._loading_forms = False
+        self._refresh_lan_ip_options()
+        self._refresh_connection_guidance()
 
     def _apply_listen_target(
         self,
         target_host: str,
         target_port: int,
         *,
+        connection_mode: str | None = None,
         on_success: Callable[[], None] | None = None,
     ) -> bool:
         if self.runtime is None:
-            self.set_server_status("预览模式 · %s:%d" % (target_host, target_port), "ok")
+            fake_snap = {
+                "server_up": True,
+                "bound_addr": target_host,
+                "port": target_port,
+                "frp_running": bool(self._last_frp_running),
+                "connection_mode": connection_mode or self._current_connection_mode(),
+            }
+            text, state = self._format_server_status(fake_snap)
+            self.set_server_status(text, state)
             self.set_status("已切换监听目标为 %s:%d" % (target_host, target_port))
+            self._refresh_connection_guidance(snap=fake_snap)
             if on_success is not None:
                 on_success()
             return True
@@ -1152,7 +1303,12 @@ class HostConsoleWindow(QWidget):
             msg = ""
             snap: dict[str, Any] = {}
             try:
-                ok, msg = runtime.rebind_listener(target_host, target_port)
+                if connection_mode is not None and isinstance(runtime, HostRuntime):
+                    ok, msg = runtime.rebind_listener(
+                        target_host, target_port, connection_mode=connection_mode
+                    )
+                else:
+                    ok, msg = runtime.rebind_listener(target_host, target_port)
                 snap = runtime.get_snapshot()
             except Exception as exc:
                 ok = False
@@ -1196,7 +1352,8 @@ class HostConsoleWindow(QWidget):
         if err:
             self.set_server_status("启动失败 · %s" % err, "error")
         elif ok and snap.get("server_up"):
-            self.set_server_status("运行中 · %s:%s" % (snap["bound_addr"], snap["port"]), "ok")
+            srv_text, srv_state = self._format_server_status(snap)
+            self.set_server_status(srv_text, srv_state)
         elif not ok:
             self.set_server_status("重绑失败 · %s" % msg, "error")
         self.set_status(msg, error=not ok)
@@ -1208,22 +1365,32 @@ class HostConsoleWindow(QWidget):
                 self._pending_frp_local_port = None
                 self._frp_port_warn_frame.setVisible(False)
             if target_host in ("0.0.0.0", "::"):
-                self._invite_warn_frame.setVisible(False)
+                self._hide_invite_warning()
+            self._refresh_connection_guidance(snap=snap)
             if followup is not None:
                 followup()
 
-    def _on_lan_mode_toggled(self, _checked: bool) -> None:
+    def _on_conn_mode_changed(self, _index: int) -> None:
         if self._loading_forms:
             return
+        mode = self._current_connection_mode()
+        if mode == "lan":
+            self._refresh_detected_lan_ip()
+        self._hide_invite_warning()
         self._on_apply_listen()
+        self._refresh_connection_guidance()
 
     def _on_apply_listen(self) -> None:
-        target_host = "0.0.0.0" if self._lan_mode_chk.isChecked() else "127.0.0.1"
+        mode = self._current_connection_mode()
+        target_host = "0.0.0.0" if mode == "lan" else "127.0.0.1"
         target_port = int(self._port_spin.value())
-        self._apply_listen_target(target_host, target_port)
+        self._apply_listen_target(target_host, target_port, connection_mode=mode)
 
     def _on_fill_lan_addr(self) -> None:
-        lan_ip = self._detected_lan_ip
+        selected_ip = self._lan_ip_combo.currentData()
+        lan_ip = (
+            selected_ip if isinstance(selected_ip, str) and selected_ip else self._detected_lan_ip
+        )
         if not lan_ip:
             self._pending_fill_lan = True
             self._refresh_detected_lan_ip()
@@ -1231,14 +1398,87 @@ class HostConsoleWindow(QWidget):
             return
         addr = "%s:%d" % (lan_ip, int(self._port_spin.value()))
         self._public_addr_in.setText(addr)
-        self._invite_warn_frame.setVisible(False)
+        self._hide_invite_warning()
+        self._refresh_connection_guidance()
         self.set_status("已填入局域网地址：%s" % addr)
 
-    def _show_invite_warning(self, message: str, *, show_frp_btn: bool = True) -> None:
+    def _hide_invite_warning(self) -> None:
+        self._warn_banner_source = ""
+        self._invite_warn_frame.setVisible(False)
+        self._warn_copy_local_btn.setVisible(False)
+
+    def _show_invite_warning(
+        self,
+        message: str,
+        *,
+        show_lan_btn: bool = True,
+        show_frp_btn: bool = True,
+        show_local_copy_btn: bool = False,
+        source: str = "copy",
+        switch_to_overview: bool = True,
+    ) -> None:
+        self._warn_banner_source = source
         self._invite_warn_lbl.setText(message)
+        self._warn_enable_lan_btn.setVisible(show_lan_btn)
         self._warn_open_frp_btn.setVisible(show_frp_btn)
+        self._warn_copy_local_btn.setVisible(show_local_copy_btn)
         self._invite_warn_frame.setVisible(True)
-        self._select_page(0)
+        get_announcer().announce(self._invite_warn_lbl, message, urgency="assertive")
+        if switch_to_overview:
+            self._select_page(0)
+
+    def _refresh_connection_guidance(self, snap: dict[str, Any] | None = None) -> None:
+        """同步模式引导区（局域网 IP 辅助 / SakuraFrp 引导）与实时绑定冲突检测。"""
+        mode = self._current_connection_mode()
+        addr = self._public_addr_in.text().strip()
+        if snap is not None:
+            bound_addr = str(snap.get("bound_addr") or "127.0.0.1")
+            frp_running = bool(snap.get("frp_running", False))
+        elif self.runtime is not None:
+            bound_addr = str(
+                getattr(self.runtime, "bound_addr", "") or listen_target(self.runtime.cfg)[0]
+            )
+            frp_running = bool(self.runtime.frp.is_running())
+        else:
+            bound_addr = "0.0.0.0" if mode == "lan" else "127.0.0.1"
+            frp_running = bool(self._last_frp_running)
+
+        self._lan_helper_frame.setVisible(mode == "lan")
+        show_frp_helper = mode == "frp" and (not frp_running or not addr)
+        if show_frp_helper:
+            if not frp_running and not addr:
+                msg = "当前为 SakuraFrp 穿透模式，但隧道尚未启动且公网地址为空。请前往「内网穿透」页配置并启动隧道。"
+            elif not frp_running:
+                msg = "当前为 SakuraFrp 穿透模式，但隧道尚未启动。请前往「内网穿透」页启动隧道后再邀请好友。"
+            else:
+                msg = "当前为 SakuraFrp 穿透模式，但尚未填写公网地址。请前往「内网穿透」页导入或填写公网地址。"
+            self._frp_helper_lbl.setText(msg)
+        self._frp_helper_frame.setVisible(show_frp_helper)
+
+        mismatch = bool(
+            addr and is_private_lan_addr(addr) and is_loopback_host(bound_addr) and not frp_running
+        )
+        if mismatch:
+            mismatch_msg = (
+                "检测到监听不匹配：当前地址（%s）为局域网 IP，但共享端仅监听本机回环（%s）且隧道未启动，"
+                "局域网队友将无法连接。请点击下方按钮一键切换为局域网模式（0.0.0.0）。"
+                % (addr, bound_addr)
+            )
+            if (
+                self._warn_banner_source != "mismatch"
+                or self._invite_warn_lbl.text() != mismatch_msg
+                or self._invite_warn_frame.isHidden()
+            ):
+                self._show_invite_warning(
+                    mismatch_msg,
+                    show_lan_btn=True,
+                    show_frp_btn=False,
+                    show_local_copy_btn=False,
+                    source="mismatch",
+                    switch_to_overview=False,
+                )
+        elif self._warn_banner_source == "mismatch":
+            self._hide_invite_warning()
 
     def _on_quick_enable_lan(self) -> None:
         port = int(self._port_spin.value())
@@ -1253,55 +1493,149 @@ class HostConsoleWindow(QWidget):
                     self._refresh_detected_lan_ip()
             if self.runtime is not None:
                 self._save_room_info(update_status_on_ok=False)
-            self._invite_warn_frame.setVisible(False)
-            self.set_status("已开启局域网监听（0.0.0.0:%d），现在可以复制 CP3 邀请码" % port)
+            self._hide_invite_warning()
+            self._refresh_connection_guidance()
+            self.set_status("已切换为局域网模式（0.0.0.0:%d），现在可以复制 CP3 邀请码" % port)
 
-        self._apply_listen_target("0.0.0.0", port, on_success=_after_rebind)
+        self._loading_forms = True
+        try:
+            self._set_connection_mode_ui("lan")
+        finally:
+            self._loading_forms = False
+        self._refresh_detected_lan_ip()
+        self._apply_listen_target("0.0.0.0", port, connection_mode="lan", on_success=_after_rebind)
+
+    def _on_copy_local_test_invite(self) -> None:
+        port = int(self._port_spin.value())
+        local_addr = format_addr("127.0.0.1", port)
+        room = self._room_name_in.text().strip()
+        cert_fp = self.runtime.get_cert_fingerprint() if self.runtime is not None else ""
+        try:
+            code = make_invite(local_addr, room_name=room, cert_fp=cert_fp)
+        except InviteError as exc:
+            self.set_status("无法生成本机测试邀请码：%s" % exc, error=True)
+            return
+        cb = QGuiApplication.clipboard()
+        if cb is not None:
+            cb.setText(code)
+        self._hide_invite_warning()
+        warn_msg = (
+            "已复制仅限本机测试的 CP3 邀请码（%s），仅本机可连接，其他设备无法加入" % local_addr
+        )
+        self.set_status(warn_msg, error=False)
+        get_announcer().announce(self._status_lbl, warn_msg, urgency="polite")
 
     def _on_copy_invite(self) -> None:
         if self.runtime is not None:
             self._save_room_info(update_status_on_ok=False)
+        mode = self._current_connection_mode()
         addr = self._public_addr_in.text().strip()
         room = self._room_name_in.text().strip()
         cert_fp = self.runtime.get_cert_fingerprint() if self.runtime is not None else ""
         if not addr:
-            self._show_invite_warning(
-                "尚未填写公网或局域网地址，无法生成可供好友连接的邀请码。"
-                "请点击下方「开启局域网模式并填入本机 IP」或前往「内网穿透 (FRP)」配置公网地址。"
-            )
-            self.set_status("请先设置局域网或公网地址，再复制 CP3 邀请码", error=True)
+            if mode == "local":
+                self._show_invite_warning(
+                    "当前处于「本机测试」模式（仅监听 127.0.0.1）且未填写外部地址，未自动复制邀请码。"
+                    "如需邀请队友，请切换为局域网模式或前往 SakuraFrp 配置公网地址；如仅在本机预览，可点击下方复制仅本机测试码。",
+                    show_lan_btn=True,
+                    show_frp_btn=True,
+                    show_local_copy_btn=True,
+                )
+                self.set_status(
+                    "本机测试模式未自动复制 127.0.0.1 邀请码，请选择局域网/穿透或显式复制本机测试码",
+                    error=True,
+                )
+            elif mode == "lan":
+                self._show_invite_warning(
+                    "当前处于「局域网」模式，尚未填写本机局域网地址。"
+                    "请点击「填入局域网地址」选择本机私网 IP，或手动填写局域网 IP:端口 后再复制。",
+                    show_lan_btn=False,
+                    show_frp_btn=False,
+                    show_local_copy_btn=False,
+                )
+                self.set_status("请先填入局域网地址，再复制 CP3 邀请码", error=True)
+            else:
+                self._show_invite_warning(
+                    "当前处于「SakuraFrp 穿透」模式，尚未填写公网地址。"
+                    "请前往「内网穿透 (SakuraFrp)」页面导入配置并启动隧道。",
+                    show_lan_btn=False,
+                    show_frp_btn=True,
+                    show_local_copy_btn=False,
+                )
+                self.set_status(
+                    "请先配置并启动 SakuraFrp 隧道及公网地址，再复制 CP3 邀请码", error=True
+                )
             return
         try:
+            parsed_host, _parsed_port = parse_addr(addr)
             code = make_invite(addr, room_name=room, cert_fp=cert_fp)
-        except InviteError as exc:
+        except (ValueError, InviteError) as exc:
             self.set_status("无法生成邀请码：%s" % exc, error=True)
             return
         if is_loopback_addr(addr):
-            self._show_invite_warning(
-                "当前地址（%s）是本机回环地址，其他设备无法通过该地址连接。"
-                "请改用局域网 IP（需开启局域网模式）或内网穿透公网地址。" % addr
-            )
+            if mode == "local" and is_loopback_host(parsed_host):
+                cb = QGuiApplication.clipboard()
+                if cb is not None:
+                    cb.setText(code)
+                self._hide_invite_warning()
+                warn_msg = (
+                    "已复制仅限本机测试的 CP3 邀请码（%s），仅本机可连接，其他设备无法加入" % addr
+                )
+                self.set_status(warn_msg, error=False)
+                get_announcer().announce(self._status_lbl, warn_msg, urgency="polite")
+                return
+            if mode == "lan":
+                self._show_invite_warning(
+                    "当前地址（%s）为本机回环或未指定地址，局域网队友无法连接。"
+                    "请点击「填入局域网地址」选择本机私网 IPv4 地址后再复制。" % addr,
+                    show_lan_btn=False,
+                    show_frp_btn=False,
+                    show_local_copy_btn=False,
+                )
+            elif mode == "frp":
+                self._show_invite_warning(
+                    "当前地址（%s）为本机回环或未指定地址，公网队友无法连接。"
+                    "请前往「内网穿透 (SakuraFrp)」页面配置并填写隧道公网地址。" % addr,
+                    show_lan_btn=False,
+                    show_frp_btn=True,
+                    show_local_copy_btn=False,
+                )
+            else:
+                self._show_invite_warning(
+                    "当前地址（%s）不是可连接的回环地址，请填写 127.0.0.1:<端口> 或切换局域网/穿透模式。"
+                    % addr,
+                    show_lan_btn=True,
+                    show_frp_btn=True,
+                    show_local_copy_btn=True,
+                )
             self.set_status(
                 "已阻止复制本机回环地址邀请码（%s），请改用局域网或公网地址" % addr, error=True
             )
             return
 
         if self.runtime is not None:
-            cur_listen = listen_target(self.runtime.cfg)[0]
+            cur_listen = str(
+                getattr(self.runtime, "bound_addr", "") or listen_target(self.runtime.cfg)[0]
+            )
             listen_is_loopback = is_loopback_host(cur_listen)
+            frp_running = bool(self.runtime.frp.is_running())
         else:
-            cur_listen = "0.0.0.0" if self._lan_mode_chk.isChecked() else "127.0.0.1"
-            listen_is_loopback = not self._lan_mode_chk.isChecked()
+            cur_listen = "0.0.0.0" if mode == "lan" else "127.0.0.1"
+            listen_is_loopback = mode != "lan"
+            frp_running = bool(self._last_frp_running)
 
         cb = QGuiApplication.clipboard()
         if cb is not None:
             cb.setText(code)
 
-        if is_private_lan_addr(addr) and listen_is_loopback:
+        if is_private_lan_addr(addr) and listen_is_loopback and not frp_running:
             self._show_invite_warning(
                 "当前地址（%s）是局域网地址，但服务仍仅监听本机回环（%s），局域网队友将无法连接。"
-                "请点击下方按钮开启局域网监听（0.0.0.0）。" % (addr, cur_listen),
+                "请点击下方按钮切换为局域网模式（0.0.0.0）。" % (addr, cur_listen),
+                show_lan_btn=True,
                 show_frp_btn=False,
+                show_local_copy_btn=False,
+                source="mismatch",
             )
             self.set_status(
                 "已复制邀请码（%s），但服务仍仅监听 %s，局域网好友无法连入" % (addr, cur_listen),
@@ -1309,7 +1643,7 @@ class HostConsoleWindow(QWidget):
             )
             return
 
-        self._invite_warn_frame.setVisible(False)
+        self._hide_invite_warning()
         self.set_status("已复制 CP3 邀请码（目标 %s）" % addr)
 
     def _save_room_info(self, *, update_status_on_ok: bool = True) -> None:
@@ -1469,7 +1803,7 @@ class HostConsoleWindow(QWidget):
         cur_host = (
             listen_target(self.runtime.cfg)[0]
             if self.runtime is not None
-            else ("0.0.0.0" if self._lan_mode_chk.isChecked() else "127.0.0.1")
+            else ("0.0.0.0" if self._current_connection_mode() == "lan" else "127.0.0.1")
         )
         self._port_spin.setValue(target_port)
 
@@ -1565,6 +1899,7 @@ class HostConsoleWindow(QWidget):
             return
         self.set_status(msg, error=is_error)
         self.set_frp_status(running)
+        self._refresh_connection_guidance()
 
     def _on_save_auth(self) -> None:
         if self.runtime is None:
