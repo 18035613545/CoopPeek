@@ -696,6 +696,233 @@ class TestServerAuthAndRouting(unittest.TestCase):
         cli.close()
         th.join(timeout=2.0)
 
+    def _assert_peer_closed(self, sock: socket.socket) -> None:
+        try:
+            data = sock.recv(16)
+        except OSError:
+            return
+        self.assertEqual(data, b"")
+
+    def _register_once(
+        self,
+        sock: socket.socket,
+        user: str,
+        password: str | None = "pass1234",
+        *,
+        bad_proof: bool = False,
+    ) -> dict:
+        proto = list(PROTOCOL_VERSION)
+        send_msg(sock, {"action": Act.CHAL.value, "mode": "register", "user": user, "proto": proto})
+        chal = recv_msg(sock, deadline=time.monotonic() + 3.0)
+        if chal.get("action") != Act.CHAL.value:
+            return chal
+        salt_hex = os.urandom(16).hex()
+        dk_bytes = derive_dk(password or "pass1234", salt_hex, int(chal["iter"]))
+        proof = b"\x00" * 32 if bad_proof else challenge_mac(dk_bytes, b64d(chal["nonce"]), user)
+        send_msg(
+            sock,
+            {
+                "action": Act.REG_PROOF.value,
+                "user": user,
+                "salt": salt_hex,
+                "dk": dk_bytes.hex(),
+                "proof": b64e(proof),
+                "proto": proto,
+            },
+        )
+        return recv_msg(sock, deadline=time.monotonic() + 3.0)
+
+    def test_register_existing_user_collisions_trigger_lockout_and_recover(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = AccountStore(os.path.join(tmp.name, "accounts.json"))
+        self.assertTrue(store.register("existing_probe", "legit-pass")[0])
+
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["host"]["auth"]["enabled"] = True
+        cfg["host"]["auth"]["allow_register"] = "open"
+        rt = HostRuntime(cfg, accounts=store)
+        self.addCleanup(rt.shutdown)
+
+        clock = [2000.0]
+        with patch("cooppeek.host.runtime.time.monotonic", side_effect=lambda: clock[0]):
+            # 连续 5 次对已存在用户发起注册碰撞，第 5 次后触发 auth_limiter 锁定
+            for idx in range(5):
+                cli, th = self._start_single_handler(rt, ("127.0.0.1", 45000 + idx))
+                client_handshake(cli)
+                res = self._register_once(cli, "existing_probe", "probe-pass")
+                self.assertEqual(res["action"], Act.AUTH_RESULT.value)
+                self.assertFalse(res["ok"])
+                self.assertEqual(res["msg"], "用户名已存在")
+                cli.close()
+                th.join(timeout=2.0)
+
+            self.assertTrue(rt.auth_limiter.is_blocked(("127.0.0.1", 45010), "existing_probe"))
+
+            # 第 6 次注册挑战在 CHAL 阶段即被限流拒绝并断开
+            cli_blk, th_blk = self._start_single_handler(rt, ("127.0.0.1", 45011))
+            client_handshake(cli_blk)
+            res_blk = self._register_once(cli_blk, "existing_probe", "probe-pass")
+            self.assertEqual(res_blk["action"], Act.AUTH_RESULT.value)
+            self.assertFalse(res_blk["ok"])
+            self.assertEqual(res_blk["msg"], "注册尝试过于频繁，请稍后再试")
+            self._assert_peer_closed(cli_blk)
+            cli_blk.close()
+            th_blk.join(timeout=2.0)
+            self.assertFalse(th_blk.is_alive())
+
+            # 冷却窗口（15s）结束后，合法用户 existing_probe 仍可正常登录，不会被永久锁定
+            clock[0] += 16.0
+            cli_ok, th_ok = self._start_single_handler(rt, ("127.0.0.1", 45012))
+            client_handshake(cli_ok)
+            res_ok = self._login_once(cli_ok, "existing_probe", "legit-pass")
+            self.assertTrue(res_ok["ok"], res_ok)
+            cli_ok.close()
+            th_ok.join(timeout=2.0)
+
+    def test_register_invalid_proof_records_failure_and_blocks_post_challenge(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = AccountStore(os.path.join(tmp.name, "accounts.json"))
+
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["host"]["auth"]["enabled"] = True
+        cfg["host"]["auth"]["allow_register"] = "open"
+        rt = HostRuntime(cfg, accounts=store)
+        self.addCleanup(rt.shutdown)
+
+        proto = list(PROTOCOL_VERSION)
+        # 持有挑战后，另一路径触发 auth_limiter 锁定，REG_PROOF 须在调用 register_derived 前被拒绝
+        cli, th = self._start_single_handler(rt, ("127.0.0.1", 45100))
+        client_handshake(cli)
+        send_msg(
+            cli, {"action": Act.CHAL.value, "mode": "register", "user": "target_u", "proto": proto}
+        )
+        chal = recv_msg(cli, deadline=time.monotonic() + 3.0)
+        self.assertEqual(chal["action"], Act.CHAL.value)
+
+        # 先通过 5 次非法 REG_PROOF 校验失败触发 target_u 锁定
+        for idx in range(5):
+            cli_bad, th_bad = self._start_single_handler(rt, ("198.51.100.9", 45110 + idx))
+            client_handshake(cli_bad)
+            res_bad = self._register_once(cli_bad, "target_u", bad_proof=True)
+            self.assertFalse(res_bad["ok"])
+            self.assertEqual(res_bad["msg"], "注册挑战校验失败")
+            cli_bad.close()
+            th_bad.join(timeout=2.0)
+
+        with patch.object(store, "register_derived", wraps=store.register_derived) as spy_register:
+            salt_hex = os.urandom(16).hex()
+            dk_bytes = derive_dk("pass1234", salt_hex, int(chal["iter"]))
+            proof = challenge_mac(dk_bytes, b64d(chal["nonce"]), "target_u")
+            send_msg(
+                cli,
+                {
+                    "action": Act.REG_PROOF.value,
+                    "user": "target_u",
+                    "salt": salt_hex,
+                    "dk": dk_bytes.hex(),
+                    "proof": b64e(proof),
+                    "proto": proto,
+                },
+            )
+            res = recv_msg(cli, deadline=time.monotonic() + 3.0)
+            self.assertEqual(res["action"], Act.AUTH_RESULT.value)
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["msg"], "注册尝试过于频繁，请稍后再试")
+            self._assert_peer_closed(cli)
+            self.assertEqual(spy_register.call_count, 0)
+        self.assertEqual(store.count(), 0)
+        cli.close()
+        th.join(timeout=2.0)
+        self.assertFalse(th.is_alive())
+
+    def test_rapid_sequential_registrations_from_single_ip_are_throttled(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = AccountStore(os.path.join(tmp.name, "accounts.json"))
+
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["host"]["auth"]["enabled"] = True
+        cfg["host"]["auth"]["allow_register"] = "open"
+        rt = HostRuntime(cfg, accounts=store)
+        self.addCleanup(rt.shutdown)
+
+        clock = [3000.0]
+        with patch("cooppeek.host.runtime.time.monotonic", side_effect=lambda: clock[0]):
+            limit = rt.reg_limiter.max_attempts
+            for idx in range(limit):
+                cli, th = self._start_single_handler(rt, ("127.0.0.1", 45200 + idx))
+                client_handshake(cli)
+                res = self._register_once(cli, f"probe_user_{idx:02d}", "pass1234")
+                self.assertTrue(res["ok"], res)
+                cli.close()
+                th.join(timeout=2.0)
+            self.assertEqual(store.count(), limit)
+
+            # 超出单 IP 注册窗口上限后，后续注册被拒绝且不再写入 accounts.json
+            with patch.object(
+                store, "register_derived", wraps=store.register_derived
+            ) as spy_register:
+                cli_over, th_over = self._start_single_handler(rt, ("127.0.0.1", 45300))
+                client_handshake(cli_over)
+                res_over = self._register_once(cli_over, "probe_user_over", "pass1234")
+                self.assertEqual(res_over["action"], Act.AUTH_RESULT.value)
+                self.assertFalse(res_over["ok"])
+                self.assertEqual(res_over["msg"], "注册尝试过于频繁，请稍后再试")
+                self._assert_peer_closed(cli_over)
+                self.assertEqual(spy_register.call_count, 0)
+                cli_over.close()
+                th_over.join(timeout=2.0)
+                self.assertFalse(th_over.is_alive())
+            self.assertEqual(store.count(), limit)
+
+            # 另一来源 IP 仍可正常注册
+            cli_other, th_other = self._start_single_handler(rt, ("203.0.113.50", 45301))
+            client_handshake(cli_other)
+            res_other = self._register_once(cli_other, "other_ip_user", "pass1234")
+            self.assertTrue(res_other["ok"], res_other)
+            cli_other.close()
+            th_other.join(timeout=2.0)
+
+            # 滑动窗口过期后，原 IP 恢复注册能力
+            clock[0] += rt.reg_limiter.window_s + 1.0
+            cli_rec, th_rec = self._start_single_handler(rt, ("127.0.0.1", 45302))
+            client_handshake(cli_rec)
+            res_rec = self._register_once(cli_rec, "recovered_user", "pass1234")
+            self.assertTrue(res_rec["ok"], res_rec)
+            cli_rec.close()
+            th_rec.join(timeout=2.0)
+
+    def test_register_rejected_when_account_cap_reached(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = AccountStore(os.path.join(tmp.name, "accounts.json"), max_accounts=2)
+
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["host"]["auth"]["enabled"] = True
+        cfg["host"]["auth"]["allow_register"] = "open"
+        rt = HostRuntime(cfg, accounts=store)
+        self.addCleanup(rt.shutdown)
+
+        for idx in range(2):
+            cli, th = self._start_single_handler(rt, (f"198.51.100.{idx + 1}", 45400 + idx))
+            client_handshake(cli)
+            res = self._register_once(cli, f"cap_user_{idx}", "pass1234")
+            self.assertTrue(res["ok"], res)
+            cli.close()
+            th.join(timeout=2.0)
+
+        cli_full, th_full = self._start_single_handler(rt, ("198.51.100.99", 45499))
+        client_handshake(cli_full)
+        res_full = self._register_once(cli_full, "cap_user_overflow", "pass1234")
+        self.assertEqual(res_full["action"], Act.AUTH_RESULT.value)
+        self.assertFalse(res_full["ok"])
+        self.assertIn("上限", res_full["msg"])
+        self.assertEqual(store.count(), 2)
+        cli_full.close()
+        th_full.join(timeout=2.0)
+
     def test_watch_reject_and_share_request_to_viewer_id(self) -> None:
         cfg = copy.deepcopy(DEFAULT_CONFIG)
         cfg["host"]["auth"]["required"] = False

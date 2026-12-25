@@ -9,7 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
-from cooppeek.core.constants import KDF_ITER_MAX, KDF_ITER_MIN, MAX_USERNAME_LEN
+from cooppeek.core.constants import KDF_ITER_MAX, KDF_ITER_MIN, MAX_ACCOUNTS, MAX_USERNAME_LEN
 from cooppeek.protocol import auth
 
 _SALT = "ab" * 16
@@ -120,3 +120,36 @@ class TestAccountStore(unittest.TestCase):
         self.assertEqual(reopened.count(), 0)
         self.assertTrue(reopened.bootstrap_used())
         self.assertFalse(reopened.register_derived("队友乙", _SALT, key, bootstrap=True)[0])
+
+    def test_account_cap_enforced_on_register_and_register_derived(self) -> None:
+        self.assertGreaterEqual(MAX_ACCOUNTS, 64)
+        self.assertEqual(self.store._max_accounts, MAX_ACCOUNTS)
+
+        capped = auth.AccountStore(self.path, max_accounts=3)
+        key = "ab" * 32
+        for idx in range(3):
+            ok, msg = capped.register_derived(f"user_{idx}", _SALT, key, KDF_ITER_MIN)
+            self.assertTrue(ok, msg)
+        self.assertEqual(capped.count(), 3)
+
+        # 达到上限后，register_derived 与本地控制台 register 均应拒绝新增且返回明确提示
+        ok_extra, msg_extra = capped.register_derived("user_overflow", _SALT, key, KDF_ITER_MIN)
+        self.assertFalse(ok_extra)
+        self.assertIn("上限", msg_extra)
+        self.assertIn("3", msg_extra)
+
+        ok_local, msg_local = capped.register("local_overflow", "pass1234")
+        self.assertFalse(ok_local)
+        self.assertIn("上限", msg_local)
+
+        # 满表时对已存在用户名发起注册也不泄露存在性差异
+        ok_dup, msg_dup = capped.register_derived("user_0", _SALT, key, KDF_ITER_MIN)
+        self.assertFalse(ok_dup)
+        self.assertEqual(msg_dup, msg_extra)
+        self.assertEqual(capped.count(), 3)
+
+        # 删除一个旧账号后恢复可注册
+        self.assertTrue(capped.remove("user_0")[0])
+        ok_after, msg_after = capped.register_derived("user_new", _SALT, key, KDF_ITER_MIN)
+        self.assertTrue(ok_after, msg_after)
+        self.assertEqual(capped.count(), 3)

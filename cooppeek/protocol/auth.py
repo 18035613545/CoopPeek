@@ -22,6 +22,7 @@ from cooppeek.core.constants import (
     KDF_ITER_MAX,
     KDF_ITER_MIN,
     KDF_SALT_HEX_LEN,
+    MAX_ACCOUNTS,
     MAX_USERNAME_LEN,
     PBKDF2_ITERATIONS,
 )
@@ -94,9 +95,10 @@ def _stamp() -> str:
 class AccountStore:
     """不持有可陈旧的授权快照；每次提交都在 OS 锁下重读最新表。"""
 
-    def __init__(self, path: str | None = None) -> None:
+    def __init__(self, path: str | None = None, *, max_accounts: int = MAX_ACCOUNTS) -> None:
         self._path = accounts_path() if path is None else path
         self._marker = self._path + ".bootstrap-used"
+        self._max_accounts = max(1, int(max_accounts))
         self._lock = threading.Lock()
         self._initialize()
 
@@ -261,6 +263,9 @@ class AccountStore:
             return False, "派生凭据格式无效"
 
         def insert(users: UserTable) -> Result:
+            # 先检查账户上限，避免账户表已满时仍暴露已有用户名，并限制账户文件无界增长。
+            if len(users) >= self._max_accounts:
+                return False, "账户数量已达上限（最多 %d 个）" % self._max_accounts
             if user in users:
                 return False, "用户名已存在"
             users[user] = {
