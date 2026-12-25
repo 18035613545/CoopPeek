@@ -45,6 +45,7 @@ from cooppeek.protocol.framing import (
     pack_msg,
     recv_msg,
     send_msg,
+    send_with_timeout,
     tune_socket,
 )
 from cooppeek.protocol.messages import (
@@ -981,25 +982,10 @@ class Channel:
             if overflow:
                 self._close_sock(sock)
                 raise OSError("控制消息发送队列已满")
-        with self._tx_lock:
-            prev: float | None = None
-            saved = False
-            try:
-                prev = sock.gettimeout()
-                sock.settimeout(timeout)
-                saved = True
-            except Exception:
-                saved = False
-            try:
-                if ping_ts_ns is not None:
-                    self._record_ping_sent(ping_ts_ns)
-                send_msg(sock, obj)
-            finally:
-                if saved:
-                    try:
-                        sock.settimeout(prev)
-                    except Exception:
-                        pass
+        data = pack_msg(obj)
+        if ping_ts_ns is not None:
+            self._record_ping_sent(ping_ts_ns)
+        send_with_timeout(sock, self._tx_lock, data, timeout)
 
     def _request_keyframe(self, sock: socket.socket) -> None:
         now = time.monotonic()

@@ -527,3 +527,111 @@ class TestFraming(unittest.TestCase):
         self.assertEqual(reason, "done")
         self.assertEqual(batches, [1])
         self.assertLess(batch_at - rx_at, 0.05)
+
+    def test_send_with_timeout_restores_timeout_under_lock(self) -> None:
+        events: list[tuple[str, object]] = []
+        lock = threading.Lock()
+
+        class _Sock:
+            def __init__(self, initial: float | None) -> None:
+                self._timeout = initial
+
+            def gettimeout(self) -> float | None:
+                events.append(("get", lock.locked()))
+                return self._timeout
+
+            def settimeout(self, value: float | None) -> None:
+                events.append(("set", (value, lock.locked())))
+                self._timeout = value
+
+            def sendall(self, data: bytes) -> None:
+                events.append(("send", (data, lock.locked())))
+
+        sock = _Sock(1.5)
+        framing.send_with_timeout(sock, lock, b"payload", 3.0)
+        self.assertFalse(lock.locked())
+        self.assertEqual(sock._timeout, 1.5)
+        self.assertEqual(
+            events,
+            [
+                ("get", True),
+                ("set", (3.0, True)),
+                ("send", (b"payload", True)),
+                ("set", (1.5, True)),
+            ],
+        )
+
+        # lock 为 None 时也应完成临时超时切换与还原。
+        sock_nolock = _Sock(None)
+        events.clear()
+        framing.send_with_timeout(sock_nolock, None, b"raw", 5.0)
+        self.assertIsNone(sock_nolock._timeout)
+        self.assertEqual(
+            events,
+            [
+                ("get", False),
+                ("set", (5.0, False)),
+                ("send", (b"raw", False)),
+                ("set", (None, False)),
+            ],
+        )
+
+    def test_send_with_timeout_restore_safety_and_oserror_propagation(self) -> None:
+        lock = threading.Lock()
+
+        class _Sock:
+            def __init__(
+                self,
+                *,
+                fail_send: OSError | None = None,
+                fail_get: bool = False,
+                fail_restore: bool = False,
+            ) -> None:
+                self._timeout: float | None = 2.0
+                self._fail_send = fail_send
+                self._fail_get = fail_get
+                self._fail_restore = fail_restore
+                self.set_calls: list[float | None] = []
+                self.sent: list[bytes] = []
+
+            def gettimeout(self) -> float | None:
+                if self._fail_get:
+                    raise OSError("gettimeout failed")
+                return self._timeout
+
+            def settimeout(self, value: float | None) -> None:
+                self.set_calls.append(value)
+                if self._fail_restore and len(self.set_calls) == 2:
+                    raise OSError("restore failed")
+                self._timeout = value
+
+            def sendall(self, data: bytes) -> None:
+                self.sent.append(data)
+                if self._fail_send is not None:
+                    raise self._fail_send
+
+        # 1) 正常发送后 finally 还原超时失败时，不应向上抛错。
+        sock_restore_err = _Sock(fail_restore=True)
+        framing.send_with_timeout(sock_restore_err, lock, b"ok", 5.0)
+        self.assertEqual(sock_restore_err.sent, [b"ok"])
+        self.assertEqual(sock_restore_err.set_calls, [5.0, 2.0])
+
+        # 2) sendall 抛 OSError 且 finally 还原也失败时，原 OSError 不被掩盖。
+        sock_both_err = _Sock(fail_send=BrokenPipeError("pipe broken"), fail_restore=True)
+        with self.assertRaisesRegex(BrokenPipeError, "pipe broken"):
+            framing.send_with_timeout(sock_both_err, lock, b"bad", 5.0)
+        self.assertEqual(sock_both_err.set_calls, [5.0, 2.0])
+        self.assertFalse(lock.locked())
+
+        # 3) sendall 抛 OSError 且还原正常时，超时恢复并继续传播原错误。
+        sock_send_err = _Sock(fail_send=ConnectionResetError("peer reset"))
+        with self.assertRaisesRegex(ConnectionResetError, "peer reset"):
+            framing.send_with_timeout(sock_send_err, lock, b"bad", 5.0)
+        self.assertEqual(sock_send_err._timeout, 2.0)
+        self.assertEqual(sock_send_err.set_calls, [5.0, 2.0])
+
+        # 4) 保存超时阶段失败时，saved 保持 False，跳过 finally 还原但仍尝试发送。
+        sock_get_err = _Sock(fail_get=True)
+        framing.send_with_timeout(sock_get_err, lock, b"still-sent", 5.0)
+        self.assertEqual(sock_get_err.sent, [b"still-sent"])
+        self.assertEqual(sock_get_err.set_calls, [])

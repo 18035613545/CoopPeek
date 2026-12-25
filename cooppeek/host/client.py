@@ -11,7 +11,7 @@ from collections import deque
 from typing import Any
 
 from cooppeek.core.logging import get_logger
-from cooppeek.protocol.framing import pack_msg, send_msg
+from cooppeek.protocol.framing import pack_msg, send_with_timeout
 from cooppeek.protocol.messages import Act, QualityFeedback
 
 #: 速率滑动窗口历史保留时长（覆盖 3 秒 ABR 均速窗口）。
@@ -290,46 +290,14 @@ class ClientInfo:
                     self._ctrl_queue.append(raw)
                     self._send_cond.notify()
                     return
-        with self._write_lock:
-            prev: float | None = None
-            saved = False
-            try:
-                prev = sock.gettimeout()
-                sock.settimeout(send_timeout)
-                saved = True
-            except Exception:
-                saved = False
-            try:
-                send_msg(sock, obj)
-            finally:
-                if saved:
-                    try:
-                        sock.settimeout(prev)
-                    except Exception:
-                        pass
+        send_with_timeout(sock, self._write_lock, pack_msg(obj), send_timeout)
 
     def send_raw_sync(self, sock: socket.socket, frame: bytes, send_timeout: float = 2.0) -> None:
         """同步发送路径（测试或未启用独立发送线程时使用），同样受写锁保护；发送线程内直接写出。"""
         if self.sender_active and threading.get_ident() == self._sender_tid:
             sock.sendall(frame)
             return
-        with self._write_lock:
-            prev: float | None = None
-            saved = False
-            try:
-                prev = sock.gettimeout()
-                sock.settimeout(send_timeout)
-                saved = True
-            except Exception:
-                saved = False
-            try:
-                sock.sendall(frame)
-            finally:
-                if saved:
-                    try:
-                        sock.settimeout(prev)
-                    except Exception:
-                        pass
+        send_with_timeout(sock, self._write_lock, frame, send_timeout)
 
     def enqueue_frame(self, frame: bytes) -> bool:
         """原子替换容量 1 发送队列中的最新帧；返回是否因队列满丢弃了旧帧。"""
