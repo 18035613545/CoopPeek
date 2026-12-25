@@ -402,6 +402,8 @@ class HostRuntime:
             "monitor": safe_int(capture_cfg.get("monitor", 1), 1, 0),
             "region": normalize_region(capture_cfg.get("region")),
             "backend": "dxgi" if capture_cfg.get("backend") == "dxgi" else "mss",
+            "window_hwnd": safe_int(capture_cfg.get("window_hwnd", 0), 0, 0, warn=False) or None,
+            "window_title": str(capture_cfg.get("window_title", "") or ""),
         }
         self.slot_lock = threading.Lock()
         self.raw_evt = threading.Event()
@@ -430,6 +432,8 @@ class HostRuntime:
             "last_abr_at": 0.0,
             "still": False,
             "egress_bps": 0,
+            "capture_window_state": "ok",
+            "capture_status": "",
         }
         self.stats_lock = threading.Lock()
         self._net_status: dict[str, Any] = {"state": "unknown", "detail": "未运行自检", "ts": 0.0}
@@ -729,6 +733,8 @@ class HostRuntime:
         region: Any = UNSET,
         backend: Any = UNSET,
         *,
+        window_hwnd: Any = UNSET,
+        window_title: Any = UNSET,
         persist: bool = True,
     ) -> bool:
         """在线热更新采集源参数并按需持久化；返回配置是否成功落盘（persist=False 时返回 True）。"""
@@ -747,6 +753,21 @@ class HostRuntime:
         if backend is not UNSET:
             backend = "dxgi" if backend == "dxgi" else "mss"
             capture["backend"] = backend
+        norm_hwnd: int | None = None
+        if window_hwnd is not UNSET:
+            parsed = safe_int(window_hwnd, 0, 0, warn=False) if window_hwnd is not None else 0
+            norm_hwnd = parsed if parsed > 0 else None
+            capture["window_hwnd"] = parsed
+        if window_title is not UNSET:
+            window_title = str(window_title or "")
+            capture["window_title"] = window_title
+        eff_hwnd = capture.get("window_hwnd")
+        if isinstance(eff_hwnd, int) and eff_hwnd > 0:
+            capture["mode"] = "window"
+        elif capture.get("region") is not None:
+            capture["mode"] = "region"
+        else:
+            capture["mode"] = "monitor"
         saved = True
         if persist:
             saved = save_config(self.cfg, "host")
@@ -759,6 +780,10 @@ class HostRuntime:
                 self.slot["region"] = region
             if backend is not UNSET:
                 self.slot["backend"] = backend
+            if window_hwnd is not UNSET:
+                self.slot["window_hwnd"] = norm_hwnd
+            if window_title is not UNSET:
+                self.slot["window_title"] = window_title
         return saved
 
     def update_video(
@@ -890,6 +915,8 @@ class HostRuntime:
                 "monitor": self.slot["monitor"],
                 "region": self.slot["region"],
                 "backend": self.slot["backend"],
+                "window_hwnd": self.slot.get("window_hwnd"),
+                "window_title": self.slot.get("window_title", ""),
             }
         from cooppeek.host.server import normalize_connection_mode
 

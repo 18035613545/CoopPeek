@@ -208,6 +208,7 @@ class Channel:
         self.watch_source = "local"
         self.share_enabled = False
         self._share: ScreenShareSession | None = None
+        self._share_config: dict[str, Any] | None = None
         self._last_share_invite_at: float | None = None
 
         self._running = True
@@ -463,6 +464,20 @@ class Channel:
         sess = self._share
         return sess is not None and sess.alive
 
+    def set_share_config(self, config: dict[str, Any] | None) -> None:
+        """设置本次共享上传使用的源与画质配置，供 _start_share 创建 ScreenShareSession。"""
+        with self._share_lock:
+            self._share_config = dict(config) if isinstance(config, dict) else None
+
+    def share_status_message(self) -> str:
+        """返回活跃共享会话的实时窗口状态提示（如最小化/离屏暂停），正常或未共享时返回空串。"""
+        with self._share_lock:
+            sess = self._share
+            if not self.share_enabled or sess is None or not sess.alive:
+                return ""
+            msg = getattr(sess, "status_message", "")
+            return msg if isinstance(msg, str) else ""
+
     def check_share_health(self) -> str | None:
         """巡检共享会话是否意外退出；若已终止则同步发 UNSHARE 并返回原因。"""
         with self._share_lock:
@@ -560,6 +575,7 @@ class Channel:
             if self._share is not None and self._share.alive:
                 return True, "正在共享屏幕"
             cfg = self.owner.cfg if self.owner is not None else {}
+            share_cfg = dict(self._share_config) if isinstance(self._share_config, dict) else None
             if self._sender_active and self._sender_sock is sock:
                 sess = ScreenShareSession(
                     sock,
@@ -567,9 +583,16 @@ class Channel:
                     cfg,
                     self.name,
                     send_fn=lambda data: self._enqueue_video(sock, data),
+                    share_config=share_cfg,
                 )
             else:
-                sess = ScreenShareSession(sock, self._tx_lock, cfg, self.name)
+                sess = ScreenShareSession(
+                    sock,
+                    self._tx_lock,
+                    cfg,
+                    self.name,
+                    share_config=share_cfg,
+                )
             sess.start()
             self._share = sess
         return True, "已开始共享屏幕"

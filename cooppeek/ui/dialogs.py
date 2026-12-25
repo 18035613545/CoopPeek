@@ -26,6 +26,12 @@ from cooppeek.core.update import open_url
 from cooppeek.protocol.auth import AccountStore
 from cooppeek.protocol.invite import InviteError, parse_invite
 from cooppeek.protocol.tls import format_fingerprint
+from cooppeek.ui.share_picker import (
+    SharePickerDialog as SharePickerDialog,
+)
+from cooppeek.ui.share_picker import (
+    ShareSelection as ShareSelection,
+)
 from cooppeek.ui.widgets import (
     LabeledField,
     PillBadge,

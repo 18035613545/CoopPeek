@@ -50,6 +50,7 @@ class AsyncShareController(QObject):
         enabled: bool,
         *,
         requester: str = "",
+        share_config: dict[str, Any] | None = None,
     ) -> int | None:
         """提交异步共享启停请求；若该频道已有在途请求则忽略重复点击并返回 None。"""
         want = bool(enabled)
@@ -63,10 +64,14 @@ class AsyncShareController(QObject):
             self._latest_req_id[ch_id] = req_id
             self._req_meta[req_id] = (ch_id, want, requester)
 
+        cfg_copy = dict(share_config) if isinstance(share_config, dict) else None
+
         def _work() -> None:
             ok = False
             msg = ""
             try:
+                if want and cfg_copy is not None and hasattr(ch, "set_share_config"):
+                    ch.set_share_config(cfg_copy)
                 res: Any = ch.set_share(want)
                 if isinstance(res, tuple) and len(res) == 2:
                     ok, msg = bool(res[0]), str(res[1])

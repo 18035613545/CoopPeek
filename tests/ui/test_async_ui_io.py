@@ -21,6 +21,7 @@ from cooppeek.protocol.auth import AccountStore
 from cooppeek.protocol.messages import RoomMember, RoomState
 from cooppeek.ui.dialogs import AccountsDialog, QuickJoinDialog
 from cooppeek.ui.host_console import HostConsoleWindow
+from cooppeek.ui.share_picker import ShareSelection
 from cooppeek.ui.viewer_app import ViewerApp
 
 
@@ -78,15 +79,27 @@ class _FakeHostRuntime:
         monitor: Any = None,
         region: Any = None,
         backend: Any = None,
+        window_hwnd: Any = None,
+        window_title: Any = None,
         *,
         persist: bool = True,
     ) -> bool:
         self.update_capture_calls.append(
-            {"monitor": monitor, "region": region, "backend": backend, "persist": persist}
+            {
+                "monitor": monitor,
+                "region": region,
+                "backend": backend,
+                "window_hwnd": window_hwnd,
+                "window_title": window_title,
+                "persist": persist,
+            }
         )
         self.cfg["host"]["capture"]["monitor"] = monitor
         self.cfg["host"]["capture"]["region"] = region
         self.cfg["host"]["capture"]["backend"] = backend
+        self.cfg["host"]["capture"]["window_hwnd"] = window_hwnd
+        if window_title is not None:
+            self.cfg["host"]["capture"]["window_title"] = window_title
         return True
 
     def rebind_listener(self, listen_host: str, port: int) -> tuple[bool, str]:
@@ -167,8 +180,15 @@ class TestAsyncUiIo(unittest.TestCase):
         active._share = fake_share
         active.share_enabled = True
 
-        with patch.object(
-            vapp.controller, "save_channels", side_effect=lambda: release_evt.wait(timeout=1.0)
+        with (
+            patch.object(
+                vapp.controller, "save_channels", side_effect=lambda: release_evt.wait(timeout=1.0)
+            ),
+            patch.object(
+                vapp,
+                "_open_share_picker",
+                return_value=ShareSelection(source_type="monitor", monitor=1),
+            ),
         ):
             for label, fn in (
                 ("_on_select_source", lambda: vapp._on_select_source("peer:2")),
@@ -268,14 +288,19 @@ class TestAsyncUiIo(unittest.TestCase):
 
         active.set_share = _blocking_share  # type: ignore[method-assign]
 
-        vapp._on_toggle_share(True)
-        self.assertTrue(entered.wait(timeout=1.0))
-        self.assertFalse(vapp.panel._share_btn.isEnabled())
+        with patch.object(
+            vapp,
+            "_open_share_picker",
+            return_value=ShareSelection(source_type="monitor", monitor=1),
+        ):
+            vapp._on_toggle_share(True)
+            self.assertTrue(entered.wait(timeout=1.0))
+            self.assertFalse(vapp.panel._share_btn.isEnabled())
 
-        # 在途期间重复点击不得并发调用 set_share
-        vapp._on_toggle_share(True)
-        vapp._on_toggle_share(False)
-        self.assertEqual(call_count, 1)
+            # 在途期间重复点击不得并发调用 set_share
+            vapp._on_toggle_share(True)
+            vapp._on_toggle_share(False)
+            self.assertEqual(call_count, 1)
 
         gate.set()
         self.assertTrue(

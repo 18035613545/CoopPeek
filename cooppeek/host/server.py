@@ -1668,6 +1668,7 @@ def _capture_loop(runtime: HostRuntime, params: PipelineParams) -> None:
         backend = runtime.slot["backend"]
         monitor = runtime.slot["monitor"]
         region = runtime.slot["region"]
+        window_hwnd = runtime.slot.get("window_hwnd")
     src: CaptureSource = (
         runtime.capture_factory(backend, monitor, region)
         if runtime.capture_factory is not None
@@ -1675,6 +1676,7 @@ def _capture_loop(runtime: HostRuntime, params: PipelineParams) -> None:
             backend,
             monitor,
             region,
+            window_hwnd=window_hwnd,
             none_rebuild_s=5.0,
             none_rebuild_requires_dead=True,
             none_warn_s=30.0,
@@ -1719,13 +1721,27 @@ def _capture_loop(runtime: HostRuntime, params: PipelineParams) -> None:
                 backend = runtime.slot["backend"]
                 monitor = runtime.slot["monitor"]
                 region = runtime.slot["region"]
+                window_hwnd = runtime.slot.get("window_hwnd")
                 fps_now = safe_int(runtime.slot["fps"], params.base_fps, 1, 240, warn=False)
-            if not src.set_params(backend, monitor, region):
-                continue
+            if window_hwnd is not None:
+                if not src.set_params(backend, monitor, region, window_hwnd=window_hwnd):
+                    continue
+            else:
+                try:
+                    ok_params = src.set_params(backend, monitor, region, window_hwnd=None)
+                except TypeError:
+                    ok_params = src.set_params(backend, monitor, region)
+                if not ok_params:
+                    continue
             frame_interval = 1.0 / fps_now
             frame_start = time.perf_counter()
             ts_us = time.time_ns() // 1000
             bgr = src.grab()
+            win_state = getattr(src, "window_state", "ok")
+            win_msg = getattr(src, "window_status_message", "")
+            with runtime.stats_lock:
+                runtime.stats["capture_window_state"] = win_state
+                runtime.stats["capture_status"] = win_msg
             if bgr is None:
                 continue
             if params.still_enabled and not gate.check(bgr):

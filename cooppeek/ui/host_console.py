@@ -63,6 +63,7 @@ from cooppeek.host.server import (
 )
 from cooppeek.media.capture import list_monitor_rects
 from cooppeek.media.codec import normalize_encoder_sel
+from cooppeek.media.windows import WindowInfo, list_capturable_windows
 from cooppeek.protocol.invite import InviteError, make_invite, parse_frpc_config
 from cooppeek.protocol.messages import QualityFeedback, feedback_is_stuck
 from cooppeek.ui import tokens as T
@@ -196,6 +197,7 @@ class HostConsoleWindow(QWidget):
         runtime: HostRuntime | None = None,
         *,
         monitors: list[str] | None = None,
+        windows: list[WindowInfo] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -209,6 +211,10 @@ class HostConsoleWindow(QWidget):
         self._client_rows: list[ClientMetricRow] = []
         self._log_handler: BoundedLogQueueHandler | None = None
         self._monitors = monitors if monitors is not None else self._probe_monitors()
+        self._windows: list[WindowInfo] = (
+            list(windows) if windows is not None else self._probe_windows()
+        )
+        self._last_capture_window_status = ""
         self._last_server_status: tuple[str, str] | None = None
         self._last_net_status: tuple[str, str, str] | None = None
         self._last_frp_running: bool | None = None
@@ -691,7 +697,59 @@ class HostConsoleWindow(QWidget):
         lay.setContentsMargins(18, 16, 18, 16)
         lay.setSpacing(14)
 
-        card = SectionCard("屏幕采集源", "支持热切换显示器、采集后端与局部裁剪区域", parent=page)
+        card = SectionCard(
+            "屏幕采集源",
+            "支持热切换应用窗口、显示器、采集后端与局部裁剪区域（移动或缩放窗口会自动追踪）",
+            parent=page,
+        )
+
+        r0 = QHBoxLayout()
+        r0.setSpacing(10)
+        self._capture_mode_combo = QComboBox(card)
+        self._capture_mode_combo.addItem("整屏 / 显示器", "monitor")
+        self._capture_mode_combo.addItem("指定应用窗口（自动追踪）", "window")
+        self._capture_mode_combo.addItem("自定义区域（手动像素）", "region")
+        self._capture_mode_combo.currentIndexChanged.connect(self._on_capture_mode_changed)
+        r0.addWidget(
+            bind_accessible_label(
+                "采集模式",
+                self._capture_mode_combo,
+                description="选择整屏显示器、自动追踪应用窗口或手动像素区域模式",
+                parent=card,
+            )
+        )
+        r0.addWidget(self._capture_mode_combo, 1)
+        self._refresh_sources_btn = QPushButton("刷新源列表", card)
+        self._refresh_sources_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._refresh_sources_btn.setToolTip("重新扫描当前连接的显示器与可见应用窗口")
+        self._refresh_sources_btn.clicked.connect(self._on_refresh_capture_sources)
+        r0.addWidget(self._refresh_sources_btn)
+        card.body.addLayout(r0)
+
+        rw = QHBoxLayout()
+        rw.setSpacing(10)
+        self._win_combo = QComboBox(card)
+        self._populate_window_combo()
+        rw.addWidget(
+            bind_accessible_label(
+                "目标窗口",
+                self._win_combo,
+                description="选择要追踪采集的可见应用窗口",
+                parent=card,
+            )
+        )
+        rw.addWidget(self._win_combo, 1)
+        card.body.addLayout(rw)
+
+        self._capture_warn_frame = QFrame(card)
+        self._capture_warn_frame.setProperty("role", "warning-banner")
+        self._capture_warn_frame.setVisible(False)
+        cw_lay = QHBoxLayout(self._capture_warn_frame)
+        cw_lay.setContentsMargins(12, 8, 12, 8)
+        cw_lay.setSpacing(8)
+        self._capture_warn_lbl = plain_label("", self._capture_warn_frame, word_wrap=True)
+        cw_lay.addWidget(self._capture_warn_lbl, 1)
+        card.body.addWidget(self._capture_warn_frame)
 
         r1 = QHBoxLayout()
         self._mon_combo = QComboBox(card)
@@ -771,9 +829,10 @@ class HostConsoleWindow(QWidget):
         card.body.addLayout(r2)
 
         hint = plain_label(
-            "宽高为 0 表示采集整个显示器；填入具体像素后仅推送局部区域。",
+            "应用窗口模式会自动追踪窗口移动与缩放；自定义区域模式下宽高为 0 表示采集整个显示器。",
             card,
             role="hint",
+            word_wrap=True,
         )
         card.body.addWidget(hint)
 
@@ -788,6 +847,7 @@ class HostConsoleWindow(QWidget):
         btn_row.addStretch(1)
         card.body.addLayout(btn_row)
 
+        self._sync_capture_mode_controls()
         lay.addWidget(card)
         lay.addStretch(1)
         return self._wrap_scroll(page)
@@ -969,6 +1029,72 @@ class HostConsoleWindow(QWidget):
             out.append("%d: %s (%dx%d @%d,%d)" % (idx, name, w, h, left, top))
         return out
 
+    @staticmethod
+    def _probe_windows() -> list[WindowInfo]:
+        try:
+            return list_capturable_windows()
+        except Exception:
+            return []
+
+    def _populate_window_combo(self, selected_hwnd: int = 0) -> None:
+        self._win_combo.clear()
+        if not self._windows:
+            self._win_combo.addItem("（未检测到可用应用窗口，请点击刷新源列表）", 0)
+            return
+        selected_idx = 0
+        for idx, win in enumerate(self._windows):
+            proc = (" · %s" % win.process_name) if win.process_name else ""
+            label = "%s%s (%dx%d)" % (
+                win.title,
+                proc,
+                int(win.rect["width"]),
+                int(win.rect["height"]),
+            )
+            self._win_combo.addItem(label, win.hwnd)
+            if selected_hwnd and win.hwnd == selected_hwnd:
+                selected_idx = idx
+        self._win_combo.setCurrentIndex(selected_idx)
+
+    def _current_capture_mode(self) -> str:
+        data = self._capture_mode_combo.currentData()
+        if isinstance(data, str) and data in ("monitor", "window", "region"):
+            return data
+        return "monitor"
+
+    def _sync_capture_mode_controls(self) -> None:
+        mode = self._current_capture_mode()
+        self._win_combo.setEnabled(mode == "window")
+        self._mon_combo.setEnabled(mode != "window")
+        for sp in (self._reg_x, self._reg_y, self._reg_w, self._reg_h):
+            sp.setEnabled(mode == "region")
+
+    def _on_capture_mode_changed(self, _index: int) -> None:
+        self._sync_capture_mode_controls()
+
+    def _on_refresh_capture_sources(self) -> None:
+        """按需重新探测显示器与可见应用窗口，支持房间运行中动态发现新开游戏或插拔屏。"""
+        prev_mon = self._mon_combo.currentIndex()
+        prev_hwnd_data = self._win_combo.currentData()
+        prev_hwnd = int(prev_hwnd_data) if isinstance(prev_hwnd_data, int) else 0
+
+        self._monitors = self._probe_monitors()
+        self._windows = self._probe_windows()
+
+        self._mon_combo.clear()
+        for label in self._monitors:
+            self._mon_combo.addItem(label)
+        if 0 <= prev_mon < self._mon_combo.count():
+            self._mon_combo.setCurrentIndex(prev_mon)
+
+        self._populate_window_combo(selected_hwnd=prev_hwnd)
+        self._sync_capture_mode_controls()
+        mon_count = (
+            max(1, len(self._monitors) - 1) if len(self._monitors) > 1 else len(self._monitors)
+        )
+        self.set_status(
+            "已刷新采集源：%d 个显示器，%d 个应用窗口" % (mon_count, len(self._windows))
+        )
+
     def _select_page(self, index: int) -> None:
         self._stack.setCurrentIndex(index)
         for i, btn in enumerate(self._nav_buttons):
@@ -1025,6 +1151,20 @@ class HostConsoleWindow(QWidget):
                 self._reg_y.setValue(safe_int(reg.get("top", 0), 0, 0, 8192, warn=False))
                 self._reg_w.setValue(safe_int(reg.get("width", 0), 0, 0, 8192, warn=False))
                 self._reg_h.setValue(safe_int(reg.get("height", 0), 0, 0, 8192, warn=False))
+            saved_hwnd = safe_int(cap.get("window_hwnd", 0), 0, 0, warn=False)
+            if saved_hwnd > 0:
+                widx = self._win_combo.findData(saved_hwnd)
+                if widx >= 0:
+                    self._win_combo.setCurrentIndex(widx)
+                cap_mode = "window"
+            elif isinstance(reg, dict) and safe_int(reg.get("width", 0), 0, 0, warn=False) > 0:
+                cap_mode = "region"
+            else:
+                cap_mode = "monitor"
+            cm_idx = self._capture_mode_combo.findData(cap_mode)
+            if cm_idx >= 0:
+                self._capture_mode_combo.setCurrentIndex(cm_idx)
+            self._sync_capture_mode_controls()
 
             self._frp_token_in.setText(decrypt_frp_token(frp))
             self._frp_tunnels_in.setText(str(frp.get("tunnel_ids", "") or ""))
@@ -1260,6 +1400,18 @@ class HostConsoleWindow(QWidget):
         if not self._frp_toggle_in_flight:
             self.set_frp_status(bool(snap.get("frp_running", False)))
         self._refresh_connection_guidance(snap=snap)
+
+        cap_status = str(perf.get("capture_status") or "")
+        self._capture_warn_lbl.setText(cap_status)
+        self._capture_warn_frame.setVisible(bool(cap_status))
+        if cap_status != self._last_capture_window_status:
+            prev_cap_status = self._last_capture_window_status
+            self._last_capture_window_status = cap_status
+            if cap_status:
+                win_state = str(perf.get("capture_window_state") or "")
+                self.set_status(cap_status, error=(win_state in ("closed", "invalid")))
+            elif prev_cap_status:
+                self.set_status("目标窗口已恢复，采集继续运行")
 
         rows: list[tuple[str, str, str, str, str, str, bool, str, str]] = []
         for cli in snap.get("clients", []):
@@ -1921,23 +2073,60 @@ class HostConsoleWindow(QWidget):
     def _on_apply_capture(self) -> None:
         if self.runtime is None:
             return
+        mode = self._current_capture_mode()
         mon = self._mon_combo.currentIndex()
         backend = self._backend_combo.currentText()
-        w, h = int(self._reg_w.value()), int(self._reg_h.value())
-        region = (
-            {
-                "left": int(self._reg_x.value()),
-                "top": int(self._reg_y.value()),
-                "width": w,
-                "height": h,
-            }
-            if w > 0 and h > 0
-            else None
+        region: dict[str, int] | None = None
+        window_hwnd: int | None = None
+        window_title = ""
+
+        if mode == "window":
+            raw_hwnd = self._win_combo.currentData()
+            hwnd = int(raw_hwnd) if isinstance(raw_hwnd, int) else 0
+            if hwnd <= 0:
+                self.set_status("请先选择有效的目标窗口，或点击「刷新源列表」", error=True)
+                return
+            window_hwnd = hwnd
+            window_title = self._win_combo.currentText()
+            for win in self._windows:
+                if win.hwnd == hwnd:
+                    window_title = win.title
+                    break
+        elif mode == "region":
+            w, h = int(self._reg_w.value()), int(self._reg_h.value())
+            region = (
+                {
+                    "left": int(self._reg_x.value()),
+                    "top": int(self._reg_y.value()),
+                    "width": w,
+                    "height": h,
+                }
+                if w > 0 and h > 0
+                else None
+            )
+
+        self.runtime.update_capture(
+            monitor=mon,
+            region=region,
+            backend=backend,
+            window_hwnd=window_hwnd,
+            window_title=window_title,
+            persist=False,
         )
-        self.runtime.update_capture(monitor=mon, region=region, backend=backend, persist=False)
-        self._submit_config_save("采集源已热切换", "采集源已生效但配置未能写盘")
+        self._capture_warn_frame.setVisible(False)
+        self._last_capture_window_status = ""
+        if window_hwnd is not None:
+            self._submit_config_save(
+                "已热切换至窗口采集：%s" % window_title,
+                "采集源已生效但配置未能写盘",
+            )
+        else:
+            self._submit_config_save("采集源已热切换", "采集源已生效但配置未能写盘")
 
     def _on_reset_region(self) -> None:
+        midx = self._capture_mode_combo.findData("monitor")
+        if midx >= 0:
+            self._capture_mode_combo.setCurrentIndex(midx)
         self._reg_x.setValue(0)
         self._reg_y.setValue(0)
         self._reg_w.setValue(0)

@@ -6,6 +6,7 @@ from __future__ import annotations
 import os
 import sys
 import time
+from collections.abc import Callable
 from typing import Any
 
 import cv2
@@ -15,14 +16,24 @@ from numpy.typing import NDArray
 
 from cooppeek.core.logging import get_logger
 from cooppeek.core.paths import exe_dir
+from cooppeek.media.windows import WindowBoundsResult, get_window_bounds
 
 FrameBGR = NDArray[np.uint8]
 MonitorRect = dict[str, int]
 
 #: 几何漂移探测节流间隔（秒）：避免每帧调 Win32，同时 1 秒内检出分辨率/拔屏变化。
 GEOMETRY_PROBE_INTERVAL_S = 1.0
+#: 窗口边界追踪节流间隔（秒）：窗口拖动/缩放时自动跟进采集区域且不每帧调 Win32。
+WINDOW_TRACK_INTERVAL_S = 0.25
 #: 静止检测抽稀步长（2K 下约 183×103 采样点，耗时 <1ms）。
 STILL_STEP = 14
+
+_WINDOW_STATUS_MESSAGES: dict[str, str] = {
+    "minimized": "共享窗口已最小化，画面已暂停在最后一帧",
+    "offscreen": "共享窗口已移出屏幕范围，画面已暂停",
+    "closed": "共享的窗口已关闭，请重新选择共享源",
+    "invalid": "共享窗口句柄无效，请重新选择共享源",
+}
 
 _PICK_WARNED: set[str] = set()
 _PICK_WARNED_MAX = 32
@@ -264,16 +275,38 @@ class CaptureManager:
         backend: str,
         monitor: int,
         region: MonitorRect | None,
+        window_hwnd: int | None = None,
+        *,
+        window_poll_interval_s: float = WINDOW_TRACK_INTERVAL_S,
+        window_bounds_fn: Callable[[int], WindowBoundsResult] | None = None,
     ) -> None:
         self.backend = backend
         self.monitor = int(monitor)
         self.region = region
+        self.window_hwnd: int | None = self._normalize_hwnd(window_hwnd)
+        self._window_poll_interval_s = max(0.0, float(window_poll_interval_s))
+        self._window_bounds_fn: Callable[[int], WindowBoundsResult] = (
+            window_bounds_fn if window_bounds_fn is not None else get_window_bounds
+        )
+        self._window_state = "ok"
+        self._window_rect: MonitorRect | None = None
+        self._window_last_poll = 0.0
         self._mss: Any = None
         self._camera: Any = None
         self._effective = backend
         self._errors = 0
         self._geometry: list[MonitorRect] | None = None
         self._open()
+
+    @staticmethod
+    def _normalize_hwnd(window_hwnd: int | None) -> int | None:
+        if window_hwnd is None:
+            return None
+        try:
+            val = int(window_hwnd)
+        except (TypeError, ValueError):
+            return None
+        return val if val > 0 else None
 
     def _open(self) -> None:
         log = get_logger()
@@ -325,14 +358,36 @@ class CaptureManager:
         backend: str,
         monitor: int,
         region: MonitorRect | None,
+        window_hwnd: int | None = None,
     ) -> None:
         """采集参数变化时重建后端；未变时保持现有实例。"""
         monitor = int(monitor)
-        if backend == self.backend and monitor == self.monitor and region == self.region:
+        norm_hwnd = self._normalize_hwnd(window_hwnd)
+        cur_hwnd = getattr(self, "window_hwnd", None)
+        if (
+            backend == self.backend
+            and monitor == self.monitor
+            and region == self.region
+            and norm_hwnd == cur_hwnd
+        ):
             return
         self.backend, self.monitor, self.region = backend, monitor, region
+        self.window_hwnd = norm_hwnd
+        self._window_state = "ok"
+        self._window_rect = None
+        self._window_last_poll = 0.0
         self.close()
         self._open()
+
+    @property
+    def window_state(self) -> str:
+        """窗口追踪模式下的当前状态（ok / minimized / offscreen / closed / invalid）。"""
+        return str(getattr(self, "_window_state", "ok"))
+
+    @property
+    def window_status_message(self) -> str:
+        """窗口处于异常或暂停状态时的可读中文提示；正常时返回空串。"""
+        return _WINDOW_STATUS_MESSAGES.get(self.window_state, "")
 
     @property
     def working(self) -> bool:
@@ -349,14 +404,17 @@ class CaptureManager:
         """连续采集异常次数，成功抓到一帧即清零。"""
         return self._errors
 
-    def _dxgi_region(self) -> tuple[tuple[int, int, int, int] | None, bool]:
+    def _dxgi_region(
+        self, target_region: MonitorRect | None = None
+    ) -> tuple[tuple[int, int, int, int] | None, bool]:
         """将虚拟桌面绝对坐标换算为 dxcam 输出内相对坐标；越界或几何不可用时回退 mss。"""
-        assert self.region is not None
+        reg = target_region if target_region is not None else self.region
+        assert reg is not None
         mon = self._monitor_rect(self.monitor)
-        left = int(self.region["left"])
-        top = int(self.region["top"])
-        w = int(self.region["width"])
-        h = int(self.region["height"])
+        left = int(reg["left"])
+        top = int(reg["top"])
+        w = int(reg["width"])
+        h = int(reg["height"])
         if mon is None:
             _warn_pick_once(
                 "region-rect-missing-%d" % self.monitor,
@@ -440,6 +498,74 @@ class CaptureManager:
             "width": int(virtual["width"]),
             "height": int(virtual["height"]),
         }
+
+    def _fit_window_to_desktop(self, rect: MonitorRect) -> MonitorRect | None:
+        """将窗口矩形夹回虚拟桌面可见区域；完全离屏时返回 None（绝不退回整屏防隐私泄露）。"""
+        probed = probe_geometry()
+        if not probed:
+            return rect
+        try:
+            virtual = probed[0]
+            vl, vt = int(virtual["left"]), int(virtual["top"])
+            vr, vb = vl + int(virtual["width"]), vt + int(virtual["height"])
+            rl, rt = int(rect["left"]), int(rect["top"])
+            rr, rb = rl + int(rect["width"]), rt + int(rect["height"])
+        except Exception:
+            return rect
+        nl, nt = max(rl, vl), max(rt, vt)
+        nr, nb = min(rr, vr), min(rb, vb)
+        if nr <= nl or nb <= nt:
+            return None
+        return {"left": nl, "top": nt, "width": nr - nl, "height": nb - nt}
+
+    def _poll_window_bounds(self, *, force: bool = False) -> MonitorRect | None:
+        """按节流间隔刷新目标窗口边界，处理最小化、移出屏幕与关闭状态。"""
+        hwnd = getattr(self, "window_hwnd", None)
+        if hwnd is None:
+            self._window_state = "ok"
+            self._window_rect = None
+            return None
+        now = time.monotonic()
+        last_poll = float(getattr(self, "_window_last_poll", 0.0))
+        interval = float(getattr(self, "_window_poll_interval_s", WINDOW_TRACK_INTERVAL_S))
+        if not force and last_poll > 0.0 and (now - last_poll) < interval:
+            return getattr(self, "_window_rect", None)
+
+        self._window_last_poll = now
+        bounds_fn = getattr(self, "_window_bounds_fn", get_window_bounds)
+        res = bounds_fn(hwnd)
+        if res.status in ("closed", "invalid"):
+            self._window_state = res.status
+            self._window_rect = None
+            _warn_pick_once(
+                "window-%s-%d" % (res.status, hwnd),
+                "目标窗口 (HWND=%d) %s",
+                hwnd,
+                _WINDOW_STATUS_MESSAGES.get(res.status, res.status),
+            )
+            return None
+        if res.status == "minimized" or res.rect is None:
+            self._window_state = "minimized"
+            self._window_rect = None
+            _warn_pick_once(
+                "window-minimized-%d" % hwnd,
+                "目标窗口 (HWND=%d) 已最小化，采集已暂停",
+                hwnd,
+            )
+            return None
+        fitted = self._fit_window_to_desktop(res.rect)
+        if fitted is None:
+            self._window_state = "offscreen"
+            self._window_rect = None
+            _warn_pick_once(
+                "window-offscreen-%d" % hwnd,
+                "目标窗口 (HWND=%d) 完全位于屏幕之外，采集已暂停",
+                hwnd,
+            )
+            return None
+        self._window_state = "ok"
+        self._window_rect = fitted
+        return fitted
 
     def _monitor_rect(
         self,
@@ -533,6 +659,16 @@ class CaptureManager:
         return frame
 
     def _grab_once(self) -> FrameBGR | None:
+        if getattr(self, "window_hwnd", None) is not None:
+            win_rect = self._poll_window_bounds()
+            if win_rect is None:
+                return None
+            if self._effective == "dxgi" and self._camera is not None:
+                reg, out_of_range = self._dxgi_region(win_rect)
+                if out_of_range:
+                    return self._grab_mss(win_rect, clamp_to_desktop=False)
+                return self._camera.grab(region=reg)
+            return self._grab_mss(win_rect, clamp_to_desktop=False)
         if self._effective == "dxgi" and self._camera is not None:
             if self.region:
                 reg, out_of_range = self._dxgi_region()
@@ -542,17 +678,24 @@ class CaptureManager:
             return self._camera.grab()
         return self._grab_mss()
 
-    def _grab_mss(self) -> FrameBGR | None:
+    def _grab_mss(
+        self,
+        override_region: MonitorRect | None = None,
+        *,
+        clamp_to_desktop: bool = True,
+    ) -> FrameBGR | None:
         if self._mss is None:
             return None
-        if self.region:
+        target_region = override_region if override_region is not None else self.region
+        if target_region:
             mon: MonitorRect = {
-                "left": int(self.region["left"]),
-                "top": int(self.region["top"]),
-                "width": int(self.region["width"]),
-                "height": int(self.region["height"]),
+                "left": int(target_region["left"]),
+                "top": int(target_region["top"]),
+                "width": int(target_region["width"]),
+                "height": int(target_region["height"]),
             }
-            mon = self._fit_region_to_desktop(mon)
+            if clamp_to_desktop:
+                mon = self._fit_region_to_desktop(mon)
         else:
             probed = probe_geometry()
             if probed:
