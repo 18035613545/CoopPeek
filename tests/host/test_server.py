@@ -36,11 +36,13 @@ from cooppeek.host.server import (
     _worst_local_feedback,
     bind_listener,
     detect_lan_ipv4,
+    detect_lan_ipv4_list,
     handle_client,
     is_loopback_addr,
     is_loopback_host,
     is_private_lan_addr,
     listen_target,
+    normalize_connection_mode,
     rebind_listener,
     route_frame,
 )
@@ -129,6 +131,78 @@ class TestListenTarget(unittest.TestCase):
 
         with patch("cooppeek.host.server.socket.socket", return_value=_FakeUdp()):
             self.assertEqual(detect_lan_ipv4(), "192.168.50.12")
+
+    def test_detect_lan_ipv4_list_deduplicates_and_prioritizes_private_ips(self) -> None:
+        class _FakeUdp:
+            def connect(self, _addr: tuple[str, int]) -> None:
+                return None
+
+            def getsockname(self) -> tuple[str, int]:
+                return ("192.168.50.12", 54321)
+
+            def close(self) -> None:
+                return None
+
+        fake_infos = [
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("192.168.50.12", 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("10.0.0.8", 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("169.254.1.2", 0)),
+        ]
+        with (
+            patch("cooppeek.host.server.socket.socket", return_value=_FakeUdp()),
+            patch("cooppeek.host.server.socket.getaddrinfo", return_value=fake_infos),
+        ):
+            self.assertEqual(detect_lan_ipv4_list(), ["192.168.50.12", "10.0.0.8"])
+
+    def test_normalize_connection_mode_explicit_and_inferred(self) -> None:
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        self.assertEqual(normalize_connection_mode(cfg), "local")
+        cfg["host"]["connection_mode"] = "frp"
+        self.assertEqual(normalize_connection_mode(cfg), "frp")
+
+        legacy = copy.deepcopy(DEFAULT_CONFIG)
+        del legacy["host"]["connection_mode"]
+        self.assertEqual(normalize_connection_mode(legacy), "local")
+        legacy["host"]["listen_host"] = "0.0.0.0"
+        self.assertEqual(normalize_connection_mode(legacy), "lan")
+        legacy["host"]["listen_host"] = "127.0.0.1"
+        legacy["host"]["frp"]["public_addr"] = "frp.example.com:20001"
+        self.assertEqual(normalize_connection_mode(legacy), "frp")
+
+    def test_rebind_listener_persists_connection_mode_and_preserves_on_failure(self) -> None:
+        p1 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        p1.bind(("127.0.0.1", 0))
+        port1 = p1.getsockname()[1]
+        p1.close()
+
+        blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        blocker.bind(("127.0.0.1", 0))
+        blocker.listen(1)
+        busy_port = blocker.getsockname()[1]
+        self.addCleanup(blocker.close)
+
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["host"]["listen_host"] = "127.0.0.1"
+        cfg["host"]["port"] = port1
+        rt = HostRuntime(cfg, accounts=None)
+        self.addCleanup(rt.shutdown)
+        self.assertIsNotNone(bind_listener(rt))
+
+        # 同端口 local -> frp 切换不报错且落盘 connection_mode
+        with patch("cooppeek.host.server.save_config", return_value=True) as mock_save:
+            ok, msg = rebind_listener(rt, "127.0.0.1", port1, connection_mode="frp")
+        self.assertTrue(ok, msg)
+        mock_save.assert_called_once()
+        self.assertEqual(rt.cfg["host"]["connection_mode"], "frp")
+
+        # 绑定冲突失败时保持原 connection_mode 与原监听
+        with patch("cooppeek.host.server.save_config", return_value=True) as mock_save:
+            ok, msg = rebind_listener(rt, "0.0.0.0", busy_port, connection_mode="lan")
+        self.assertFalse(ok)
+        mock_save.assert_not_called()
+        self.assertEqual(rt.cfg["host"]["connection_mode"], "frp")
+        self.assertEqual(rt.cfg["host"]["listen_host"], "127.0.0.1")
 
     def test_live_rebind_switches_port_and_accept_loop_serves_new_listener(self) -> None:
         p1 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

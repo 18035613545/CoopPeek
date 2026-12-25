@@ -760,9 +760,11 @@ class TestAccessibilityLabeling(unittest.TestCase):
         win = HostConsoleWindow(runtime=None, monitors=["0: 全部屏幕 (1920x1080)"])
         self.addCleanup(win.close)
         n_forms, _ = self._assert_container_accessible(win)
-        self.assertEqual(n_forms, 17)
+        self.assertEqual(n_forms, 19)
         self.assertEqual(win._room_name_in.accessibleName(), "房间名")
         self.assertEqual(win._public_addr_in.accessibleName(), "公网或局域网地址")
+        self.assertEqual(win._conn_mode_combo.accessibleName(), "连接模式")
+        self.assertEqual(win._lan_ip_combo.accessibleName(), "局域网候选地址")
         self.assertIn("像素", win._reg_x.accessibleName())
         self.assertEqual(win._log_view.accessibleName(), "实时日志")
 

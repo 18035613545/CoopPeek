@@ -383,11 +383,17 @@ class HostRuntime:
         )
         self._server_thread.start()
 
-    def rebind_listener(self, listen_host: str, port: int) -> tuple[bool, str]:
+    def rebind_listener(
+        self,
+        listen_host: str,
+        port: int,
+        *,
+        connection_mode: str | None = None,
+    ) -> tuple[bool, str]:
         """在线切换监听地址与端口并落盘，不重启进程且失败时不主动踢掉已认证客户端。"""
         from cooppeek.host.server import rebind_listener as _rebind_listener
 
-        ok, msg = _rebind_listener(self, listen_host, port)
+        ok, msg = _rebind_listener(self, listen_host, port, connection_mode=connection_mode)
         if (
             ok
             and not self.stop_event.is_set()
@@ -702,6 +708,8 @@ class HostRuntime:
                 "region": self.slot["region"],
                 "backend": self.slot["backend"],
             }
+        from cooppeek.host.server import normalize_connection_mode
+
         raw_listen = host_cfg.get("listen_host")
         listen_host = (
             raw_listen.strip()
@@ -709,6 +717,7 @@ class HostRuntime:
             else "127.0.0.1"
         )
         return {
+            "connection_mode": normalize_connection_mode(self.cfg),
             "listen_host": listen_host,
             "port": safe_int(host_cfg.get("port", 5700), 5700, 1, 65535, clamp=False),
             "room_name": self.room_name(),
