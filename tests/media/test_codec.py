@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -68,6 +69,118 @@ class CodecTests(unittest.TestCase):
         enc2 = codec.VideoEncoder(160, 96, fps=30, bitrate=600_000, encoder_sel="jpeg", preset="p5")
         opts2 = enc2._build_options("libx264", 1_000_000)
         self.assertEqual(opts2["preset"], codec._X264_PRESET)
+        with patch.object(codec, "_warn_once") as warn_mock:
+            opts3 = enc2._build_options("libx265", 1_000_000)
+        self.assertEqual(opts3["preset"], codec._X265_PRESET)
+        warn_mock.assert_called_once_with(
+            "preset-mismatch-sw-p5",
+            "codec.preset=%r 不是软件编码预设，已改用默认 %s",
+            "p5",
+            codec._X265_PRESET,
+        )
+        # 合法预设与空预设应按家族原样透传或取默认值
+        enc_valid = codec.VideoEncoder(
+            160, 96, fps=30, bitrate=600_000, encoder_sel="jpeg", preset="fast"
+        )
+        self.assertEqual(enc_valid._build_options("libx265", 1_000_000)["preset"], "fast")
+        enc_empty = codec.VideoEncoder(
+            160, 96, fps=30, bitrate=600_000, encoder_sel="jpeg", preset=""
+        )
+        self.assertEqual(
+            enc_empty._build_options("libx265", 1_000_000)["preset"], codec._X265_PRESET
+        )
+
+    def test_reconfigure_rejects_concurrent_calls(self) -> None:
+        enc = codec.VideoEncoder(160, 96, fps=30, bitrate=600_000, encoder_sel="x264")
+        self.addCleanup(enc.close)
+        if not enc.available:
+            self.skipTest("libx264 不可用")
+
+        entered = threading.Event()
+        release = threading.Event()
+        fake_ctx = type("_FakeCtx", (), {"width": 160, "height": 96, "close": lambda self: None})()
+
+        def _slow_create(_names: list[str], _bitrate: int) -> tuple[object, str]:
+            entered.set()
+            release.wait(timeout=2.0)
+            return fake_ctx, "libx264"
+
+        result: list[bool] = []
+        with patch.object(enc, "_create_ctx_with", side_effect=_slow_create):
+            worker = threading.Thread(target=lambda: result.append(enc.set_fps(60)))
+            worker.start()
+            self.assertTrue(entered.wait(timeout=2.0))
+            # 锁外重建期间，其他并发变更应被 _reconfiguring 拒绝且不破坏尺寸状态
+            self.assertFalse(enc.set_fps(45))
+            self.assertFalse(enc.set_size(320, 180))
+            self.assertFalse(enc.set_bitrate(1_200_000))
+            self.assertEqual((enc._w, enc._h), (160, 96))
+            release.set()
+            worker.join(timeout=2.0)
+
+        self.assertEqual(result, [True])
+        self.assertEqual(enc._fps, 60)
+        self.assertFalse(enc._reconfiguring)
+
+    def test_mid_rebuild_close_retires_new_context(self) -> None:
+        enc = codec.VideoEncoder(160, 96, fps=30, bitrate=600_000, encoder_sel="x264")
+        self.addCleanup(enc.close)
+        if not enc.available:
+            self.skipTest("libx264 不可用")
+
+        closed_flag = False
+
+        class _SpyCtx:
+            width = 160
+            height = 96
+
+            def close(self) -> None:
+                nonlocal closed_flag
+                closed_flag = True
+
+        new_ctx = _SpyCtx()
+
+        def _create_then_close(_names: list[str], _bitrate: int) -> tuple[object, str]:
+            enc.close()
+            return new_ctx, "libx264"
+
+        with (
+            patch.object(enc, "_create_ctx_with", side_effect=_create_then_close),
+            patch.object(enc, "_retire_ctx", wraps=enc._retire_ctx) as retire_spy,
+        ):
+            self.assertFalse(enc.set_bitrate(1_200_000))
+
+        self.assertFalse(enc.available)
+        self.assertIsNone(enc._ctx)
+        self.assertFalse(enc._reconfiguring)
+        self.assertTrue(closed_flag)
+        retire_spy.assert_any_call(new_ctx)
+
+    def test_set_bitrate_hysteresis(self) -> None:
+        enc = codec.VideoEncoder(160, 96, fps=30, bitrate=1_000_000, encoder_sel="x264")
+        self.addCleanup(enc.close)
+        if not enc.available:
+            self.skipTest("libx264 不可用")
+
+        fake_ctx = type("_FakeCtx", (), {"width": 160, "height": 96, "close": lambda self: None})()
+        with patch.object(
+            enc, "_create_ctx_with", return_value=(fake_ctx, "libx264")
+        ) as create_spy:
+            # 恰好落在 15% 迟滞阈值内（含边界）时不触发重建
+            self.assertFalse(enc.set_bitrate(1_150_000))
+            self.assertFalse(enc.set_bitrate(850_000))
+            self.assertEqual(create_spy.call_count, 0)
+            self.assertEqual(enc.bitrate, 1_000_000)
+
+            # 超过 15% 阈值触发重建并更新码率
+            self.assertTrue(enc.set_bitrate(1_150_001))
+            self.assertEqual(create_spy.call_count, 1)
+            self.assertEqual(enc.bitrate, 1_150_001)
+
+            # 自定义较小迟滞阈值可触发重建
+            self.assertTrue(enc.set_bitrate(1_220_000, hysteresis=0.05))
+            self.assertEqual(create_spy.call_count, 2)
+            self.assertEqual(enc.bitrate, 1_220_000)
 
     def test_decoder_corrupt_nal_sets_needs_keyframe(self) -> None:
         dec = codec.VideoDecoder(CODEC_H264)

@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from fractions import Fraction
 from typing import Any, Literal, cast, overload
 
@@ -159,20 +159,28 @@ class VideoEncoder:
                 _log_unavailable_once(name, exc)
         return usable
 
+    def _resolve_preset(
+        self, valid: frozenset[str], default: str, key_prefix: str, warn_msg: str
+    ) -> str:
+        """按编码器家族校验预设名；为空或不合法时告警一次并回退默认值。"""
+        if not self._preset:
+            return default
+        if self._preset not in valid:
+            _warn_once("%s-%s" % (key_prefix, self._preset), warn_msg, self._preset, default)
+            return default
+        return self._preset
+
     def _build_options(self, name: str, bitrate: int) -> dict[str, str]:
         """生成低延迟 VBR 编码选项，并按编码器家族校验 preset。"""
         b = max(64, int(bitrate))
         bufsize = max(128, int(b * 0.5))
         if name in ("h264_nvenc", "hevc_nvenc"):
-            preset = self._preset or _NVENC_PRESET
-            if self._preset and self._preset not in _NVENC_PRESETS:
-                _warn_once(
-                    "preset-mismatch-nvenc-%s" % self._preset,
-                    "codec.preset=%r 不是 NVENC 预设，已改用默认 %s 以避免退回软件编码",
-                    self._preset,
-                    _NVENC_PRESET,
-                )
-                preset = _NVENC_PRESET
+            preset = self._resolve_preset(
+                _NVENC_PRESETS,
+                _NVENC_PRESET,
+                "preset-mismatch-nvenc",
+                "codec.preset=%r 不是 NVENC 预设，已改用默认 %s 以避免退回软件编码",
+            )
             return {
                 "preset": preset,
                 "tune": "ull",
@@ -186,15 +194,12 @@ class VideoEncoder:
                 "bufsize": str(b),
             }
         if name == "libx265":
-            preset = self._preset or _X265_PRESET
-            if self._preset and self._preset not in _SW_PRESETS:
-                _warn_once(
-                    "preset-mismatch-sw-%s" % self._preset,
-                    "codec.preset=%r 不是软件编码预设，已改用默认 %s",
-                    self._preset,
-                    _X265_PRESET,
-                )
-                preset = _X265_PRESET
+            preset = self._resolve_preset(
+                _SW_PRESETS,
+                _X265_PRESET,
+                "preset-mismatch-sw",
+                "codec.preset=%r 不是软件编码预设，已改用默认 %s",
+            )
             return {
                 "preset": preset,
                 "b": str(b),
@@ -206,15 +211,12 @@ class VideoEncoder:
                     % (self._keyint, self._keyint)
                 ),
             }
-        preset = self._preset or _X264_PRESET
-        if self._preset and self._preset not in _SW_PRESETS:
-            _warn_once(
-                "preset-mismatch-sw-%s" % self._preset,
-                "codec.preset=%r 不是软件编码预设，已改用默认 %s",
-                self._preset,
-                _X264_PRESET,
-            )
-            preset = _X264_PRESET
+        preset = self._resolve_preset(
+            _SW_PRESETS,
+            _X264_PRESET,
+            "preset-mismatch-sw",
+            "codec.preset=%r 不是软件编码预设，已改用默认 %s",
+        )
         return {
             "preset": preset,
             "tune": "zerolatency",
@@ -299,94 +301,83 @@ class VideoEncoder:
         with self._lock:
             return _CODEC_BY_NAME.get(self.name, CODEC_H264)
 
-    def set_fps(self, fps: int) -> bool:
-        """锁外按新帧率重建上下文；失败自动回滚 _fps 以便后续重试。"""
-        fps = max(1, int(fps))
+    def _reconfigure(
+        self,
+        prepare: Callable[[], int | bool],
+        rollback: Callable[[], None] | None = None,
+    ) -> bool:
+        """锁外重建上下文的四阶段公共协议：锁内校验更新、锁外构造、失败回滚、锁内原子切换。"""
         with self._lock:
-            if self._closed or self._permafailed or fps == self._fps:
-                return fps == self._fps
-            if self._reconfiguring:
+            if self._closed or self._permafailed or self._reconfiguring:
                 return False
+            result = prepare()
+            if isinstance(result, bool):
+                return result
             self._reconfiguring = True
-            prev_fps = self._fps
-            self._fps = fps
-            bitrate = self._last_bitrate
             names = self._pick_encoder()
         try:
-            ctx, name = self._create_ctx_with(names, bitrate)
+            ctx, name = self._create_ctx_with(names, result)
         finally:
             with self._lock:
                 self._reconfiguring = False
         if ctx is None:
-            with self._lock:
-                self._fps = prev_fps
+            if rollback is not None:
+                with self._lock:
+                    rollback()
             return False
         with self._lock:
             if self._closed or self._permafailed:
                 self._retire_ctx(ctx)
                 return False
-            self._install_ctx(ctx, name, bitrate)
+            self._install_ctx(ctx, name, result)
             return True
+
+    def set_fps(self, fps: int) -> bool:
+        """锁外按新帧率重建上下文；失败自动回滚 _fps 以便后续重试。"""
+        fps = max(1, int(fps))
+        prev_fps = 0
+
+        def _prepare() -> int | bool:
+            nonlocal prev_fps
+            if fps == self._fps:
+                return True
+            prev_fps, self._fps = self._fps, fps
+            return self._last_bitrate
+
+        return self._reconfigure(_prepare, lambda: setattr(self, "_fps", prev_fps))
 
     def set_size(self, width: int, height: int) -> bool:
         """锁外按新分辨率重建上下文；失败回滚尺寸并保留旧上下文继续出帧。"""
         width, height = int(width), int(height)
-        with self._lock:
-            if self._closed or self._permafailed or self._ctx is None:
+        prev = (0, 0)
+
+        def _prepare() -> int | bool:
+            nonlocal prev
+            if self._ctx is None:
                 return False
             if (width, height) == (self._ctx.width, self._ctx.height):
                 return True
-            if self._reconfiguring:
-                return False
-            self._reconfiguring = True
-            prev = (self._w, self._h)
-            self._w, self._h = width, height
-            bitrate = self._last_bitrate
-            names = self._pick_encoder()
-        try:
-            ctx, name = self._create_ctx_with(names, bitrate)
-        finally:
-            with self._lock:
-                self._reconfiguring = False
-        if ctx is None:
-            with self._lock:
-                self._w, self._h = prev
-            return False
-        with self._lock:
-            if self._closed or self._permafailed:
-                self._retire_ctx(ctx)
-                return False
-            self._install_ctx(ctx, name, bitrate)
-            return True
+            prev, self._w, self._h = (self._w, self._h), width, height
+            return self._last_bitrate
+
+        def _rollback() -> None:
+            self._w, self._h = prev
+
+        return self._reconfigure(_prepare, _rollback)
 
     def set_bitrate(self, bps: int, hysteresis: float = 0.15) -> bool:
         """码率变化超迟滞阈值时锁外重建上下文；已关闭/永久失效后禁止复活。"""
         bps = max(64, int(bps))
-        with self._lock:
-            if self._closed or self._permafailed:
-                return False
+
+        def _prepare() -> int | bool:
             if (
                 self._ctx is not None
                 and abs(bps - self._last_bitrate) <= self._last_bitrate * hysteresis
             ):
                 return False
-            if self._reconfiguring:
-                return False
-            self._reconfiguring = True
-            names = self._pick_encoder()
-        try:
-            ctx, name = self._create_ctx_with(names, bps)
-        finally:
-            with self._lock:
-                self._reconfiguring = False
-        if ctx is None:
-            return False
-        with self._lock:
-            if self._closed or self._permafailed:
-                self._retire_ctx(ctx)
-                return False
-            self._install_ctx(ctx, name, bps)
-            return True
+            return bps
+
+        return self._reconfigure(_prepare)
 
     def encode(
         self,
