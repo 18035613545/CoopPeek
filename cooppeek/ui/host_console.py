@@ -274,6 +274,7 @@ class HostConsoleWindow(QWidget):
         self._log_view = QPlainTextEdit(log_frame)
         self._log_view.setProperty("role", "log")
         self._log_view.setReadOnly(True)
+        self._log_view.setTabChangesFocus(True)
         self._log_view.setMaximumBlockCount(_MAX_LOG_LINES)
         self._log_view.setFixedHeight(136)
 
@@ -713,6 +714,7 @@ class HostConsoleWindow(QWidget):
             parent=page,
         )
         self._frp_paste_in = QPlainTextEdit(import_card)
+        self._frp_paste_in.setTabChangesFocus(True)
         self._frp_paste_in.setPlaceholderText(
             "粘贴 frpc.ini 或 frpc.toml 配置文本，点击下方按钮即可自动解析填充…"
         )
