@@ -14,7 +14,7 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 from cooppeek.core.constants import DEFAULT_CONFIG
 from cooppeek.protocol.auth import AccountStore
@@ -167,8 +167,14 @@ class TestAsyncUiIo(unittest.TestCase):
         active._share = fake_share
         active.share_enabled = True
 
-        with patch.object(
-            vapp.controller, "save_channels", side_effect=lambda: release_evt.wait(timeout=1.0)
+        with (
+            patch.object(
+                vapp.controller, "save_channels", side_effect=lambda: release_evt.wait(timeout=1.0)
+            ),
+            patch(
+                "cooppeek.ui.viewer_app.QMessageBox.question",
+                return_value=QMessageBox.StandardButton.Yes,
+            ),
         ):
             for label, fn in (
                 ("_on_select_source", lambda: vapp._on_select_source("peer:2")),
@@ -628,13 +634,17 @@ class TestAsyncUiIo(unittest.TestCase):
 
             # 2) 删除账号失败（错误回传）< 5ms 返回
             dlg._list.setCurrentRow(0)
-            t1 = time.perf_counter()
-            dlg._on_delete()
-            self.assertLess((time.perf_counter() - t1) * 1000.0, 5.0)
-            self.assertTrue(del_started.wait(timeout=1.0))
-            self.assertFalse(dlg._del_btn.isEnabled())
-            dlg._on_delete()
-            self.assertEqual(rem_calls, 1)
+            with patch(
+                "cooppeek.ui.dialogs.QMessageBox.question",
+                return_value=QMessageBox.StandardButton.Yes,
+            ):
+                t1 = time.perf_counter()
+                dlg._on_delete()
+                self.assertLess((time.perf_counter() - t1) * 1000.0, 5.0)
+                self.assertTrue(del_started.wait(timeout=1.0))
+                self.assertFalse(dlg._del_btn.isEnabled())
+                dlg._on_delete()
+                self.assertEqual(rem_calls, 1)
 
             del_gate.set()
             self.assertTrue(_pump_until(lambda: not dlg._busy))
@@ -644,7 +654,11 @@ class TestAsyncUiIo(unittest.TestCase):
             # 3) 再次删除成功
             del_started.clear()
             dlg._list.setCurrentRow(0)
-            dlg._on_delete()
+            with patch(
+                "cooppeek.ui.dialogs.QMessageBox.question",
+                return_value=QMessageBox.StandardButton.Yes,
+            ):
+                dlg._on_delete()
             self.assertTrue(_pump_until(lambda: not dlg._busy))
             self.assertEqual(store.count(), 0)
             self.assertTrue(dlg._msg.text().startswith("[成功]"))
@@ -675,7 +689,7 @@ class TestAsyncUiIo(unittest.TestCase):
         class _FakeJoinDialog:
             DialogCode = QuickJoinDialog.DialogCode
 
-            def __init__(self, parent: Any = None) -> None:
+            def __init__(self, parent: Any = None, *, existing_addrs: Any = None) -> None:
                 self.result_channel = ("二房", "127.0.0.1:5702")
                 self.result_cert_fp = ""
 

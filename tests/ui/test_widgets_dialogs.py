@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QListWidget,
+    QMessageBox,
     QPushButton,
     QSlider,
     QSpinBox,
@@ -33,7 +34,7 @@ from cooppeek.core.update import RELEASES_URL
 from cooppeek.host.runtime import HostRuntime
 from cooppeek.protocol.auth import AccountStore
 from cooppeek.protocol.invite import make_invite
-from cooppeek.protocol.messages import RoomMember
+from cooppeek.protocol.messages import RoomMember, RoomState
 from cooppeek.ui import tokens as T
 from cooppeek.ui.dialogs import (
     AboutDialog,
@@ -115,7 +116,11 @@ class TestDialogsAndPanels(unittest.TestCase):
         self.assertTrue(_pump_until(lambda: not dlg._busy and store.count() == 1))
         self.assertEqual(store.count(), 1)
         dlg._list.setCurrentRow(0)
-        dlg._on_delete()
+        with patch(
+            "cooppeek.ui.dialogs.QMessageBox.question",
+            return_value=QMessageBox.StandardButton.Yes,
+        ):
+            dlg._on_delete()
         self.assertTrue(_pump_until(lambda: not dlg._busy and store.count() == 0))
         self.assertEqual(store.count(), 0)
 
@@ -509,10 +514,16 @@ class TestAccessibilityWidgetsAndDialogs(unittest.TestCase):
         self.assertTrue(dlg._msg.text().startswith("[错误]"))
         self.assertIn((dlg._msg, QAccessible.Event.Alert), events)
 
-        # 选中删除 -> 成功播报
+        # 选中删除 -> 确认后成功播报
         dlg._list.setCurrentRow(0)
         events, ctx = self._capture_events()
-        with ctx:  # type: ignore[attr-defined]
+        with (
+            ctx,  # type: ignore[attr-defined]
+            patch(
+                "cooppeek.ui.dialogs.QMessageBox.question",
+                return_value=QMessageBox.StandardButton.Yes,
+            ),
+        ):
             dlg._on_delete()
             self.assertTrue(
                 _pump_until(lambda: not dlg._busy and dlg._msg.text().startswith("[成功]"))
@@ -1050,6 +1061,147 @@ class TestVideoCanvasSharingAndPainting(unittest.TestCase):
             opaque_canvas.grab()
         self.assertGreaterEqual(counts["fill"], 1)
         self.assertEqual(counts["draw"], 0)
+
+    def test_quick_join_sanitizes_cp3_validates_manual_addr_and_checks_duplicates(self) -> None:
+        dlg = QuickJoinDialog(existing_addrs=["127.0.0.1:5700"])
+        dlg.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        self.addCleanup(dlg.close)
+        dlg.show()
+        QApplication.processEvents()
+
+        # 1. 非法手工地址：留在弹窗内、保留输入文本、内联报错并聚焦回输入框
+        dlg._input.setText("bad-host:99999")
+        dlg._on_submit()
+        self.assertIsNone(dlg.result_channel)
+        self.assertEqual(dlg._input.text(), "bad-host:99999")
+        self.assertTrue(dlg._err.isVisible())
+        self.assertIn("无效", dlg._err.text())
+        self.assertIs(dlg.focusWidget(), dlg._input)
+
+        # 2. 重复地址：留在弹窗内、保留输入文本、内联报错并聚焦回输入框
+        dlg._input.setText(" 127.0.0.1:5700 ")
+        dlg._on_submit()
+        self.assertIsNone(dlg.result_channel)
+        self.assertEqual(dlg._input.text(), " 127.0.0.1:5700 ")
+        self.assertTrue(dlg._err.isVisible())
+        self.assertIn("已存在", dlg._err.text())
+        self.assertIs(dlg.focusWidget(), dlg._input)
+
+        # 3. 含零宽前缀且小写 cp3: 邀请码：正常预览并解析提交
+        code = make_invite("frp.example.com:20001", room_name="黑神话")
+        pasted = "\u200b\ufeffcp3:" + code[4:] + "\u3000"
+        dlg._input.setText(pasted)
+        self.assertTrue(dlg._preview.isVisible())
+        self.assertIn("frp.example.com:20001", dlg._preview.text())
+        self.assertEqual(dlg._name.text(), "黑神话")
+        dlg._on_submit()
+        self.assertEqual(dlg.result_channel, ("黑神话", "frp.example.com:20001"))
+
+    def test_accounts_dialog_delete_cancel_keeps_account_intact(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = AccountStore(os.path.join(tmp.name, "accounts.json"))
+        store.register("alice", "secret123")
+        dlg = AccountsDialog(store)
+        self.addCleanup(dlg.close)
+        dlg._list.setCurrentRow(0)
+        with patch(
+            "cooppeek.ui.dialogs.QMessageBox.question",
+            return_value=QMessageBox.StandardButton.No,
+        ) as mock_q:
+            dlg._on_delete()
+        mock_q.assert_called_once()
+        self.assertIn("alice", mock_q.call_args.args[2])
+        self.assertEqual(store.count(), 1)
+
+    def test_viewer_panel_set_room_connected_controls_host_source_liveness(self) -> None:
+        panel = ViewerPanelWindow()
+        self.addCleanup(panel.close)
+        panel.set_room("小队", [], "local", connected=False)
+        host_row = panel._source_rows["local"]
+        self.assertFalse(host_row._live)
+        self.assertEqual(host_row._dot._state, "offline")
+
+        panel.set_room("小队", [], "local", connected=True)
+        self.assertIs(panel._source_rows["local"], host_row)
+        self.assertTrue(host_row._live)
+        self.assertEqual(host_row._dot._state, "online")
+
+    def test_viewer_app_localized_status_member_names_and_remove_confirmation(self) -> None:
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["viewer"]["channels"] = [
+            {"name": "主房", "addr": "127.0.0.1:5701"},
+            {"name": "二房", "addr": "127.0.0.1:5702"},
+        ]
+        vapp = ViewerApp(cfg, auto_start_channels=False, enable_hotkeys=False)
+        vapp.panel.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        vapp.overlay.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        self.addCleanup(vapp.shutdown)
+        self.addCleanup(vapp.panel.close)
+        self.addCleanup(vapp.overlay.close)
+
+        vapp.panel.show()
+        QApplication.processEvents()
+
+        ch0 = vapp.controller.channels[0]
+        ch1 = vapp.controller.channels[1]
+        ch0.status = "disconnected"
+        ch1.status = "connecting"
+        vapp._refresh_all_views()
+
+        # 悬浮窗与频道轨提示均应显示中文状态，无英文枚举
+        self.assertIn("已断开", vapp.overlay.status_label.text())
+        self.assertNotIn("disconnected", vapp.overlay.status_label.text())
+        self.assertIn("已断开", vapp.panel._rail_buttons[0].toolTip())
+        self.assertNotIn("disconnected", vapp.panel._rail_buttons[0].toolTip())
+        self.assertIn("正在连接", vapp.panel._rail_buttons[1].toolTip())
+        self.assertNotIn("connecting", vapp.panel._rail_buttons[1].toolTip())
+        self.assertFalse(vapp.panel._source_rows["local"]._live)
+
+        # 在线接收并观看队友时：悬浮窗 HUD 与状态栏应显示成员昵称而非 peer:2
+        ch0.status = "receiving"
+        ch0.fps = 60.0
+        ch0.room_state = RoomState(
+            room_name="开黑小队",
+            self_id="peer:self",
+            members=[
+                RoomMember(
+                    id="peer:2",
+                    name="小明",
+                    addr="10.0.0.2",
+                    sharing=True,
+                    watching="local",
+                    stale=False,
+                ),
+            ],
+        )
+        ch0.watch_source = "peer:2"
+        vapp._refresh_all_views()
+        self.assertIn("小明", vapp.overlay.status_label.text())
+        self.assertNotIn("peer:2", vapp.overlay.status_label.text())
+        self.assertTrue(vapp.panel._source_rows["local"]._live)
+
+        # 取消移除频道确认框：保留频道不动
+        with patch(
+            "cooppeek.ui.viewer_app.QMessageBox.question",
+            return_value=QMessageBox.StandardButton.No,
+        ) as mock_q:
+            vapp._on_remove_channel(0)
+        mock_q.assert_called_once()
+        self.assertIn("主房", mock_q.call_args.args[2])
+        self.assertEqual(len(vapp.controller.channels), 2)
+
+        # 确认移除频道：正常摘除
+        with (
+            patch(
+                "cooppeek.ui.viewer_app.QMessageBox.question",
+                return_value=QMessageBox.StandardButton.Yes,
+            ),
+            patch.object(vapp.controller, "save_channels"),
+        ):
+            vapp._on_remove_channel(0)
+        self.assertEqual(len(vapp.controller.channels), 1)
+        self.assertEqual(vapp.controller.channels[0].name, "二房")
 
 
 if __name__ == "__main__":

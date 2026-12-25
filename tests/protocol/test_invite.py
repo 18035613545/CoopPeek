@@ -26,6 +26,15 @@ class TestInvite(unittest.TestCase):
         self.assertEqual(parse_invite(pasted), info)
         self.assertEqual(parse_invite(make_invite("Example.TEST:1")), InviteInfo("example.test:1"))
 
+    def test_invite_prefix_case_insensitive_and_leading_zero_width(self) -> None:
+        code = make_invite("frp.example.com:20001", room_name="黑神话")
+        self.assertTrue(code.startswith("CP3:"))
+        lower_code = "cp3:" + code[4:]
+        mixed_code = "\u200b\ufeffCp3:" + code[4:] + "\u3000"
+        expected = InviteInfo("frp.example.com:20001", "黑神话")
+        self.assertEqual(parse_invite(lower_code), expected)
+        self.assertEqual(parse_invite(mixed_code), expected)
+
     def test_plain_address_requires_explicit_valid_port(self) -> None:
         self.assertEqual(
             parse_invite(make_invite("  Example.TEST:05700  ")),

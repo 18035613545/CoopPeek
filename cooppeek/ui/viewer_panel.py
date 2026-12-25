@@ -44,6 +44,7 @@ from cooppeek.ui.widgets import (
     ToggleSwitch,
     VideoCanvas,
     bind_accessible_label,
+    channel_status_label,
     get_announcer,
     plain_label,
 )
@@ -926,7 +927,7 @@ class ViewerPanelWindow(QWidget):
         if keys == self._rail_keys and len(self._rail_buttons) == len(snapshots):
             for i, (btn, snap) in enumerate(zip(self._rail_buttons, snapshots, strict=True)):
                 auth_req = snap.auth_pending or snap.status == "auth"
-                tip_status = "需要登录" if auth_req else snap.status
+                tip_status = channel_status_label(snap.status, auth_required=auth_req)
                 tip = "%s\n%s · %s" % (snap.name, snap.addr, tip_status)
                 btn.set_state(
                     snap.status,
@@ -943,7 +944,7 @@ class ViewerPanelWindow(QWidget):
             for i, snap in enumerate(snapshots):
                 key = (snap.name, snap.addr)
                 auth_req = snap.auth_pending or snap.status == "auth"
-                tip_status = "需要登录" if auth_req else snap.status
+                tip_status = channel_status_label(snap.status, auth_required=auth_req)
                 tip = "%s\n%s · %s" % (snap.name, snap.addr, tip_status)
                 pool = existing_by_key.get(key)
                 if pool:
@@ -1008,13 +1009,14 @@ class ViewerPanelWindow(QWidget):
         cur = snapshots[self._active_idx]
         self._chan_title.setText(cur.name)
         self._chan_addr.setText(cur.addr)
-        status_map = {
-            "receiving": ("在线接收中", "online"),
-            "connecting": ("正在连接", "busy"),
-            "auth": ("需要登录", "error"),
-            "disconnected": ("已断开", "offline"),
+        tone_map = {
+            "receiving": "online",
+            "connecting": "busy",
+            "auth": "error",
+            "disconnected": "offline",
         }
-        st_txt, st_tone = status_map.get(cur.status, (cur.status, "neutral"))
+        st_txt = channel_status_label(cur.status)
+        st_tone = tone_map.get(cur.status, "neutral")
         if cur.auth_msg:
             st_txt = cur.auth_msg
             st_tone = "error"
@@ -1094,12 +1096,13 @@ class ViewerPanelWindow(QWidget):
         watch_source: str,
         *,
         host_label: str = "房主画面",
+        connected: bool = True,
     ) -> None:
         self._room_title.setText(room_name or "小队房间")
 
         # 1. 按 source_id 原地协调画面源行，避免非破坏性刷新丢焦点
         source_specs: list[tuple[str, str, str, bool, bool]] = [
-            ("local", host_label, "默认主视角", watch_source == "local", True)
+            ("local", host_label, "默认主视角", watch_source == "local", bool(connected))
         ]
         seen_source_ids: set[str] = {"local"}
         for m in members:

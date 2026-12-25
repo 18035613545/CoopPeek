@@ -101,6 +101,13 @@ _CHANNEL_STATUS_TEXT: dict[str, str] = {
 }
 
 
+def channel_status_label(status: str, *, auth_required: bool = False) -> str:
+    """将频道内部状态枚举统一映射为中文展示文案。"""
+    if auth_required:
+        return _CHANNEL_STATUS_TEXT["auth"]
+    return _CHANNEL_STATUS_TEXT.get(status, status or "未知状态")
+
+
 def paint_focus_ring(
     painter: QPainter,
     rect: QRect | QRectF,
@@ -736,10 +743,7 @@ class ChannelRailButton(QWidget):
         self._refresh_accessible_name()
 
     def _refresh_accessible_name(self) -> None:
-        if self._auth_required:
-            status_text = "需要登录"
-        else:
-            status_text = _CHANNEL_STATUS_TEXT.get(self._status, self._status or "未知状态")
+        status_text = channel_status_label(self._status, auth_required=self._auth_required)
         suffix = "（当前频道）" if self._active else ""
         acc_name = "%s · %s%s" % (self._label, status_text, suffix)
         if acc_name != self.accessibleName():

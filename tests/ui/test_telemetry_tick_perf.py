@@ -131,7 +131,8 @@ class TestTelemetryTickPerf(unittest.TestCase):
             self.assertEqual(mock_init.call_count, 0)
             self.assertEqual(mock_unpolish.call_count, 0)
             self.assertEqual(mock_polish.call_count, 0)
-            self.assertIn("receiving", initial_btns[1].toolTip())
+            self.assertIn("在线接收中", initial_btns[1].toolTip())
+            self.assertNotIn("receiving", initial_btns[1].toolTip())
             self.assertIn("在线接收中", initial_btns[1]._btn.accessibleName())
 
     def test_channel_add_remove_and_empty_rebuild(self) -> None:

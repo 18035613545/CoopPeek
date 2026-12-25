@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import concurrent.futures
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QCloseEvent, QGuiApplication
@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMessageBox,
     QPushButton,
     QTabWidget,
     QVBoxLayout,
@@ -23,8 +24,9 @@ from PySide6.QtWidgets import (
 
 from cooppeek.core.constants import APP_NAME, APP_VERSION, PROTOCOL_VERSION
 from cooppeek.core.update import open_url
+from cooppeek.core.win32 import canonical_addr
 from cooppeek.protocol.auth import AccountStore
-from cooppeek.protocol.invite import InviteError, parse_invite
+from cooppeek.protocol.invite import INVITE_PREFIX, InviteError, _clean, parse_invite
 from cooppeek.protocol.tls import format_fingerprint
 from cooppeek.ui.widgets import (
     LabeledField,
@@ -203,12 +205,24 @@ class LoginDialog(QDialog):
 class QuickJoinDialog(QDialog):
     """快速加入房间弹窗：支持粘贴 `CP3:` 邀请码即时解析，也支持直接输入 `主机:端口`。"""
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        existing_addrs: Iterable[str] | None = None,
+    ) -> None:
         super().__init__(parent)
         self.setWindowTitle("加入房间 / 添加频道")
         self.setMinimumWidth(440)
         self.result_channel: tuple[str, str] | None = None
         self.result_cert_fp = ""
+        self._existing_addrs: set[str] = set()
+        if existing_addrs is not None:
+            for item in existing_addrs:
+                try:
+                    self._existing_addrs.add(canonical_addr(_clean(item)))
+                except ValueError:
+                    continue
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(20, 18, 20, 18)
@@ -276,17 +290,17 @@ class QuickJoinDialog(QDialog):
     def _paste_clipboard(self) -> None:
         cb = QGuiApplication.clipboard()
         if cb is not None:
-            txt = (cb.text() or "").strip()
+            txt = _clean(cb.text() or "")
             if txt:
                 self._input.setText(txt)
 
     def _on_input_changed(self, text: str) -> None:
         self._err.clear_message()
-        raw = text.strip()
+        raw = _clean(text)
         if not raw:
             self._preview.setVisible(False)
             return
-        if raw.upper().startswith("CP3:"):
+        if raw.upper().startswith(INVITE_PREFIX):
             try:
                 info = parse_invite(raw)
             except InviteError as exc:
@@ -310,7 +324,7 @@ class QuickJoinDialog(QDialog):
             self._preview.setVisible(False)
 
     def _on_submit(self) -> None:
-        raw = self._input.text().strip()
+        raw = _clean(self._input.text())
         if not raw:
             self._err.show_error(
                 "邀请码或地址不能为空，请粘贴邀请码或填写服务器地址",
@@ -320,7 +334,7 @@ class QuickJoinDialog(QDialog):
         addr = raw
         room = ""
         cert_fp = ""
-        if raw.upper().startswith("CP3:"):
+        if raw.upper().startswith(INVITE_PREFIX):
             try:
                 info = parse_invite(raw)
             except InviteError as exc:
@@ -329,6 +343,17 @@ class QuickJoinDialog(QDialog):
             addr = info.addr
             room = info.room_name or info.display_name
             cert_fp = info.cert_fp
+            canon = addr
+        else:
+            try:
+                canon = canonical_addr(raw)
+            except ValueError as exc:
+                self._err.show_error("服务器地址无效：%s" % exc, target=self._input)
+                return
+            addr = canon
+        if canon in self._existing_addrs:
+            self._err.show_error("频道地址已存在：%s" % addr, target=self._input)
+            return
         self._err.clear_message()
         name = self._name.text().strip() or room or addr
         self.result_channel = (name, addr)
@@ -537,6 +562,15 @@ class AccountsDialog(QDialog):
             self._msg.show_error("账号列表未选中账号，请先选择要删除的账号", target=self._list)
             return
         user = str(item.data(Qt.ItemDataRole.UserRole) or "")
+        reply = QMessageBox.question(
+            self,
+            "确认删除账号",
+            "确定要永久删除已授权账号「%s」吗？删除后该账号将无法继续连接。" % user,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
         self._set_busy(True)
 
         def _work() -> None:
