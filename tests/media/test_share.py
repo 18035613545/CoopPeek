@@ -286,3 +286,80 @@ class ShareSessionTests(unittest.TestCase):
         assert sess.exit_reason is not None
         self.assertIn("已关闭", sess.exit_reason)
         self.assertIn("重新选择", sess.exit_reason)
+
+    def test_config_normalization_reuses_pipeline_params_and_still_frames_3600_cap(self) -> None:
+        sock = _FakeSock()
+        cfg = {
+            "host": {
+                "fps": 999,
+                "jpeg_quality": 120,
+                "codec": {
+                    "encoder": "h264_nvenc",
+                    "target_width": 1280,
+                    "bitrate_kbps": 3000,
+                    "min_bitrate_kbps": 500,
+                    "max_bitrate_kbps": 6000,
+                    "keyint": 9999,
+                    "preset": "p4",
+                },
+                "perf": {
+                    "still": {
+                        "enabled": True,
+                        "probe_fps": 5,
+                        "still_frames": 9999,
+                        "point_thr": 300,
+                        "ratio_thr": 1.5,
+                    }
+                },
+            }
+        }
+        expected = pipeline.PipelineParams.from_config(cfg)
+        sess = ScreenShareSession(sock, threading.Lock(), cfg, "peer-norm")
+        self.assertEqual(sess._fps, expected.base_fps)
+        self.assertEqual(sess._quality, expected.base_quality)
+        self.assertEqual(sess._target_width, expected.target_width)
+        self.assertEqual(sess._encoder_sel, expected.encoder_sel)
+        self.assertEqual(sess._min_bitrate, expected.min_bitrate)
+        self.assertEqual(sess._keyint, expected.keyint)
+        self.assertEqual(sess._preset, expected.codec_preset)
+        self.assertEqual(sess._still_enabled, expected.still_enabled)
+        self.assertAlmostEqual(sess._probe_interval, expected.still_probe_interval)
+        # still_frames 上限与 PipelineParams 对齐为 3600（不再停留在 600）
+        self.assertAlmostEqual(sess._quiet_s, 3600 / 5)
+        self.assertAlmostEqual(sess._quiet_s, expected.still_quiet_s)
+        self.assertEqual(sess._point_thr, expected.point_thr)
+        self.assertAlmostEqual(sess._ratio_thr, expected.ratio_thr)
+
+        # 中间值 1200 亦不被旧 600 上限截断
+        cfg_mid = {"host": {"perf": {"still": {"probe_fps": 4, "still_frames": 1200}}}}
+        sess_mid = ScreenShareSession(sock, threading.Lock(), cfg_mid, "peer-mid")
+        self.assertAlmostEqual(sess_mid._quiet_s, 1200 / 4)
+
+    def test_min_bitrate_capped_at_cfg_bitrate_and_inherits_min_max_swap(self) -> None:
+        sock = _FakeSock()
+        # min_bitrate_kbps 高于目标码率 bitrate_kbps 时，ABR 下限被目标码率封顶
+        cfg_cap = {
+            "host": {
+                "codec": {
+                    "bitrate_kbps": 300,
+                    "min_bitrate_kbps": 800,
+                    "max_bitrate_kbps": 6000,
+                }
+            }
+        }
+        sess_cap = ScreenShareSession(sock, threading.Lock(), cfg_cap, "peer-cap")
+        self.assertEqual(sess_cap._cfg_bitrate, 300_000)
+        self.assertEqual(sess_cap._min_bitrate, 300_000)
+
+        # max_bitrate_kbps 低于 min_bitrate_kbps 时继承 PipelineParams 的高低互换逻辑
+        cfg_swap = {
+            "host": {
+                "codec": {
+                    "bitrate_kbps": 2500,
+                    "min_bitrate_kbps": 5000,
+                    "max_bitrate_kbps": 1000,
+                }
+            }
+        }
+        sess_swap = ScreenShareSession(sock, threading.Lock(), cfg_swap, "peer-swap")
+        self.assertEqual(sess_swap._min_bitrate, 1_000_000)
