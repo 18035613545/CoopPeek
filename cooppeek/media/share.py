@@ -141,7 +141,9 @@ class ScreenShareSession:
             return None
         self._bitrate = new_b
         self._fb_changed_at = now
-        get_logger().info("频道[%s] 观看端反馈卡顿，上行码率降至 %d Kbps", self._name, new_b // 1000)
+        get_logger().info(
+            "频道[%s] 观看端反馈卡顿，上行码率降至 %d Kbps", self._name, new_b // 1000
+        )
         return new_b // 1000
 
     def _maybe_restore_bitrate(self, now: float | None = None) -> int | None:
@@ -154,7 +156,9 @@ class ScreenShareSession:
         new_b = min(self._cfg_bitrate, int(self._bitrate * _FB_RESTORE_STEP))
         self._bitrate = new_b
         self._fb_stuck_at = cur
-        get_logger().info("频道[%s] 观看端反馈已恢复，上行码率回升至 %d Kbps", self._name, new_b // 1000)
+        get_logger().info(
+            "频道[%s] 观看端反馈已恢复，上行码率回升至 %d Kbps", self._name, new_b // 1000
+        )
         return new_b // 1000
 
     @property
@@ -247,7 +251,11 @@ class ScreenShareSession:
     def _on_encoder_built(self, enc: VideoEncoder, w: int, h: int, bitrate: int) -> None:
         get_logger().info(
             "频道[%s] 共享编码器: %s（%dx%d，%d Kbps）",
-            self._name, enc.name, w, h, bitrate // 1000,
+            self._name,
+            enc.name,
+            w,
+            h,
+            bitrate // 1000,
         )
 
     def _encode_send(

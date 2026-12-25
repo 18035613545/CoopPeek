@@ -279,7 +279,9 @@ class HostRuntime:
         self._roster_dirty = False
 
         base_kbps = safe_int(codec_cfg.get("bitrate_kbps", 2500), 2500, 64)
-        self.up_max_kbps = safe_int(net_cfg.get("upstream_max_kbps", 0), 0, 0) or max(600, 2 * base_kbps)
+        self.up_max_kbps = safe_int(net_cfg.get("upstream_max_kbps", 0), 0, 0) or max(
+            600, 2 * base_kbps
+        )
         self.up_max_fps = safe_int(net_cfg.get("upstream_max_fps", 0), 0, 0) or max(
             8, 2 * safe_int(host.get("fps", 30), 30, 1, 240)
         )
@@ -374,7 +376,10 @@ class HostRuntime:
         if self._server_thread is not None and self._server_thread.is_alive():
             return
         self._server_thread = threading.Thread(
-            target=run_server, args=(self,), name="host-server", daemon=True,
+            target=run_server,
+            args=(self,),
+            name="host-server",
+            daemon=True,
         )
         self._server_thread.start()
 
@@ -561,7 +566,10 @@ class HostRuntime:
         removed.join_sender(timeout=2.0)
         get_logger().info(
             "客户端 %s %s已移除（累计发送 %.1f MB，剩余 %d 个客户端）",
-            removed.addr, reason, removed.total_sent_mb(), remaining,
+            removed.addr,
+            reason,
+            removed.total_sent_mb(),
+            remaining,
         )
         return True
 
@@ -664,18 +672,20 @@ class HostRuntime:
         client_rows: list[dict[str, Any]] = []
         for info in infos:
             fb, fb_at = info.latest_feedback()
-            client_rows.append({
-                "addr": format_client_addr(info.addr),
-                "username": info.username or "",
-                "uptime_s": now_mono - info.connected_at,
-                "rate_kbps": info.rate_kbps(now_mono),
-                "total_mb": info.total_sent_mb(),
-                "dropped_frames": info.dropped_frames,
-                "sharing": bool(info.share_id),
-                "watch_source": info.watch_source,
-                "fb": fb,
-                "fb_age_s": (now_mono - fb_at) if fb_at > 0.0 else None,
-            })
+            client_rows.append(
+                {
+                    "addr": format_client_addr(info.addr),
+                    "username": info.username or "",
+                    "uptime_s": now_mono - info.connected_at,
+                    "rate_kbps": info.rate_kbps(now_mono),
+                    "total_mb": info.total_sent_mb(),
+                    "dropped_frames": info.dropped_frames,
+                    "sharing": bool(info.share_id),
+                    "watch_source": info.watch_source,
+                    "fb": fb,
+                    "fb_age_s": (now_mono - fb_at) if fb_at > 0.0 else None,
+                }
+            )
         with self.stats_lock:
             perf = dict(self.stats)
             net_status = dict(self._net_status)
@@ -693,7 +703,11 @@ class HostRuntime:
                 "backend": self.slot["backend"],
             }
         raw_listen = host_cfg.get("listen_host")
-        listen_host = raw_listen.strip() if isinstance(raw_listen, str) and raw_listen.strip() else "127.0.0.1"
+        listen_host = (
+            raw_listen.strip()
+            if isinstance(raw_listen, str) and raw_listen.strip()
+            else "127.0.0.1"
+        )
         return {
             "listen_host": listen_host,
             "port": safe_int(host_cfg.get("port", 5700), 5700, 1, 65535, clamp=False),

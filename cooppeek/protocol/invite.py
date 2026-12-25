@@ -82,9 +82,20 @@ def parse_frpc_config(text: str) -> FrpcConfig:
                 common["auth.token"] = row["token"]
         elif label in ("", "common"):
             common.update(row)
-        elif proxy is None and (label == "proxies" or any(
-            name in row for name in ("remote_port", "remoteport", "local_port", "localport", "name", "tunnel_id")
-        )):
+        elif proxy is None and (
+            label == "proxies"
+            or any(
+                name in row
+                for name in (
+                    "remote_port",
+                    "remoteport",
+                    "local_port",
+                    "localport",
+                    "name",
+                    "tunnel_id",
+                )
+            )
+        ):
             # 从同一条代理记录取全部端口，不能把两个代理拼成一个公网地址。
             proxy = row
     entry = proxy if proxy is not None else common
@@ -159,7 +170,7 @@ def parse_invite(text: str) -> InviteInfo:
     clean = _clean(text)
     if not clean.startswith(INVITE_PREFIX):
         raise InviteError("这不是 %s 邀请码（应以 %s 开头）" % (APP_NAME_EN, INVITE_PREFIX))
-    body = clean[len(INVITE_PREFIX):]
+    body = clean[len(INVITE_PREFIX) :]
     if len(body) > _MAX_INVITE_BODY or not _B64URL.fullmatch(body):
         raise InviteError("邀请码不是合法的编码")
     try:

@@ -36,17 +36,38 @@ from cooppeek.protocol.messages import (
 class TestMessages(unittest.TestCase):
     def test_auth_result_preserves_protocol_fields(self) -> None:
         extra = {"action": "ping", "ok": False, "msg": "旧消息", "proto": [2, 6], "room": "小队"}
-        self.assertEqual(auth_result_body(True, "已登录", extra), {
-            "action": "auth_result", "ok": True, "msg": "已登录", "proto": [3, 0], "room": "小队",
-        })
+        self.assertEqual(
+            auth_result_body(True, "已登录", extra),
+            {
+                "action": "auth_result",
+                "ok": True,
+                "msg": "已登录",
+                "proto": [3, 0],
+                "room": "小队",
+            },
+        )
         self.assertEqual(extra["proto"], [2, 6])
 
     def test_protocol_version_compatibility_and_validation(self) -> None:
         self.assertEqual(proto_compatible({"proto": [3, 0]}), (True, False))
         self.assertEqual(proto_compatible({"proto": [3, 1]}), (True, True))
-        for msg in (None, {}, *({"proto": proto} for proto in (
-            [2, 6], [3], [3, -1], [3, True], [3, 0.0], [3, "0"], (3, 0), [3, 0, 0],
-        ))):
+        for msg in (
+            None,
+            {},
+            *(
+                {"proto": proto}
+                for proto in (
+                    [2, 6],
+                    [3],
+                    [3, -1],
+                    [3, True],
+                    [3, 0.0],
+                    [3, "0"],
+                    (3, 0),
+                    [3, 0, 0],
+                )
+            ),
+        ):
             with self.subTest(msg=msg):
                 self.assertEqual(proto_compatible(msg), (False, False))
 
@@ -56,20 +77,44 @@ class TestMessages(unittest.TestCase):
         wire = build_room_state(" 晚间小队 ", " one ", iter((first, second)))
         self.assertEqual(wire["action"], Act.ROOM_STATE.value)
         self.assertNotIn("is_self", wire["members"][1])
-        self.assertEqual(parse_room_state(wire), RoomState("晚间小队", "one", [
-            RoomMember("one", "队友", "example.test:5700", True, "two", False, True),
-            RoomMember("two"),
-        ]))
+        self.assertEqual(
+            parse_room_state(wire),
+            RoomState(
+                "晚间小队",
+                "one",
+                [
+                    RoomMember("one", "队友", "example.test:5700", True, "two", False, True),
+                    RoomMember("two"),
+                ],
+            ),
+        )
 
     def test_room_state_skips_invalid_and_duplicate_rows(self) -> None:
         label = "队" * ROOM_MEMBER_NAME_MAX
-        wire = {"action": "room_state", "room_name": " " + label + "尾", "self_id": " b ", "members": [
-            None, {}, {"id": 1}, {"id": "a", "name": None, "sharing": 1, "watching": " ", "stale": "true"},
-            {"id": " a ", "name": "重名"}, {"id": "b", "is_self": False, "stale": True},
-        ]}
-        self.assertEqual(parse_room_state(wire), RoomState(label, "b", [
-            RoomMember("a"), RoomMember("b", stale=True, is_self=True),
-        ]))
+        wire = {
+            "action": "room_state",
+            "room_name": " " + label + "尾",
+            "self_id": " b ",
+            "members": [
+                None,
+                {},
+                {"id": 1},
+                {"id": "a", "name": None, "sharing": 1, "watching": " ", "stale": "true"},
+                {"id": " a ", "name": "重名"},
+                {"id": "b", "is_self": False, "stale": True},
+            ],
+        }
+        self.assertEqual(
+            parse_room_state(wire),
+            RoomState(
+                label,
+                "b",
+                [
+                    RoomMember("a"),
+                    RoomMember("b", stale=True, is_self=True),
+                ],
+            ),
+        )
         self.assertIsNone(parse_room_state({"action": "room_state", "members": {}}))
         self.assertIsNone(parse_room_state({"action": "ping", "members": []}))
 
@@ -91,7 +136,9 @@ class TestMessages(unittest.TestCase):
         members = [
             RoomMember("one", '队友 "A" \\ \n\t', "example.test:5700", True, "two", False, False),
             RoomMember("two", "游离代理\ud800文本\udfff", "127.0.0.1:5701", False, " ", True, True),
-            RoomMember(" " + "x" * (ROOM_MEMBER_NAME_MAX + 10) + " ", "n" * (ROOM_MEMBER_NAME_MAX + 5)),
+            RoomMember(
+                " " + "x" * (ROOM_MEMBER_NAME_MAX + 10) + " ", "n" * (ROOM_MEMBER_NAME_MAX + 5)
+            ),
         ]
         room_names = [
             " 晚间小队 ",
@@ -138,7 +185,9 @@ class TestMessages(unittest.TestCase):
             broadcaster.pack_for("0")
         with patch("cooppeek.protocol.framing.MAX_CTRL_PAYLOAD", 256 * 1024):
             actual = broadcaster.pack_for("0")
-            expected = pack_msg(build_room_state("小队", "0", (RoomMember(str(i)) for i in range(ROOM_MAX_MEMBERS))))
+            expected = pack_msg(
+                build_room_state("小队", "0", (RoomMember(str(i)) for i in range(ROOM_MAX_MEMBERS)))
+            )
             self.assertEqual(actual, expected)
 
         with self.assertRaises(ValueError):
@@ -157,15 +206,27 @@ class TestMessages(unittest.TestCase):
                     feedback = parse_feedback({name: value, "extra": 1})
                     assert feedback is not None
                     self.assertEqual(feedback_to_dict(feedback), {name: expected})
-        self.assertIsNone(parse_feedback({"fps": True, "src_fps": "30", "lat_ms": float("nan"),
-                                          "rtt_ms": float("inf"), "decode_ms": float("-inf")}))
+        self.assertIsNone(
+            parse_feedback(
+                {
+                    "fps": True,
+                    "src_fps": "30",
+                    "lat_ms": float("nan"),
+                    "rtt_ms": float("inf"),
+                    "decode_ms": float("-inf"),
+                }
+            )
+        )
         self.assertIsNone(parse_feedback([]))
         self.assertEqual(feedback_to_dict(QualityFeedback(fps=0.0)), {"fps": 0.0})
 
     def test_feedback_thresholds_and_source_fps_precedence(self) -> None:
         self.assertFalse(feedback_is_stuck(None))
-        self.assertFalse(feedback_is_stuck(QualityFeedback(backlog_ms=FB_STUCK_BACKLOG_MS - 1,
-                                                          drop_pct=FB_STUCK_DROP_PCT - 1)))
+        self.assertFalse(
+            feedback_is_stuck(
+                QualityFeedback(backlog_ms=FB_STUCK_BACKLOG_MS - 1, drop_pct=FB_STUCK_DROP_PCT - 1)
+            )
+        )
         self.assertTrue(feedback_is_stuck(QualityFeedback(backlog_ms=FB_STUCK_BACKLOG_MS)))
         self.assertTrue(feedback_is_stuck(QualityFeedback(drop_pct=FB_STUCK_DROP_PCT)))
         feedback = QualityFeedback(fps=20.0, src_fps=40.0, decode_ms=20.0)

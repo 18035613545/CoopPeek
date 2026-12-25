@@ -162,12 +162,14 @@ def _probe_geometry_uncached() -> list[MonitorRect] | None:
         @proc_type
         def _cb(_hmon: Any, _hdc: Any, rect: Any, _data: Any) -> bool:
             r = rect.contents
-            found.append({
-                "left": int(r.left),
-                "top": int(r.top),
-                "width": int(r.right) - int(r.left),
-                "height": int(r.bottom) - int(r.top),
-            })
+            found.append(
+                {
+                    "left": int(r.left),
+                    "top": int(r.top),
+                    "width": int(r.right) - int(r.left),
+                    "height": int(r.bottom) - int(r.top),
+                }
+            )
             return True
 
         if not user32.EnumDisplayMonitors(0, None, _cb, 0) or not found:
@@ -287,7 +289,9 @@ class CaptureManager:
             picked = self._pick_output_idx()
             if picked is None:
                 self._effective = "mss"
-                log.warning("dxgi 无法映射显示器 #%d（全部屏幕或几何不匹配），改用 mss 采集", self.monitor)
+                log.warning(
+                    "dxgi 无法映射显示器 #%d（全部屏幕或几何不匹配），改用 mss 采集", self.monitor
+                )
                 return
             device_idx, output_idx = picked
             try:
@@ -412,13 +416,23 @@ class CaptureManager:
             _warn_pick_once(
                 "region-clamped-%d" % self.monitor,
                 "采集区域 (%d,%d %dx%d) 超出桌面 %dx%d，已夹到 %dx%d",
-                rl, rt, rr - rl, rb - rt, vr - vl, vb - vt, nr - nl, nb - nt,
+                rl,
+                rt,
+                rr - rl,
+                rb - rt,
+                vr - vl,
+                vb - vt,
+                nr - nl,
+                nb - nt,
             )
             return {"left": nl, "top": nt, "width": nr - nl, "height": nb - nt}
         _warn_pick_once(
             "region-offscreen-%d" % self.monitor,
             "采集区域 (%d,%d %dx%d) 完全位于桌面外，已退回整屏采集",
-            rl, rt, rr - rl, rb - rt,
+            rl,
+            rt,
+            rr - rl,
+            rb - rt,
         )
         return {
             "left": vl,
@@ -470,7 +484,9 @@ class CaptureManager:
         try:
             import dxcam
 
-            factory = getattr(dxcam, "_DXFactory__factory", None) or getattr(dxcam, "__factory", None)
+            factory = getattr(dxcam, "_DXFactory__factory", None) or getattr(
+                dxcam, "__factory", None
+            )
             outputs = getattr(factory, "outputs", None) if factory else None
             if not outputs:
                 _warn_pick_once("no-outputs", "dxcam 未暴露输出列表，按序号回退")
@@ -492,7 +508,9 @@ class CaptureManager:
                         targets.append((didx, oidx))
             if targets:
                 if len(targets) > 1:
-                    get_logger().warning("多个 DXGI 输出与显示器 #%d 几何一致，取第一个", self.monitor)
+                    get_logger().warning(
+                        "多个 DXGI 输出与显示器 #%d 几何一致，取第一个", self.monitor
+                    )
                 return targets[0]
             _warn_pick_once(
                 "no-match-%d" % self.monitor,

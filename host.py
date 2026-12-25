@@ -26,7 +26,9 @@ def _notify_gui_crash(title: str, body: str) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="%s 共享端（屏幕采集 + H.264/HEVC 编码 + TCP 服务）" % APP_NAME)
+    parser = argparse.ArgumentParser(
+        description="%s 共享端（屏幕采集 + H.264/HEVC 编码 + TCP 服务）" % APP_NAME
+    )
     parser.add_argument("--port", type=int, help="可选：覆盖监听端口并写回 config.json")
     parser.add_argument("--console", action="store_true", help="无界面命令行模式")
     args = parser.parse_args(argv)

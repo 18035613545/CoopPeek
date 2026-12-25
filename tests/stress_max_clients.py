@@ -13,6 +13,7 @@
 用法：
     F:/conda/envs/fps-screen/python.exe tests/stress_max_clients.py [--n 100]
 """
+
 import argparse
 import ctypes
 import ctypes.wintypes
@@ -64,8 +65,13 @@ class Proc:
         env["PYTHONUNBUFFERED"] = "1"
         self.log = open(self.log_path, "wb")
         self.p = subprocess.Popen(
-            args, cwd=ROOT, stdout=self.log, stderr=subprocess.STDOUT,
-            env=env, creationflags=0x00000008)
+            args,
+            cwd=ROOT,
+            stdout=self.log,
+            stderr=subprocess.STDOUT,
+            env=env,
+            creationflags=0x00000008,
+        )
         self.pid = self.p.pid
 
     def alive(self):
@@ -73,8 +79,9 @@ class Proc:
 
     def kill(self):
         try:
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(self.pid)],
-                           capture_output=True, timeout=15)
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(self.pid)], capture_output=True, timeout=15
+            )
         except Exception:
             try:
                 self.p.kill()
@@ -137,8 +144,10 @@ def main():
         host.setdefault("frp", {})["auto_start"] = False  # 测试期绝不拉起外部 frpc
         with open(CONFIG, "w", encoding="utf-8") as f:
             json.dump(cfg, f, ensure_ascii=False, indent=2)
-        print("config.json 已改写：port=%d max_clients=%d auth=off（备份 %s）"
-              % (PORT, CAP, backup), flush=True)
+        print(
+            "config.json 已改写：port=%d max_clients=%d auth=off（备份 %s）" % (PORT, CAP, backup),
+            flush=True,
+        )
 
         host_p = Proc("stress_host", [PY, "host.py", "--console"])
         if not wait_port(PORT):
@@ -162,8 +171,11 @@ def main():
                         s.close()
                     except OSError:
                         pass
-        print("空连接 %d 条（连接失败 %d），静置 2.5s 等待服务端在册判定"
-              % (len(socks), connect_failed), flush=True)
+        print(
+            "空连接 %d 条（连接失败 %d），静置 2.5s 等待服务端在册判定"
+            % (len(socks), connect_failed),
+            flush=True,
+        )
         time.sleep(2.5)
 
         held, eof = 0, 0
@@ -178,8 +190,11 @@ def main():
                 held += 1
             except OSError:
                 eof += 1
-        print("在册 held=%d（上限 %d）· 被拒 eof=%d · connect_failed=%d"
-              % (held, CAP, eof, connect_failed), flush=True)
+        print(
+            "在册 held=%d（上限 %d）· 被拒 eof=%d · connect_failed=%d"
+            % (held, CAP, eof, connect_failed),
+            flush=True,
+        )
         if held > CAP:
             failures.append("在册连接 %d > max_clients %d，门控失效" % (held, CAP))
 
@@ -231,8 +246,9 @@ def main():
             if base_handles is None or end_handles is None:
                 failures.append("句柄数采样失败")
             elif end_handles > base_handles + 150:
-                failures.append("疑似 fd/handle 泄漏：%d → %d（容差 150）"
-                                % (base_handles, end_handles))
+                failures.append(
+                    "疑似 fd/handle 泄漏：%d → %d（容差 150）" % (base_handles, end_handles)
+                )
     finally:
         for s in socks:
             try:

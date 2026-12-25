@@ -57,8 +57,7 @@ def _is_secret_key(key: object) -> bool:
 def redact(obj: object) -> object:
     """复制配置容器并遮蔽凭据，避免改变运行中的配置。"""
     if isinstance(obj, dict):
-        return {key: "***" if _is_secret_key(key) else redact(value)
-                for key, value in obj.items()}
+        return {key: "***" if _is_secret_key(key) else redact(value) for key, value in obj.items()}
     if isinstance(obj, (tuple, list)):
         return [redact(value) for value in obj]
     return obj
@@ -69,8 +68,12 @@ def _pid_matches(path: Path, pid: int) -> bool:
     return match is not None and match[2] == str(pid)
 
 
-def recent_log_files(logs_dir: str | os.PathLike[str] | None, days: int = 2,
-                     now: float | None = None, pid: int | None = None) -> list[str]:
+def recent_log_files(
+    logs_dir: str | os.PathLike[str] | None,
+    days: int = 2,
+    now: float | None = None,
+    pid: int | None = None,
+) -> list[str]:
     if not logs_dir or days <= 0:
         return []
     today = datetime.fromtimestamp(time.time() if now is None else now).date()
@@ -96,8 +99,9 @@ def recent_log_files(logs_dir: str | os.PathLike[str] | None, days: int = 2,
     return [str(path) for _, path in sorted(candidates, reverse=True)[:_FALLBACK_FILES]]
 
 
-def _collection_note(logs_dir: str | os.PathLike[str] | None,
-                     pid: int | None, collected: list[Path]) -> str:
+def _collection_note(
+    logs_dir: str | os.PathLike[str] | None, pid: int | None, collected: list[Path]
+) -> str:
     if not logs_dir:
         return "诊断包日志：未指定日志目录，本次未收集任何日志"
     if not collected:
@@ -109,7 +113,10 @@ def _collection_note(logs_dir: str | os.PathLike[str] | None,
     else:
         scope = "本进程（PID %d）无日志，已回退，可能包含同机另一端日志" % pid
     return "诊断包日志：%s，共 %d 份\n  %s" % (
-        scope, len(collected), "\n  ".join(path.name for path in collected))
+        scope,
+        len(collected),
+        "\n  ".join(path.name for path in collected),
+    )
 
 
 def build_report_text(config: dict[str, Any] | None, extra_text: str = "") -> str:
@@ -124,13 +131,16 @@ def build_report_text(config: dict[str, Any] | None, extra_text: str = "") -> st
         listen_form = "%s（全网卡）" % target
     else:
         listen_form = "%s（回环/指定地址）" % target
-    lines = ["%s 诊断报告（生成于 %s）" % (APP_NAME, time.strftime("%Y-%m-%d %H:%M:%S")),
-             "版本: %s" % APP_VERSION, "Python: %s" % sys.version.replace("\n", " "),
-             "监听形态: %s:%s" % (listen_form, host.get("port", "")),
-             "账户准入: %s" % ("开启" if auth.get("enabled", False) else "关闭"),
-             "注册策略: %s" % register_policy(auth),
-             "公网地址: %s" % cfg_section(host, "frp").get("public_addr", ""),
-             "延迟 P95: 由观看端统计"]
+    lines = [
+        "%s 诊断报告（生成于 %s）" % (APP_NAME, time.strftime("%Y-%m-%d %H:%M:%S")),
+        "版本: %s" % APP_VERSION,
+        "Python: %s" % sys.version.replace("\n", " "),
+        "监听形态: %s:%s" % (listen_form, host.get("port", "")),
+        "账户准入: %s" % ("开启" if auth.get("enabled", False) else "关闭"),
+        "注册策略: %s" % register_policy(auth),
+        "公网地址: %s" % cfg_section(host, "frp").get("public_addr", ""),
+        "延迟 P95: 由观看端统计",
+    ]
     if extra_text:
         lines.extend(("", extra_text.rstrip()))
     return _redact_text("\n".join(lines) + "\n", _secret_pattern(config))
@@ -180,19 +190,29 @@ def _secret_pattern(config: object) -> re.Pattern[str] | None:
     if not secrets:
         return None
     # 重叠时优先匹配长值，也避免重复扫描并改动新生成的遮蔽标记。
-    return re.compile("|".join(re.escape(value) for value in sorted(secrets, key=len, reverse=True)))
+    return re.compile(
+        "|".join(re.escape(value) for value in sorted(secrets, key=len, reverse=True))
+    )
 
 
-def build_report_zip(dest_dir: str | os.PathLike[str], *, config: dict[str, Any] | None,
-                     logs_dir: str | os.PathLike[str] | None = None,
-                     extra_text: str = "",
-                     pid: int | None | _CurrentPidSentinel = _CURRENT_PID) -> Path:
+def build_report_zip(
+    dest_dir: str | os.PathLike[str],
+    *,
+    config: dict[str, Any] | None,
+    logs_dir: str | os.PathLike[str] | None = None,
+    extra_text: str = "",
+    pid: int | None | _CurrentPidSentinel = _CURRENT_PID,
+) -> Path:
     """最终文件原子发布；默认仅收当前进程日志，单份日志轮转或被占用不影响诊断包。"""
     target_pid: int | None = os.getpid() if isinstance(pid, _CurrentPidSentinel) else pid
     directory = Path(dest_dir)
     directory.mkdir(parents=True, exist_ok=True)
-    name = "%s-diag-%s-%d-pid%d.zip" % (APP_ID, time.strftime("%Y%m%d-%H%M%S"),
-                                        time.time_ns(), os.getpid())
+    name = "%s-diag-%s-%d-pid%d.zip" % (
+        APP_ID,
+        time.strftime("%Y%m%d-%H%M%S"),
+        time.time_ns(),
+        os.getpid(),
+    )
     dest = directory / name
     pattern = _secret_pattern(config)
     fd, temp = tempfile.mkstemp(suffix=".part", dir=directory)

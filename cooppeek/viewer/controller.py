@@ -116,7 +116,10 @@ class ViewerController:
             cfg["viewer"] = viewer_cfg
 
         self.display_width = safe_int(
-            viewer_cfg.get("display_width", 480), 480, WIDTH_MIN, WIDTH_MAX,
+            viewer_cfg.get("display_width", 480),
+            480,
+            WIDTH_MIN,
+            WIDTH_MAX,
         )
         self.alpha = safe_float(viewer_cfg.get("alpha", 0.9), 0.9, ALPHA_MIN, ALPHA_MAX)
         self.click_through = bool(viewer_cfg.get("click_through", True))
@@ -124,7 +127,9 @@ class ViewerController:
 
         self.running = True
         self.mainloop_ready = threading.Event()
-        self.cred_requests: queue.Queue[tuple[Channel, threading.Event, dict[str, Any]]] = queue.Queue()
+        self.cred_requests: queue.Queue[tuple[Channel, threading.Event, dict[str, Any]]] = (
+            queue.Queue()
+        )
         self.cert_confirm_requests: queue.Queue[
             tuple[Channel, str, threading.Event, dict[str, Any]]
         ] = queue.Queue()
@@ -176,7 +181,11 @@ class ViewerController:
         items: list[dict[str, Any]] = []
         if isinstance(raw, list):
             for entry in raw:
-                if isinstance(entry, dict) and isinstance(entry.get("addr"), str) and entry["addr"].strip():
+                if (
+                    isinstance(entry, dict)
+                    and isinstance(entry.get("addr"), str)
+                    and entry["addr"].strip()
+                ):
                     items.append(entry)
         if not items and viewer_cfg.get("wizard_done") is not True:
             default_addr = str(viewer_cfg.get("server_addr", "") or "").strip()
@@ -454,7 +463,9 @@ class ViewerController:
         self._saver.schedule(self.cfg, "viewer")
         return val
 
-    def apply_layout_preset(self, key: str, *, screen_w: int | None = None) -> tuple[int, float] | None:
+    def apply_layout_preset(
+        self, key: str, *, screen_w: int | None = None
+    ) -> tuple[int, float] | None:
         preset = LAYOUT_PRESETS.get(key)
         if preset is None:
             return None
@@ -484,9 +495,17 @@ class ViewerController:
             lines.append(
                 " %s[%d] %s (%s) 状态=%s %.0ffps 延迟=%.0fms(P50=%.0f/P95=%.0f) 编码=%s 源=%s"
                 % (
-                    mark, i, snap.name, snap.addr, snap.status, snap.fps,
-                    snap.latency_ms, snap.latency_p50, snap.latency_p95,
-                    snap.codec_name, snap.watch_source,
+                    mark,
+                    i,
+                    snap.name,
+                    snap.addr,
+                    snap.status,
+                    snap.fps,
+                    snap.latency_ms,
+                    snap.latency_p50,
+                    snap.latency_p95,
+                    snap.codec_name,
+                    snap.watch_source,
                 )
             )
         return "\n".join(lines)

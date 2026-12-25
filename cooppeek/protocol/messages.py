@@ -44,8 +44,13 @@ class Act(str, Enum):
 
 
 def auth_result_body(ok: bool, msg: str, extra: dict[str, Any] | None = None) -> dict[str, Any]:
-    return {**(extra or {}), "action": Act.AUTH_RESULT.value, "ok": ok,
-            "msg": msg, "proto": list(PROTOCOL_VERSION)}
+    return {
+        **(extra or {}),
+        "action": Act.AUTH_RESULT.value,
+        "ok": ok,
+        "msg": msg,
+        "proto": list(PROTOCOL_VERSION),
+    }
 
 
 def proto_compatible(msg: Any) -> tuple[bool, bool]:
@@ -54,7 +59,12 @@ def proto_compatible(msg: Any) -> tuple[bool, bool]:
     if not isinstance(proto, list) or len(proto) != 2:
         return False, False
     major, minor = proto
-    if type(major) is not int or type(minor) is not int or major != PROTOCOL_VERSION[0] or minor < 0:
+    if (
+        type(major) is not int
+        or type(minor) is not int
+        or major != PROTOCOL_VERSION[0]
+        or minor < 0
+    ):
         return False, False
     return True, minor != PROTOCOL_VERSION[1]
 
@@ -91,17 +101,28 @@ def _encode_utf8_safe(text: str) -> bytes:
 def _build_member_rows(members: Iterable[RoomMember]) -> list[dict[str, Any]]:
     rows = []
     for member in islice(members, ROOM_MAX_MEMBERS):
-        rows.append({"id": _clip(member.id), "name": _clip(member.name), "addr": _clip(member.addr),
-                     "sharing": member.sharing is True, "watching": _clip(member.watching) or "local",
-                     "stale": member.stale is True})
+        rows.append(
+            {
+                "id": _clip(member.id),
+                "name": _clip(member.name),
+                "addr": _clip(member.addr),
+                "sharing": member.sharing is True,
+                "watching": _clip(member.watching) or "local",
+                "stale": member.stale is True,
+            }
+        )
     return rows
 
 
 def build_room_state(room_name: str, self_id: str, members: Iterable[RoomMember]) -> dict[str, Any]:
     rows = _build_member_rows(members)
     # 成员表可在广播中共享；是否为自己只取收件人的 self_id，不信成员行的声明。
-    return {"action": Act.ROOM_STATE.value, "room_name": _clip(room_name),
-            "self_id": _clip(self_id), "members": rows}
+    return {
+        "action": Act.ROOM_STATE.value,
+        "room_name": _clip(room_name),
+        "self_id": _clip(self_id),
+        "members": rows,
+    }
 
 
 class RoomStateBroadcaster:
@@ -141,9 +162,17 @@ def parse_room_state(msg: Any) -> RoomState | None:
         if not mid or mid in seen:
             continue
         seen.add(mid)
-        members.append(RoomMember(mid, _clip(row.get("name")), _clip(row.get("addr")),
-                                  row.get("sharing") is True, _clip(row.get("watching")) or "local",
-                                  row.get("stale") is True, mid == self_id))
+        members.append(
+            RoomMember(
+                mid,
+                _clip(row.get("name")),
+                _clip(row.get("addr")),
+                row.get("sharing") is True,
+                _clip(row.get("watching")) or "local",
+                row.get("stale") is True,
+                mid == self_id,
+            )
+        )
     return RoomState(_clip(msg.get("room_name")), self_id, members)
 
 
@@ -175,8 +204,9 @@ def feedback_to_dict(fb: QualityFeedback) -> dict[str, float]:
 
 
 def feedback_is_stuck(fb: QualityFeedback | None) -> bool:
-    return fb is not None and ((fb.backlog_ms or 0) >= FB_STUCK_BACKLOG_MS
-                               or (fb.drop_pct or 0) >= FB_STUCK_DROP_PCT)
+    return fb is not None and (
+        (fb.backlog_ms or 0) >= FB_STUCK_BACKLOG_MS or (fb.drop_pct or 0) >= FB_STUCK_DROP_PCT
+    )
 
 
 def feedback_is_decode_bound(fb: QualityFeedback | None, fps: float | None = None) -> bool:

@@ -130,7 +130,9 @@ class TestOverlayWindow(unittest.TestCase):
             prev_right = geo.right()
         self.assertLessEqual(ov._quick_box.geometry().right() + 1, ov.hud_bar.width())
 
-    def test_screen_at_cached_in_steady_state_and_invalidated_on_move_and_width_change(self) -> None:
+    def test_screen_at_cached_in_steady_state_and_invalidated_on_move_and_width_change(
+        self,
+    ) -> None:
         ov = OverlayWindow("缓存测试")
         ov.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
         self.addCleanup(ov.close)
@@ -366,7 +368,9 @@ class TestViewerAppOverlayVisibility(unittest.TestCase):
             vapp.panel.hide()
             vapp.toggle_panel()
             self.assertEqual(mock_preview_set_image.call_count, 1)
-            self.assertIs(vapp.panel.preview_canvas.current_image(), vapp.overlay.canvas.current_image())
+            self.assertIs(
+                vapp.panel.preview_canvas.current_image(), vapp.overlay.canvas.current_image()
+            )
 
 
 if __name__ == "__main__":

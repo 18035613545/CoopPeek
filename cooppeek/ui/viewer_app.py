@@ -491,7 +491,9 @@ class ViewerApp(QObject):
                 self.panel.set_status("本机屏幕共享已停止：%s" % err_obj, error=True)
             else:
                 ch_name = str(getattr(ch_obj, "name", "") or "后台频道")
-                self.panel.set_status("频道「%s」屏幕共享已停止：%s" % (ch_name, err_obj), error=True)
+                self.panel.set_status(
+                    "频道「%s」屏幕共享已停止：%s" % (ch_name, err_obj), error=True
+                )
 
     def _enqueue_source_request(
         self,
@@ -508,7 +510,12 @@ class ViewerApp(QObject):
             prev = self._pending_source_reqs.get(ch_id)
             if kind == "step" and prev is not None and prev[0] == "step":
                 # 合并连续快捷键切源偏移，避免队列堆积多次阻塞发送。
-                self._pending_source_reqs[ch_id] = ("step", int(prev[1]) + int(payload), prefix, gen)
+                self._pending_source_reqs[ch_id] = (
+                    "step",
+                    int(prev[1]) + int(payload),
+                    prefix,
+                    gen,
+                )
             else:
                 self._pending_source_reqs[ch_id] = (kind, payload, prefix, gen)
             if ch_id not in self._source_switch_in_flight:
@@ -648,7 +655,9 @@ class ViewerApp(QObject):
                 ch_name = str(getattr(ch_obj, "name", "") or "")
                 if ok:
                     if ch_name:
-                        self.panel.set_status("已在频道「%s」应 %s 邀请开启屏幕共享" % (ch_name, requester))
+                        self.panel.set_status(
+                            "已在频道「%s」应 %s 邀请开启屏幕共享" % (ch_name, requester)
+                        )
                     else:
                         self.panel.set_status("已应 %s 邀请开启屏幕共享" % requester)
                 else:
@@ -765,7 +774,10 @@ class ViewerApp(QObject):
                 self.panel.set_preview_frame(frame)
         elif frame is not None and panel_active:
             shared_img = self.overlay.canvas.current_image()
-            if shared_img is not None and self.panel.preview_canvas.current_image() is not shared_img:
+            if (
+                shared_img is not None
+                and self.panel.preview_canvas.current_image() is not shared_img
+            ):
                 self.panel.set_preview_image(shared_img)
         elif frame is None:
             hint = self._placeholder_for_channel(ch)
@@ -934,7 +946,9 @@ class ViewerApp(QObject):
     def _on_update_msg(self, msg: str) -> None:
         self._update_url = extract_url(msg) or ""
         head = hint_headline(msg)
-        self.panel.set_update_available(head.replace("有新版 ", "").split(" ")[0] if head else "新版本")
+        self.panel.set_update_available(
+            head.replace("有新版 ", "").split(" ")[0] if head else "新版本"
+        )
         self.panel.set_status(head or msg)
 
     # ------------------------- 面板交互槽 -------------------------
@@ -1085,7 +1099,9 @@ class ViewerApp(QObject):
         dlg.exec()
 
     def _on_copy_diag(self) -> None:
-        text = build_report_text(self.controller.cfg, extra_text=self.controller.build_diag_summary())
+        text = build_report_text(
+            self.controller.cfg, extra_text=self.controller.build_diag_summary()
+        )
         cb = QGuiApplication.clipboard()
         if cb is not None:
             cb.setText(text)

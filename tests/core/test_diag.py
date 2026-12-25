@@ -16,21 +16,36 @@ from cooppeek.core import diag
 
 class TestRedaction(unittest.TestCase):
     def test_nested_case_insensitive_keys_without_mutating_config(self) -> None:
-        cfg = {"channels": [{"Username": "测试账号", "auth": {"PASSWORD_ENC": "密文"}},
-                            {"frp_token_v2": "令牌", "public_addr": "example.test:5700"}],
-               "SecretKeys": {"nested": "密钥"}}
-        self.assertEqual(diag.redact(cfg), {
-            "channels": [{"Username": "***", "auth": {"PASSWORD_ENC": "***"}},
-                         {"frp_token_v2": "***", "public_addr": "example.test:5700"}],
-            "SecretKeys": "***",
-        })
+        cfg = {
+            "channels": [
+                {"Username": "测试账号", "auth": {"PASSWORD_ENC": "密文"}},
+                {"frp_token_v2": "令牌", "public_addr": "example.test:5700"},
+            ],
+            "SecretKeys": {"nested": "密钥"},
+        }
+        self.assertEqual(
+            diag.redact(cfg),
+            {
+                "channels": [
+                    {"Username": "***", "auth": {"PASSWORD_ENC": "***"}},
+                    {"frp_token_v2": "***", "public_addr": "example.test:5700"},
+                ],
+                "SecretKeys": "***",
+            },
+        )
         self.assertIn("密文", repr(cfg))
         self.assertIn("令牌", repr(cfg))
 
     def test_report_preserves_listen_and_policy_meaning(self) -> None:
-        report = diag.build_report_text({"host": {"listen_host": " 0.0.0.0 ", "port": 5700,
-                                                   "auth": {"enabled": True,
-                                                            "allow_register": "坏策略"}}})
+        report = diag.build_report_text(
+            {
+                "host": {
+                    "listen_host": " 0.0.0.0 ",
+                    "port": 5700,
+                    "auth": {"enabled": True, "allow_register": "坏策略"},
+                }
+            }
+        )
         self.assertIn("监听形态: 0.0.0.0（全网卡）:5700", report)
         self.assertIn("账户准入: 开启", report)
         self.assertIn("注册策略: closed", report)
@@ -47,8 +62,15 @@ class TestDiagnosticArchive(unittest.TestCase):
         self.dest = self.root / "out"
         self.now = datetime(2026, 10, 24, 12).timestamp()
 
-    def _log(self, pid: int, *, days_ago: int = 0, suffix: str = "",
-             data: bytes = b"test\r\n", mtime: float = 1_700_000_000.0) -> Path:
+    def _log(
+        self,
+        pid: int,
+        *,
+        days_ago: int = 0,
+        suffix: str = "",
+        data: bytes = b"test\r\n",
+        mtime: float = 1_700_000_000.0,
+    ) -> Path:
         day = datetime.fromtimestamp(self.now).date() - timedelta(days=days_ago)
         path = self.logs / ("app_%s_pid%d.log%s" % (day.strftime("%Y%m%d"), pid, suffix))
         path.write_bytes(data)
@@ -62,28 +84,37 @@ class TestDiagnosticArchive(unittest.TestCase):
         self._log(1, days_ago=2)
         self._log(1, days_ago=-1)
         (self.logs / (own.name + ".tmp")).touch()
-        self.assertEqual(diag.recent_log_files(self.logs, now=self.now, pid=1),
-                         sorted(map(str, (own, rotated))))
-        self.assertEqual(diag.recent_log_files(self.logs, now=self.now),
-                         sorted(map(str, (own, rotated, other))))
+        self.assertEqual(
+            diag.recent_log_files(self.logs, now=self.now, pid=1), sorted(map(str, (own, rotated)))
+        )
+        self.assertEqual(
+            diag.recent_log_files(self.logs, now=self.now), sorted(map(str, (own, rotated, other)))
+        )
         self.assertEqual(diag.recent_log_files(self.root / "missing", now=self.now), [])
 
     def test_missing_pid_falls_back_to_recent_six_logs_and_reports_scope(self) -> None:
         logs = [self._log(pid, mtime=self.now + pid) for pid in range(1, 9)]
         self._log(9, days_ago=3, mtime=self.now + 99)
         with mock.patch.object(time, "time", return_value=self.now):
-            result = diag.build_report_zip(self.dest, config={}, logs_dir=self.logs, pid=100,
-                                           extra_text="最近公网自检: 未运行")
+            result = diag.build_report_zip(
+                self.dest, config={}, logs_dir=self.logs, pid=100, extra_text="最近公网自检: 未运行"
+            )
         with zipfile.ZipFile(result) as archive:
-            self.assertEqual(set(archive.namelist()), {"report.txt", "config.json"} |
-                             {"logs/" + path.name for path in logs[-6:]})
+            self.assertEqual(
+                set(archive.namelist()),
+                {"report.txt", "config.json"} | {"logs/" + path.name for path in logs[-6:]},
+            )
             report = archive.read("report.txt").decode("utf-8")
             self.assertIn("可能包含同机另一端日志", report)
             self.assertIn("最近公网自检: 未运行", report)
 
     def test_archive_masks_known_secrets_in_members_and_skips_unreadable_logs(self) -> None:
-        config = {"host": {"frp": {"token": "TOKEN+secret", "public_addr": "example.test:1234"},
-                           "auth": {"password_enc": "测试凭据"}}}
+        config = {
+            "host": {
+                "frp": {"token": "TOKEN+secret", "public_addr": "example.test:1234"},
+                "auth": {"password_enc": "测试凭据"},
+            }
+        }
         data = "TOKEN+secret 测试凭据\r\n".encode()
         good = self._log(12, data=data)
         unreadable = self._log(12, suffix=".1")
@@ -95,14 +126,23 @@ class TestDiagnosticArchive(unittest.TestCase):
                 raise PermissionError("日志正在轮转")
             return read_bytes(path)
 
-        with (mock.patch.object(time, "time", return_value=self.now),
-              mock.patch.object(Path, "read_bytes", read_checked)):
-            result = diag.build_report_zip(self.dest, config=config, logs_dir=self.logs, pid=12,
-                                           extra_text="最近自检: TOKEN+secret")
+        with (
+            mock.patch.object(time, "time", return_value=self.now),
+            mock.patch.object(Path, "read_bytes", read_checked),
+        ):
+            result = diag.build_report_zip(
+                self.dest,
+                config=config,
+                logs_dir=self.logs,
+                pid=12,
+                extra_text="最近自检: TOKEN+secret",
+            )
         self.assertRegex(result.name, r"-diag-.*-pid[0-9]+\.zip$")
         self.assertEqual(list(self.dest.iterdir()), [result])
         with zipfile.ZipFile(result) as archive:
-            self.assertCountEqual(archive.namelist(), ["report.txt", "config.json", "logs/" + good.name])
+            self.assertCountEqual(
+                archive.namelist(), ["report.txt", "config.json", "logs/" + good.name]
+            )
             for name in archive.namelist():
                 payload = archive.read(name).decode("utf-8")
                 self.assertNotIn("TOKEN+secret", payload)
@@ -148,7 +188,9 @@ class TestDiagnosticArchive(unittest.TestCase):
                 self.assertNotIn("SHOULD_REDACT", text)
             self.assertIn("logs/" + log_file.name, names)
 
-    def test_build_report_text_redacts_config_and_pattern_secrets_without_over_redacting(self) -> None:
+    def test_build_report_text_redacts_config_and_pattern_secrets_without_over_redacting(
+        self,
+    ) -> None:
         cfg = {
             "host": {
                 "listen_host": "0.0.0.0",
@@ -161,7 +203,7 @@ class TestDiagnosticArchive(unittest.TestCase):
         }
         extra = (
             "diag note token=INERT_ACTIVE_TOKEN_77777\n"
-            "rotated token=INERT_ROTATED_FRP_TOKEN_12345 password=\"SecRet!99\"\n"
+            'rotated token=INERT_ROTATED_FRP_TOKEN_12345 password="SecRet!99"\n'
             "cmd frpc.exe -f EXT_SAKURA_TOKEN_888:12345,67890 -f C:\\frpc.ini\n"
             "invite CP3:eyJhZGRyIjoiZnJwLmV4YW1wbGUuY29tOjIwMDAxIn0 提示 CP3: 邀请码\n"
             "在线客户端数: 2 延迟 P95: 14.2ms\n"
@@ -179,7 +221,9 @@ class TestDiagnosticArchive(unittest.TestCase):
         self.assertIn("frpc.exe -f ***:12345,67890 -f C:\\frpc.ini", report)
         self.assertIn("invite CP3:*** 提示 CP3: 邀请码", report)
 
-    def test_build_report_zip_defaults_to_current_pid_and_scrubs_rotated_secrets_preserving_crlf(self) -> None:
+    def test_build_report_zip_defaults_to_current_pid_and_scrubs_rotated_secrets_preserving_crlf(
+        self,
+    ) -> None:
         own_pid = os.getpid()
         other_pid = own_pid + 99999
         log_payload = (
@@ -254,9 +298,13 @@ class TestDiagnosticArchive(unittest.TestCase):
         fake = _FakeConsole()
         fake_logs = self.logs
         with (
-            mock.patch.object(host_console.QFileDialog, "getExistingDirectory", return_value=str(self.dest)),
+            mock.patch.object(
+                host_console.QFileDialog, "getExistingDirectory", return_value=str(self.dest)
+            ),
             mock.patch.object(host_console, "logs_dir", return_value=fake_logs),
-            mock.patch.object(host_console, "build_report_zip", return_value=self.dest / "ok.zip") as mock_zip,
+            mock.patch.object(
+                host_console, "build_report_zip", return_value=self.dest / "ok.zip"
+            ) as mock_zip,
         ):
             host_console.HostConsoleWindow._on_export_diag(fake)  # type: ignore[arg-type]
 
@@ -265,14 +313,17 @@ class TestDiagnosticArchive(unittest.TestCase):
 
         # 打包失败回退剪贴板时，应由 build_report_text 自动脱敏
         with (
-            mock.patch.object(host_console.QFileDialog, "getExistingDirectory", return_value=str(self.dest)),
+            mock.patch.object(
+                host_console.QFileDialog, "getExistingDirectory", return_value=str(self.dest)
+            ),
             mock.patch.object(host_console, "logs_dir", return_value=fake_logs),
             mock.patch.object(host_console, "build_report_zip", side_effect=OSError("disk full")),
-            mock.patch.object(host_console.QGuiApplication, "clipboard", return_value=_FakeClipboard()),
+            mock.patch.object(
+                host_console.QGuiApplication, "clipboard", return_value=_FakeClipboard()
+            ),
         ):
             host_console.HostConsoleWindow._on_export_diag(fake)  # type: ignore[arg-type]
 
         self.assertEqual(len(copied), 1)
         self.assertNotIn("INERT_HOST_TOKEN_55555", copied[0])
         self.assertIn("在线客户端数: 1", copied[0])
-

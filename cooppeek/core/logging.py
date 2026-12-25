@@ -24,8 +24,14 @@ _KEEP_DAYS = 5
 _KEEP_FILES = 120
 _KEEP_TOTAL_BYTES = 64 * 1024 * 1024
 _KEEP_DIAGS = 5
-_LEVELS = {"debug": logging.DEBUG, "info": logging.INFO, "warning": logging.WARNING,
-           "warn": logging.WARNING, "error": logging.ERROR, "critical": logging.CRITICAL}
+_LEVELS = {
+    "debug": logging.DEBUG,
+    "info": logging.INFO,
+    "warning": logging.WARNING,
+    "warn": logging.WARNING,
+    "error": logging.ERROR,
+    "critical": logging.CRITICAL,
+}
 _init_lock = threading.Lock()
 _initialized = False
 _original_excepthook = sys.excepthook
@@ -43,12 +49,18 @@ def _bootstrap_note(msg: str, *args: Any) -> None:
 class DateRotatingFileHandler(RotatingFileHandler):
     """按进程隔离写入，按天切换并在大小滚动后重新核对总量。"""
 
-    def __init__(self, log_dir: str, max_bytes: int = 5 * 1024 * 1024,
-                 backup_count: int = 5) -> None:
+    def __init__(
+        self, log_dir: str, max_bytes: int = 5 * 1024 * 1024, backup_count: int = 5
+    ) -> None:
         self._log_dir = Path(log_dir).absolute()
         self._today = date.today()
-        super().__init__(self._filename(self._today), maxBytes=max_bytes,
-                         backupCount=backup_count, encoding="utf-8", errors="backslashreplace")
+        super().__init__(
+            self._filename(self._today),
+            maxBytes=max_bytes,
+            backupCount=backup_count,
+            encoding="utf-8",
+            errors="backslashreplace",
+        )
         self._prune_old()
 
     def _filename(self, day: date) -> str:
@@ -227,8 +239,7 @@ def get_logger() -> logging.Logger:
         return logging.getLogger(LOGGER_NAME) if _initialized else _setup_locked(logging.INFO)
 
 
-def install_excepthooks(app_name: str,
-                        on_error: Callable[[str, str], None] | None = None) -> None:
+def install_excepthooks(app_name: str, on_error: Callable[[str, str], None] | None = None) -> None:
     def main_hook(kind: type[BaseException], exc: BaseException, tb: TracebackType | None) -> None:
         if issubclass(kind, KeyboardInterrupt):
             _original_excepthook(kind, exc, tb)
@@ -248,8 +259,11 @@ def install_excepthooks(app_name: str,
     def thread_hook(args: threading.ExceptHookArgs) -> None:
         if not issubclass(args.exc_type, SystemExit):
             # 日志接受线程钩子提供的异常三元组，即使异常实例缺失。
-            get_logger().error("工作线程未捕获异常：%s", args.thread.name if args.thread else "未知",
-                               exc_info=(args.exc_type, cast(BaseException, args.exc_value), args.exc_traceback))
+            get_logger().error(
+                "工作线程未捕获异常：%s",
+                args.thread.name if args.thread else "未知",
+                exc_info=(args.exc_type, cast(BaseException, args.exc_value), args.exc_traceback),
+            )
 
     sys.excepthook = main_hook
     threading.excepthook = thread_hook

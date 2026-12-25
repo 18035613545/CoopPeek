@@ -30,14 +30,42 @@ _NVENC_PRESET = "p5"
 _X264_PRESET = "veryfast"
 _X265_PRESET = "veryfast"
 
-_NVENC_PRESETS = frozenset({
-    "p1", "p2", "p3", "p4", "p5", "p6", "p7", "default", "lossless",
-    "slow", "medium", "fast", "hq", "ll", "llhq", "llhp", "hp", "bd",
-})
-_SW_PRESETS = frozenset({
-    "ultrafast", "superfast", "veryfast", "faster", "fast", "medium",
-    "slow", "slower", "veryslow", "placebo",
-})
+_NVENC_PRESETS = frozenset(
+    {
+        "p1",
+        "p2",
+        "p3",
+        "p4",
+        "p5",
+        "p6",
+        "p7",
+        "default",
+        "lossless",
+        "slow",
+        "medium",
+        "fast",
+        "hq",
+        "ll",
+        "llhq",
+        "llhp",
+        "hp",
+        "bd",
+    }
+)
+_SW_PRESETS = frozenset(
+    {
+        "ultrafast",
+        "superfast",
+        "veryfast",
+        "faster",
+        "fast",
+        "medium",
+        "slow",
+        "slower",
+        "veryslow",
+        "placebo",
+    }
+)
 
 _ENCODER_CHAIN: dict[str, list[str]] = {
     "auto": ["hevc_nvenc", "h264_nvenc", "libx265", "libx264"],
@@ -497,10 +525,14 @@ class VideoDecoder:
             return None
 
     @overload
-    def decode(self, annexb: bytes | memoryview, *, convert_to_bgr: Literal[True] = ...) -> list[FrameBGR]: ...
+    def decode(
+        self, annexb: bytes | memoryview, *, convert_to_bgr: Literal[True] = ...
+    ) -> list[FrameBGR]: ...
 
     @overload
-    def decode(self, annexb: bytes | memoryview, *, convert_to_bgr: Literal[False]) -> list[Any]: ...
+    def decode(
+        self, annexb: bytes | memoryview, *, convert_to_bgr: Literal[False]
+    ) -> list[Any]: ...
 
     @overload
     def decode(self, annexb: bytes | memoryview, *, convert_to_bgr: bool) -> list[Any]: ...

@@ -20,13 +20,16 @@ class DpiTests(unittest.TestCase):
         self.v1 = Mock(return_value=1)
         self.legacy = Mock(return_value=False)
         api = SimpleNamespace(
-            user32=SimpleNamespace(SetProcessDpiAwarenessContext=self.v2,
-                                   SetProcessDPIAware=self.legacy),
+            user32=SimpleNamespace(
+                SetProcessDpiAwarenessContext=self.v2, SetProcessDPIAware=self.legacy
+            ),
             shcore=SimpleNamespace(SetProcessDpiAwareness=self.v1),
         )
         # 避免实际改变测试进程的 DPI 上下文，影响其他界面用例。
-        with_patches = (patch.object(win32.ctypes, "windll", api, create=True),
-                        patch.object(win32.sys, "platform", "win32"))
+        with_patches = (
+            patch.object(win32.ctypes, "windll", api, create=True),
+            patch.object(win32.sys, "platform", "win32"),
+        )
         for patcher in with_patches:
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -82,8 +85,9 @@ class DpapiTests(unittest.TestCase):
         encrypted = win32.dpapi_encrypt(text)
         self.assertEqual(encrypted, base64.b64encode(blob).decode("ascii"))
         self.assertEqual(win32.dpapi_decrypt(encrypted), text)
-        self.crypto.CryptProtectData.assert_called_once_with(text.encode("utf-8"), None,
-                                                             None, None, None, 1)
+        self.crypto.CryptProtectData.assert_called_once_with(
+            text.encode("utf-8"), None, None, None, None, 1
+        )
         self.crypto.CryptUnprotectData.assert_called_once_with(blob, None, None, None, 1)
 
     def test_empty_input_and_non_windows_bypass_dpapi(self):
@@ -204,9 +208,24 @@ class AddressTests(unittest.TestCase):
                 self.assertEqual(win32.parse_addr(text, default_port=1234), expected)
 
     def test_malformed_addresses_and_invalid_ports_are_rejected(self):
-        for text in ("", ":5700", "host name", "https://example.test", "[::1", "[::1]junk",
-                     "[127.0.0.1]:5700", "bad::address", "[::1]:", "host:", "host:0",
-                     "host:+1", "host:65536", "host:００１", "host: 1", "host:000001"):
+        for text in (
+            "",
+            ":5700",
+            "host name",
+            "https://example.test",
+            "[::1",
+            "[::1]junk",
+            "[127.0.0.1]:5700",
+            "bad::address",
+            "[::1]:",
+            "host:",
+            "host:0",
+            "host:+1",
+            "host:65536",
+            "host:００１",
+            "host: 1",
+            "host:000001",
+        ):
             with self.subTest(text=text), self.assertRaises(ValueError):
                 win32.parse_addr(text)
         for port in (True, 0, 65536, 1.0):

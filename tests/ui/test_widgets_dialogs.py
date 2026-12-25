@@ -210,7 +210,16 @@ class TestDialogsAndPanels(unittest.TestCase):
         self.assertEqual(panel._stage_stack.currentIndex(), 1)
         panel.set_room(
             "小队",
-            [RoomMember(id="viewer:2", name="小明", addr="1.2.3.4", sharing=False, watching="local", stale=False)],
+            [
+                RoomMember(
+                    id="viewer:2",
+                    name="小明",
+                    addr="1.2.3.4",
+                    sharing=False,
+                    watching="local",
+                    stale=False,
+                )
+            ],
             "local",
         )
         panel.set_preview_frame(np.zeros((90, 160, 3), dtype=np.uint8))
@@ -279,7 +288,9 @@ class TestAccessibilityWidgetsAndDialogs(unittest.TestCase):
         )
 
         # 无头环境若底层抛出异常不得向外传播
-        with patch.object(QAccessible, "updateAccessibility", side_effect=RuntimeError("no AT-SPI")):
+        with patch.object(
+            QAccessible, "updateAccessibility", side_effect=RuntimeError("no AT-SPI")
+        ):
             self.assertTrue(ann.announce(target, "兜底测试", urgency="assertive", force=True))
 
     def test_validation_banner_and_status_bar_message(self) -> None:
@@ -483,7 +494,9 @@ class TestAccessibilityWidgetsAndDialogs(unittest.TestCase):
         events, ctx = self._capture_events()
         with ctx:  # type: ignore[attr-defined]
             dlg._on_add()
-            self.assertTrue(_pump_until(lambda: not dlg._busy and dlg._msg.text().startswith("[成功]")))
+            self.assertTrue(
+                _pump_until(lambda: not dlg._busy and dlg._msg.text().startswith("[成功]"))
+            )
         self.assertTrue(dlg._msg.text().startswith("[成功]"))
         self.assertIn((dlg._msg, QAccessible.Event.DescriptionChanged), events)
 
@@ -501,7 +514,9 @@ class TestAccessibilityWidgetsAndDialogs(unittest.TestCase):
         events, ctx = self._capture_events()
         with ctx:  # type: ignore[attr-defined]
             dlg._on_delete()
-            self.assertTrue(_pump_until(lambda: not dlg._busy and dlg._msg.text().startswith("[成功]")))
+            self.assertTrue(
+                _pump_until(lambda: not dlg._busy and dlg._msg.text().startswith("[成功]"))
+            )
         self.assertTrue(dlg._msg.text().startswith("[成功]"))
         self.assertIn((dlg._msg, QAccessible.Event.DescriptionChanged), events)
 
@@ -540,10 +555,14 @@ class TestAccessibilityWidgetsAndDialogs(unittest.TestCase):
         events, ctx = self._capture_events()
         with ctx:  # type: ignore[attr-defined]
             panel.set_channels([snap], 0)
-            first_alerts = [e for e in events if e == (panel._badge_status, QAccessible.Event.Alert)]
+            first_alerts = [
+                e for e in events if e == (panel._badge_status, QAccessible.Event.Alert)
+            ]
             # 重复刷新相同错误态不得重复播报
             panel.set_channels([snap], 0)
-            second_alerts = [e for e in events if e == (panel._badge_status, QAccessible.Event.Alert)]
+            second_alerts = [
+                e for e in events if e == (panel._badge_status, QAccessible.Event.Alert)
+            ]
 
         self.assertEqual(len(first_alerts), 1)
         self.assertEqual(len(second_alerts), 1)
@@ -680,7 +699,9 @@ class TestAccessibilityLabeling(unittest.TestCase):
         self.assertEqual(edit2.accessibleName(), "房间名")
         self.assertEqual(edit2.accessibleDescription(), "如：小队")
 
-        btn = IconButton("+", "加入房间 / 添加频道", variant="rail-icon", fixed_size=(38, 38), parent=host)
+        btn = IconButton(
+            "+", "加入房间 / 添加频道", variant="rail-icon", fixed_size=(38, 38), parent=host
+        )
         self.assertEqual(btn.text(), "+")
         self.assertEqual(btn.accessibleName(), "加入房间 / 添加频道")
         self.assertEqual(btn.toolTip(), "加入房间 / 添加频道")
@@ -688,7 +709,9 @@ class TestAccessibilityLabeling(unittest.TestCase):
             IconButton("+", "   ", parent=host)
 
     def test_channel_rail_button_accessible_name_tracks_state(self) -> None:
-        btn = ChannelRailButton("周末开黑小队", tooltip="周末开黑小队", status="connecting", active=False)
+        btn = ChannelRailButton(
+            "周末开黑小队", tooltip="周末开黑小队", status="connecting", active=False
+        )
         self.addCleanup(btn.close)
         self.assertEqual(btn._btn.text(), "周末")
         initial_name = btn._btn.accessibleName()
@@ -862,11 +885,14 @@ class TestFocusRingRendering(unittest.TestCase):
                     focused_img, pad, max(0, ty - pad), pad + tw, ty, ring_color
                 )
                 bottom_hits = self._count_ring_pixels(
-                    focused_img, pad, ty + th, pad + tw, min(toggle.height(), ty + th + pad), ring_color
+                    focused_img,
+                    pad,
+                    ty + th,
+                    pad + tw,
+                    min(toggle.height(), ty + th + pad),
+                    ring_color,
                 )
-                left_hits = self._count_ring_pixels(
-                    focused_img, 0, ty, pad, ty + th, ring_color
-                )
+                left_hits = self._count_ring_pixels(focused_img, 0, ty, pad, ty + th, ring_color)
                 right_hits = self._count_ring_pixels(
                     focused_img, pad + tw, ty, pad + tw + pad, ty + th, ring_color
                 )
@@ -876,7 +902,9 @@ class TestFocusRingRendering(unittest.TestCase):
                 self.assertGreater(right_hits, 0, "ToggleSwitch 右侧缺少焦点环像素")
 
     def test_member_row_and_overlay_quick_buttons_use_named_variants(self) -> None:
-        mrow = MemberRow("m1", "小明", "online", "正在共享", action_text="观看", on_action=lambda _mid: None)
+        mrow = MemberRow(
+            "m1", "小明", "online", "正在共享", action_text="观看", on_action=lambda _mid: None
+        )
         self.addCleanup(mrow.close)
         btns = mrow.findChildren(QPushButton)
         self.assertEqual(len(btns), 1)
@@ -905,7 +933,9 @@ class TestFocusRingRendering(unittest.TestCase):
     def test_compact_controls_meet_24px_minimum_target_size(self) -> None:
         qss = build_qss()
 
-        mrow = MemberRow("m1", "小明", "online", "正在共享", action_text="观看", on_action=lambda _mid: None)
+        mrow = MemberRow(
+            "m1", "小明", "online", "正在共享", action_text="观看", on_action=lambda _mid: None
+        )
         mrow.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
         mrow.setStyleSheet(qss)
         self.addCleanup(mrow.close)

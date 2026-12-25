@@ -222,9 +222,28 @@ class TestClientInfo(unittest.TestCase):
         # 先入队视频帧，再连续入队 3 份 ROOM_STATE；发送线程应优先发最新 ROOM_STATE，再发视频帧
         video_frame = pack_video(b"vid-payload", keyframe=True, seq=42)
         info.enqueue_frame(video_frame)
-        info.enqueue_room_state({"action": Act.ROOM_STATE.value, "room_name": "v1", "self_id": "viewer:1", "members": []})
-        info.enqueue_room_state({"action": Act.ROOM_STATE.value, "room_name": "v2", "self_id": "viewer:1", "members": []})
-        latest_state = {"action": Act.ROOM_STATE.value, "room_name": "v3", "self_id": "viewer:1", "members": []}
+        info.enqueue_room_state(
+            {
+                "action": Act.ROOM_STATE.value,
+                "room_name": "v1",
+                "self_id": "viewer:1",
+                "members": [],
+            }
+        )
+        info.enqueue_room_state(
+            {
+                "action": Act.ROOM_STATE.value,
+                "room_name": "v2",
+                "self_id": "viewer:1",
+                "members": [],
+            }
+        )
+        latest_state = {
+            "action": Act.ROOM_STATE.value,
+            "room_name": "v3",
+            "self_id": "viewer:1",
+            "members": [],
+        }
         info.enqueue_room_state(latest_state)
 
         # ROOM_STATE 合并覆写不得计入视频丢帧
@@ -270,7 +289,12 @@ class TestClientInfo(unittest.TestCase):
             # 空闲等待中追加 ROOM_STATE 也应通过条件变量立即唤醒，且不计入 bytes_sent
             time.sleep(0.03)
             t1 = time.monotonic()
-            follow_state = {"action": Act.ROOM_STATE.value, "room_name": "v4", "self_id": "viewer:1", "members": []}
+            follow_state = {
+                "action": Act.ROOM_STATE.value,
+                "room_name": "v4",
+                "self_id": "viewer:1",
+                "members": [],
+            }
             info.enqueue_room_state(follow_state)
             got2: list[dict[str, object]] = []
             deadline = time.monotonic() + 2.0
@@ -309,7 +333,14 @@ class TestClientInfo(unittest.TestCase):
                 return True
 
         with patch.object(info, "send_ctrl", side_effect=OSError("stalled room_state write")):
-            info.enqueue_room_state({"action": Act.ROOM_STATE.value, "room_name": "r", "self_id": "viewer:1", "members": []})
+            info.enqueue_room_state(
+                {
+                    "action": Act.ROOM_STATE.value,
+                    "room_name": "r",
+                    "self_id": "viewer:1",
+                    "members": [],
+                }
+            )
             th = threading.Thread(
                 target=client_sender_loop,
                 args=(s1, info, _StubRuntime()),
@@ -335,8 +366,22 @@ class TestClientInfo(unittest.TestCase):
                 dropped.append(reason)
                 return True
 
-        latest_state = {"action": Act.ROOM_STATE.value, "room_name": "v2", "self_id": "viewer:1", "members": []}
-        info.enqueue_room_state(pack_msg({"action": Act.ROOM_STATE.value, "room_name": "v1", "self_id": "viewer:1", "members": []}))
+        latest_state = {
+            "action": Act.ROOM_STATE.value,
+            "room_name": "v2",
+            "self_id": "viewer:1",
+            "members": [],
+        }
+        info.enqueue_room_state(
+            pack_msg(
+                {
+                    "action": Act.ROOM_STATE.value,
+                    "room_name": "v1",
+                    "self_id": "viewer:1",
+                    "members": [],
+                }
+            )
+        )
         info.enqueue_room_state(pack_msg(latest_state))
 
         th = threading.Thread(

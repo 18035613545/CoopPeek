@@ -65,6 +65,7 @@ class HotkeyManager:
         if sys.platform == "win32" and tid is not None:
             try:
                 import ctypes
+
                 ctypes.windll.user32.PostThreadMessageW(tid, _WM_QUIT, 0, 0)
             except Exception:
                 pass

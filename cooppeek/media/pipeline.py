@@ -177,7 +177,13 @@ class FrameEncoder:
         enc: codec_mod.VideoEncoder | None = None
         try:
             enc = codec_mod.VideoEncoder(
-                w, h, build_fps, build_bitrate, self._keyint, self._encoder_sel, self._preset,
+                w,
+                h,
+                build_fps,
+                build_bitrate,
+                self._keyint,
+                self._encoder_sel,
+                self._preset,
             )
         except Exception as exc:
             log.warning("%s编码器构造异常: %s", self._tag(), exc)
@@ -250,7 +256,14 @@ class FrameEncoder:
                 )
             jpeg, ms = encode_bgr(frame, 1.0, self._quality, 0)
             return EncodedFrame(
-                data=jpeg, is_key=False, is_video=False, ts=ts_us, ms=ms, frame=frame, w=w, h=h,
+                data=jpeg,
+                is_key=False,
+                is_video=False,
+                ts=ts_us,
+                ms=ms,
+                frame=frame,
+                w=w,
+                h=h,
             )
         except Exception as exc:
             if self._on_error is not None:
@@ -391,7 +404,9 @@ class CaptureSource:
             return True
         except Exception as exc:
             self._errors += 1
-            get_logger().warning("%s采集参数重建失败: %s（连续 %d 次）", self._tag(), exc, self._errors)
+            get_logger().warning(
+                "%s采集参数重建失败: %s（连续 %d 次）", self._tag(), exc, self._errors
+            )
             time.sleep(self._sleep_on_error)
             return False
 
@@ -500,13 +515,20 @@ class StillGate:
         sample = downsample_frame(bgr)
         try:
             changed, self._ref = motion_changed(
-                self._ref, sample, self._point_thr, self._ratio_thr,
+                self._ref,
+                sample,
+                self._point_thr,
+                self._ratio_thr,
             )
         except Exception:
             changed, self._ref = True, sample
         was_still = self.in_still
         self.in_still, self._quiet_since = still_gate_update(
-            self.in_still, self._quiet_since, changed, time.perf_counter(), self._quiet_s,
+            self.in_still,
+            self._quiet_since,
+            changed,
+            time.perf_counter(),
+            self._quiet_s,
         )
         if self._on_edge is not None and self.in_still != was_still:
             self._on_edge(self.in_still)

@@ -42,9 +42,7 @@ class SplashWindow(QWidget):
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, False)
         self.setFixedSize(420, 220)
-        self.setStyleSheet(
-            f"background-color: {T.BG_DEEP}; border: 1px solid {T.BORDER_SUBTLE};"
-        )
+        self.setStyleSheet(f"background-color: {T.BG_DEEP}; border: 1px solid {T.BORDER_SUBTLE};")
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(24, 24, 24, 20)

@@ -260,7 +260,9 @@ class TestHostRuntime(unittest.TestCase):
         stalled_entered = threading.Event()
         release_stalled = threading.Event()
 
-        def _stalled_send_raw(_sock: socket.socket, _frame: bytes, send_timeout: float = 2.0) -> None:
+        def _stalled_send_raw(
+            _sock: socket.socket, _frame: bytes, send_timeout: float = 2.0
+        ) -> None:
             stalled_entered.set()
             release_stalled.wait(timeout=2.0)
             raise OSError("stalled socket write timed out")

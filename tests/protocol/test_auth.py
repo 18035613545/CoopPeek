@@ -21,16 +21,28 @@ class TestAuthPrimitives(unittest.TestCase):
         password = "测试口令"
         user = "队友"
         key = auth.derive_dk(password, _SALT, KDF_ITER_MIN)
-        self.assertEqual(key, hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(_SALT), KDF_ITER_MIN))
+        self.assertEqual(
+            key,
+            hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(_SALT), KDF_ITER_MIN),
+        )
         # 用户名长度按 UTF-8 字节计数，使用字符数会使中文用户名无法认证。
         message = b"cooppeek-auth-v3|\x00\x00\x00\x06" + user.encode() + _NONCE
         self.assertEqual(auth.challenge_mac(key, _NONCE, user), hmac.digest(key, message, "sha256"))
-        self.assertNotEqual(auth.challenge_mac(key, _NONCE, user), auth.challenge_mac(key, _NONCE, "另一位"))
-        self.assertNotEqual(auth.challenge_mac(key, _NONCE, user), auth.challenge_mac(key, b"other", user))
+        self.assertNotEqual(
+            auth.challenge_mac(key, _NONCE, user), auth.challenge_mac(key, _NONCE, "另一位")
+        )
+        self.assertNotEqual(
+            auth.challenge_mac(key, _NONCE, user), auth.challenge_mac(key, b"other", user)
+        )
 
     def test_derivation_rejects_invalid_iterations_and_salts(self) -> None:
-        invalid_iterations: tuple[Any, ...] = (True, str(KDF_ITER_MIN), float(KDF_ITER_MIN),
-                                               KDF_ITER_MIN - 1, KDF_ITER_MAX + 1)
+        invalid_iterations: tuple[Any, ...] = (
+            True,
+            str(KDF_ITER_MIN),
+            float(KDF_ITER_MIN),
+            KDF_ITER_MIN - 1,
+            KDF_ITER_MAX + 1,
+        )
         for iterations in invalid_iterations:
             with self.subTest(iterations=iterations), self.assertRaises(ValueError):
                 auth.derive_dk("测试", _SALT, iterations)
@@ -89,13 +101,17 @@ class TestAccountStore(unittest.TestCase):
 
         # 登记派生凭据只校验格式，因而可直接覆盖迭代次数上界。
         user = "名" * MAX_USERNAME_LEN
-        self.assertTrue(self.store.register_derived(user, _SALT.upper(), key.upper(), KDF_ITER_MAX)[0])
+        self.assertTrue(
+            self.store.register_derived(user, _SALT.upper(), key.upper(), KDF_ITER_MAX)[0]
+        )
         self.assertEqual(self.store.challenge_for(user), (_SALT, KDF_ITER_MAX))
 
     def test_bootstrap_remains_closed_after_last_account_is_removed(self) -> None:
         key = "ab" * 32
         self.assertFalse(self.store.bootstrap_used())
-        self.assertTrue(self.store.register_derived("队友甲", _SALT, key, KDF_ITER_MIN, bootstrap=True)[0])
+        self.assertTrue(
+            self.store.register_derived("队友甲", _SALT, key, KDF_ITER_MIN, bootstrap=True)[0]
+        )
         self.assertTrue(self.store.bootstrap_used())
         self.assertFalse(self.store.register_derived("队友乙", _SALT, key, bootstrap=True)[0])
         self.assertTrue(self.store.remove("队友甲")[0])

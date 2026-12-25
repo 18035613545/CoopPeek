@@ -27,7 +27,10 @@ _BLOCKED_ROOT_PREFIXES: tuple[tuple[str, str], ...] = (
 
 # 文件名通配命中即拦截（不匹配 config.example.json 等合法模板文件）
 _BLOCKED_BASENAME_PATTERNS: tuple[tuple[str, str], ...] = (
-    ("image-request*.json", "一次性生图请求体含 OSS AccessKeyId/signature，禁止入库（见 .gitignore）"),
+    (
+        "image-request*.json",
+        "一次性生图请求体含 OSS AccessKeyId/signature，禁止入库（见 .gitignore）",
+    ),
     ("config.json", "运行期配置文件可能含明文 frp token，禁止入库（见 .gitignore）"),
     ("config.json.*", "运行期配置临时/损坏副本可能含明文 frp token，禁止入库（见 .gitignore）"),
     ("accounts.json", "账户表含口令哈希，禁止入库（见 .gitignore）"),

@@ -20,12 +20,12 @@ from cooppeek.core import constants as C
 ASSETS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
 
 #: 品牌色
-BRAND_COLOR_TOP = (124, 92, 255)    # #7c5cff 浅紫
+BRAND_COLOR_TOP = (124, 92, 255)  # #7c5cff 浅紫
 BRAND_COLOR_BOTTOM = (91, 33, 182)  # #5b21b6 深紫
-SPLASH_BG_TOP = (20, 20, 31)        # #14141f
-SPLASH_BG_BOTTOM = (30, 30, 46)     # #1e1e2e
-TEXT_PURPLE = (167, 139, 250)       # #a78bfa
-TEXT_DIM = (138, 138, 154)          # #8a8a9a 署名等弱化文字
+SPLASH_BG_TOP = (20, 20, 31)  # #14141f
+SPLASH_BG_BOTTOM = (30, 30, 46)  # #1e1e2e
+TEXT_PURPLE = (167, 139, 250)  # #a78bfa
+TEXT_DIM = (138, 138, 154)  # #8a8a9a 署名等弱化文字
 WHITE = (255, 255, 255, 255)
 
 #: 第 99 条：中文字体候选（按优先级）。旧实现硬编码 C:/Windows/Fonts 且只 catch
@@ -37,8 +37,7 @@ _FONT_CANDIDATES_REGULAR = ("msyh.ttc", "msyhbd.ttc", "simhei.ttf", "simsun.ttc"
 
 def _system_font_dir():
     """系统字体目录：优先 SystemRoot/windir 环境变量，回退 C:/Windows（不再硬编码盘符）。"""
-    sys_root = (os.environ.get("SystemRoot") or os.environ.get("windir")
-                or "C:/Windows")
+    sys_root = os.environ.get("SystemRoot") or os.environ.get("windir") or "C:/Windows"
     return os.path.join(sys_root, "Fonts")
 
 
@@ -56,10 +55,12 @@ def _load_brand_font(size, bold=True):
             return ImageFont.truetype(os.path.join(font_dir, name), size)
         except OSError:
             continue
-    print("警告：在 %s 未找到任何中文字体（尝试过 %s），回退 Pillow 默认字体——"
-          "splash.png 中的「%s」等中文会渲染为方框（豆腐块）。"
-          "请安装微软雅黑/中文字体后重新运行本脚本。"
-          % (font_dir, "、".join(candidates), C.APP_NAME), file=sys.stderr)
+    print(
+        "警告：在 %s 未找到任何中文字体（尝试过 %s），回退 Pillow 默认字体——"
+        "splash.png 中的「%s」等中文会渲染为方框（豆腐块）。"
+        "请安装微软雅黑/中文字体后重新运行本脚本。" % (font_dir, "、".join(candidates), C.APP_NAME),
+        file=sys.stderr,
+    )
     return ImageFont.load_default()
 
 
@@ -70,8 +71,11 @@ def _note_overwrite(path):
     git checkout 即还原/备份；这里只补足「非静默」，不阻断既定的再生成工作流。
     """
     if os.path.exists(path):
-        print("注意：将覆盖已存在的资源 %s（git 跟踪；git diff 查看变化、"
-              "git checkout -- %s 可还原）" % (path, path), file=sys.stderr)
+        print(
+            "注意：将覆盖已存在的资源 %s（git 跟踪；git diff 查看变化、"
+            "git checkout -- %s 可还原）" % (path, path),
+            file=sys.stderr,
+        )
 
 
 def _diag_gradient(size, top_color, bottom_color):
@@ -100,12 +104,14 @@ def _rounded_mask(size, radius):
 def _draw_scope(draw, cx, cy, radius, width, color=WHITE):
     """以 (cx, cy) 为中心绘制简约"准星/眼睛"瞄准镜图形（白色）。"""
     # 外圈圆环（镜头/眼睛外轮廓）
-    draw.ellipse([cx - radius, cy - radius, cx + radius, cy + radius],
-                 outline=color, width=width)
+    draw.ellipse([cx - radius, cy - radius, cx + radius, cy + radius], outline=color, width=width)
     # 内圈小圆环（瞳孔）
     inner = radius * 0.55
-    draw.ellipse([cx - inner, cy - inner, cx + inner, cy + inner],
-                 outline=color, width=max(1, int(width * 0.8)))
+    draw.ellipse(
+        [cx - inner, cy - inner, cx + inner, cy + inner],
+        outline=color,
+        width=max(1, int(width * 0.8)),
+    )
     # 中心实心点（靶心/瞳孔中心）
     dot = radius * 0.18
     draw.ellipse([cx - dot, cy - dot, cx + dot, cy + dot], fill=color)
@@ -126,8 +132,7 @@ def _make_icon(size):
     mask = _rounded_mask((size, size), radius=int(size * 0.22))
     img.paste(grad, (0, 0), mask)
     draw = ImageDraw.Draw(img)
-    _draw_scope(draw, size / 2, size / 2,
-                radius=size * 0.30, width=max(1, int(size * 0.05)))
+    _draw_scope(draw, size / 2, size / 2, radius=size * 0.30, width=max(1, int(size * 0.05)))
     return img
 
 
@@ -161,8 +166,12 @@ def gen_splash():
     # 主标题：APP_NAME（白色，约 48px 粗体）。取常量而非硬编码，改名时只动 constants。
     _center_text(170, C.APP_NAME, _load_brand_font(48), WHITE)
     # 副标题：APP_NAME_EN v{版本}（浅紫，约 20px，版本取自 C.APP_VERSION）
-    _center_text(235, "%s v%s" % (C.APP_NAME_EN, C.APP_VERSION),
-                 _load_brand_font(20, bold=False), TEXT_PURPLE)
+    _center_text(
+        235,
+        "%s v%s" % (C.APP_NAME_EN, C.APP_VERSION),
+        _load_brand_font(20, bold=False),
+        TEXT_PURPLE,
+    )
     # 作者署名：底部居中（暗灰，约 15px，取自 C.APP_AUTHOR）
     author = getattr(C, "APP_AUTHOR", "by 西琳")
     if author:

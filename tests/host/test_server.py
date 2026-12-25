@@ -161,7 +161,9 @@ class TestListenTarget(unittest.TestCase):
             _rt.release_conn()
 
         accept_th = threading.Thread(
-            target=_accept_loop, args=(servers, rt, _capture_spawn), daemon=True,
+            target=_accept_loop,
+            args=(servers, rt, _capture_spawn),
+            daemon=True,
         )
         accept_th.start()
         self.addCleanup(accept_th.join, 2.0)
@@ -287,7 +289,9 @@ class TestServerAuthAndRouting(unittest.TestCase):
         # 1) 首个账号通过 CHAL(register) -> REG_PROOF 引导注册
         cli1, th1 = self._start_single_handler(rt)
         client_handshake(cli1)
-        send_msg(cli1, {"action": Act.CHAL.value, "mode": "register", "user": "captain", "proto": proto})
+        send_msg(
+            cli1, {"action": Act.CHAL.value, "mode": "register", "user": "captain", "proto": proto}
+        )
         chal1 = recv_msg(cli1)
         self.assertEqual(chal1["action"], Act.CHAL.value)
         nonce1 = b64d(chal1["nonce"])
@@ -316,7 +320,9 @@ class TestServerAuthAndRouting(unittest.TestCase):
         # 2) bootstrap 模式下已有账号后，新账号无法注册
         cli2, th2 = self._start_single_handler(rt)
         client_handshake(cli2)
-        send_msg(cli2, {"action": Act.CHAL.value, "mode": "register", "user": "intruder", "proto": proto})
+        send_msg(
+            cli2, {"action": Act.CHAL.value, "mode": "register", "user": "intruder", "proto": proto}
+        )
         res2 = recv_msg(cli2)
         self.assertEqual(res2["action"], Act.AUTH_RESULT.value)
         self.assertFalse(res2["ok"])
@@ -326,7 +332,9 @@ class TestServerAuthAndRouting(unittest.TestCase):
         # 3) 已注册账号通过 CHAL(login) -> AUTH_PROOF 正常登录并收到 room_state
         cli3, th3 = self._start_single_handler(rt)
         client_handshake(cli3)
-        send_msg(cli3, {"action": Act.CHAL.value, "mode": "login", "user": "captain", "proto": proto})
+        send_msg(
+            cli3, {"action": Act.CHAL.value, "mode": "login", "user": "captain", "proto": proto}
+        )
         chal3 = recv_msg(cli3)
         self.assertEqual(chal3["action"], Act.CHAL.value)
         nonce3 = b64d(chal3["nonce"])
@@ -434,14 +442,18 @@ class TestServerAuthAndRouting(unittest.TestCase):
         )
         legit_th.start()
         legit_cli, _fp = wrap_client_socket(
-            legit_cli, expected_fp=rt.get_cert_fingerprint(), timeout=3.0,
+            legit_cli,
+            expected_fp=rt.get_cert_fingerprint(),
+            timeout=3.0,
         )
         self.addCleanup(legit_cli.close)
         legit_cli.settimeout(3.0)
 
         proto = list(PROTOCOL_VERSION)
         client_handshake(legit_cli)
-        send_msg(legit_cli, {"action": Act.CHAL.value, "mode": "login", "user": "alice", "proto": proto})
+        send_msg(
+            legit_cli, {"action": Act.CHAL.value, "mode": "login", "user": "alice", "proto": proto}
+        )
         chal = recv_msg(legit_cli)
         self.assertEqual(chal["action"], Act.CHAL.value)
         dk = derive_dk("alice-pass", chal["salt"], int(chal["iter"]))
@@ -589,7 +601,9 @@ class TestServerAuthAndRouting(unittest.TestCase):
             rt.auth_limiter.record_failure(("127.0.0.1", 44002), "alice")
 
         # 已持有挑战的 AUTH_PROOF 须在调用 verify_login_proof 前即被拒绝并关闭连接
-        with patch.object(store, "verify_login_proof", wraps=store.verify_login_proof) as spy_verify:
+        with patch.object(
+            store, "verify_login_proof", wraps=store.verify_login_proof
+        ) as spy_verify:
             send_msg(
                 cli,
                 {
@@ -634,11 +648,20 @@ class TestServerAuthAndRouting(unittest.TestCase):
             patch.object(info2, "send_ctrl", side_effect=lambda _s, o, **_kw: sent2.append(o)),
         ):
             # 1) 观看不存在的源触发 WATCH_REJECT
-            _dispatch_ctrl(s1, info1, rt, {"action": Act.WATCH.value, "source": "peer:999"}, info1.addr, {})
+            _dispatch_ctrl(
+                s1, info1, rt, {"action": Act.WATCH.value, "source": "peer:999"}, info1.addr, {}
+            )
             self.assertTrue(any(m.get("action") == Act.WATCH_REJECT.value for m in sent1))
 
             # 2) v3.0：对尚未共享的 viewer:2 发送 SHARE_REQUEST 应送达 SHARE_INVITE
-            _dispatch_ctrl(s1, info1, rt, {"action": Act.SHARE_REQUEST.value, "target": "viewer:2"}, info1.addr, {})
+            _dispatch_ctrl(
+                s1,
+                info1,
+                rt,
+                {"action": Act.SHARE_REQUEST.value, "target": "viewer:2"},
+                info1.addr,
+                {},
+            )
             invites = [m for m in sent2 if m.get("action") == Act.SHARE_INVITE.value]
             self.assertEqual(len(invites), 1)
             self.assertEqual(invites[0]["from"], "alice")
@@ -1015,7 +1038,9 @@ class TestAcceptLoopQuotas(unittest.TestCase):
             self.addCleanup(s2.close)
             self.assertTrue(self._wait_until(lambda: rt.conn_count() == 1))
             s2.close()
-            self.assertTrue(self._wait_until(lambda: rt.conn_count() == 0 and rt._pending_count == 0))
+            self.assertTrue(
+                self._wait_until(lambda: rt.conn_count() == 0 and rt._pending_count == 0)
+            )
 
     def test_custom_spawn_exception_releases_quotas_and_closes_socket(self) -> None:
         rt, servers, port = self._make_runtime_and_listener(max_clients=4)
@@ -1069,13 +1094,17 @@ class TestAcceptLoopQuotas(unittest.TestCase):
         self.addCleanup(rt.stop_event.set)
 
         throttled_msgs: list[str] = []
-        with patch.object(store, "verify_login_proof", wraps=store.verify_login_proof) as spy_verify:
+        with patch.object(
+            store, "verify_login_proof", wraps=store.verify_login_proof
+        ) as spy_verify:
             for _conn_idx in range(6):
                 raw_sock = socket.create_connection(("127.0.0.1", port), timeout=5.0)
                 sock: socket.socket = raw_sock
                 try:
                     sock, _fp = wrap_client_socket(
-                        raw_sock, expected_fp=rt.get_cert_fingerprint(), timeout=5.0,
+                        raw_sock,
+                        expected_fp=rt.get_cert_fingerprint(),
+                        timeout=5.0,
                     )
                     client_handshake(sock, deadline=time.monotonic() + 5.0)
                     for _ in range(4):
@@ -1238,8 +1267,12 @@ class TestLocalDemandGating(unittest.TestCase):
             patch("cooppeek.host.server.pack_video", _counting_pack_video),
         ):
             media_threads = [
-                threading.Thread(target=_capture_loop, args=(rt, params), name="test-cap", daemon=True),
-                threading.Thread(target=_encode_loop, args=(rt, params), name="test-enc", daemon=True),
+                threading.Thread(
+                    target=_capture_loop, args=(rt, params), name="test-cap", daemon=True
+                ),
+                threading.Thread(
+                    target=_encode_loop, args=(rt, params), name="test-enc", daemon=True
+                ),
                 threading.Thread(target=_send_loop, args=(rt,), name="test-send", daemon=True),
             ]
             for th in media_threads:
@@ -1303,9 +1336,11 @@ class TestLocalDemandGating(unittest.TestCase):
                     self.assertGreaterEqual(force_key_calls, 1)
                     self.assertTrue(
                         self._wait_until(
-                            lambda: rt.get_snapshot()["perf"]["capture_fps"] > 0.0
-                            and rt.get_snapshot()["perf"]["encode_fps"] > 0.0
-                            and rt.get_snapshot()["perf"]["send_fps"] > 0.0
+                            lambda: (
+                                rt.get_snapshot()["perf"]["capture_fps"] > 0.0
+                                and rt.get_snapshot()["perf"]["encode_fps"] > 0.0
+                                and rt.get_snapshot()["perf"]["send_fps"] > 0.0
+                            )
                         )
                     )
 
@@ -1321,11 +1356,13 @@ class TestLocalDemandGating(unittest.TestCase):
                     self.assertFalse(rt.local_demand_evt.is_set())
                     self.assertTrue(
                         self._wait_until(
-                            lambda: rt.get_snapshot()["perf"]["capture_fps"] == 0.0
-                            and rt.get_snapshot()["perf"]["encode_fps"] == 0.0
-                            and rt.get_snapshot()["perf"]["send_fps"] == 0.0
-                            and rt.get_snapshot()["perf"]["avg_send_ms"] == 0.0
-                            and rt.get_snapshot()["perf"]["still"] is False
+                            lambda: (
+                                rt.get_snapshot()["perf"]["capture_fps"] == 0.0
+                                and rt.get_snapshot()["perf"]["encode_fps"] == 0.0
+                                and rt.get_snapshot()["perf"]["send_fps"] == 0.0
+                                and rt.get_snapshot()["perf"]["avg_send_ms"] == 0.0
+                                and rt.get_snapshot()["perf"]["still"] is False
+                            )
                         )
                     )
                     g0, e0, p0 = src.grabs, encode_calls, pack_calls
@@ -1354,9 +1391,11 @@ class TestLocalDemandGating(unittest.TestCase):
                     self.assertFalse(rt.local_demand_evt.is_set())
                     self.assertTrue(
                         self._wait_until(
-                            lambda: rt.get_snapshot()["perf"]["capture_fps"] == 0.0
-                            and rt.get_snapshot()["perf"]["encode_fps"] == 0.0
-                            and rt.get_snapshot()["perf"]["send_fps"] == 0.0
+                            lambda: (
+                                rt.get_snapshot()["perf"]["capture_fps"] == 0.0
+                                and rt.get_snapshot()["perf"]["encode_fps"] == 0.0
+                                and rt.get_snapshot()["perf"]["send_fps"] == 0.0
+                            )
                         )
                     )
                     g1, e1, p1 = src.grabs, encode_calls, pack_calls
@@ -1381,9 +1420,11 @@ class TestLocalDemandGating(unittest.TestCase):
                     self.assertFalse(rt.local_demand_evt.is_set())
                     self.assertTrue(
                         self._wait_until(
-                            lambda: rt.get_snapshot()["perf"]["capture_fps"] == 0.0
-                            and rt.get_snapshot()["perf"]["encode_fps"] == 0.0
-                            and rt.get_snapshot()["perf"]["send_fps"] == 0.0
+                            lambda: (
+                                rt.get_snapshot()["perf"]["capture_fps"] == 0.0
+                                and rt.get_snapshot()["perf"]["encode_fps"] == 0.0
+                                and rt.get_snapshot()["perf"]["send_fps"] == 0.0
+                            )
                         )
                     )
 
@@ -1576,15 +1617,21 @@ class TestAbrFeedbackQuorumAndRateLimit(unittest.TestCase):
         now = time.monotonic()
         # 2 名观众网络卡顿（非解码受限），1 名异常观众伪造超高 decode_ms：应降码率而非拉低全员分辨率
         v1.note_feedback(
-            QualityFeedback(fps=20.0, src_fps=30.0, backlog_ms=1200.0, drop_pct=10.0, decode_ms=5.0),
+            QualityFeedback(
+                fps=20.0, src_fps=30.0, backlog_ms=1200.0, drop_pct=10.0, decode_ms=5.0
+            ),
             now=now,
         )
         v2.note_feedback(
-            QualityFeedback(fps=20.0, src_fps=30.0, backlog_ms=1400.0, drop_pct=12.0, decode_ms=6.0),
+            QualityFeedback(
+                fps=20.0, src_fps=30.0, backlog_ms=1400.0, drop_pct=12.0, decode_ms=6.0
+            ),
             now=now,
         )
         v3.note_feedback(
-            QualityFeedback(fps=5.0, src_fps=60.0, backlog_ms=5000.0, drop_pct=50.0, decode_ms=200.0),
+            QualityFeedback(
+                fps=5.0, src_fps=60.0, backlog_ms=5000.0, drop_pct=50.0, decode_ms=200.0
+            ),
             now=now,
         )
 
@@ -1596,7 +1643,9 @@ class TestAbrFeedbackQuorumAndRateLimit(unittest.TestCase):
 
         # 当多数派（2/3）均报告解码受限时，才优先降低分辨率
         v2.note_feedback(
-            QualityFeedback(fps=15.0, src_fps=30.0, backlog_ms=1400.0, drop_pct=12.0, decode_ms=45.0),
+            QualityFeedback(
+                fps=15.0, src_fps=30.0, backlog_ms=1400.0, drop_pct=12.0, decode_ms=45.0
+            ),
             now=now,
         )
         _perf_tick(rt, params)
@@ -1610,16 +1659,32 @@ class TestAbrFeedbackQuorumAndRateLimit(unittest.TestCase):
             share_id = rt.register_sharer(info_sharer)
 
         # 切换到 peer:1 并写入卡顿反馈
-        _dispatch_ctrl(s_viewer, info_viewer, rt, {"action": Act.WATCH.value, "source": share_id}, info_viewer.addr, {})
+        _dispatch_ctrl(
+            s_viewer,
+            info_viewer,
+            rt,
+            {"action": Act.WATCH.value, "source": share_id},
+            info_viewer.addr,
+            {},
+        )
         self.assertEqual(info_viewer.watch_source, share_id)
         info_viewer.note_feedback(
-            QualityFeedback(fps=5.0, src_fps=30.0, backlog_ms=3000.0, drop_pct=30.0, decode_ms=10.0),
+            QualityFeedback(
+                fps=5.0, src_fps=30.0, backlog_ms=3000.0, drop_pct=30.0, decode_ms=10.0
+            ),
             now=time.monotonic(),
         )
         self.assertIsNotNone(info_viewer.latest_feedback()[0])
 
         # 通过 Act.WATCH 切回 local 时必须清空旧源反馈，避免污染 local 仲裁
-        _dispatch_ctrl(s_viewer, info_viewer, rt, {"action": Act.WATCH.value, "source": "local"}, info_viewer.addr, {})
+        _dispatch_ctrl(
+            s_viewer,
+            info_viewer,
+            rt,
+            {"action": Act.WATCH.value, "source": "local"},
+            info_viewer.addr,
+            {},
+        )
         self.assertEqual(info_viewer.watch_source, "local")
         self.assertEqual(info_viewer.latest_feedback(), (None, 0.0))
         fb_local, count_local = _worst_local_feedback(rt)
@@ -1629,7 +1694,9 @@ class TestAbrFeedbackQuorumAndRateLimit(unittest.TestCase):
         # 共享者下线将观众自动切回 local 时，同样清空旧源反馈
         info_viewer.watch_source = share_id
         info_viewer.note_feedback(
-            QualityFeedback(fps=5.0, src_fps=30.0, backlog_ms=3000.0, drop_pct=30.0, decode_ms=10.0),
+            QualityFeedback(
+                fps=5.0, src_fps=30.0, backlog_ms=3000.0, drop_pct=30.0, decode_ms=10.0
+            ),
             now=time.monotonic(),
         )
         with patch.object(rt, "broadcast_room_state", return_value=None):
@@ -1644,7 +1711,9 @@ class TestAbrFeedbackQuorumAndRateLimit(unittest.TestCase):
             share_id = rt.register_sharer(info_sharer)
 
         s_ok, info_ok = self._add_client(rt, 7602, username="healthy_viewer", watch_source=share_id)
-        s_bad, info_bad = self._add_client(rt, 7603, username="forger_viewer", watch_source=share_id)
+        s_bad, info_bad = self._add_client(
+            rt, 7603, username="forger_viewer", watch_source=share_id
+        )
 
         sharer_ctrls: list[dict] = []
         clock = [2000.0]
@@ -1665,14 +1734,18 @@ class TestAbrFeedbackQuorumAndRateLimit(unittest.TestCase):
             "decode_ms": 200.0,
         }
         with (
-            patch.object(info_sharer, "send_ctrl", side_effect=lambda _s, o, **_kw: sharer_ctrls.append(o)),
+            patch.object(
+                info_sharer, "send_ctrl", side_effect=lambda _s, o, **_kw: sharer_ctrls.append(o)
+            ),
             patch("cooppeek.host.client.time.monotonic", side_effect=lambda: clock[0]),
             patch("cooppeek.host.server.time.monotonic", side_effect=lambda: clock[0]),
         ):
             # 1) 2 名订阅者中仅 1 名伪造卡顿，不得向 peer:1 转发 FB_ADJUST
             _dispatch_ctrl(s_ok, info_ok, rt, healthy_fb, info_ok.addr, {})
             _dispatch_ctrl(s_bad, info_bad, rt, forged_fb, info_bad.addr, {})
-            self.assertEqual([m for m in sharer_ctrls if m.get("action") == Act.FB_ADJUST.value], [])
+            self.assertEqual(
+                [m for m in sharer_ctrls if m.get("action") == Act.FB_ADJUST.value], []
+            )
 
             # 2) 另一名订阅者也进入卡顿（2/2 多数派），立即允许转发 FB_ADJUST（未被前一次拒绝消耗冷却）
             clock[0] += 1.5
@@ -1697,7 +1770,9 @@ class TestAbrFeedbackQuorumAndRateLimit(unittest.TestCase):
             # 3) 冷却窗口内同一观众或另一观众再次上报均被限流，不会反复重置共享者恢复计时器
             clock[0] += 1.1
             _dispatch_ctrl(s_bad, info_bad, rt, forged_fb, info_bad.addr, {})
-            self.assertEqual(len([m for m in sharer_ctrls if m.get("action") == Act.FB_ADJUST.value]), 1)
+            self.assertEqual(
+                len([m for m in sharer_ctrls if m.get("action") == Act.FB_ADJUST.value]), 1
+            )
 
             # 4) 仅剩 1 名订阅者时，冷却过后正常允许转发（单人多数派 1/1）
             with rt.clients_lock:
@@ -1712,7 +1787,9 @@ class TestAbrFeedbackQuorumAndRateLimit(unittest.TestCase):
                 now_mono=clock[0],
             )
             self.assertTrue(sent)
-            self.assertEqual(len([m for m in sharer_ctrls if m.get("action") == Act.FB_ADJUST.value]), 2)
+            self.assertEqual(
+                len([m for m in sharer_ctrls if m.get("action") == Act.FB_ADJUST.value]), 2
+            )
 
 
 if __name__ == "__main__":

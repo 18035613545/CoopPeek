@@ -19,6 +19,7 @@
     F:/conda/envs/fps-screen/python.exe tests/soak_viewer_8h.py
     F:/conda/envs/fps-screen/python.exe tests/soak_viewer_8h.py --minutes 480 --interval 300
 """
+
 import argparse
 import ctypes
 import ctypes.wintypes
@@ -85,8 +86,13 @@ class Proc:
         env["PYTHONUNBUFFERED"] = "1"
         self.log = open(self.log_path, "wb")
         self.p = subprocess.Popen(
-            args, cwd=ROOT, stdout=self.log, stderr=subprocess.STDOUT,
-            env=env, creationflags=0x00000008)
+            args,
+            cwd=ROOT,
+            stdout=self.log,
+            stderr=subprocess.STDOUT,
+            env=env,
+            creationflags=0x00000008,
+        )
         self.pid = self.p.pid
 
     def alive(self):
@@ -94,8 +100,9 @@ class Proc:
 
     def kill(self):
         try:
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(self.pid)],
-                           capture_output=True, timeout=15)
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(self.pid)], capture_output=True, timeout=15
+            )
         except Exception:
             try:
                 self.p.kill()
@@ -126,13 +133,16 @@ def main():
     ap.add_argument("--minutes", type=float, default=480.0, help="总时长（分钟），默认 8h")
     ap.add_argument("--interval", type=float, default=300.0, help="采样间隔（秒），默认 5min")
     ap.add_argument("--drift", type=float, default=0.20, help="RSS 相对基线的失败阈值，默认 20%%")
-    ap.add_argument("--warmup", type=float, default=600.0,
-                    help="预热秒数，期内只做存活检查不采样（默认 600）")
+    ap.add_argument(
+        "--warmup", type=float, default=600.0, help="预热秒数，期内只做存活检查不采样（默认 600）"
+    )
     args = ap.parse_args()
 
     if not os.path.exists(CONFIG):
-        print("config.json 不存在：本测试需基于既有配置运行（先 python host.py 生成默认配置）。",
-              file=sys.stderr)
+        print(
+            "config.json 不存在：本测试需基于既有配置运行（先 python host.py 生成默认配置）。",
+            file=sys.stderr,
+        )
         return 2
 
     os.makedirs(LOG_DIR, exist_ok=True)
@@ -148,8 +158,10 @@ def main():
         cfg.setdefault("viewer", {})["channels"] = []
         with open(CONFIG, "w", encoding="utf-8") as f:
             json.dump(cfg, f, ensure_ascii=False, indent=2)
-        print("config.json 已改写：port=%d auth=off channels=[]（备份 %s）" % (PORT, backup),
-              flush=True)
+        print(
+            "config.json 已改写：port=%d auth=off channels=[]（备份 %s）" % (PORT, backup),
+            flush=True,
+        )
 
         procs = []
         viewer_rss, host_rss = [], []
@@ -195,16 +207,23 @@ def main():
                 if len(viewer_rss) >= 3:
                     base = median(viewer_rss[:3])
                     drift = v / base - 1.0 if base > 0 else 0.0
-                    print("[%d] viewer RSS %.1fMB (%+.1f%% 基线 %.1fMB) · host RSS %.1fMB"
-                          % (i, v, drift * 100.0, base,
-                             host_rss[-1] if host_rss else float("nan")), flush=True)
+                    print(
+                        "[%d] viewer RSS %.1fMB (%+.1f%% 基线 %.1fMB) · host RSS %.1fMB"
+                        % (i, v, drift * 100.0, base, host_rss[-1] if host_rss else float("nan")),
+                        flush=True,
+                    )
                     if v > base * (1.0 + args.drift):
-                        failures.append("viewer RSS 漂移 %.1f%% > %.0f%%（%.1fMB vs 基线 %.1fMB）"
-                                        % (drift * 100.0, args.drift * 100.0, v, base))
+                        failures.append(
+                            "viewer RSS 漂移 %.1f%% > %.0f%%（%.1fMB vs 基线 %.1fMB）"
+                            % (drift * 100.0, args.drift * 100.0, v, base)
+                        )
                         break
                 else:
-                    print("[%d] viewer RSS %.1fMB · host RSS %.1fMB（基线建立中）"
-                          % (i, v, host_rss[-1] if host_rss else float("nan")), flush=True)
+                    print(
+                        "[%d] viewer RSS %.1fMB · host RSS %.1fMB（基线建立中）"
+                        % (i, v, host_rss[-1] if host_rss else float("nan")),
+                        flush=True,
+                    )
                 remain = t_end - time.monotonic()
                 if remain <= 0:
                     break
@@ -232,8 +251,10 @@ def main():
     if len(viewer_rss) < 3:
         print("FAIL: 样本不足 3 个（%d），无法判定" % len(viewer_rss), file=sys.stderr)
         return 1
-    print("SOAK_OK: %d 个样本，viewer 基线 %.1fMB、峰值 %.1fMB、末值 %.1fMB"
-          % (len(viewer_rss), median(viewer_rss[:3]), max(viewer_rss), viewer_rss[-1]))
+    print(
+        "SOAK_OK: %d 个样本，viewer 基线 %.1fMB、峰值 %.1fMB、末值 %.1fMB"
+        % (len(viewer_rss), median(viewer_rss[:3]), max(viewer_rss), viewer_rss[-1])
+    )
     return 0
 
 

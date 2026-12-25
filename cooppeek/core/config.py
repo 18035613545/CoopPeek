@@ -73,8 +73,14 @@ def cfg_section(cfg: Any, key: str, default: dict[str, Any] | None = None) -> di
     return copy.deepcopy(default) if default is not None else {}
 
 
-def safe_int(value: Any, default: int, lo: int | None = None, hi: int | None = None,
-             warn: bool = True, clamp: bool = True) -> int:
+def safe_int(
+    value: Any,
+    default: int,
+    lo: int | None = None,
+    hi: int | None = None,
+    warn: bool = True,
+    clamp: bool = True,
+) -> int:
     try:
         if isinstance(value, bool):
             raise ValueError
@@ -92,8 +98,9 @@ def safe_int(value: Any, default: int, lo: int | None = None, hi: int | None = N
     return out
 
 
-def safe_float(value: Any, default: float, lo: float | None = None, hi: float | None = None,
-               warn: bool = True) -> float:
+def safe_float(
+    value: Any, default: float, lo: float | None = None, hi: float | None = None, warn: bool = True
+) -> float:
     try:
         if isinstance(value, bool):
             raise ValueError

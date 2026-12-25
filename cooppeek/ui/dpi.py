@@ -58,8 +58,7 @@ def hand_over_to_qt(warn_log: Callable[[str], None] | None = None) -> bool:
     level = process_dpi_awareness() or "未知"
     msg = (
         "DPI 感知未能抬到 PerMonitorV2（当前进程级=%s）。若系统缩放≠100%%，"
-        "界面文字可能发虚或命令行采集坐标口径不一致；常见于宿主终端预先锁定 DPI 等级。"
-        % level
+        "界面文字可能发虚或命令行采集坐标口径不一致；常见于宿主终端预先锁定 DPI 等级。" % level
     )
     if warn_log is not None:
         try:

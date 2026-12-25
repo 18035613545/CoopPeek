@@ -19,25 +19,19 @@ def check_py_file(path: Path) -> list[str]:
         return [f"{path}: 无法读取文件 ({exc})"]
 
     if raw.startswith(_UTF8_BOM):
-        errors.append(
-            f"{path}: 检测到 UTF-8 BOM；.py 文件必须以 UTF-8 无 BOM 编码保存"
-        )
+        errors.append(f"{path}: 检测到 UTF-8 BOM；.py 文件必须以 UTF-8 无 BOM 编码保存")
         return errors
 
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
-        errors.append(
-            f"{path}: 无法按 UTF-8 解码（偏移 {exc.start}）；请转换并保存为 UTF-8 无 BOM"
-        )
+        errors.append(f"{path}: 无法按 UTF-8 解码（偏移 {exc.start}）；请转换并保存为 UTF-8 无 BOM")
         return errors
 
     lines = text.splitlines()
     first_line = lines[0] if lines else ""
     if first_line != _EXPECTED_HEADER:
-        errors.append(
-            f"{path}: 首行必须为 `{_EXPECTED_HEADER}`（当前为 `{first_line}`）"
-        )
+        errors.append(f"{path}: 首行必须为 `{_EXPECTED_HEADER}`（当前为 `{first_line}`）")
 
     return errors
 

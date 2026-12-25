@@ -160,9 +160,7 @@ class HostConsoleWindow(QWidget):
         self.sig_lan_ip_detected.connect(
             self._on_lan_ip_detected, Qt.ConnectionType.QueuedConnection
         )
-        self.sig_rebind_done.connect(
-            self._on_rebind_done, Qt.ConnectionType.QueuedConnection
-        )
+        self.sig_rebind_done.connect(self._on_rebind_done, Qt.ConnectionType.QueuedConnection)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -310,6 +308,7 @@ class HostConsoleWindow(QWidget):
     def _make_nav_handler(self, idx: int) -> Any:
         def _handler() -> None:
             self._select_page(idx)
+
         return _handler
 
     def _on_open_update(self) -> None:
@@ -366,7 +365,9 @@ class HostConsoleWindow(QWidget):
 
         listen_row = QHBoxLayout()
         listen_row.setSpacing(10)
-        self._lan_mode_chk = ToggleSwitch("局域网模式（监听 0.0.0.0，关闭则仅本机 127.0.0.1）", room_card)
+        self._lan_mode_chk = ToggleSwitch(
+            "局域网模式（监听 0.0.0.0，关闭则仅本机 127.0.0.1）", room_card
+        )
         self._lan_mode_chk.toggled.connect(self._on_lan_mode_toggled)
         listen_row.addWidget(self._lan_mode_chk)
         listen_row.addSpacing(12)
@@ -409,7 +410,9 @@ class HostConsoleWindow(QWidget):
         warn_lay.addWidget(self._invite_warn_lbl)
         warn_btns = QHBoxLayout()
         warn_btns.setSpacing(8)
-        self._warn_enable_lan_btn = QPushButton("开启局域网模式并填入本机 IP", self._invite_warn_frame)
+        self._warn_enable_lan_btn = QPushButton(
+            "开启局域网模式并填入本机 IP", self._invite_warn_frame
+        )
         self._warn_enable_lan_btn.setProperty("variant", "primary")
         self._warn_enable_lan_btn.clicked.connect(self._on_quick_enable_lan)
         self._warn_open_frp_btn = QPushButton("前往内网穿透 (FRP)", self._invite_warn_frame)
@@ -443,7 +446,11 @@ class HostConsoleWindow(QWidget):
         lay.setContentsMargins(18, 16, 18, 16)
         lay.setSpacing(14)
 
-        card = SectionCard("编码与自适应码率", "修改后保存并热应用至配置（分辨率/编码器重启或重连生效）", parent=page)
+        card = SectionCard(
+            "编码与自适应码率",
+            "修改后保存并热应用至配置（分辨率/编码器重启或重连生效）",
+            parent=page,
+        )
 
         r1 = QHBoxLayout()
         self._fps_spin = QSpinBox(card)
@@ -636,7 +643,9 @@ class HostConsoleWindow(QWidget):
             parent=page,
         )
         self._frp_paste_in = QPlainTextEdit(import_card)
-        self._frp_paste_in.setPlaceholderText("粘贴 frpc.ini 或 frpc.toml 配置文本，点击下方按钮即可自动解析填充…")
+        self._frp_paste_in.setPlaceholderText(
+            "粘贴 frpc.ini 或 frpc.toml 配置文本，点击下方按钮即可自动解析填充…"
+        )
         self._frp_paste_in.setFixedHeight(88)
         import_card.body.addWidget(
             bind_accessible_label(
@@ -670,7 +679,9 @@ class HostConsoleWindow(QWidget):
         import_card.body.addWidget(self._frp_port_warn_frame)
         lay.addWidget(import_card)
 
-        card = SectionCard("SakuraFrp 内网穿透", "配置访问密钥与隧道 ID，可一键启停内置 frpc", parent=page)
+        card = SectionCard(
+            "SakuraFrp 内网穿透", "配置访问密钥与隧道 ID，可一键启停内置 frpc", parent=page
+        )
 
         self._frp_token_in = QLineEdit(card)
         self._frp_token_in.setEchoMode(QLineEdit.EchoMode.Password)
@@ -737,7 +748,11 @@ class HostConsoleWindow(QWidget):
         lay.setContentsMargins(18, 16, 18, 16)
         lay.setSpacing(14)
 
-        card = SectionCard("账户准入与挑战-应答认证", "v3.0 全程采用 PBKDF2 + HMAC-SHA256 挑战应答，口令不走明文", parent=page)
+        card = SectionCard(
+            "账户准入与挑战-应答认证",
+            "v3.0 全程采用 PBKDF2 + HMAC-SHA256 挑战应答，口令不走明文",
+            parent=page,
+        )
         self._auth_en_chk = ToggleSwitch("开启连接认证（公网映射强烈建议开启）", card)
         card.body.addWidget(self._auth_en_chk)
 
@@ -818,15 +833,21 @@ class HostConsoleWindow(QWidget):
             self._port_spin.setValue(listen_port)
 
             self._fps_spin.setValue(safe_int(host.get("fps", 30), 30, 5, 120, warn=False))
-            self._scale_spin.setValue(safe_float(host.get("scale", 0.75), 0.75, 0.25, 1.0, warn=False))
+            self._scale_spin.setValue(
+                safe_float(host.get("scale", 0.75), 0.75, 0.25, 1.0, warn=False)
+            )
             enc = str(codec.get("encoder", "auto") or "auto")
             eidx = self._enc_combo.findText(enc)
             if eidx >= 0:
                 self._enc_combo.setCurrentIndex(eidx)
-            self._br_spin.setValue(safe_int(codec.get("bitrate_kbps", 2000), 2000, 300, 12000, warn=False))
+            self._br_spin.setValue(
+                safe_int(codec.get("bitrate_kbps", 2000), 2000, 300, 12000, warn=False)
+            )
             self._abr_chk.setChecked(bool(perf.get("adaptive", True)))
 
-            mon = safe_int(cap.get("monitor", 1), 1, 0, max(0, self._mon_combo.count() - 1), warn=False)
+            mon = safe_int(
+                cap.get("monitor", 1), 1, 0, max(0, self._mon_combo.count() - 1), warn=False
+            )
             if 0 <= mon < self._mon_combo.count():
                 self._mon_combo.setCurrentIndex(mon)
             bidx = self._backend_combo.findText(str(cap.get("backend", "dxgi") or "dxgi"))
@@ -1175,7 +1196,10 @@ class HostConsoleWindow(QWidget):
             self.set_server_status("重绑失败 · %s" % msg, "error")
         self.set_status(msg, error=not ok)
         if ok:
-            if self._pending_frp_local_port is not None and self._pending_frp_local_port == target_port:
+            if (
+                self._pending_frp_local_port is not None
+                and self._pending_frp_local_port == target_port
+            ):
                 self._pending_frp_local_port = None
                 self._frp_port_warn_frame.setVisible(False)
             if target_host in ("0.0.0.0", "::"):
@@ -1252,7 +1276,9 @@ class HostConsoleWindow(QWidget):
                 "当前地址（%s）是本机回环地址，其他设备无法通过该地址连接。"
                 "请改用局域网 IP（需开启局域网模式）或内网穿透公网地址。" % addr
             )
-            self.set_status("已阻止复制本机回环地址邀请码（%s），请改用局域网或公网地址" % addr, error=True)
+            self.set_status(
+                "已阻止复制本机回环地址邀请码（%s），请改用局域网或公网地址" % addr, error=True
+            )
             return
 
         if self.runtime is not None:
@@ -1339,7 +1365,12 @@ class HostConsoleWindow(QWidget):
         backend = self._backend_combo.currentText()
         w, h = int(self._reg_w.value()), int(self._reg_h.value())
         region = (
-            {"left": int(self._reg_x.value()), "top": int(self._reg_y.value()), "width": w, "height": h}
+            {
+                "left": int(self._reg_x.value()),
+                "top": int(self._reg_y.value()),
+                "width": w,
+                "height": h,
+            }
             if w > 0 and h > 0
             else None
         )
@@ -1483,7 +1514,9 @@ class HostConsoleWindow(QWidget):
 
         self._frp_toggle_in_flight = True
         self._frp_toggle_btn.setEnabled(False)
-        self.set_status("正在停止内网穿透隧道…" if self._last_frp_running else "正在启动内网穿透隧道…")
+        self.set_status(
+            "正在停止内网穿透隧道…" if self._last_frp_running else "正在启动内网穿透隧道…"
+        )
 
         def _work() -> None:
             running = False

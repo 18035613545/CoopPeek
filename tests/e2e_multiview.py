@@ -22,6 +22,7 @@ local）+ UI 行为断言（共享按钮配色切换、源列表行变化、悬�
 用法：
     F:/conda/envs/fps-screen/python.exe tests/e2e_multiview.py
 """
+
 import ctypes
 import ctypes.wintypes
 import json
@@ -51,14 +52,19 @@ SWP_NOMOVE, SWP_NOSIZE, SWP_NOACTIVATE = 0x0002, 0x0001, 0x0010
 MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP = 0x0002, 0x0004
 SW_HIDE, SW_SHOW = 0, 5
 
-PANEL_POS = tuple(int(v) for v in os.environ.get("E2E_PANEL_POS", "989,60").split(","))   # 两 viewer 面板共用此屏位（右侧无遮挡条带），交互前置顶
-B_FLOAT_POS = tuple(int(v) for v in os.environ.get("E2E_B_FLOAT_POS", "60,620").split(","))  # B 悬浮窗停靠位（左下，置顶可见，不与面板/采样点重叠）
+PANEL_POS = tuple(
+    int(v) for v in os.environ.get("E2E_PANEL_POS", "989,60").split(",")
+)  # 两 viewer 面板共用此屏位（右侧无遮挡条带），交互前置顶
+B_FLOAT_POS = tuple(
+    int(v) for v in os.environ.get("E2E_B_FLOAT_POS", "60,620").split(",")
+)  # B 悬浮窗停靠位（左下，置顶可见，不与面板/采样点重叠）
 
 u32 = ctypes.windll.user32
 k32 = ctypes.windll.kernel32
 
 
 # ---------------- win32 基础 ----------------
+
 
 def logical_screen():
     return (u32.GetSystemMetrics(0), u32.GetSystemMetrics(1))
@@ -84,8 +90,7 @@ def enum_windows(top_only=True):
         out.append(hwnd)
         return True
 
-    u32.EnumWindows(ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p,
-                                       ctypes.c_void_p)(cb), 0)
+    u32.EnumWindows(ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)(cb), 0)
     return out
 
 
@@ -96,8 +101,9 @@ def enum_children(hwnd):
         out.append(child)
         return True
 
-    u32.EnumChildWindows(hwnd, ctypes.WINFUNCTYPE(
-        ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)(cb), 0)
+    u32.EnumChildWindows(
+        hwnd, ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)(cb), 0
+    )
     return out
 
 
@@ -140,13 +146,11 @@ def set_win_pos(hwnd, x, y):
 
 def raise_top(hwnd):
     """置顶（z 序顶部）。交互目标窗口在物理点击/像素采样前必须先置顶。"""
-    u32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+    u32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
 
 
 def unraise(hwnd):
-    u32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
-                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+    u32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
 
 
 def phys_click_at(lx, ly, double=False):
@@ -179,6 +183,7 @@ def show_win(hwnd, cmd):
 
 # ---------------- 子进程与日志 ----------------
 
+
 class Proc:
     def __init__(self, name, args):
         self.name = name
@@ -188,14 +193,20 @@ class Proc:
         env["PYTHONUNBUFFERED"] = "1"
         self.log = open(self.log_path, "wb")
         self.p = subprocess.Popen(
-            args, cwd=ROOT, stdout=self.log, stderr=subprocess.STDOUT,
-            env=env, creationflags=0x00000008)  # DETACHED_PROCESS 保留父进程可写句柄
+            args,
+            cwd=ROOT,
+            stdout=self.log,
+            stderr=subprocess.STDOUT,
+            env=env,
+            creationflags=0x00000008,
+        )  # DETACHED_PROCESS 保留父进程可写句柄
         self.pid = self.p.pid
 
     def kill(self):
         try:
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(self.pid)],
-                           capture_output=True, timeout=15)
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(self.pid)], capture_output=True, timeout=15
+            )
         except Exception:
             try:
                 self.p.kill()
@@ -221,6 +232,7 @@ def launch(name, args):
 
 
 # ---------------- 截图与色域 ----------------
+
 
 def grab(box_logical):
     return ImageGrab.grab(to_phys(box_logical))
@@ -259,6 +271,7 @@ def changed_px(img_a, img_b, thr=6):
 
 # ---------------- 等待 ----------------
 
+
 def wait_until(pred, timeout=10.0, desc="", poll=0.25):
     end = time.time() + timeout
     last = None
@@ -291,16 +304,19 @@ def wait_float_color(v, expected, timeout=15.0, desc=""):
         time.sleep(0.25)
     raise AssertionError(
         "等待超时(%.0fs): %s 期望中心色 %s，最后采样 RGB=%r（分类 %s）"
-        % (timeout, desc, expected, last, classify(last)))
+        % (timeout, desc, expected, last, classify(last))
+    )
 
 
 # ---------------- 信号窗口（整屏纯色 + 移动白块，独立进程） ----------------
 
+
 class SignalWin:
     def __init__(self, name):
         self.name = name
-        self.proc = launch("sig_" + name,
-                           [PY, os.path.join(ROOT, "tests", "e2e_signalwin.py"), name])
+        self.proc = launch(
+            "sig_" + name, [PY, os.path.join(ROOT, "tests", "e2e_signalwin.py"), name]
+        )
         self.hwnd = None
 
     def wait_window(self, timeout=15):
@@ -316,8 +332,9 @@ class SignalWin:
     def show(self):
         show_win(self.hwnd, SW_SHOW)
         # 置顶（HWND_TOPMOST）：全屏信号盖过普通窗口，作为被捕获的"桌面画面"
-        u32.SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+        u32.SetWindowPos(
+            self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+        )
 
     def hide(self):
         show_win(self.hwnd, SW_HIDE)
@@ -331,8 +348,9 @@ def raise_floats():
     """把各 viewer 悬浮窗置到信号窗之上：悬浮窗区域截图取其自身画面内容。"""
     for v in VIEWERS:
         if v.float is not None:
-            u32.SetWindowPos(v.float, HWND_TOPMOST, 0, 0, 0, 0,
-                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+            u32.SetWindowPos(
+                v.float, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+            )
 
 
 def sig(name):
@@ -356,6 +374,7 @@ def hide_all():
 
 
 # ---------------- 应用窗口定位与交互 ----------------
+
 
 class Viewer:
     def __init__(self, tag, proc):
@@ -431,8 +450,9 @@ class Viewer:
                     best = (gap, h1, h2)
         if best is None:
             raise AssertionError(
-                "viewer %s 面板内未定位到频道树/源树；TkChild 候选: %r" % (
-                    self.tag, [(c[3], c[1]) for c in cands]))
+                "viewer %s 面板内未定位到频道树/源树；TkChild 候选: %r"
+                % (self.tag, [(c[3], c[1]) for c in cands])
+            )
         self.ch_tree = best[1]
         self.src_tree = best[2]
 
@@ -453,8 +473,8 @@ class Viewer:
                 cands.append((h, left, t, r, b))
         if not cands:
             raise AssertionError(
-                "viewer %s 未找到操作行按钮（ch_bottom=%d src_top=%d）" % (
-                    self.tag, tb, st))
+                "viewer %s 未找到操作行按钮（ch_bottom=%d src_top=%d）" % (self.tag, tb, st)
+            )
         cands.sort(key=lambda x: x[3])
         self.share_btn = cands[-1][0]
 
@@ -528,6 +548,7 @@ class Viewer:
 
 # ---------------- 测试驱动 ----------------
 
+
 def dump_failure(e):
     """失败时保存现场：全屏截图 + 各进程日志尾部 + 顶层窗口清单。"""
     try:
@@ -538,12 +559,13 @@ def dump_failure(e):
         f.write("%s\n\n" % e)
         for h in enum_windows():
             if win_visible(h):
-                f.write("hwnd=%08x pid=%d cls=%s title=%s rect=%r\n" % (
-                    h, win_pid(h), win_class(h), win_title(h), win_rect(h)))
+                f.write(
+                    "hwnd=%08x pid=%d cls=%s title=%s rect=%r\n"
+                    % (h, win_pid(h), win_class(h), win_title(h), win_rect(h))
+                )
     for p in PROCS:
         txt = p.text()
-        with open(os.path.join(LOG_DIR, p.name + "_tail.log"), "w",
-                  encoding="utf-8") as f:
+        with open(os.path.join(LOG_DIR, p.name + "_tail.log"), "w", encoding="utf-8") as f:
             f.write(txt[-4000:])
     print("现场已保存到 %s" % LOG_DIR, flush=True)
 
@@ -555,10 +577,12 @@ def main():
     # 未跟踪、不存在）会直接抛 FileNotFoundError 崩在这里（_run 读 CONFIG 同样会崩）。
     # 改为先判存在并给出可操作提示，避免丑陋 traceback。
     if not os.path.exists(CONFIG):
-        print("config.json 不存在（全新克隆？）。本测试需基于既有配置运行；"
-              "请先启动一次 cooppeek-host\\cooppeek-host.exe / cooppeek-viewer\\cooppeek-viewer.exe "
-              "（或源码 python host.py）生成默认 config.json 后重试。",
-              flush=True)
+        print(
+            "config.json 不存在（全新克隆？）。本测试需基于既有配置运行；"
+            "请先启动一次 cooppeek-host\\cooppeek-host.exe / cooppeek-viewer\\cooppeek-viewer.exe "
+            "（或源码 python host.py）生成默认 config.json 后重试。",
+            flush=True,
+        )
         sys.exit(2)
     shutil.copy2(CONFIG, backup)
     code = 1
@@ -570,6 +594,7 @@ def main():
     except Exception as e:
         print("E2E 异常: %r" % e, flush=True)
         import traceback
+
         traceback.print_exc()
         dump_failure(e)
     finally:
@@ -630,8 +655,7 @@ def _run():
 
     # ---- 1. 启动 hub + 两 viewer，观看 local ----
     step("启动 host(--port %d) + viewerA + viewerB" % PORT)
-    host = launch("host", [PY, os.path.join(ROOT, "host.py"), "--port", str(PORT),
-                           "--console"])
+    host = launch("host", [PY, os.path.join(ROOT, "host.py"), "--port", str(PORT), "--console"])
     va = launch("viewerA", [PY, os.path.join(ROOT, "viewer.py")])
     vb = launch("viewerB", [PY, os.path.join(ROOT, "viewer.py")])
     wait_log(host, "服务已启动", 20, "host 启动")
@@ -749,11 +773,16 @@ def _run():
     for s in SIGNALS.values():
         s.proc.kill()
     evidence = []
-    for tag, pat in (("host", r"上线：peer:1"), ("host", r"上线：peer:2"),
-                     ("host", r"注销：peer:2"),
-                     ("A", r"已开始共享本机屏幕"), ("B", r"已开始共享本机屏幕"),
-                     ("A", r"观看源切换为 peer:2"), ("B", r"观看源切换为 peer:1"),
-                     ("A", r"自动切回本地画面")):
+    for tag, pat in (
+        ("host", r"上线：peer:1"),
+        ("host", r"上线：peer:2"),
+        ("host", r"注销：peer:2"),
+        ("A", r"已开始共享本机屏幕"),
+        ("B", r"已开始共享本机屏幕"),
+        ("A", r"观看源切换为 peer:2"),
+        ("B", r"观看源切换为 peer:1"),
+        ("A", r"自动切回本地画面"),
+    ):
         p = {"host": host, "A": va, "B": vb}[tag]
         m = re.search(pat, p.text())
         evidence.append("%s:%s -> %s" % (tag, pat, bool(m)))
