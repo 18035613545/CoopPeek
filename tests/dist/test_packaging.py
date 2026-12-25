@@ -103,6 +103,23 @@ class TestPackagingContracts(unittest.TestCase):
         self.assertIn("python -m mypy", wf)
         self.assertIn("cmd /c run_tests.bat", wf)
 
+    def test_workflows_define_pr_concurrency_and_job_timeouts(self) -> None:
+        test_wf = (ROOT / ".github" / "workflows" / "test.yml").read_text(encoding="utf-8")
+        self.assertRegex(
+            test_wf,
+            r"(?m)^concurrency:\s*\n"
+            r"  group:\s*\$\{\{\s*github\.workflow\s*\}\}-\$\{\{\s*github\.ref\s*\}\}\s*\n"
+            r"  cancel-in-progress:\s*\$\{\{\s*github\.event_name == 'pull_request'\s*\}\}\s*$",
+        )
+        unit_section = test_wf[test_wf.index("\n  unit:\n") :]
+        self.assertRegex(unit_section, r"(?m)^    timeout-minutes:\s*15\s*$")
+
+        release_wf = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        pkg_idx = release_wf.index("\n  package:\n")
+        pub_idx = release_wf.index("\n  publish:\n")
+        pkg_section = release_wf[pkg_idx:pub_idx]
+        self.assertRegex(pkg_section, r"(?m)^    timeout-minutes:\s*30\s*$")
+
     def test_release_workflow_permissions_attestation_and_draft_publish(self) -> None:
         wf = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
         # 顶层触发与只读权限
