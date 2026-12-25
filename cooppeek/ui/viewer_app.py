@@ -40,7 +40,7 @@ from cooppeek.ui.theme import apply_theme
 from cooppeek.ui.viewer_panel import ViewerPanelWindow
 from cooppeek.viewer.channel import Channel, ChannelSnapshot
 from cooppeek.viewer.controller import ViewerController, compute_panel_geometry
-from cooppeek.viewer.hotkeys import HotkeyManager
+from cooppeek.viewer.hotkeys import HOTKEY_ACTION_LABELS, HotkeyManager
 
 
 def ensure_qt_app(argv: list[str] | None = None) -> QApplication:
@@ -120,6 +120,7 @@ class ViewerApp(QObject):
         self._tray: QSystemTrayIcon | None = None
         self._tray_menu: QMenu | None = None
         self._act_toggle_panel: QAction | None = None
+        self._act_overlay_visible: QAction | None = None
         self._act_click_through: QAction | None = None
         self._act_reset_overlay: QAction | None = None
         self._act_quit: QAction | None = None
@@ -144,6 +145,9 @@ class ViewerApp(QObject):
             on_toggle_panel=self.toggle_panel,
             on_next_source=lambda: self._step_source(1),
             on_toggle_click_through=self._toggle_click_through,
+            on_position_changed=self._on_overlay_position_changed,
+            on_width_resized=self._on_overlay_width_resized,
+            on_toggle_visible=self._toggle_overlay_visible,
         )
         self.panel = ViewerPanelWindow()
         self._share_controller = AsyncShareController(self._worker_pool, parent=self)
@@ -198,10 +202,14 @@ class ViewerApp(QObject):
         self.panel.sig_alpha_changed.connect(self._on_alpha_changed)
         self.panel.sig_preset_clicked.connect(self._on_preset_clicked)
         self.panel.sig_click_through_toggled.connect(self._on_click_through_changed)
+        self.panel.sig_overlay_visible_toggled.connect(self._on_overlay_visible_changed)
         self.panel.sig_panel_topmost_toggled.connect(self._on_panel_topmost_changed)
         self.panel.sig_toggle_panel.connect(self.toggle_panel)
+        self.panel.sig_snap_overlay_corner.connect(self._on_snap_overlay_corner)
         self.panel.sig_nudge_overlay_pos.connect(self._on_nudge_overlay_pos)
         self.panel.sig_reset_overlay_pos.connect(self._on_reset_overlay_pos)
+        self.panel.sig_hotkey_changed.connect(self._on_hotkey_changed)
+        self.panel.sig_hotkeys_reset.connect(self._on_hotkeys_reset)
         self.panel.sig_open_about.connect(self._on_open_about)
         self.panel.sig_copy_diag.connect(self._on_copy_diag)
         self.panel.sig_open_update.connect(self._on_open_update)
@@ -220,6 +228,7 @@ class ViewerApp(QObject):
             self._hotkeys = HotkeyManager(
                 dispatch=self._post_hotkey,
                 on_ready=self._on_hotkeys_ready,
+                bindings=self.controller.hotkey_bindings,
             )
 
         app_icon = load_app_icon()
@@ -241,7 +250,9 @@ class ViewerApp(QObject):
         self.panel.set_width_value(self.controller.display_width)
         self.panel.set_alpha_value(self.controller.alpha)
         self.panel.set_click_through_value(self.controller.click_through)
+        self.panel.set_overlay_visible_value(self.controller.overlay_visible)
         self.panel.set_panel_topmost_value(self.controller.panel_topmost)
+        self.panel.set_hotkey_bindings(self.controller.effective_hotkey_bindings())
         self._apply_panel_topmost(self.controller.panel_topmost)
         self._sync_tray_menu()
 
@@ -264,6 +275,11 @@ class ViewerApp(QObject):
         act_toggle = menu.addAction("隐藏控制面板")
         act_toggle.triggered.connect(self.toggle_panel)
 
+        act_ov = menu.addAction("显示悬浮窗")
+        act_ov.setCheckable(True)
+        act_ov.setChecked(self.controller.overlay_visible)
+        act_ov.triggered.connect(self._on_tray_overlay_visible)
+
         act_ct = menu.addAction("悬浮窗鼠标穿透")
         act_ct.setCheckable(True)
         act_ct.setChecked(self.controller.click_through)
@@ -283,6 +299,7 @@ class ViewerApp(QObject):
         self._tray = tray
         self._tray_menu = menu
         self._act_toggle_panel = act_toggle
+        self._act_overlay_visible = act_ov
         self._act_click_through = act_ct
         self._act_reset_overlay = act_reset
         self._act_quit = act_quit
@@ -292,6 +309,8 @@ class ViewerApp(QObject):
         if self._act_toggle_panel is not None:
             panel_shown = self.panel.isVisible() and not self.panel.isMinimized()
             self._act_toggle_panel.setText("隐藏控制面板" if panel_shown else "显示控制面板")
+        if self._act_overlay_visible is not None:
+            self._act_overlay_visible.setChecked(bool(self.controller.overlay_visible))
         if self._act_click_through is not None:
             self._act_click_through.setChecked(bool(self.controller.click_through))
 
@@ -306,15 +325,20 @@ class ViewerApp(QObject):
         self.panel.set_click_through_value(checked)
         self._on_click_through_changed(checked)
 
+    def _on_tray_overlay_visible(self, checked: bool) -> None:
+        self.panel.set_overlay_visible_value(checked)
+        self._on_overlay_visible_changed(checked)
+
     def _notify_hidden_to_tray(self) -> None:
         """首次隐藏至托盘时弹出一次性气泡提示，说明如何重新打开控制面板。"""
         if self._tray_notice_shown or not self._is_tray_available():
             return
         assert self._tray is not None
         self._tray_notice_shown = True
+        panel_key = self.controller.effective_hotkey_bindings().get("toggle_panel", "Ctrl+Alt+P")
         self._tray.showMessage(
             APP_NAME,
-            "控制面板已隐藏到系统托盘，点击托盘图标或按 Ctrl+Alt+P 可重新打开。",
+            "控制面板已隐藏到系统托盘，点击托盘图标或按 %s 可重新打开。" % panel_key,
             QSystemTrayIcon.MessageIcon.Information,
             4000,
         )
@@ -347,15 +371,23 @@ class ViewerApp(QObject):
             self.panel.show()
             self.panel.move(pos)
 
+    def _restore_or_position_overlay(self) -> None:
+        saved_pos = self.controller.overlay_pos
+        if saved_pos is not None:
+            self.overlay.restore_position(saved_pos[0], saved_pos[1])
+        else:
+            self.overlay.position_top_right()
+
     def _sync_overlay_visibility(self) -> None:
-        """仅在存在活跃频道时显示悬浮窗；首次变为可见时贴靠屏幕右上角。"""
+        """仅在存在活跃频道且用户未隐藏悬浮窗时显示悬浮窗；首次可见时恢复已保存坐标或贴靠右上角。"""
         if self._shutting_down or self._quitting:
             return
-        if self.controller.active_channel is not None:
+        should_show = self.controller.active_channel is not None and self.controller.overlay_visible
+        if should_show:
             if not self.overlay.isVisible():
                 self.overlay.show()
                 if not self.overlay._user_moved:
-                    self.overlay.position_top_right()
+                    self._restore_or_position_overlay()
         else:
             if self.overlay.isVisible():
                 self.overlay.hide()
@@ -363,7 +395,7 @@ class ViewerApp(QObject):
     def _position_windows(self) -> None:
         overlay_visible = self.overlay.isVisible()
         if overlay_visible:
-            self.overlay.position_top_right()
+            self._restore_or_position_overlay()
         screen = QGuiApplication.primaryScreen()
         if screen is None:
             return
@@ -598,7 +630,8 @@ class ViewerApp(QObject):
             return
         self._last_drawn_serial = (-1, -1)
         self._refresh_room(ch)
-        self.panel.set_status("%s%s" % (prefix, "房主画面" if target == "local" else target))
+        src_label = self._resolve_source_name(ch, target, host_label="房主画面")
+        self.panel.set_status("%s%s" % (prefix, src_label))
 
     def _sync_active_share_state(self) -> None:
         """按当前活跃频道的在途请求或实际快照同步共享按钮状态。"""
@@ -794,6 +827,21 @@ class ViewerApp(QObject):
             return "已连接 %s，等待首个画面帧…" % ch.name
         return "频道 %s 未连接，自动重连中…" % ch.name
 
+    @staticmethod
+    def _resolve_source_name(
+        ch: Channel | None,
+        source_id: str,
+        *,
+        host_label: str = "房主",
+    ) -> str:
+        if not source_id or source_id == "local":
+            return host_label
+        if ch is not None:
+            for member in ch.room_members:
+                if member.id == source_id:
+                    return member.name or member.addr or source_id
+        return source_id
+
     def _refresh_channels_and_overlay_text(self) -> None:
         panel_active = self.panel.isVisible() and not self.panel.isMinimized()
         snaps: list[ChannelSnapshot] | None = None
@@ -810,7 +858,7 @@ class ViewerApp(QObject):
             snap = snaps[idx]
         else:
             snap = active.snapshot()
-        src_name = "房主" if snap.watch_source == "local" else snap.watch_source
+        src_name = self._resolve_source_name(active, snap.watch_source, host_label="房主")
         if snap.fps > 0:
             lat_txt = "%.0fms" % snap.latency_ms if snap.latency_ms > 0 else "—"
             p95_txt = " P95:%.0f" % snap.latency_p95 if snap.latency_p95 > 0 else ""
@@ -1078,17 +1126,69 @@ class ViewerApp(QObject):
         self._sync_tray_menu()
         self.panel.set_status("鼠标穿透已%s" % ("开启" if val else "关闭（可拖拽悬浮窗）"))
 
+    def _on_overlay_position_changed(self, x: int, y: int) -> None:
+        self.controller.set_overlay_pos((x, y))
+
+    def _on_overlay_width_resized(self, width: int) -> None:
+        screen = QGuiApplication.primaryScreen()
+        sw = screen.availableGeometry().width() if screen is not None else None
+        actual = self.controller.set_display_width(width, screen_w=sw)
+        self.panel.set_width_value(actual)
+        if actual != self.overlay.display_width():
+            self.overlay.set_display_width(actual)
+        active = self.controller.active_channel
+        if active is not None:
+            self._last_drawn_serial = (-1, -1)
+            self._render_active_frame(active)
+
+    def _on_overlay_visible_changed(self, visible: bool) -> None:
+        val = self.controller.set_overlay_visible(visible)
+        self._sync_overlay_visibility()
+        self._sync_tray_menu()
+        self.panel.set_status("悬浮窗已%s" % ("显示" if val else "隐藏"))
+
+    def _toggle_overlay_visible(self) -> None:
+        new_val = not self.controller.overlay_visible
+        self.panel.set_overlay_visible_value(new_val)
+        self._on_overlay_visible_changed(new_val)
+
     def _on_panel_topmost_changed(self, enabled: bool) -> None:
         val = self.controller.set_panel_topmost(enabled)
         self._apply_panel_topmost(val)
+
+    def _on_snap_overlay_corner(self, corner: str) -> None:
+        pos = self.overlay.position_corner(corner)
+        if pos is not None:
+            self.panel.set_status("已将悬浮窗贴靠至 (%d, %d)" % (pos.x(), pos.y()))
 
     def _on_nudge_overlay_pos(self, dx: int, dy: int) -> None:
         pos = self.overlay.nudge_position(dx, dy)
         self.panel.set_status("已微调悬浮窗位置至 (%d, %d)" % (pos.x(), pos.y()))
 
     def _on_reset_overlay_pos(self) -> None:
+        self.controller.set_overlay_pos(None)
         self.overlay.reset_position()
         self.panel.set_status("已将悬浮窗重置到屏幕右上角")
+
+    def _on_hotkey_changed(self, action: str, key_str: str) -> None:
+        try:
+            canonical = self.controller.set_hotkey_binding(action, key_str)
+        except ValueError as exc:
+            self.panel.set_hotkey_bindings(self.controller.effective_hotkey_bindings())
+            self.panel.set_status("热键设置无效：%s" % exc, error=True)
+            return
+        self.panel.set_hotkey_bindings(self.controller.effective_hotkey_bindings())
+        if self._hotkeys is not None:
+            self._hotkeys.reload(self.controller.hotkey_bindings)
+        act_name = HOTKEY_ACTION_LABELS.get(action, action)
+        self.panel.set_status("已将「%s」热键更新为 %s" % (act_name, canonical))
+
+    def _on_hotkeys_reset(self) -> None:
+        bindings = self.controller.reset_hotkey_bindings()
+        self.panel.set_hotkey_bindings(bindings)
+        if self._hotkeys is not None:
+            self._hotkeys.reload(self.controller.hotkey_bindings)
+        self.panel.set_status("已恢复默认全局热键")
 
     def _on_open_about(self) -> None:
         dlg = AboutDialog(
@@ -1188,3 +1288,5 @@ class ViewerApp(QObject):
             self._toggle_click_through()
         elif action == "toggle_panel":
             self.toggle_panel()
+        elif action == "toggle_overlay":
+            self._toggle_overlay_visible()

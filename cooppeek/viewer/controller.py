@@ -18,6 +18,12 @@ from cooppeek.core.config import (
 from cooppeek.core.logging import get_logger
 from cooppeek.core.win32 import canonical_addr
 from cooppeek.viewer.channel import Channel, ChannelSnapshot
+from cooppeek.viewer.hotkeys import (
+    DEFAULT_HOTKEY_BINDINGS,
+    HOTKEY_SPECS,
+    parse_hotkey_string,
+    resolve_hotkey_specs,
+)
 
 WIDTH_MIN = 160
 WIDTH_MAX = 960
@@ -124,6 +130,17 @@ class ViewerController:
         self.alpha = safe_float(viewer_cfg.get("alpha", 0.9), 0.9, ALPHA_MIN, ALPHA_MAX)
         self.click_through = bool(viewer_cfg.get("click_through", True))
         self.panel_topmost = bool(viewer_cfg.get("panel_topmost", True))
+        self.overlay_pos: tuple[int, int] | None = self._parse_overlay_pos(
+            viewer_cfg.get("overlay_pos")
+        )
+        self.overlay_visible = bool(viewer_cfg.get("overlay_visible", True))
+        hotkeys_cfg = cfg_section(viewer_cfg, "hotkeys")
+        if viewer_cfg.get("hotkeys") is not hotkeys_cfg:
+            viewer_cfg["hotkeys"] = hotkeys_cfg
+        self.hotkey_bindings: dict[str, str] = self._normalize_hotkey_bindings(
+            hotkeys_cfg.get("bindings")
+        )
+        hotkeys_cfg["bindings"] = dict(self.hotkey_bindings)
 
         self.running = True
         self.mainloop_ready = threading.Event()
@@ -174,6 +191,40 @@ class ViewerController:
                 ),
             )
         self._sync_active_channels()
+
+    @staticmethod
+    def _parse_overlay_pos(raw: object) -> tuple[int, int] | None:
+        if (
+            isinstance(raw, (list, tuple))
+            and len(raw) == 2
+            and isinstance(raw[0], int)
+            and not isinstance(raw[0], bool)
+            and isinstance(raw[1], int)
+            and not isinstance(raw[1], bool)
+        ):
+            return int(raw[0]), int(raw[1])
+        return None
+
+    @staticmethod
+    def _normalize_hotkey_bindings(raw: object) -> dict[str, str]:
+        if not isinstance(raw, dict):
+            return {}
+        valid_actions = set(DEFAULT_HOTKEY_BINDINGS)
+        cleaned: dict[str, str] = {}
+        used_combos: set[tuple[int, int]] = set()
+        for action, key_str in raw.items():
+            if action not in valid_actions or not isinstance(key_str, str):
+                continue
+            try:
+                mods, vk, canonical = parse_hotkey_string(key_str)
+            except ValueError:
+                continue
+            if (mods, vk) in used_combos:
+                continue
+            used_combos.add((mods, vk))
+            if canonical != DEFAULT_HOTKEY_BINDINGS[action]:
+                cleaned[action] = canonical
+        return cleaned
 
     @staticmethod
     def _normalize_channel_items(viewer_cfg: dict[str, Any]) -> list[dict[str, Any]]:
@@ -487,6 +538,61 @@ class ViewerController:
         self.cfg["viewer"]["panel_topmost"] = val
         self._saver.schedule(self.cfg, "viewer")
         return val
+
+    def set_overlay_pos(self, pos: tuple[int, int] | None) -> tuple[int, int] | None:
+        if pos is None:
+            self.overlay_pos = None
+            self.cfg["viewer"]["overlay_pos"] = None
+        else:
+            x, y = int(pos[0]), int(pos[1])
+            self.overlay_pos = (x, y)
+            self.cfg["viewer"]["overlay_pos"] = [x, y]
+        self._saver.schedule(self.cfg, "viewer")
+        return self.overlay_pos
+
+    def set_overlay_visible(self, visible: bool) -> bool:
+        val = bool(visible)
+        self.overlay_visible = val
+        self.cfg["viewer"]["overlay_visible"] = val
+        self._saver.schedule(self.cfg, "viewer")
+        return val
+
+    def effective_hotkey_bindings(self) -> dict[str, str]:
+        specs = resolve_hotkey_specs(self.hotkey_bindings)
+        return {action: label for _hk_id, _mods, _vk, label, action in specs}
+
+    def set_hotkey_binding(self, action: str, key_str: str) -> str:
+        """校验并更新单个全局热键绑定；无效或重复时抛出 ValueError 并保留旧绑定。"""
+        if action not in DEFAULT_HOTKEY_BINDINGS:
+            raise ValueError("未知热键动作：%s" % action)
+        mods, vk, canonical = parse_hotkey_string(key_str)
+
+        current_specs = resolve_hotkey_specs(self.hotkey_bindings)
+        for _hk_id, other_mods, other_vk, other_label, other_action in current_specs:
+            if other_action != action and (other_mods, other_vk) == (mods, vk):
+                raise ValueError("快捷键 %s 已被其他动作占用" % other_label)
+
+        if canonical == DEFAULT_HOTKEY_BINDINGS[action]:
+            self.hotkey_bindings.pop(action, None)
+        else:
+            self.hotkey_bindings[action] = canonical
+
+        hotkeys_cfg = cfg_section(self.cfg["viewer"], "hotkeys")
+        if self.cfg["viewer"].get("hotkeys") is not hotkeys_cfg:
+            self.cfg["viewer"]["hotkeys"] = hotkeys_cfg
+        hotkeys_cfg["bindings"] = dict(self.hotkey_bindings)
+        self._saver.schedule(self.cfg, "viewer")
+        return canonical
+
+    def reset_hotkey_bindings(self) -> dict[str, str]:
+        """重置全部自定义热键为默认组合并计划落盘。"""
+        self.hotkey_bindings.clear()
+        hotkeys_cfg = cfg_section(self.cfg["viewer"], "hotkeys")
+        if self.cfg["viewer"].get("hotkeys") is not hotkeys_cfg:
+            self.cfg["viewer"]["hotkeys"] = hotkeys_cfg
+        hotkeys_cfg["bindings"] = {}
+        self._saver.schedule(self.cfg, "viewer")
+        return {action: label for _hk_id, _mods, _vk, label, action in HOTKEY_SPECS}
 
     def build_diag_summary(self) -> str:
         lines = ["频道状态:"]

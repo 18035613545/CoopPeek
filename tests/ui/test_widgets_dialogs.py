@@ -791,10 +791,11 @@ class TestAccessibilityLabeling(unittest.TestCase):
         )
         panel.set_channels([snap], 0)
         n_forms, n_icons = self._assert_container_accessible(panel)
-        self.assertEqual(n_forms, 2)
+        self.assertEqual(n_forms, 9)
         self.assertEqual(n_icons, 3)
         self.assertEqual(panel._width_slider.accessibleName(), "显示宽度")
         self.assertEqual(panel._alpha_slider.accessibleName(), "不透明度")
+        self.assertEqual(panel._hotkey_inputs["toggle_overlay"].accessibleName(), "显隐悬浮窗")
 
         icon_names = {
             btn.text().strip(): btn.accessibleName()

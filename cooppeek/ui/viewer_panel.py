@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QBoxLayout,
     QFrame,
     QHBoxLayout,
+    QLineEdit,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -47,6 +48,7 @@ from cooppeek.ui.widgets import (
 )
 from cooppeek.viewer.channel import ChannelSnapshot
 from cooppeek.viewer.controller import ALPHA_MAX, ALPHA_MIN, LAYOUT_PRESETS, WIDTH_MAX, WIDTH_MIN
+from cooppeek.viewer.hotkeys import DEFAULT_HOTKEY_BINDINGS, HOTKEY_ACTION_LABELS, HOTKEY_SPECS
 
 
 def _clear_layout(lay: QVBoxLayout) -> None:
@@ -77,8 +79,12 @@ class ViewerPanelWindow(QWidget):
     sig_click_through_toggled = Signal(bool)
     sig_panel_topmost_toggled = Signal(bool)
     sig_toggle_panel = Signal()
+    sig_overlay_visible_toggled = Signal(bool)
+    sig_snap_overlay_corner = Signal(str)
     sig_nudge_overlay_pos = Signal(int, int)
     sig_reset_overlay_pos = Signal()
+    sig_hotkey_changed = Signal(str, str)
+    sig_hotkeys_reset = Signal()
     sig_open_about = Signal()
     sig_copy_diag = Signal()
     sig_open_update = Signal()
@@ -107,6 +113,10 @@ class ViewerPanelWindow(QWidget):
         self._hide_to_tray_enabled = False
         self._force_close = False
         self._preset_buttons: dict[str, QPushButton] = {}
+        self._corner_buttons: dict[str, QPushButton] = {}
+        self._hotkey_inputs: dict[str, QLineEdit] = {}
+        self._hotkey_conflict_badges: dict[str, PillBadge] = {}
+        self._hotkey_values: dict[str, str] = dict(DEFAULT_HOTKEY_BINDINGS)
         self._rail_buttons: list[ChannelRailButton] = []
         self._rail_keys: list[tuple[str, str]] = []
         self._last_announced_status_key: tuple[str, str] | None = None
@@ -431,6 +441,7 @@ class ViewerPanelWindow(QWidget):
         a_row.addWidget(self._alpha_val)
         layout_card.body.addLayout(a_row)
         layout_card.body.addWidget(self._alpha_slider)
+        layout_card.body.addStretch(1)
         grid.addWidget(layout_card, 1)
 
         # 右卡：交互与热键（镜像悬浮窗快捷栏与无鼠标微调，满足 WCAG G202 键盘全可控）
@@ -439,6 +450,11 @@ class ViewerPanelWindow(QWidget):
         self._chk_ct.setChecked(True)
         self._chk_ct.toggled.connect(self.sig_click_through_toggled.emit)
         inter_card.body.addWidget(self._chk_ct)
+
+        self._chk_overlay_vis = ToggleSwitch("显示悬浮窗（Ctrl+Alt+O）", inter_card)
+        self._chk_overlay_vis.setChecked(True)
+        self._chk_overlay_vis.toggled.connect(self.sig_overlay_visible_toggled.emit)
+        inter_card.body.addWidget(self._chk_overlay_vis)
 
         self._chk_top = ToggleSwitch("控制台窗口置顶", inter_card)
         self._chk_top.setChecked(True)
@@ -463,6 +479,27 @@ class ViewerPanelWindow(QWidget):
         self._toggle_panel_btn.clicked.connect(self.sig_toggle_panel.emit)
         quick_row.addWidget(self._toggle_panel_btn, 1)
         inter_card.body.addLayout(quick_row)
+
+        corner_row = QHBoxLayout()
+        corner_row.setSpacing(4)
+        for corner_key, corner_label, acc_name in (
+            ("top_left", "左上", "悬浮窗贴靠左上角"),
+            ("top_right", "右上", "悬浮窗贴靠右上角"),
+            ("bottom_left", "左下", "悬浮窗贴靠左下角"),
+            ("bottom_right", "右下", "悬浮窗贴靠右下角"),
+        ):
+            cbtn = QPushButton(corner_label, inter_card)
+            cbtn.setProperty("variant", "pill")
+            cbtn.setAutoDefault(True)
+            cbtn.setCursor(Qt.CursorShape.PointingHandCursor)
+            cbtn.setAccessibleName(acc_name)
+            cbtn.setToolTip(acc_name)
+            cbtn.clicked.connect(
+                lambda _c=False, k=corner_key: self.sig_snap_overlay_corner.emit(k)
+            )
+            self._corner_buttons[corner_key] = cbtn
+            corner_row.addWidget(cbtn, 1)
+        inter_card.body.addLayout(corner_row)
 
         pos_row = QHBoxLayout()
         pos_row.setSpacing(4)
@@ -493,17 +530,58 @@ class ViewerPanelWindow(QWidget):
         pos_row.addWidget(self._reset_pos_btn, 1)
         inter_card.body.addLayout(pos_row)
 
-        hk_hint = plain_label(
-            "全局热键：Ctrl+Alt+←/→ 切频道 · ↑/↓ 切视角 · X 切换穿透 · P 显隐面板",
+        self._hk_hint = plain_label(
+            "全局热键：Ctrl+Alt+←/→ 切频道 · ↑/↓ 切视角 · X 切换穿透 · P 显隐面板 · O 显隐悬浮窗",
             inter_card,
             role="hint",
             word_wrap=True,
         )
-        inter_card.body.addWidget(hk_hint)
+        inter_card.body.addWidget(self._hk_hint)
         inter_card.body.addStretch(1)
         grid.addWidget(inter_card, 1)
 
         ci_lay.addLayout(grid)
+
+        # 全局热键自定义卡片
+        hk_card = SectionCard(
+            "全局热键",
+            "输入修饰键与按键（如 Ctrl+Shift+F9）后回车生效，与其他软件冲突时会自动标红",
+            parent=content_inner,
+        )
+        for _hk_id, _mods, _vk, default_label, action in HOTKEY_SPECS:
+            row_lay = QHBoxLayout()
+            row_lay.setSpacing(8)
+            action_title = HOTKEY_ACTION_LABELS.get(action, action)
+            edit = QLineEdit(default_label, hk_card)
+            edit.setPlaceholderText(default_label)
+            edit.setMinimumWidth(140)
+            edit.editingFinished.connect(lambda act=action: self._on_hotkey_edit_finished(act))
+            lbl = bind_accessible_label(
+                action_title,
+                edit,
+                description="全局热键：%s，输入如 Ctrl+Alt+X 后按回车应用" % action_title,
+                parent=hk_card,
+            )
+            lbl.setMinimumWidth(96)
+            conflict_badge = PillBadge("冲突", tone="error", show_tone_marker=True, parent=hk_card)
+            conflict_badge.setVisible(False)
+            row_lay.addWidget(lbl)
+            row_lay.addWidget(edit, 1)
+            row_lay.addWidget(conflict_badge)
+            hk_card.body.addLayout(row_lay)
+            self._hotkey_inputs[action] = edit
+            self._hotkey_conflict_badges[action] = conflict_badge
+
+        hk_foot = QHBoxLayout()
+        hk_foot.addStretch(1)
+        self._reset_hotkeys_btn = QPushButton("恢复默认热键", hk_card)
+        self._reset_hotkeys_btn.setProperty("variant", "ghost")
+        self._reset_hotkeys_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._reset_hotkeys_btn.clicked.connect(self.sig_hotkeys_reset.emit)
+        hk_foot.addWidget(self._reset_hotkeys_btn)
+        hk_card.body.addLayout(hk_foot)
+        ci_lay.addWidget(hk_card)
+
         ci_lay.addStretch(1)
         content_scroll.setWidget(content_inner)
         st_lay.addWidget(content_scroll, 1)
@@ -629,6 +707,15 @@ class ViewerPanelWindow(QWidget):
     def _on_alpha_slider(self, value: int) -> None:
         self._alpha_val.setText("%d%%" % value)
         self.sig_alpha_changed.emit(value / 100.0)
+
+    def _on_hotkey_edit_finished(self, action: str) -> None:
+        edit = self._hotkey_inputs.get(action)
+        if edit is None:
+            return
+        text = edit.text().strip()
+        if text == self._hotkey_values.get(action, ""):
+            return
+        self.sig_hotkey_changed.emit(action, text)
 
     def _highlight_preset(self, width: int) -> None:
         for key, btn in self._preset_buttons.items():
@@ -917,10 +1004,46 @@ class ViewerPanelWindow(QWidget):
         self._chk_ct.setChecked(bool(enabled))
         self._chk_ct.blockSignals(False)
 
+    def set_overlay_visible_value(self, visible: bool) -> None:
+        self._chk_overlay_vis.blockSignals(True)
+        self._chk_overlay_vis.setChecked(bool(visible))
+        self._chk_overlay_vis.blockSignals(False)
+
     def set_panel_topmost_value(self, enabled: bool) -> None:
         self._chk_top.blockSignals(True)
         self._chk_top.setChecked(bool(enabled))
         self._chk_top.blockSignals(False)
+
+    def set_hotkey_bindings(self, bindings: dict[str, str]) -> None:
+        """更新全局热键输入框与交互卡片中的快捷键文案。"""
+        merged = dict(DEFAULT_HOTKEY_BINDINGS)
+        for act, val in bindings.items():
+            if act in merged and isinstance(val, str) and val.strip():
+                merged[act] = val.strip()
+        self._hotkey_values = merged
+        for act, edit in self._hotkey_inputs.items():
+            val = merged.get(act, DEFAULT_HOTKEY_BINDINGS.get(act, ""))
+            edit.blockSignals(True)
+            edit.setText(val)
+            edit.blockSignals(False)
+        ct_key = merged.get("toggle_click_through", "Ctrl+Alt+X")
+        ov_key = merged.get("toggle_overlay", "Ctrl+Alt+O")
+        panel_key = merged.get("toggle_panel", "Ctrl+Alt+P")
+        self._chk_ct.setText("悬浮窗鼠标穿透（%s）" % ct_key)
+        self._chk_overlay_vis.setText("显示悬浮窗（%s）" % ov_key)
+        self._toggle_panel_btn.setToolTip("隐藏控制面板（对应悬浮窗「面板」按钮 / %s）" % panel_key)
+        self._hk_hint.setText(
+            "全局热键：%s / %s 切频道 · %s / %s 切视角 · %s 切换穿透 · %s 显隐面板 · %s 显隐悬浮窗"
+            % (
+                merged.get("prev_channel", "Ctrl+Alt+←"),
+                merged.get("next_channel", "Ctrl+Alt+→"),
+                merged.get("prev_source", "Ctrl+Alt+↑"),
+                merged.get("next_source", "Ctrl+Alt+↓"),
+                ct_key,
+                panel_key,
+                ov_key,
+            )
+        )
 
     def set_status(self, msg: str, *, error: bool = False) -> None:
         self._status_bar_label.set_message(msg, error=error)
@@ -928,6 +1051,10 @@ class ViewerPanelWindow(QWidget):
     def set_hotkey_conflicts(self, failed: list[str]) -> None:
         """设置或清除全局热键冲突常驻内联提示（不受状态栏后续消息影响）。"""
         self.hotkey_banner.set_conflicts(failed)
+        failed_set = {item.strip() for item in failed if item and item.strip()}
+        for act, badge in self._hotkey_conflict_badges.items():
+            cur_label = self._hotkey_values.get(act, DEFAULT_HOTKEY_BINDINGS.get(act, ""))
+            badge.setVisible(cur_label in failed_set)
 
     def set_update_available(self, version: str) -> None:
         if version:

@@ -274,6 +274,61 @@ class TestViewerController(unittest.TestCase):
         self.assertTrue(ctrl.active_channel.ephemeral)
         self.assertTrue(ctrl.active_channel.is_active)
 
+    def test_overlay_pos_visible_and_hotkey_bindings_persistence_and_validation(self) -> None:
+        ctrl, cfg_path = self._make_controller()
+        self.assertIsNone(ctrl.overlay_pos)
+        self.assertTrue(ctrl.overlay_visible)
+        self.assertEqual(ctrl.hotkey_bindings, {})
+
+        self.assertEqual(ctrl.set_overlay_pos((320, 180)), (320, 180))
+        self.assertFalse(ctrl.set_overlay_visible(False))
+        self.assertEqual(
+            ctrl.set_hotkey_binding("toggle_overlay", "ctrl + shift + h"), "Ctrl+Shift+H"
+        )
+
+        # Duplicate binding against another action must be rejected and keep previous binding
+        with self.assertRaises(ValueError):
+            ctrl.set_hotkey_binding("toggle_panel", "Ctrl+Shift+H")
+        self.assertEqual(ctrl.effective_hotkey_bindings()["toggle_panel"], "Ctrl+Alt+P")
+
+        # Invalid hotkey string must be rejected
+        with self.assertRaises(ValueError):
+            ctrl.set_hotkey_binding("toggle_panel", "NotAKey")
+
+        ctrl.shutdown()
+        disk = load_config(cfg_path)
+        self.assertEqual(disk["viewer"]["overlay_pos"], [320, 180])
+        self.assertFalse(disk["viewer"]["overlay_visible"])
+        self.assertEqual(disk["viewer"]["hotkeys"]["bindings"], {"toggle_overlay": "Ctrl+Shift+H"})
+
+        # Reload into a new ViewerController
+        ctrl2 = ViewerController(disk, auto_start_channels=False, config_path=cfg_path)
+        self.addCleanup(ctrl2.shutdown)
+        self.assertEqual(ctrl2.overlay_pos, (320, 180))
+        self.assertFalse(ctrl2.overlay_visible)
+        self.assertEqual(ctrl2.effective_hotkey_bindings()["toggle_overlay"], "Ctrl+Shift+H")
+
+        # Resetting overlay_pos and hotkeys clears persisted overrides
+        ctrl2.set_overlay_pos(None)
+        ctrl2.reset_hotkey_bindings()
+        ctrl2.shutdown()
+        disk2 = load_config(cfg_path)
+        self.assertIsNone(disk2["viewer"]["overlay_pos"])
+        self.assertEqual(disk2["viewer"]["hotkeys"]["bindings"], {})
+
+    def test_malformed_overlay_pos_and_hotkey_bindings_sanitized_on_load(self) -> None:
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["viewer"]["overlay_pos"] = [True, 100]
+        cfg["viewer"]["hotkeys"]["bindings"] = {
+            "toggle_overlay": "BadKey",
+            "unknown_action": "Ctrl+Alt+Z",
+            "toggle_panel": "ctrl+shift+p",
+        }
+        ctrl = ViewerController(cfg, auto_start_channels=False)
+        self.addCleanup(ctrl.shutdown)
+        self.assertIsNone(ctrl.overlay_pos)
+        self.assertEqual(ctrl.hotkey_bindings, {"toggle_panel": "Ctrl+Shift+P"})
+
 
 if __name__ == "__main__":
     unittest.main()

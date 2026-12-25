@@ -9,19 +9,20 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 import numpy as np
-from PySide6.QtCore import QPoint, QRect, Qt
-from PySide6.QtGui import QGuiApplication
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, Qt
+from PySide6.QtGui import QGuiApplication, QMouseEvent
 from PySide6.QtWidgets import QApplication, QPushButton, QSystemTrayIcon
 
 from cooppeek.core.config import load_config
 from cooppeek.core.constants import DEFAULT_CONFIG
+from cooppeek.protocol.messages import RoomMember, RoomState
 from cooppeek.ui import tokens as T
 from cooppeek.ui.dialogs import QuickJoinDialog
-from cooppeek.ui.overlay import OverlayWindow
+from cooppeek.ui.overlay import EDGE_MARGIN, OverlayWindow, clamp_overlay_pos
 from cooppeek.ui.theme import build_qss
 from cooppeek.ui.viewer_app import ViewerApp
 from cooppeek.ui.widgets import VideoCanvas
-from cooppeek.viewer.controller import compute_panel_geometry
+from cooppeek.viewer.controller import WIDTH_MAX, WIDTH_MIN, compute_panel_geometry
 
 
 def setUpModule() -> None:
@@ -171,6 +172,131 @@ class TestOverlayWindow(unittest.TestCase):
             self.assertEqual(mock_screen_at.call_count, 4)
             self.assertTrue(ov.show_frame(frame))
             self.assertEqual(mock_screen_at.call_count, 4)
+
+    def test_clamp_overlay_pos_active_and_disconnected_monitor(self) -> None:
+        primary = (0, 0, 1920, 1080)
+        secondary = (1920, 0, 1920, 1080)
+        # Saved on secondary monitor while connected -> stays clamped on secondary
+        self.assertEqual(
+            clamp_overlay_pos((2100, 120), (480, 300), [primary, secondary], primary),
+            (2100, 120),
+        )
+        # Saved on secondary monitor after disconnect -> clamped onto primary screen
+        self.assertEqual(
+            clamp_overlay_pos((2500, 120), (480, 300), [primary], primary),
+            (1440, 120),
+        )
+        # Negative off-screen coords -> clamped to primary origin
+        self.assertEqual(
+            clamp_overlay_pos((-400, -200), (480, 300), [primary], primary),
+            (0, 0),
+        )
+
+    def test_lock_badge_visibility_and_quick_hide_callback(self) -> None:
+        hidden_calls: list[bool] = []
+        ov = OverlayWindow(
+            "锁定测试",
+            on_toggle_visible=lambda: hidden_calls.append(True),
+        )
+        ov.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        self.addCleanup(ov.close)
+        ov.show()
+        QApplication.processEvents()
+
+        self.assertFalse(ov.click_through())
+        self.assertTrue(ov.lock_badge.isHidden())
+        ov.set_click_through(True)
+        self.assertFalse(ov.lock_badge.isHidden())
+        ov.set_click_through(False)
+        self.assertTrue(ov.lock_badge.isHidden())
+
+        hide_btns = [b for b in ov._quick_box.findChildren(QPushButton) if b.text() == "隐藏"]
+        self.assertEqual(len(hide_btns), 1)
+        hide_btns[0].click()
+        self.assertEqual(hidden_calls, [True])
+
+    def test_position_corner_and_edge_drag_resize_bounds(self) -> None:
+        pos_events: list[tuple[int, int]] = []
+        width_events: list[int] = []
+        ov = OverlayWindow(
+            "缩放测试",
+            on_position_changed=lambda x, y: pos_events.append((x, y)),
+            on_width_resized=width_events.append,
+        )
+        ov.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        self.addCleanup(ov.close)
+        fake_geo = QRect(0, 0, 1920, 1080)
+        with patch.object(ov, "_screen_geometry", return_value=fake_geo):
+            ov.set_display_width(480)
+            ov.resize(480, 307)
+            ov.show()
+            QApplication.processEvents()
+
+            tl = ov.position_corner("top_left")
+            self.assertEqual(tl, QPoint(EDGE_MARGIN, EDGE_MARGIN))
+            self.assertTrue(ov._user_moved)
+            self.assertEqual(pos_events[-1], (EDGE_MARGIN, EDGE_MARGIN))
+
+            br = ov.position_corner("bottom_right")
+            self.assertIsNotNone(br)
+            assert br is not None
+            self.assertGreater(br.x(), 1000)
+            self.assertGreater(br.y(), 500)
+
+            # Right-edge drag beyond WIDTH_MAX clamps to WIDTH_MAX
+            ov.move(QPoint(100, 100))
+            press = QMouseEvent(
+                QEvent.Type.MouseButtonPress,
+                QPointF(ov.width() - 2, 40),
+                QPointF(100 + ov.width() - 2, 140),
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            ov.mousePressEvent(press)
+            move_big = QMouseEvent(
+                QEvent.Type.MouseMove,
+                QPointF(ov.width() + 900, 40),
+                QPointF(100 + ov.width() + 900, 140),
+                Qt.MouseButton.NoButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            ov.mouseMoveEvent(move_big)
+            release = QMouseEvent(
+                QEvent.Type.MouseButtonRelease,
+                QPointF(ov.width(), 40),
+                QPointF(100 + ov.width() + 900, 140),
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            ov.mouseReleaseEvent(release)
+            self.assertEqual(ov.display_width(), WIDTH_MAX)
+            self.assertEqual(width_events[-1], WIDTH_MAX)
+
+            # Right-edge drag below WIDTH_MIN clamps to WIDTH_MIN
+            press2 = QMouseEvent(
+                QEvent.Type.MouseButtonPress,
+                QPointF(ov.width() - 2, 40),
+                QPointF(100 + ov.width() - 2, 140),
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            ov.mousePressEvent(press2)
+            move_small = QMouseEvent(
+                QEvent.Type.MouseMove,
+                QPointF(10, 40),
+                QPointF(100 - 1200, 140),
+                Qt.MouseButton.NoButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            ov.mouseMoveEvent(move_small)
+            ov.mouseReleaseEvent(release)
+            self.assertEqual(ov.display_width(), WIDTH_MIN)
+            self.assertEqual(width_events[-1], WIDTH_MIN)
 
 
 class _FakeScreen:
@@ -371,6 +497,89 @@ class TestViewerAppOverlayVisibility(unittest.TestCase):
             self.assertIs(
                 vapp.panel.preview_canvas.current_image(), vapp.overlay.canvas.current_image()
             )
+
+    def test_saved_overlay_position_restored_and_clamped_on_startup(self) -> None:
+        vapp = self._make_viewer_app(addr_override="127.0.0.1:5799")
+        vapp.controller.set_overlay_pos((260, 150))
+        fake_geo = QRect(0, 0, 1920, 1080)
+        fake_screen = _FakeScreen(fake_geo)
+        with (
+            patch(
+                "cooppeek.ui.overlay.QGuiApplication.screens",
+                return_value=[fake_screen],
+            ),
+            patch(
+                "cooppeek.ui.overlay.QGuiApplication.primaryScreen",
+                return_value=fake_screen,
+            ),
+            patch(
+                "cooppeek.ui.viewer_app.QGuiApplication.primaryScreen",
+                return_value=fake_screen,
+            ),
+            patch.object(vapp.overlay, "_screen_geometry", return_value=fake_geo),
+        ):
+            vapp._sync_overlay_visibility()
+            vapp.panel.show()
+            QApplication.processEvents()
+            vapp._position_windows()
+            QApplication.processEvents()
+            self.assertEqual(vapp.overlay.pos(), QPoint(260, 150))
+            self.assertTrue(vapp.overlay._user_moved)
+
+    def test_peer_name_resolved_in_overlay_hud_and_panel_status(self) -> None:
+        vapp = self._make_viewer_app(addr_override="127.0.0.1:5799")
+        active = vapp.controller.active_channel
+        self.assertIsNotNone(active)
+        assert active is not None
+        active.room_state = RoomState(
+            room_name="小队",
+            self_id="viewer:1",
+            members=[
+                RoomMember(
+                    id="peer:2",
+                    name="小明",
+                    addr="10.0.0.2",
+                    sharing=True,
+                    watching="local",
+                    stale=False,
+                )
+            ],
+        )
+        active.watch_source = "peer:2"
+        active.fps = 60.0
+        active.latency_ms = 14.0
+        active.video_mode = True
+
+        vapp._refresh_channels_and_overlay_text()
+        self.assertIn("小明", vapp.overlay.status_label.text())
+        self.assertNotIn("peer:2", vapp.overlay.status_label.text())
+
+        vapp._source_gen[id(active)] = 1
+        vapp._on_source_switched(active, 1, "peer:2", True, "已切换画面源：", "")
+        self.assertIn("小明", vapp.panel._status_bar_label.text())
+        self.assertNotIn("peer:2", vapp.panel._status_bar_label.text())
+
+    def test_hotkey_rebind_validation_and_conflict_badge(self) -> None:
+        vapp = self._make_viewer_app(addr_override="127.0.0.1:5799")
+        # Invalid hotkey string -> rejected, input reverts to previous default
+        vapp._on_hotkey_changed("toggle_overlay", "JustAKey")
+        self.assertEqual(vapp.panel._hotkey_inputs["toggle_overlay"].text(), "Ctrl+Alt+O")
+        self.assertIn("无效", vapp.panel._status_bar_label.text())
+
+        # Valid hotkey string -> accepted and updated in panel & controller
+        vapp._on_hotkey_changed("toggle_overlay", "ctrl+shift+o")
+        self.assertEqual(vapp.panel._hotkey_inputs["toggle_overlay"].text(), "Ctrl+Shift+O")
+        self.assertEqual(vapp.controller.hotkey_bindings.get("toggle_overlay"), "Ctrl+Shift+O")
+
+        # Conflict reporting shows conflict badge only for the conflicting action
+        vapp.panel.set_hotkey_conflicts(["Ctrl+Shift+O"])
+        self.assertFalse(vapp.panel._hotkey_conflict_badges["toggle_overlay"].isHidden())
+        self.assertTrue(vapp.panel._hotkey_conflict_badges["toggle_panel"].isHidden())
+
+        # Reset restores default binding
+        vapp._on_hotkeys_reset()
+        self.assertEqual(vapp.panel._hotkey_inputs["toggle_overlay"].text(), "Ctrl+Alt+O")
+        self.assertEqual(vapp.controller.hotkey_bindings, {})
 
 
 if __name__ == "__main__":
