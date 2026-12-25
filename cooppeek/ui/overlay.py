@@ -23,6 +23,7 @@ from cooppeek.core.logging import get_logger
 from cooppeek.media.capture import FrameBGR
 from cooppeek.ui import tokens as T
 from cooppeek.ui.widgets import PillBadge, VideoCanvas, plain_label
+from cooppeek.viewer.controller import WIDTH_MAX, WIDTH_MIN, fit_display_width
 
 #: 贴边余量（px）
 EDGE_MARGIN = 12
@@ -32,6 +33,43 @@ NUDGE_STEP = 24
 SCREEN_H_RESERVE = 80
 #: 绘制失败节流窗口（ui-012）
 DRAW_FAIL_WARN_INTERVAL_S = 10.0
+#: 左右边缘拖拽缩放命中宽度（px）
+RESIZE_BORDER = 8
+
+#: 合法四角贴靠预设
+CORNER_PRESETS = ("top_left", "top_right", "bottom_left", "bottom_right")
+
+
+def clamp_overlay_pos(
+    pos: tuple[int, int],
+    size: tuple[int, int],
+    screen_rects: list[tuple[int, int, int, int]],
+    primary_rect: tuple[int, int, int, int] | None,
+) -> tuple[int, int] | None:
+    """将保存的悬浮窗坐标钳制到可用显示器内；若原显示器已断开则回落至主屏。"""
+    px, py = int(pos[0]), int(pos[1])
+    w = max(1, int(size[0]))
+    h = max(1, int(size[1]))
+
+    target: tuple[int, int, int, int] | None = None
+    for rx, ry, rw, rh in screen_rects:
+        if rw > 0 and rh > 0 and rx <= px < rx + rw and ry <= py < ry + rh:
+            target = (rx, ry, rw, rh)
+            break
+
+    if target is None:
+        if primary_rect is not None and primary_rect[2] > 0 and primary_rect[3] > 0:
+            target = primary_rect
+        elif screen_rects:
+            target = screen_rects[0]
+        else:
+            return None
+
+    tx, ty, tw, th = target
+    max_x = max(tx, tx + tw - w)
+    max_y = max(ty, ty + th - h)
+    return max(tx, min(px, max_x)), max(ty, min(py, max_y))
+
 
 _GWL_EXSTYLE = -20
 _WS_EX_TRANSPARENT = 0x00000020
@@ -69,6 +107,9 @@ class OverlayWindow(QWidget):
         on_toggle_panel: Callable[[], None] | None = None,
         on_next_source: Callable[[], None] | None = None,
         on_toggle_click_through: Callable[[], None] | None = None,
+        on_position_changed: Callable[[int, int], None] | None = None,
+        on_width_resized: Callable[[int], None] | None = None,
+        on_toggle_visible: Callable[[], None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -79,9 +120,14 @@ class OverlayWindow(QWidget):
             | Qt.WindowType.WindowDoesNotAcceptFocus
         )
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setMouseTracking(True)
         self.setStyleSheet(
             f"OverlayWindow {{ background-color: {T.BG_DEEP}; border: 1px solid {T.BORDER_SUBTLE}; }}"
         )
+
+        self._on_position_changed = on_position_changed
+        self._on_width_resized = on_width_resized
+        self._on_toggle_visible = on_toggle_visible
 
         self._display_width = 480
         self._alpha = 0.9
@@ -89,6 +135,12 @@ class OverlayWindow(QWidget):
         self._user_moved = False
         self._drag_origin: QPoint | None = None
         self._drag_win_pos: QPoint | None = None
+        self._drag_moved = False
+        self._resize_edge: str = ""
+        self._resize_origin: QPoint | None = None
+        self._resize_start_width = 480
+        self._resize_start_right = 0
+        self._resize_start_height = 0
 
         self._draw_fails = 0
         self._draw_fail_warn_at = 0.0
@@ -111,11 +163,13 @@ class OverlayWindow(QWidget):
 
         self.canvas = VideoCanvas(placeholder=title, keep_aspect=False, rounded=False, parent=self)
         self.canvas.setMinimumSize(160, 90)
+        self.canvas.setMouseTracking(True)
         root.addWidget(self.canvas, 1)
 
         # 底部紧凑 HUD 状态条（1px 顶边框 + 上下各 4px 边距 + 28px 快捷按钮 = 37px，防裁剪）
         self.hud_bar = QFrame(self)
         self.hud_bar.setObjectName("overlay-hud")
+        self.hud_bar.setMouseTracking(True)
         self.hud_bar.setFixedHeight(max(37, T.MIN_TARGET_SIZE + 13))
         self.hud_bar.setStyleSheet(
             f"QFrame#overlay-hud {{ background-color: {T.BG_DEEP}; border-top: 1px solid {T.DIVIDER}; "
@@ -135,6 +189,12 @@ class OverlayWindow(QWidget):
         self.codec_badge = PillBadge("—", tone="neutral", parent=self.hud_bar)
         hud_lay.addWidget(self.codec_badge)
 
+        self.lock_badge = PillBadge("穿透锁定", tone="accent", parent=self.hud_bar)
+        self.lock_badge.setToolTip("鼠标穿透已开启，按快捷键或通过控制面板关闭以拖拽/缩放")
+        self.lock_badge.setAccessibleName("鼠标穿透已锁定")
+        self.lock_badge.setVisible(self._click_through)
+        hud_lay.addWidget(self.lock_badge)
+
         # 非穿透模式下悬停才浮现的快捷工具条
         self._quick_box = QWidget(self.hud_bar)
         self._quick_box.setObjectName("overlay-quick-box")
@@ -148,6 +208,7 @@ class OverlayWindow(QWidget):
             ("切源", on_next_source),
             ("面板", on_toggle_panel),
             ("穿透", on_toggle_click_through),
+            ("隐藏", on_toggle_visible),
         ):
             if cb is None:
                 continue
@@ -168,7 +229,7 @@ class OverlayWindow(QWidget):
     # ------------------------- 外观参数 -------------------------
 
     def set_display_width(self, value: int) -> None:
-        self._display_width = max(160, int(value))
+        self._display_width = max(WIDTH_MIN, min(WIDTH_MAX, int(value)))
         self._invalidate_geometry_cache()
         self.setMinimumWidth(self._display_width)
 
@@ -186,10 +247,18 @@ class OverlayWindow(QWidget):
         """切换鼠标穿透：重建 HWND 后显式恢复窗口位置，防止跳回原点。"""
         flag = bool(enabled)
         if flag == self._click_through:
+            self.lock_badge.setVisible(flag)
             return
         self._click_through = flag
+        self.lock_badge.setVisible(flag)
         if flag:
             self._quick_box.setVisible(False)
+            self._drag_origin = None
+            self._drag_win_pos = None
+            self._drag_moved = False
+            self._resize_edge = ""
+            self._resize_origin = None
+            self.unsetCursor()
             self._sync_hud_compact_visibility()
         was_visible = self.isVisible()
         pos = self.pos()
@@ -202,12 +271,91 @@ class OverlayWindow(QWidget):
     def click_through(self) -> bool:
         return self._click_through
 
+    def _emit_position_changed(self, x: int, y: int) -> None:
+        if self._on_position_changed is not None:
+            try:
+                self._on_position_changed(int(x), int(y))
+            except Exception:
+                get_logger().debug("悬浮窗位置变更回调异常", exc_info=True)
+
+    def _emit_width_resized(self, width: int) -> None:
+        if self._on_width_resized is not None:
+            try:
+                self._on_width_resized(int(width))
+            except Exception:
+                get_logger().debug("悬浮窗宽度变更回调异常", exc_info=True)
+
     def reset_position(self) -> None:
         """清除用户拖拽锁并贴回右上角。"""
         self._user_moved = False
         self._last_pos_size = None
         self._invalidate_geometry_cache()
         self.position_top_right()
+
+    def position_corner(self, corner: str) -> QPoint | None:
+        """将悬浮窗快速贴靠到屏幕四角之一（top_left / top_right / bottom_left / bottom_right）。"""
+        if corner not in CORNER_PRESETS:
+            return None
+        geo = self._cached_screen_geometry()
+        if geo is None:
+            return None
+        w = max(self.width(), self._display_width, self.hud_bar.sizeHint().width())
+        h = max(self.height(), self.hud_bar.height() + 90)
+        if corner in ("top_left", "bottom_left"):
+            x = geo.left() + EDGE_MARGIN
+        else:
+            x = geo.right() - w - EDGE_MARGIN
+        if corner in ("top_left", "top_right"):
+            y = geo.top() + EDGE_MARGIN
+        else:
+            y = geo.bottom() - h - EDGE_MARGIN
+        min_x = geo.left()
+        max_x = max(min_x, geo.right() - w + 1)
+        min_y = geo.top()
+        max_y = max(min_y, geo.bottom() - h + 1)
+        target = QPoint(max(min_x, min(int(x), max_x)), max(min_y, min(int(y), max_y)))
+        self._internal_positioning = True
+        try:
+            self.move(target)
+        finally:
+            self._internal_positioning = False
+        self._user_moved = True
+        self._cached_screen_pos = self.pos()
+        self._last_pos_size = None
+        self._emit_position_changed(target.x(), target.y())
+        return target
+
+    def restore_position(self, x: int, y: int) -> QPoint | None:
+        """按已保存坐标恢复悬浮窗位置，并钳制到当前可用显示器范围内；无可用屏时回退右上角。"""
+        screens = QGuiApplication.screens()
+        screen_rects = [
+            (g.left(), g.top(), g.width(), g.height())
+            for s in screens
+            if (g := s.availableGeometry()).width() > 0 and g.height() > 0
+        ]
+        primary = QGuiApplication.primaryScreen()
+        primary_rect: tuple[int, int, int, int] | None = None
+        if primary is not None:
+            pg = primary.availableGeometry()
+            if pg.width() > 0 and pg.height() > 0:
+                primary_rect = (pg.left(), pg.top(), pg.width(), pg.height())
+
+        w = max(self.width(), self._display_width, self.hud_bar.sizeHint().width())
+        h = max(self.height(), self.hud_bar.height() + 90)
+        clamped = clamp_overlay_pos((int(x), int(y)), (w, h), screen_rects, primary_rect)
+        if clamped is None:
+            self.position_top_right()
+            return None
+        target = QPoint(clamped[0], clamped[1])
+        self._internal_positioning = True
+        try:
+            self.move(target)
+        finally:
+            self._internal_positioning = False
+        self._user_moved = True
+        self._last_pos_size = None
+        self._invalidate_geometry_cache()
+        return target
 
     def nudge_position(self, dx: int, dy: int) -> QPoint:
         """按方向步进微调悬浮窗位置（供无鼠标/键盘控制使用），并锁定用户位置防止新帧重置。"""
@@ -229,6 +377,7 @@ class OverlayWindow(QWidget):
         self._user_moved = True
         self._last_pos_size = None
         self._invalidate_geometry_cache()
+        self._emit_position_changed(target.x(), target.y())
         return target
 
     # ------------------------- 多屏与限高 -------------------------
@@ -416,19 +565,75 @@ class OverlayWindow(QWidget):
             self._sync_hud_compact_visibility()
         super().enterEvent(event)
 
+    def _hit_test_resize_edge(self, local_pos: QPoint) -> str:
+        if self._click_through:
+            return ""
+        x = local_pos.x()
+        if x <= RESIZE_BORDER:
+            return "left"
+        if x >= max(0, self.width() - RESIZE_BORDER):
+            return "right"
+        return ""
+
+    def _apply_edge_resize(self, new_width: int, edge: str) -> None:
+        geo = self._cached_screen_geometry()
+        screen_w = geo.width() if geo is not None else None
+        clamped_w = fit_display_width(screen_w, new_width)
+        hud_h = self.hud_bar.height()
+        img = self.canvas.current_image()
+        if img is not None and img.width() > 0 and img.height() > 0:
+            canvas_h = max(90, int(round(img.height() * clamped_w / float(img.width()))))
+        else:
+            prev_w = max(1, self._resize_start_width)
+            prev_ch = max(90, self._resize_start_height - hud_h)
+            canvas_h = max(90, int(round(prev_ch * clamped_w / float(prev_w))))
+        max_h = self.float_max_height()
+        target_h = min(max_h, canvas_h + hud_h)
+
+        self.set_display_width(clamped_w)
+        self.resize(clamped_w, target_h)
+        if edge == "left":
+            new_x = self._resize_start_right - self.width()
+            self.move(int(new_x), self.y())
+            self._user_moved = True
+
     def leaveEvent(self, event: object) -> None:
         self._quick_box.setVisible(False)
         self._sync_hud_compact_visibility()
+        if not self._resize_edge:
+            self.unsetCursor()
         super().leaveEvent(event)  # type: ignore[arg-type]
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if not self._click_through and event.button() == Qt.MouseButton.LeftButton:
-            self._drag_origin = event.globalPosition().toPoint()
-            self._drag_win_pos = self.pos()
+            edge = self._hit_test_resize_edge(event.position().toPoint())
+            if edge:
+                self._resize_edge = edge
+                self._resize_origin = event.globalPosition().toPoint()
+                self._resize_start_width = self._display_width
+                self._resize_start_right = self.x() + self.width()
+                self._resize_start_height = max(self.height(), self.hud_bar.height() + 90)
+                self._drag_origin = None
+                self._drag_win_pos = None
+                self._drag_moved = False
+                self.setCursor(Qt.CursorShape.SizeHorCursor)
+            else:
+                self._resize_edge = ""
+                self._resize_origin = None
+                self._drag_origin = event.globalPosition().toPoint()
+                self._drag_win_pos = self.pos()
+                self._drag_moved = False
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
-        if (
+        if not self._click_through and self._resize_edge and self._resize_origin is not None:
+            dx = event.globalPosition().toPoint().x() - self._resize_origin.x()
+            if self._resize_edge == "right":
+                want_w = self._resize_start_width + dx
+            else:
+                want_w = self._resize_start_width - dx
+            self._apply_edge_resize(want_w, self._resize_edge)
+        elif (
             not self._click_through
             and self._drag_origin is not None
             and self._drag_win_pos is not None
@@ -436,9 +641,29 @@ class OverlayWindow(QWidget):
             delta = event.globalPosition().toPoint() - self._drag_origin
             self.move(self._drag_win_pos + delta)
             self._user_moved = True
+            self._drag_moved = True
+        elif not self._click_through:
+            if self._hit_test_resize_edge(event.position().toPoint()):
+                self.setCursor(Qt.CursorShape.SizeHorCursor)
+            else:
+                self.unsetCursor()
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        was_resizing = bool(self._resize_edge)
+        resize_edge = self._resize_edge
+        was_dragged = self._drag_moved
+        self._resize_edge = ""
+        self._resize_origin = None
         self._drag_origin = None
         self._drag_win_pos = None
+        self._drag_moved = False
+        if not self._click_through and not self._hit_test_resize_edge(event.position().toPoint()):
+            self.unsetCursor()
+        if was_resizing:
+            self._emit_width_resized(self._display_width)
+            if resize_edge == "left":
+                self._emit_position_changed(self.x(), self.y())
+        elif was_dragged:
+            self._emit_position_changed(self.x(), self.y())
         super().mouseReleaseEvent(event)
