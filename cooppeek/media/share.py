@@ -175,6 +175,8 @@ class ScreenShareSession:
             owned=self._cap_owned,
             name=self._name,
             none_rebuild_s=5.0,
+            none_rebuild_requires_dead=True,
+            none_warn_s=30.0,
             sleep_on_none=min(0.01, 1.0 / self._fps),
         )
         self._src = src
