@@ -22,7 +22,7 @@ from cooppeek.core.constants import (
     PROTOCOL_VERSION,
     VIDEO_FLAG_KEY,
 )
-from cooppeek.host.client import ClientInfo, client_sender_loop
+from cooppeek.host.client import FEEDBACK_MIN_INTERVAL_S, ClientInfo, client_sender_loop
 from cooppeek.host.runtime import HostRuntime
 from cooppeek.host.server import (
     _accept_loop,
@@ -30,8 +30,10 @@ from cooppeek.host.server import (
     _demand_tick,
     _dispatch_ctrl,
     _encode_loop,
+    _forward_feedback_to_peer,
     _perf_tick,
     _send_loop,
+    _worst_local_feedback,
     bind_listener,
     detect_lan_ipv4,
     handle_client,
@@ -1392,6 +1394,325 @@ class TestLocalDemandGating(unittest.TestCase):
                 th.join(timeout=1.0)
                 self.assertFalse(th.is_alive())
             self.assertLess(time.monotonic() - t_stop, 1.0)
+
+
+class _DummyVideoEncoder:
+    """记录 ABR set_bitrate 调用的轻量编码器桩。"""
+
+    def __init__(self, initial_bps: int = 2_500_000) -> None:
+        self.available = True
+        self.bitrate = initial_bps
+        self.calls: list[int] = []
+
+    def set_bitrate(self, bps: int) -> bool:
+        self.calls.append(bps)
+        if bps == self.bitrate:
+            return False
+        self.bitrate = bps
+        return True
+
+
+class TestAbrFeedbackQuorumAndRateLimit(unittest.TestCase):
+    def _make_runtime(self) -> HostRuntime:
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["host"]["auth"]["enabled"] = False
+        cfg["host"]["perf"]["adaptive"] = True
+        cfg["host"]["fps"] = 30
+        cfg["host"]["jpeg_quality"] = 80
+        cfg["host"]["scale"] = 1.0
+        cfg["host"]["codec"]["bitrate_kbps"] = 2500
+        rt = HostRuntime(cfg, accounts=None)
+        self.addCleanup(rt.shutdown)
+        with rt.slot_lock:
+            rt.slot["scale"] = 1.0
+            rt.slot["fps"] = 30
+            rt.slot["quality"] = 80
+            rt.slot["bitrate"] = 2_500_000
+        return rt
+
+    def _add_client(
+        self,
+        rt: HostRuntime,
+        port: int,
+        *,
+        username: str,
+        watch_source: str = "local",
+    ) -> tuple[socket.socket, ClientInfo]:
+        s_srv, s_cli = socket.socketpair()
+        self.addCleanup(s_srv.close)
+        self.addCleanup(s_cli.close)
+        info = ClientInfo(("127.0.0.1", port), username=username)
+        info.watch_source = watch_source
+        with rt.clients_lock:
+            rt.clients[s_srv] = info
+        return s_srv, info
+
+    def test_feedback_rate_limit_drops_excess_messages_in_dispatch_ctrl(self) -> None:
+        rt = self._make_runtime()
+        s1, info1 = self._add_client(rt, 7101, username="forger")
+
+        clock = [1000.0]
+        healthy_msg = {
+            "action": Act.FEEDBACK.value,
+            "fps": 30.0,
+            "src_fps": 30.0,
+            "backlog_ms": 10.0,
+            "drop_pct": 0.0,
+            "decode_ms": 5.0,
+        }
+        forged_msg = {
+            "action": Act.FEEDBACK.value,
+            "fps": 5.0,
+            "src_fps": 60.0,
+            "backlog_ms": 5000.0,
+            "drop_pct": 50.0,
+            "decode_ms": 200.0,
+        }
+        with patch("cooppeek.host.client.time.monotonic", side_effect=lambda: clock[0]):
+            _dispatch_ctrl(s1, info1, rt, healthy_msg, info1.addr, {})
+            fb1, _at1 = info1.latest_feedback()
+            self.assertIsNotNone(fb1)
+            assert fb1 is not None
+            self.assertEqual(fb1.backlog_ms, 10.0)
+
+            # 间隔不足 FEEDBACK_MIN_INTERVAL_S 时直接丢弃，不覆盖前一条反馈
+            clock[0] += FEEDBACK_MIN_INTERVAL_S * 0.5
+            _dispatch_ctrl(s1, info1, rt, forged_msg, info1.addr, {})
+            fb2, _at2 = info1.latest_feedback()
+            self.assertIsNotNone(fb2)
+            assert fb2 is not None
+            self.assertEqual(fb2.backlog_ms, 10.0)
+
+            # 超过最小间隔后恢复受理
+            clock[0] += FEEDBACK_MIN_INTERVAL_S
+            _dispatch_ctrl(s1, info1, rt, forged_msg, info1.addr, {})
+            fb3, _at3 = info1.latest_feedback()
+            self.assertIsNotNone(fb3)
+            assert fb3 is not None
+            self.assertEqual(fb3.backlog_ms, 5000.0)
+
+    def test_two_local_viewers_one_forged_stuck_does_not_degrade_shared_stream(self) -> None:
+        rt = self._make_runtime()
+        enc = _DummyVideoEncoder(2_500_000)
+        with rt.codec_lock:
+            rt.video_encoder = enc  # type: ignore[assignment]
+            rt.target_bitrate = 2_500_000
+
+        s_ok, info_ok = self._add_client(rt, 7201, username="healthy_viewer", watch_source="local")
+        s_bad, info_bad = self._add_client(rt, 7202, username="forger_viewer", watch_source="local")
+
+        healthy_fb = {
+            "action": Act.FEEDBACK.value,
+            "fps": 30.0,
+            "src_fps": 30.0,
+            "backlog_ms": 10.0,
+            "drop_pct": 0.0,
+            "decode_ms": 5.0,
+        }
+        forged_fb = {
+            "action": Act.FEEDBACK.value,
+            "fps": 5.0,
+            "src_fps": 60.0,
+            "backlog_ms": 5000.0,
+            "drop_pct": 50.0,
+            "decode_ms": 200.0,
+        }
+        _dispatch_ctrl(s_ok, info_ok, rt, healthy_fb, info_ok.addr, {})
+        _dispatch_ctrl(s_bad, info_bad, rt, forged_fb, info_bad.addr, {})
+
+        params = PipelineParams.from_config(rt.cfg)
+        for _ in range(5):
+            _perf_tick(rt, params)
+
+        with rt.slot_lock:
+            self.assertEqual(float(rt.slot["scale"]), 1.0)
+            self.assertEqual(int(rt.slot["fps"]), 30)
+            self.assertEqual(int(rt.slot["quality"]), 80)
+            self.assertEqual(int(rt.slot["bitrate"]), 2_500_000)
+        self.assertEqual(enc.calls, [])
+        self.assertEqual(rt.target_bitrate, 2_500_000)
+
+    def test_single_stuck_local_viewer_still_triggers_step_down(self) -> None:
+        rt = self._make_runtime()
+        enc = _DummyVideoEncoder(2_500_000)
+        with rt.codec_lock:
+            rt.video_encoder = enc  # type: ignore[assignment]
+            rt.target_bitrate = 2_500_000
+
+        s_only, info_only = self._add_client(rt, 7301, username="solo_viewer", watch_source="local")
+        _dispatch_ctrl(
+            s_only,
+            info_only,
+            rt,
+            {
+                "action": Act.FEEDBACK.value,
+                "fps": 18.0,
+                "src_fps": 30.0,
+                "backlog_ms": 1500.0,
+                "drop_pct": 15.0,
+                "decode_ms": 6.0,
+            },
+            info_only.addr,
+            {},
+        )
+
+        params = PipelineParams.from_config(rt.cfg)
+        _perf_tick(rt, params)
+
+        self.assertEqual(len(enc.calls), 1)
+        self.assertLess(enc.bitrate, 2_500_000)
+        self.assertLess(rt.target_bitrate, 2_500_000)
+
+    def test_local_quorum_majority_stuck_and_decode_bound_median_resists_outlier(self) -> None:
+        rt = self._make_runtime()
+        enc = _DummyVideoEncoder(2_500_000)
+        with rt.codec_lock:
+            rt.video_encoder = enc  # type: ignore[assignment]
+            rt.target_bitrate = 2_500_000
+
+        _, v1 = self._add_client(rt, 7401, username="v1", watch_source="local")
+        _, v2 = self._add_client(rt, 7402, username="v2", watch_source="local")
+        _, v3 = self._add_client(rt, 7403, username="v3", watch_source="local")
+        now = time.monotonic()
+        # 2 名观众网络卡顿（非解码受限），1 名异常观众伪造超高 decode_ms：应降码率而非拉低全员分辨率
+        v1.note_feedback(
+            QualityFeedback(fps=20.0, src_fps=30.0, backlog_ms=1200.0, drop_pct=10.0, decode_ms=5.0),
+            now=now,
+        )
+        v2.note_feedback(
+            QualityFeedback(fps=20.0, src_fps=30.0, backlog_ms=1400.0, drop_pct=12.0, decode_ms=6.0),
+            now=now,
+        )
+        v3.note_feedback(
+            QualityFeedback(fps=5.0, src_fps=60.0, backlog_ms=5000.0, drop_pct=50.0, decode_ms=200.0),
+            now=now,
+        )
+
+        params = PipelineParams.from_config(rt.cfg)
+        _perf_tick(rt, params)
+        self.assertEqual(float(rt.slot["scale"]), 1.0)
+        self.assertEqual(len(enc.calls), 1)
+        self.assertLess(enc.bitrate, 2_500_000)
+
+        # 当多数派（2/3）均报告解码受限时，才优先降低分辨率
+        v2.note_feedback(
+            QualityFeedback(fps=15.0, src_fps=30.0, backlog_ms=1400.0, drop_pct=12.0, decode_ms=45.0),
+            now=now,
+        )
+        _perf_tick(rt, params)
+        self.assertLess(float(rt.slot["scale"]), 1.0)
+
+    def test_watch_switch_and_unshare_clear_stale_feedback(self) -> None:
+        rt = self._make_runtime()
+        s_sharer, info_sharer = self._add_client(rt, 7501, username="sharer", watch_source="local")
+        s_viewer, info_viewer = self._add_client(rt, 7502, username="viewer", watch_source="local")
+        with patch.object(rt, "broadcast_room_state", return_value=None):
+            share_id = rt.register_sharer(info_sharer)
+
+        # 切换到 peer:1 并写入卡顿反馈
+        _dispatch_ctrl(s_viewer, info_viewer, rt, {"action": Act.WATCH.value, "source": share_id}, info_viewer.addr, {})
+        self.assertEqual(info_viewer.watch_source, share_id)
+        info_viewer.note_feedback(
+            QualityFeedback(fps=5.0, src_fps=30.0, backlog_ms=3000.0, drop_pct=30.0, decode_ms=10.0),
+            now=time.monotonic(),
+        )
+        self.assertIsNotNone(info_viewer.latest_feedback()[0])
+
+        # 通过 Act.WATCH 切回 local 时必须清空旧源反馈，避免污染 local 仲裁
+        _dispatch_ctrl(s_viewer, info_viewer, rt, {"action": Act.WATCH.value, "source": "local"}, info_viewer.addr, {})
+        self.assertEqual(info_viewer.watch_source, "local")
+        self.assertEqual(info_viewer.latest_feedback(), (None, 0.0))
+        fb_local, count_local = _worst_local_feedback(rt)
+        self.assertIsNone(fb_local)
+        self.assertEqual(count_local, 0)
+
+        # 共享者下线将观众自动切回 local 时，同样清空旧源反馈
+        info_viewer.watch_source = share_id
+        info_viewer.note_feedback(
+            QualityFeedback(fps=5.0, src_fps=30.0, backlog_ms=3000.0, drop_pct=30.0, decode_ms=10.0),
+            now=time.monotonic(),
+        )
+        with patch.object(rt, "broadcast_room_state", return_value=None):
+            self.assertTrue(rt.unregister_sharer(info_sharer))
+        self.assertEqual(info_viewer.watch_source, "local")
+        self.assertEqual(info_viewer.latest_feedback(), (None, 0.0))
+
+    def test_peer_feedback_quorum_blocks_single_forger_and_throttles_forwarding(self) -> None:
+        rt = self._make_runtime()
+        _s_sharer, info_sharer = self._add_client(rt, 7601, username="sharer", watch_source="local")
+        with patch.object(rt, "broadcast_room_state", return_value=None):
+            share_id = rt.register_sharer(info_sharer)
+
+        s_ok, info_ok = self._add_client(rt, 7602, username="healthy_viewer", watch_source=share_id)
+        s_bad, info_bad = self._add_client(rt, 7603, username="forger_viewer", watch_source=share_id)
+
+        sharer_ctrls: list[dict] = []
+        clock = [2000.0]
+        healthy_fb = {
+            "action": Act.FEEDBACK.value,
+            "fps": 30.0,
+            "src_fps": 30.0,
+            "backlog_ms": 10.0,
+            "drop_pct": 0.0,
+            "decode_ms": 5.0,
+        }
+        forged_fb = {
+            "action": Act.FEEDBACK.value,
+            "fps": 5.0,
+            "src_fps": 60.0,
+            "backlog_ms": 5000.0,
+            "drop_pct": 50.0,
+            "decode_ms": 200.0,
+        }
+        with (
+            patch.object(info_sharer, "send_ctrl", side_effect=lambda _s, o, **_kw: sharer_ctrls.append(o)),
+            patch("cooppeek.host.client.time.monotonic", side_effect=lambda: clock[0]),
+            patch("cooppeek.host.server.time.monotonic", side_effect=lambda: clock[0]),
+        ):
+            # 1) 2 名订阅者中仅 1 名伪造卡顿，不得向 peer:1 转发 FB_ADJUST
+            _dispatch_ctrl(s_ok, info_ok, rt, healthy_fb, info_ok.addr, {})
+            _dispatch_ctrl(s_bad, info_bad, rt, forged_fb, info_bad.addr, {})
+            self.assertEqual([m for m in sharer_ctrls if m.get("action") == Act.FB_ADJUST.value], [])
+
+            # 2) 另一名订阅者也进入卡顿（2/2 多数派），立即允许转发 FB_ADJUST（未被前一次拒绝消耗冷却）
+            clock[0] += 1.5
+            _dispatch_ctrl(
+                s_ok,
+                info_ok,
+                rt,
+                {
+                    "action": Act.FEEDBACK.value,
+                    "fps": 12.0,
+                    "src_fps": 30.0,
+                    "backlog_ms": 1200.0,
+                    "drop_pct": 12.0,
+                    "decode_ms": 6.0,
+                },
+                info_ok.addr,
+                {},
+            )
+            adjusts = [m for m in sharer_ctrls if m.get("action") == Act.FB_ADJUST.value]
+            self.assertEqual(len(adjusts), 1)
+
+            # 3) 冷却窗口内同一观众或另一观众再次上报均被限流，不会反复重置共享者恢复计时器
+            clock[0] += 1.1
+            _dispatch_ctrl(s_bad, info_bad, rt, forged_fb, info_bad.addr, {})
+            self.assertEqual(len([m for m in sharer_ctrls if m.get("action") == Act.FB_ADJUST.value]), 1)
+
+            # 4) 仅剩 1 名订阅者时，冷却过后正常允许转发（单人多数派 1/1）
+            with rt.clients_lock:
+                rt.clients.pop(s_ok, None)
+            clock[0] += 3.0
+            sent = _forward_feedback_to_peer(
+                rt,
+                share_id,
+                QualityFeedback(backlog_ms=1500.0, drop_pct=15.0),
+                info_bad.addr,
+                sender=info_bad,
+                now_mono=clock[0],
+            )
+            self.assertTrue(sent)
+            self.assertEqual(len([m for m in sharer_ctrls if m.get("action") == Act.FB_ADJUST.value]), 2)
 
 
 if __name__ == "__main__":

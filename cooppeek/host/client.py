@@ -20,6 +20,10 @@ _RATE_KEEP_S = 3.5
 SEND_MS_WINDOW_S = 3.0
 #: 单连接控制消息 FIFO 队列上限，防止彻底卡死的对端导致内存无限增长。
 _CTRL_QUEUE_MAX = 64
+#: 单个观看端 FEEDBACK 最小受理间隔（秒），防止高频伪造反馈洪泛（正常客户端默认 3 秒上报一次）。
+FEEDBACK_MIN_INTERVAL_S = 1.0
+#: 单个观看端触发队友流 FB_ADJUST 转发的最小间隔（秒），防止单人反复重置共享者码率恢复计时器。
+PEER_FB_MIN_INTERVAL_S = 2.0
 
 
 class ClientInfo:
@@ -73,6 +77,10 @@ class ClientInfo:
         self._ctrl_btimes: deque[float] = deque()
         self._ctrl_bdropped = 0
         self._ctrl_bwarn_at = 0.0
+        self._fb_last_at = 0.0
+        self._fb_dropped = 0
+        self._fb_warn_at = 0.0
+        self._peer_fb_at = 0.0
 
     @property
     def member_id(self) -> str:
@@ -130,11 +138,60 @@ class ClientInfo:
         self._ctrl_btimes.append(cur)
         return True
 
+    def allow_feedback(
+        self,
+        now: float | None = None,
+        min_interval: float = FEEDBACK_MIN_INTERVAL_S,
+    ) -> bool:
+        """限制单客户端 FEEDBACK 上报频率，拦截高频伪造反馈洪泛。"""
+        cur = time.monotonic() if now is None else now
+        interval = max(0.0, float(min_interval))
+        with self._lock:
+            if self._fb_last_at > 0.0 and (cur - self._fb_last_at) < interval:
+                self._fb_dropped += 1
+                warn_dropped = 0
+                if cur - self._fb_warn_at >= 10.0:
+                    self._fb_warn_at = cur
+                    warn_dropped = self._fb_dropped
+                should_warn = warn_dropped > 0
+            else:
+                self._fb_last_at = cur
+                return True
+        if should_warn:
+            get_logger().warning(
+                "客户端 %s 反馈消息过于频繁（已丢弃 %d 条 feedback）",
+                self.addr,
+                warn_dropped,
+            )
+        return False
+
+    def allow_peer_fb_forward(
+        self,
+        now: float | None = None,
+        min_interval: float = PEER_FB_MIN_INTERVAL_S,
+    ) -> bool:
+        """限制单客户端触发队友流 FB_ADJUST 转发的频率，防反复重置共享者恢复计时器。"""
+        cur = time.monotonic() if now is None else now
+        interval = max(0.0, float(min_interval))
+        with self._lock:
+            if self._peer_fb_at > 0.0 and (cur - self._peer_fb_at) < interval:
+                return False
+            self._peer_fb_at = cur
+            return True
+
     def note_feedback(self, fb: QualityFeedback, now: float | None = None) -> None:
-        self._fb_pair = (fb, time.monotonic() if now is None else now)
+        cur = time.monotonic() if now is None else now
+        with self._lock:
+            self._fb_pair = (fb, cur)
+
+    def clear_feedback(self) -> None:
+        """切换画面源时清空旧源的体验反馈，防止陈旧报告计入新源的多数派仲裁。"""
+        with self._lock:
+            self._fb_pair = (None, 0.0)
 
     def latest_feedback(self) -> tuple[QualityFeedback | None, float]:
-        return self._fb_pair
+        with self._lock:
+            return self._fb_pair
 
     def note_rx(self, now: float | None = None) -> None:
         self.last_rx_at = time.monotonic() if now is None else now

@@ -527,6 +527,7 @@ class HostRuntime:
                 if other.watch_source == share_id:
                     other.watch_source = "local"
                     other.need_key = True
+                    other.clear_feedback()
         with self._peer_key_lock:
             self._peer_key_at.pop(share_id, None)
         with self._peer_fb_lock:
