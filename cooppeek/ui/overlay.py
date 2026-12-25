@@ -166,11 +166,13 @@ class OverlayWindow(QWidget):
         self.canvas.setMouseTracking(True)
         root.addWidget(self.canvas, 1)
 
-        # 底部紧凑 HUD 状态条（1px 顶边框 + 上下各 4px 边距 + 28px 快捷按钮 = 37px，防裁剪）
+        # 底部紧凑 HUD 状态条（随字体缩放自适应高度，保留最小高度防裁剪）
         self.hud_bar = QFrame(self)
         self.hud_bar.setObjectName("overlay-hud")
         self.hud_bar.setMouseTracking(True)
-        self.hud_bar.setFixedHeight(max(37, T.MIN_TARGET_SIZE + 13))
+        min_hud_h = max(37, T.MIN_TARGET_SIZE + 13)
+        self.hud_bar.setMinimumHeight(min_hud_h)
+        self.hud_bar.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
         self.hud_bar.setStyleSheet(
             f"QFrame#overlay-hud {{ background-color: {T.BG_DEEP}; border-top: 1px solid {T.DIVIDER}; "
             "border-left: none; border-right: none; border-bottom: none; }"
@@ -182,7 +184,7 @@ class OverlayWindow(QWidget):
         self.status_label = plain_label("—", self.hud_bar, role="mono")
         self.status_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.status_label.setStyleSheet(
-            f"color: {T.FG_PRIMARY}; font-size: {T.FS_SMALL}px; border: none; background: transparent;"
+            f"color: {T.FG_PRIMARY}; border: none; background: transparent;"
         )
         hud_lay.addWidget(self.status_label, 1)
 
@@ -222,6 +224,11 @@ class OverlayWindow(QWidget):
         hud_lay.addWidget(self._quick_box)
 
         root.addWidget(self.hud_bar)
+        self.status_label.ensurePolished()
+        self.hud_bar.ensurePolished()
+        hud_min_h = max(min_hud_h, self.hud_bar.sizeHint().height())
+        self.hud_bar.setMinimumHeight(hud_min_h)
+        self.hud_bar.resize(self.hud_bar.width(), hud_min_h)
 
         self.set_display_width(self._display_width)
         self.set_alpha(self._alpha)
@@ -457,7 +464,11 @@ class OverlayWindow(QWidget):
             if w <= 0 or h <= 0:
                 return False
 
-            hud_h = self.hud_bar.height()
+            hud_h = max(
+                self.hud_bar.height(),
+                self.hud_bar.sizeHint().height(),
+                self.hud_bar.minimumHeight(),
+            )
             cur_pos = self.pos()
             if self._cached_screen_pos is not None and self._cached_screen_pos != cur_pos:
                 self._invalidate_geometry_cache()

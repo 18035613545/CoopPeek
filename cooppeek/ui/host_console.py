@@ -12,8 +12,9 @@ from collections.abc import Callable, Sequence
 from typing import Any, cast
 
 from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QCloseEvent, QGuiApplication
+from PySide6.QtGui import QCloseEvent, QGuiApplication, QResizeEvent
 from PySide6.QtWidgets import (
+    QBoxLayout,
     QComboBox,
     QDoubleSpinBox,
     QFileDialog,
@@ -23,6 +24,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSpinBox,
     QStackedWidget,
     QVBoxLayout,
@@ -203,11 +205,13 @@ class HostConsoleWindow(QWidget):
         super().__init__(parent)
         self.runtime = runtime
         self.setWindowTitle("%s 共享端 · v%s" % (APP_NAME, APP_VERSION))
-        self.setMinimumSize(860, 600)
+        self.setMinimumSize(T.HOST_CONSOLE_MIN_W, T.HOST_CONSOLE_MIN_H)
         self.resize(960, 680)
 
         self._update_url = ""
         self._nav_buttons: list[QPushButton] = []
+        self._responsive_rows: list[QBoxLayout] = []
+        self._compact_mode: bool | None = None
         self._client_rows: list[ClientMetricRow] = []
         self._log_handler: BoundedLogQueueHandler | None = None
         self._monitors = monitors if monitors is not None else self._probe_monitors()
@@ -265,52 +269,68 @@ class HostConsoleWindow(QWidget):
         # ==================== 顶部遥测与快捷操作栏 ====================
         topbar = QFrame(self)
         topbar.setProperty("role", "topbar")
-        tb_lay = QHBoxLayout(topbar)
-        tb_lay.setContentsMargins(16, 10, 16, 10)
-        tb_lay.setSpacing(10)
+        self._topbar_lay = QBoxLayout(QBoxLayout.Direction.LeftToRight, topbar)
+        self._topbar_lay.setContentsMargins(16, 10, 16, 10)
+        self._topbar_lay.setSpacing(10)
 
+        tb_head = QHBoxLayout()
+        tb_head.setContentsMargins(0, 0, 0, 0)
+        tb_head.setSpacing(8)
         self._srv_dot = StatusDot("busy", size=8, parent=topbar, accessible_prefix="共享服务")
         self._srv_lbl = plain_label("共享端初始化中…", topbar, role="heading")
-        tb_lay.addWidget(self._srv_dot)
-        tb_lay.addWidget(self._srv_lbl)
-
-        self._perf_pill = PillBadge("0 fps · 0 KB/s", tone="neutral", parent=topbar)
-        self._net_pill = PillBadge("未自检", tone="neutral", show_tone_marker=True, parent=topbar)
-        self._frp_pill = PillBadge("隧道未启动", tone="neutral", parent=topbar)
-        tb_lay.addWidget(self._perf_pill)
-        tb_lay.addWidget(self._net_pill)
-        tb_lay.addWidget(self._frp_pill)
-        tb_lay.addStretch(1)
+        self._srv_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        tb_head.addWidget(self._srv_dot)
+        tb_head.addWidget(self._srv_lbl, 1)
 
         self._update_btn = QPushButton("新版本", topbar)
         self._update_btn.setProperty("variant", "pill")
         self._update_btn.setVisible(False)
         self._update_btn.clicked.connect(self._on_open_update)
-        tb_lay.addWidget(self._update_btn)
+        tb_head.addWidget(self._update_btn)
 
         copy_inv_btn = QPushButton("复制 CP3 邀请码", topbar)
         copy_inv_btn.setProperty("variant", "primary")
         copy_inv_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         copy_inv_btn.clicked.connect(self._on_copy_invite)
-        tb_lay.addWidget(copy_inv_btn)
+        tb_head.addWidget(copy_inv_btn)
+
+        tb_badges = QHBoxLayout()
+        tb_badges.setContentsMargins(0, 0, 0, 0)
+        tb_badges.setSpacing(8)
+        self._perf_pill = PillBadge("0 fps · 0 KB/s", tone="neutral", parent=topbar)
+        self._net_pill = PillBadge("未自检", tone="neutral", show_tone_marker=True, parent=topbar)
+        self._frp_pill = PillBadge("隧道未启动", tone="neutral", parent=topbar)
+        tb_badges.addWidget(self._perf_pill)
+        tb_badges.addWidget(self._net_pill)
+        tb_badges.addWidget(self._frp_pill)
+        self._tb_badges_lay = tb_badges
+
+        self._topbar_lay.addLayout(tb_head, 1)
+        self._topbar_lay.addLayout(tb_badges)
         root.addWidget(topbar)
 
-        # ==================== 主体：左导航 + 右页面栈 ====================
-        body = QHBoxLayout()
-        body.setContentsMargins(0, 0, 0, 0)
-        body.setSpacing(0)
-        root.addLayout(body, 1)
+        # ==================== 主体：左导航（紧凑模式下转顶部横条） + 右页面栈 ====================
+        self._body_lay = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        self._body_lay.setContentsMargins(0, 0, 0, 0)
+        self._body_lay.setSpacing(0)
+        root.addLayout(self._body_lay, 1)
 
-        nav = QFrame(self)
+        self._nav_scroll = QScrollArea(self)
+        self._nav_scroll.setWidgetResizable(True)
+        self._nav_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._nav_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._nav_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+
+        nav = QFrame(self._nav_scroll)
         nav.setProperty("role", "sidebar")
-        nav.setFixedWidth(T.HOST_SIDEBAR_W)
-        nav_lay = QVBoxLayout(nav)
-        nav_lay.setContentsMargins(10, 14, 10, 12)
-        nav_lay.setSpacing(4)
+        self._nav = nav
+        self._nav_lay = QBoxLayout(QBoxLayout.Direction.TopToBottom, nav)
+        self._nav_lay.setContentsMargins(10, 14, 10, 12)
+        self._nav_lay.setSpacing(4)
 
-        nav_cap = plain_label("控制台", nav, role="section-cap")
-        nav_cap.setContentsMargins(8, 0, 0, 4)
-        nav_lay.addWidget(nav_cap)
+        self._nav_cap = plain_label("控制台", nav, role="section-cap")
+        self._nav_cap.setContentsMargins(8, 0, 0, 4)
+        self._nav_lay.addWidget(self._nav_cap)
 
         for idx, label in enumerate(("概览与房间", "画质与编码", "采集源", "内网穿透", "账户准入")):
             btn = QPushButton(label, nav)
@@ -318,26 +338,28 @@ class HostConsoleWindow(QWidget):
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.clicked.connect(self._make_nav_handler(idx))
             self._nav_buttons.append(btn)
-            nav_lay.addWidget(btn)
+            self._nav_lay.addWidget(btn)
 
-        nav_lay.addStretch(1)
+        self._nav_lay.addStretch(1)
 
         self._diag_btn = QPushButton("导出诊断包", nav)
         self._diag_btn.setProperty("variant", "ghost")
         self._diag_btn.clicked.connect(self._on_export_diag)
-        nav_lay.addWidget(self._diag_btn)
+        self._nav_lay.addWidget(self._diag_btn)
 
         about_btn = QPushButton("关于 CoopPeek", nav)
         about_btn.setProperty("variant", "ghost")
         about_btn.clicked.connect(self._on_open_about)
-        nav_lay.addWidget(about_btn)
+        self._about_btn = about_btn
+        self._nav_lay.addWidget(about_btn)
 
-        body.addWidget(nav)
+        self._nav_scroll.setWidget(nav)
+        self._body_lay.addWidget(self._nav_scroll)
 
         right_col = QVBoxLayout()
         right_col.setContentsMargins(0, 0, 0, 0)
         right_col.setSpacing(0)
-        body.addLayout(right_col, 1)
+        self._body_lay.addLayout(right_col, 1)
 
         self._stack = QStackedWidget(self)
         self._stack.addWidget(self._build_overview_page())
@@ -361,7 +383,11 @@ class HostConsoleWindow(QWidget):
         self._log_view.setReadOnly(True)
         self._log_view.setTabChangesFocus(True)
         self._log_view.setMaximumBlockCount(_MAX_LOG_LINES)
-        self._log_view.setFixedHeight(136)
+        self._log_view.ensurePolished()
+        log_line_h = max(14, self._log_view.fontMetrics().lineSpacing())
+        self._log_view.setMinimumHeight(max(96, log_line_h * 4 + 16))
+        self._log_view.setMaximumHeight(max(160, log_line_h * 6 + 16))
+        self._log_view.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
 
         lh = QHBoxLayout()
         ltitle = bind_accessible_label(
@@ -384,15 +410,19 @@ class HostConsoleWindow(QWidget):
         # 底部状态条
         sbar = QFrame(self)
         sbar.setProperty("role", "statusbar")
-        sbar.setFixedHeight(28)
+        sbar.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
         sb_lay = QHBoxLayout(sbar)
-        sb_lay.setContentsMargins(14, 0, 14, 0)
+        sb_lay.setContentsMargins(14, 4, 14, 4)
         self._status_lbl = StatusBarMessage("就绪", parent=sbar)
         sb_lay.addWidget(self._status_lbl, 1)
+        self._status_lbl.ensurePolished()
+        sbar.ensurePolished()
+        sbar.setMinimumHeight(max(28, sbar.sizeHint().height()))
         root.addWidget(sbar)
 
         self._select_page(0)
         self._load_config_into_forms()
+        self._sync_responsive_layout(self.width())
 
         self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(500)
@@ -401,6 +431,70 @@ class HostConsoleWindow(QWidget):
             self._log_handler = BoundedLogQueueHandler()
             get_logger().addHandler(self._log_handler)
             self._poll_timer.start()
+
+    def _effective_text_scale(self) -> float:
+        pt = self.font().pointSizeF()
+        if pt > 0.0:
+            return max(T.TEXT_SCALE_MIN, min(T.TEXT_SCALE_MAX, pt / T.FS_BODY_PT))
+        return T.TEXT_SCALE_MIN
+
+    def _sync_responsive_layout(self, width: int) -> None:
+        """在紧凑窗口宽度下将左侧导航折叠为顶部横向导航条并纵向堆叠宽表单行。"""
+        text_scale = self._effective_text_scale()
+        compact = width < T.HOST_COMPACT_BREAKPOINT
+        content_compact = width < int(round(T.HOST_COMPACT_BREAKPOINT * text_scale))
+        body_dir = QBoxLayout.Direction.TopToBottom if compact else QBoxLayout.Direction.LeftToRight
+        nav_dir = QBoxLayout.Direction.LeftToRight if compact else QBoxLayout.Direction.TopToBottom
+        topbar_dir = (
+            QBoxLayout.Direction.TopToBottom
+            if content_compact
+            else QBoxLayout.Direction.LeftToRight
+        )
+
+        if self._body_lay.direction() != body_dir:
+            self._body_lay.setDirection(body_dir)
+        if self._nav_lay.direction() != nav_dir:
+            self._nav_lay.setDirection(nav_dir)
+        if self._topbar_lay.direction() != topbar_dir:
+            self._topbar_lay.setDirection(topbar_dir)
+            self._tb_badges_lay.setAlignment(
+                Qt.AlignmentFlag.AlignLeft if content_compact else Qt.AlignmentFlag.AlignRight
+            )
+
+        self._nav_cap.setVisible(not compact)
+        if compact:
+            self._nav_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+            self._nav_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            self._nav_lay.setContentsMargins(10, 6, 10, 6)
+            self._nav_scroll.setMinimumWidth(0)
+            self._nav_scroll.setMaximumWidth(16777215)
+            self._nav.adjustSize()
+            nav_h = max(44, self._nav.sizeHint().height() + 8)
+            self._nav_scroll.setMinimumHeight(nav_h)
+            self._nav_scroll.setMaximumHeight(nav_h + 4)
+        else:
+            self._nav_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            self._nav_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+            self._nav_lay.setContentsMargins(10, 14, 10, 12)
+            nav_w = max(T.HOST_SIDEBAR_W, min(int(round(T.HOST_SIDEBAR_W * text_scale)), 280))
+            self._nav_scroll.setMinimumWidth(nav_w)
+            self._nav_scroll.setMaximumWidth(nav_w)
+            self._nav_scroll.setMinimumHeight(0)
+            self._nav_scroll.setMaximumHeight(16777215)
+
+        row_dir = (
+            QBoxLayout.Direction.TopToBottom
+            if content_compact
+            else QBoxLayout.Direction.LeftToRight
+        )
+        for row in self._responsive_rows:
+            if row.direction() != row_dir:
+                row.setDirection(row_dir)
+        self._compact_mode = compact
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        self._sync_responsive_layout(self.width())
 
     def _make_nav_handler(self, idx: int) -> Any:
         def _handler() -> None:
@@ -432,8 +526,9 @@ class HostConsoleWindow(QWidget):
             "选择本机测试、局域网或 SakuraFrp 穿透模式，在线热切监听并生成可用 CP3 邀请码",
             parent=page,
         )
-        row1 = QHBoxLayout()
+        row1 = QBoxLayout(QBoxLayout.Direction.LeftToRight)
         row1.setSpacing(10)
+        self._responsive_rows.append(row1)
         self._room_name_in = QLineEdit(room_card)
         self._room_name_in.setPlaceholderText("如：周末开黑小队")
         self._public_addr_in = QLineEdit(room_card)
@@ -455,14 +550,19 @@ class HostConsoleWindow(QWidget):
         save_room_btn.clicked.connect(self._on_save_room_info)
         probe_btn = QPushButton("连通性自检", room_card)
         probe_btn.clicked.connect(self._on_probe_tunnel)
+        row1_btns = QHBoxLayout()
+        row1_btns.setContentsMargins(0, 0, 0, 0)
+        row1_btns.setSpacing(8)
+        row1_btns.addWidget(save_room_btn, 0, Qt.AlignmentFlag.AlignBottom)
+        row1_btns.addWidget(probe_btn, 0, Qt.AlignmentFlag.AlignBottom)
         row1.addWidget(room_field, 1)
         row1.addWidget(addr_field, 2)
-        row1.addWidget(save_room_btn, 0, Qt.AlignmentFlag.AlignBottom)
-        row1.addWidget(probe_btn, 0, Qt.AlignmentFlag.AlignBottom)
+        row1.addLayout(row1_btns)
         room_card.body.addLayout(row1)
 
-        listen_row = QHBoxLayout()
+        listen_row = QBoxLayout(QBoxLayout.Direction.LeftToRight)
         listen_row.setSpacing(10)
+        self._responsive_rows.append(listen_row)
         self._conn_mode_combo = QComboBox(room_card)
         self._conn_mode_combo.addItem("本机测试（仅本机 127.0.0.1）", "local")
         self._conn_mode_combo.addItem("局域网（监听 0.0.0.0）", "lan")
@@ -505,8 +605,9 @@ class HostConsoleWindow(QWidget):
         lan_helper_lay = QVBoxLayout(self._lan_helper_frame)
         lan_helper_lay.setContentsMargins(0, 0, 0, 0)
         lan_helper_lay.setSpacing(6)
-        lan_row = QHBoxLayout()
+        lan_row = QBoxLayout(QBoxLayout.Direction.LeftToRight)
         lan_row.setSpacing(10)
+        self._responsive_rows.append(lan_row)
         self._lan_ip_lbl = plain_label("", self._lan_helper_frame, role="mono")
         self._lan_ip_combo = QComboBox(self._lan_helper_frame)
         self._lan_ip_combo.setMinimumWidth(180)
@@ -558,8 +659,9 @@ class HostConsoleWindow(QWidget):
         warn_lay.setSpacing(8)
         self._invite_warn_lbl = plain_label("", self._invite_warn_frame, word_wrap=True)
         warn_lay.addWidget(self._invite_warn_lbl)
-        warn_btns = QHBoxLayout()
+        warn_btns = QBoxLayout(QBoxLayout.Direction.LeftToRight)
         warn_btns.setSpacing(8)
+        self._responsive_rows.append(warn_btns)
         self._warn_enable_lan_btn = QPushButton(
             "切换为局域网模式并填入本机 IP", self._invite_warn_frame
         )
@@ -608,7 +710,9 @@ class HostConsoleWindow(QWidget):
             parent=page,
         )
 
-        r1 = QHBoxLayout()
+        r1 = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        r1.setSpacing(8)
+        self._responsive_rows.append(r1)
         self._fps_spin = QSpinBox(card)
         self._fps_spin.setRange(5, 120)
         self._fps_spin.setValue(30)
@@ -638,7 +742,9 @@ class HostConsoleWindow(QWidget):
         r1.addStretch(1)
         card.body.addLayout(r1)
 
-        r2 = QHBoxLayout()
+        r2 = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        r2.setSpacing(8)
+        self._responsive_rows.append(r2)
         self._enc_combo = QComboBox(card)
         for key, label in _ENCODER_OPTIONS:
             self._enc_combo.addItem(label, key)
@@ -703,8 +809,9 @@ class HostConsoleWindow(QWidget):
             parent=page,
         )
 
-        r0 = QHBoxLayout()
+        r0 = QBoxLayout(QBoxLayout.Direction.LeftToRight)
         r0.setSpacing(10)
+        self._responsive_rows.append(r0)
         self._capture_mode_combo = QComboBox(card)
         self._capture_mode_combo.addItem("整屏 / 显示器", "monitor")
         self._capture_mode_combo.addItem("指定应用窗口（自动追踪）", "window")
@@ -751,7 +858,9 @@ class HostConsoleWindow(QWidget):
         cw_lay.addWidget(self._capture_warn_lbl, 1)
         card.body.addWidget(self._capture_warn_frame)
 
-        r1 = QHBoxLayout()
+        r1 = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        r1.setSpacing(8)
+        self._responsive_rows.append(r1)
         self._mon_combo = QComboBox(card)
         for label in self._monitors:
             self._mon_combo.addItem(label)
@@ -778,7 +887,9 @@ class HostConsoleWindow(QWidget):
         r1.addWidget(self._backend_combo)
         card.body.addLayout(r1)
 
-        r2 = QHBoxLayout()
+        r2 = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        r2.setSpacing(8)
+        self._responsive_rows.append(r2)
         self._reg_x = QSpinBox(card)
         self._reg_y = QSpinBox(card)
         self._reg_w = QSpinBox(card)
@@ -868,7 +979,10 @@ class HostConsoleWindow(QWidget):
         self._frp_paste_in.setPlaceholderText(
             "粘贴 frpc.ini 或 frpc.toml 配置文本，点击下方按钮即可自动解析填充…"
         )
-        self._frp_paste_in.setFixedHeight(88)
+        self._frp_paste_in.ensurePolished()
+        paste_line_h = max(14, self._frp_paste_in.fontMetrics().lineSpacing())
+        self._frp_paste_in.setMinimumHeight(max(88, paste_line_h * 4 + 16))
+        self._frp_paste_in.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         import_card.body.addWidget(
             bind_accessible_label(
                 "frpc 配置片段",

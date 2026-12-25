@@ -6,7 +6,26 @@ from __future__ import annotations
 from PySide6.QtGui import QFont, QFontDatabase
 from PySide6.QtWidgets import QApplication
 
+from cooppeek.ui import dpi
 from cooppeek.ui import tokens as T
+
+
+def resolve_text_scale(text_scale: float | None = None) -> float:
+    """解析并夹紧当前文本缩放倍率（[1.0, 2.0]）。"""
+    raw = dpi.read_os_text_scale_factor() if text_scale is None else float(text_scale)
+    if raw <= 0.0:
+        return T.TEXT_SCALE_MIN
+    return max(T.TEXT_SCALE_MIN, min(T.TEXT_SCALE_MAX, raw))
+
+
+def scaled_pt(base_pt: float, text_scale: float | None = None) -> float:
+    """按系统文本缩放倍率换算最终字号（pt）。"""
+    return round(float(base_pt) * resolve_text_scale(text_scale), 2)
+
+
+def _fmt_pt(value: float) -> str:
+    text = f"{value:.2f}".rstrip("0").rstrip(".")
+    return f"{text}pt"
 
 
 def pick_ui_font_family() -> str:
@@ -37,14 +56,21 @@ def pick_mono_font_family() -> str:
     return T.FONT_MONO_FAMILIES[0]
 
 
-def build_qss() -> str:
-    """从设计令牌拼装完整 QSS 样式表。"""
+def build_qss(*, text_scale: float | None = None) -> str:
+    """从设计令牌与系统文本缩放倍率拼装完整 QSS 样式表（全量采用 pt 字号）。"""
+    scale = resolve_text_scale(text_scale)
+    fs_display = _fmt_pt(scaled_pt(T.FS_DISPLAY_PT, scale))
+    fs_title = _fmt_pt(scaled_pt(T.FS_TITLE_PT, scale))
+    fs_heading = _fmt_pt(scaled_pt(T.FS_HEADING_PT, scale))
+    fs_body = _fmt_pt(scaled_pt(T.FS_BODY_PT, scale))
+    fs_small = _fmt_pt(scaled_pt(T.FS_SMALL_PT, scale))
+    fs_tiny = _fmt_pt(scaled_pt(T.FS_TINY_PT, scale))
     mono = pick_mono_font_family()
     return f"""
 QWidget {{
     background-color: {T.BG_BASE};
     color: {T.FG_PRIMARY};
-    font-size: {T.FS_BODY}px;
+    font-size: {fs_body};
 }}
 
 QDialog {{
@@ -58,42 +84,62 @@ QLabel {{
 }}
 
 QLabel[role="title"] {{
-    font-size: {T.FS_TITLE}px;
+    font-size: {fs_title};
     font-weight: 700;
     color: {T.FG_PRIMARY};
 }}
 
 QLabel[role="display"] {{
-    font-size: {T.FS_DISPLAY}px;
+    font-size: {fs_display};
     font-weight: 700;
     color: {T.FG_PRIMARY};
 }}
 
 QLabel[role="heading"] {{
-    font-size: {T.FS_HEADING}px;
+    font-size: {fs_heading};
     font-weight: 600;
     color: {T.FG_PRIMARY};
 }}
 
 QLabel[role="section-cap"] {{
-    font-size: {T.FS_SMALL}px;
+    font-size: {fs_small};
     font-weight: 700;
     color: {T.FG_TERTIARY};
 }}
 
 QLabel[role="muted"] {{
-    font-size: {T.FS_SMALL}px;
+    font-size: {fs_small};
     color: {T.FG_SECONDARY};
 }}
 
 QLabel[role="hint"] {{
-    font-size: {T.FS_SMALL}px;
+    font-size: {fs_small};
     color: {T.FG_TERTIARY};
+}}
+
+QLabel[role="small-bold"] {{
+    font-size: {fs_small};
+    font-weight: 700;
+}}
+
+QLabel[role="tiny"] {{
+    font-size: {fs_tiny};
+    font-weight: 700;
+}}
+
+QLabel[role="rail-badge"] {{
+    font-size: {fs_tiny};
+    font-weight: 800;
+}}
+
+QLabel[role="brand-badge"] {{
+    font-size: {fs_heading};
+    font-weight: 800;
 }}
 
 QLabel[role="mono"] {{
     font-family: "{mono}";
-    font-size: {T.FS_SMALL}px;
+    font-size: {fs_small};
     color: {T.FG_SECONDARY};
 }}
 
@@ -105,6 +151,11 @@ QLabel[role="accent"] {{
 QLabel[role="row-title"] {{
     color: {T.FG_PRIMARY};
     font-weight: 500;
+}}
+
+PillBadge {{
+    font-size: {fs_small};
+    font-weight: 600;
 }}
 
 QFrame[role="rail"] {{
@@ -305,7 +356,7 @@ QPushButton[variant="row-action"] {{
     border: 1px solid transparent;
     border-radius: {T.RADIUS_XS}px;
     padding: 4px 8px;
-    font-size: {T.FS_SMALL}px;
+    font-size: {fs_small};
     font-weight: 500;
     min-width: {T.MIN_TARGET_SIZE}px;
     min-height: {T.MIN_TARGET_SIZE}px;
@@ -327,7 +378,7 @@ QPushButton[variant="overlay-quick"] {{
     border: 1px solid transparent;
     border-radius: {T.RADIUS_XS}px;
     padding: 1px 6px;
-    font-size: {T.FS_TINY}px;
+    font-size: {fs_tiny};
     font-weight: 500;
     min-width: {T.MIN_TARGET_SIZE}px;
     min-height: {T.MIN_TARGET_SIZE}px;
@@ -411,7 +462,7 @@ QPushButton[variant="rail-icon"] {{
     border: 1px solid {T.BORDER_CONTROL};
     border-radius: 18px;
     font-weight: 700;
-    font-size: {T.FS_HEADING}px;
+    font-size: {fs_heading};
     padding: 0px;
 }}
 
@@ -459,7 +510,7 @@ QLineEdit:disabled, QSpinBox:disabled, QComboBox:disabled {{
 
 QPlainTextEdit[role="log"] {{
     font-family: "{mono}";
-    font-size: {T.FS_SMALL}px;
+    font-size: {fs_small};
     background-color: {T.BG_DEEP};
     color: {T.FG_SECONDARY};
     border: 1px solid {T.DIVIDER};
@@ -673,15 +724,16 @@ QToolTip {{
     border: 1px solid {T.BORDER_INPUT};
     border-radius: {T.RADIUS_XS}px;
     padding: 4px 8px;
-    font-size: {T.FS_SMALL}px;
+    font-size: {fs_small};
 }}
 """
 
 
-def apply_theme(app: QApplication) -> None:
-    """为 QApplication 应用字体回退链与完整 QSS。"""
+def apply_theme(app: QApplication, *, text_scale: float | None = None) -> None:
+    """为 QApplication 应用系统缩放后的点值字体与完整 QSS。"""
+    scale = resolve_text_scale(text_scale)
     fam = pick_ui_font_family()
     font = QFont(fam)
-    font.setPixelSize(T.FS_BODY)
+    font.setPointSizeF(scaled_pt(T.FS_BODY_PT, scale))
     app.setFont(font)
-    app.setStyleSheet(build_qss())
+    app.setStyleSheet(build_qss(text_scale=scale))

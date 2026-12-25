@@ -41,8 +41,10 @@ class SplashWindow(QWidget):
             | Qt.WindowType.SplashScreen
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, False)
-        self.setFixedSize(420, 220)
-        self.setStyleSheet(f"background-color: {T.BG_DEEP}; border: 1px solid {T.BORDER_SUBTLE};")
+        self.setMinimumSize(420, 220)
+        self.setStyleSheet(
+            f"SplashWindow {{ background-color: {T.BG_DEEP}; border: 1px solid {T.BORDER_SUBTLE}; }}"
+        )
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(24, 24, 24, 20)
@@ -65,25 +67,22 @@ class SplashWindow(QWidget):
             lay.addWidget(img_lbl, 1)
         else:
             card = QFrame(self)
+            card.setObjectName("splash-card")
             card.setStyleSheet(
-                f"background-color: {T.BG_RAISED}; border: 1px solid {T.BORDER_SUBTLE}; "
-                f"border-radius: {T.RADIUS_MD}px;"
+                f"QFrame#splash-card {{ background-color: {T.BG_RAISED}; "
+                f"border: 1px solid {T.BORDER_SUBTLE}; border-radius: {T.RADIUS_MD}px; }}"
             )
             cl = QVBoxLayout(card)
             cl.setContentsMargins(20, 22, 20, 22)
             cl.setSpacing(6)
             title = QLabel(APP_NAME, card)
             title.setTextFormat(Qt.TextFormat.PlainText)
+            title.setProperty("role", "display")
             title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            title.setStyleSheet(
-                f"color: {T.FG_PRIMARY}; font-size: {T.FS_DISPLAY}px; font-weight: 700; border: none;"
-            )
             ver = QLabel("v%s · 低延迟队友同屏" % APP_VERSION, card)
             ver.setTextFormat(Qt.TextFormat.PlainText)
+            ver.setProperty("role", "accent")
             ver.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            ver.setStyleSheet(
-                f"color: {T.ACCENT_TEXT}; font-size: {T.FS_BODY}px; font-weight: 600; border: none;"
-            )
             cl.addStretch(1)
             cl.addWidget(title)
             cl.addWidget(ver)
@@ -92,11 +91,10 @@ class SplashWindow(QWidget):
 
         self._status = QLabel(subtitle, self)
         self._status.setTextFormat(Qt.TextFormat.PlainText)
+        self._status.setProperty("role", "muted")
         self._status.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._status.setStyleSheet(
-            f"color: {T.FG_SECONDARY}; font-size: {T.FS_SMALL}px; border: none;"
-        )
         lay.addWidget(self._status)
+        self.adjustSize()
         self._center_on_primary()
 
     def _center_on_primary(self) -> None:
