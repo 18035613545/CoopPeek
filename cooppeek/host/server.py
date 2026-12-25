@@ -494,26 +494,26 @@ def route_frame(
             if not is_jpeg and is_key:
                 info.need_key = False
             targets.append((sock, info))
-    need_peer_key = False
+    dropped_infos: list[ClientInfo] = []
     for sock, info in targets:
         if info.sender_active:
             dropped = info.enqueue_frame(frame)
             if dropped and not is_jpeg and not is_key:
-                info.need_key = True
-                if source == "local":
-                    with runtime.slot_lock:
-                        runtime.force_key = True
-                    runtime.raw_evt.set()
-                elif source.startswith("peer:"):
-                    need_peer_key = True
+                dropped_infos.append(info)
         else:
             try:
                 info.send_raw_sync(sock, frame, send_timeout=send_timeout)
                 info.record_sent(len(frame))
             except OSError:
                 runtime.drop_client(sock, "发送失败")
-    if need_peer_key:
-        _request_peer_keyframe(runtime, source)
+    if dropped_infos:
+        with runtime.clients_lock:
+            for info in dropped_infos:
+                info.need_key = True
+        if source == "local":
+            _request_local_keyframe(runtime)
+        elif source.startswith("peer:"):
+            _request_peer_keyframe(runtime, source)
     return len(targets)
 
 
