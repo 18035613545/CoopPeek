@@ -151,11 +151,12 @@ class _InviteEntry:
     requester: str
     timer: QTimer
     toast: ShareInviteToast | None = None
+    toast_hidden: bool = False
     settled: bool = False
 
 
 class ShareInviteManager(QObject):
-    """统一管理共享邀请：按 (channel, requester) 去重、最多 3 条纵向堆叠、15s 自动过期与横幅同步。"""
+    """统一管理共享邀请：按 (channel, requester) 去重、最多 3 条纵向堆叠、Toast 15s 自动隐藏且横幅持久可操作。"""
 
     MAX_VISIBLE_TOASTS = 3
     DEFAULT_TTL_MS = 15_000
@@ -189,7 +190,11 @@ class ShareInviteManager(QObject):
         key: tuple[object, str] = (ch, requester)
         existing = self._entries.get(key)
         if existing is not None and not existing.settled:
-            # 同一队友在同一频道重复催促时仅刷新 15s 倒计时，不堆叠重复卡片
+            # 同一队友在同一频道重复催促时仅刷新 15s Toast 倒计时（若 Toast 已自动隐藏则重新弹出），不堆叠重复卡片
+            existing.toast_hidden = False
+            if existing.toast is None:
+                self._maybe_show_toast(existing)
+                self._reflow_toasts()
             existing.timer.start(self._ttl_ms)
             return False
 
@@ -273,7 +278,12 @@ class ShareInviteManager(QObject):
             on_closed=functools.partial(self._handle_toast_closed, entry.key),
         )
         entry.toast = toast
-        toast.show_corner(bottom_offset=bottom_offset, right_offset=self.TOAST_MARGIN)
+        # 横幅作为唯一读屏播报源，避免悬浮 Toast 与横幅同时出现时在 NVDA/Narrator 下重复朗读
+        toast.show_corner(
+            bottom_offset=bottom_offset,
+            right_offset=self.TOAST_MARGIN,
+            announce=False,
+        )
 
     def _compute_next_bottom_offset(self, visible: list[ShareInviteToast]) -> int:
         offset = self.TOAST_MARGIN
@@ -295,7 +305,12 @@ class ShareInviteManager(QObject):
         if visible_count < self.MAX_VISIBLE_TOASTS:
             for key in self._order:
                 entry = self._entries.get(key)
-                if entry is not None and not entry.settled and entry.toast is None:
+                if (
+                    entry is not None
+                    and not entry.settled
+                    and not entry.toast_hidden
+                    and entry.toast is None
+                ):
                     self._maybe_show_toast(entry)
                     visible_count += 1
                     if visible_count >= self.MAX_VISIBLE_TOASTS:
@@ -316,7 +331,7 @@ class ShareInviteManager(QObject):
             toast = entry.toast
             entry.toast = None
             try:
-                toast.close()
+                toast.close_silently()
                 toast.deleteLater()
             except RuntimeError:
                 pass
@@ -343,7 +358,18 @@ class ShareInviteManager(QObject):
         self._on_decline(entry.channel, entry.requester)
 
     def _expire_entry(self, key: tuple[object, str]) -> None:
-        entry = self._remove_entry(key)
-        if entry is None:
+        """15s 定时器到期时仅隐藏悬浮 Toast，保留控制台横幅中的待处理邀请供键盘与读屏用户随时处理。"""
+        entry = self._entries.get(key)
+        if entry is None or entry.settled:
             return
-        self._promote_and_reflow()
+        entry.timer.stop()
+        entry.toast_hidden = True
+        toast = entry.toast
+        entry.toast = None
+        if toast is not None:
+            try:
+                toast.close_silently()
+                toast.deleteLater()
+            except RuntimeError:
+                pass
+        self._reflow_toasts()

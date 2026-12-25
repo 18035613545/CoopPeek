@@ -236,6 +236,7 @@ class TestShareControllerAndInvites(unittest.TestCase):
     def test_invite_manager_dedup_suppression_stacking_cap_and_auto_dismiss(self) -> None:
         panel = ViewerPanelWindow()
         panel.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        panel.show()
         self.addCleanup(panel.close)
 
         accepted: list[tuple[object, str]] = []
@@ -296,14 +297,177 @@ class TestShareControllerAndInvites(unittest.TestCase):
         self.assertEqual(len(mgr.visible_toasts()), 3)
         self.assertEqual(panel.invite_banner.pending_count(), 3)
 
-        # 5) 120ms 自动过期：所有到期邀请关闭 Toast 与横幅
+        # 5) 120ms 自动隐藏：仅关闭悬浮 Toast，控制台横幅与待处理计数保持可见可操作（WCAG 2.2 SC 2.2.1）
         self.assertTrue(
-            _pump_until(lambda: mgr.pending_count() == 0, timeout=1.5),
-            "过期定时器未自动关闭邀请",
+            _pump_until(lambda: len(mgr.visible_toasts()) == 0, timeout=1.5),
+            "过期定时器未自动隐藏悬浮 Toast",
         )
+        self.assertEqual(mgr.pending_count(), 3)
+        self.assertEqual(panel.invite_banner.pending_count(), 3)
+        self.assertTrue(panel.invite_banner.isVisible())
+        self.assertEqual(accepted, [])
+        self.assertEqual(declined, [])
+
+        # 6) Toast 自动隐藏后，重复推送相同 (channel, requester) 重新展示 Toast，且不重复增加横幅条目
+        self.assertFalse(mgr.push_invite(ch_b, "小红"))
+        self.assertEqual(len(mgr.visible_toasts()), 1)
+        self.assertEqual(mgr.pending_count(), 3)
+        self.assertEqual(panel.invite_banner.pending_count(), 3)
+        self.assertTrue(
+            _pump_until(lambda: len(mgr.visible_toasts()) == 0, timeout=1.5),
+            "重复邀请重新展示的 Toast 未再次按 ttl_ms 自动隐藏",
+        )
+        self.assertEqual(mgr.pending_count(), 3)
+        self.assertTrue(panel.invite_banner.isVisible())
+
+        # 7) Toast 隐藏后在横幅上显式接受/婉拒：回调各触发一次并移除对应条目，且不会重弹其他已隐藏 Toast
+        panel.invite_banner.accept_btn.click()
+        QApplication.processEvents()
+        self.assertEqual(accepted, [(ch_b, "小红")])
+        self.assertEqual(mgr.pending_count(), 2)
+        self.assertEqual(panel.invite_banner.pending_count(), 2)
         self.assertEqual(len(mgr.visible_toasts()), 0)
+
+        panel.invite_banner.decline_btn.click()
+        QApplication.processEvents()
+        self.assertEqual(declined, [(ch_c, "小刚")])
+        self.assertEqual(mgr.pending_count(), 1)
+        self.assertEqual(panel.invite_banner.pending_count(), 1)
+        self.assertEqual(len(mgr.visible_toasts()), 0)
+
+        # 8) dismiss_channel / clear 同时移除持久化横幅条目与活跃 Toast
+        mgr.dismiss_channel(ch_d)
+        QApplication.processEvents()
+        self.assertEqual(mgr.pending_count(), 0)
         self.assertEqual(panel.invite_banner.pending_count(), 0)
         self.assertFalse(panel.invite_banner.isVisible())
+
+    def test_invite_toast_explicit_decision_and_banner_announcements_without_duplicate_speech(
+        self,
+    ) -> None:
+        panel = ViewerPanelWindow()
+        panel.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        panel.show()
+        self.addCleanup(panel.close)
+
+        # 将焦点停留在其他控件上，验证邀请到达、轮换与清空均不抢占键盘焦点
+        panel._toggle_panel_btn.setFocus()
+        QApplication.processEvents()
+        self.assertIs(panel.focusWidget(), panel._toggle_panel_btn)
+
+        accepted: list[tuple[object, str]] = []
+        declined: list[tuple[object, str]] = []
+        mgr = ShareInviteManager(
+            panel,
+            on_accept=lambda ch, req: accepted.append((ch, req)),
+            on_decline=lambda ch, req: declined.append((ch, req)),
+            ttl_ms=5_000,
+        )
+        self.addCleanup(mgr.clear)
+
+        def _make_ch(name: str) -> MagicMock:
+            ch = MagicMock()
+            ch.name = name
+            ch.share_enabled = False
+            ch.share_alive = False
+            return ch
+
+        ch_a = _make_ch("主房")
+        ch_b = _make_ch("二房")
+
+        captured: list[tuple[object, QAccessible.Event, str]] = []
+
+        def _capture(ev: QAccessibleEvent) -> None:
+            obj = ev.object()
+            desc = obj.accessibleDescription() if hasattr(obj, "accessibleDescription") else ""
+            captured.append((obj, ev.type(), desc))
+
+        def _desc_events() -> list[tuple[object, QAccessible.Event]]:
+            return [
+                (obj, ev)
+                for obj, ev, _ in captured
+                if ev in (QAccessible.Event.DescriptionChanged, QAccessible.Event.Alert)
+            ]
+
+        with patch.object(QAccessible, "updateAccessibility", side_effect=_capture):
+            # 1) 邀请到达：仅 ShareInviteBanner 发出一次 polite DescriptionChanged，Toast 不重复播报
+            self.assertTrue(mgr.push_invite(ch_a, "小明"))
+            QApplication.processEvents()
+            self.assertIs(panel.focusWidget(), panel._toggle_panel_btn)
+            self.assertEqual(len(mgr.visible_toasts()), 1)
+            toast_a = mgr.visible_toasts()[0]
+            self.assertIn("小明", panel.invite_banner.accessibleName())
+            self.assertIn("主房", panel.invite_banner.accessibleName())
+            self.assertIn("1", panel.invite_banner.accessibleName())
+            self.assertEqual(
+                _desc_events(),
+                [(panel.invite_banner, QAccessible.Event.DescriptionChanged)],
+            )
+            self.assertFalse(any(obj is toast_a for obj, _, _ in captured))
+
+            # 2) 第二条邀请入队：横幅更新待处理计数并再次播报，Toast 仍不重复播报
+            captured.clear()
+            self.assertTrue(mgr.push_invite(ch_b, "小红"))
+            QApplication.processEvents()
+            self.assertEqual(len(mgr.visible_toasts()), 2)
+            toast_b = mgr.visible_toasts()[1]
+            self.assertIn("2", panel.invite_banner.accessibleName())
+            self.assertEqual(
+                _desc_events(),
+                [(panel.invite_banner, QAccessible.Event.DescriptionChanged)],
+            )
+            self.assertFalse(any(obj is toast_b for obj, _, _ in captured))
+
+            # 3) 在 Toast 上点击「开启共享」：立即关闭 Toast、从横幅移除并轮换到下一条邀请且播报轮换
+            captured.clear()
+            toast_a.accept_btn.click()
+            QApplication.processEvents()
+            self.assertEqual(accepted, [(ch_a, "小明")])
+            self.assertEqual(mgr.pending_count(), 1)
+            self.assertEqual(panel.invite_banner.pending_count(), 1)
+            self.assertEqual(len(mgr.visible_toasts()), 1)
+            self.assertIn("小红", panel.invite_banner.accessibleName())
+            self.assertIn("二房", panel.invite_banner.accessibleName())
+            self.assertIn("1", panel.invite_banner.accessibleName())
+            self.assertEqual(
+                _desc_events(),
+                [(panel.invite_banner, QAccessible.Event.DescriptionChanged)],
+            )
+
+            # 4) 在 Toast 上点击「暂不」：关闭最后一条邀请，横幅隐藏并播报关闭
+            captured.clear()
+            toast_b.decline_btn.click()
+            QApplication.processEvents()
+            self.assertEqual(declined, [(ch_b, "小红")])
+            self.assertEqual(mgr.pending_count(), 0)
+            self.assertEqual(panel.invite_banner.pending_count(), 0)
+            self.assertEqual(len(mgr.visible_toasts()), 0)
+            self.assertFalse(panel.invite_banner.isVisible())
+            self.assertEqual(
+                _desc_events(),
+                [(panel.invite_banner, QAccessible.Event.DescriptionChanged)],
+            )
+            close_descs = [
+                desc
+                for obj, ev, desc in captured
+                if obj is panel.invite_banner and ev == QAccessible.Event.DescriptionChanged
+            ]
+            self.assertTrue(any("已关闭" in desc for desc in close_descs))
+            self.assertIs(panel.focusWidget(), panel._toggle_panel_btn)
+
+            # 5) clear() 同时清理活跃 Toast 与持久化横幅并播报清空
+            get_announcer().reset()
+            self.assertTrue(mgr.push_invite(ch_a, "小明"))
+            captured.clear()
+            mgr.clear()
+            QApplication.processEvents()
+            self.assertEqual(mgr.pending_count(), 0)
+            self.assertEqual(len(mgr.visible_toasts()), 0)
+            self.assertFalse(panel.invite_banner.isVisible())
+            self.assertEqual(
+                _desc_events(),
+                [(panel.invite_banner, QAccessible.Event.DescriptionChanged)],
+            )
 
     def test_accepting_background_channel_invite_does_not_alter_active_share_button(self) -> None:
         vapp = self._make_viewer_app(

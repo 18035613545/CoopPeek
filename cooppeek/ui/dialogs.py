@@ -699,14 +699,19 @@ class ShareInviteToast(QWidget):
             on_accept()
             self.close()
 
-        no_btn = QPushButton("暂不", card)
-        no_btn.clicked.connect(_decline)
-        yes_btn = QPushButton("开启共享", card)
-        yes_btn.setProperty("variant", "primary")
-        yes_btn.clicked.connect(_accept)
-        row.addWidget(no_btn)
-        row.addWidget(yes_btn)
+        self.decline_btn = QPushButton("暂不", card)
+        self.decline_btn.clicked.connect(_decline)
+        self.accept_btn = QPushButton("开启共享", card)
+        self.accept_btn.setProperty("variant", "primary")
+        self.accept_btn.clicked.connect(_accept)
+        row.addWidget(self.decline_btn)
+        row.addWidget(self.accept_btn)
         lay.addLayout(row)
+
+    def close_silently(self) -> None:
+        """仅关闭悬浮通知条而不触发关闭回调（用于超时自动隐藏或内部清理，保留或同步横幅状态）。"""
+        self._on_closed = None
+        self.close()
 
     def closeEvent(self, event: QCloseEvent) -> None:
         cb = self._on_closed
