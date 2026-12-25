@@ -84,6 +84,9 @@ class FrameEncoder:
         self._fps_retry_at = 0.0
         self._fps_backoff = 1.0
         self._fps_retry_enc_id: int | None = None
+        self._bitrate_retry_at = 0.0
+        self._bitrate_backoff = 1.0
+        self._bitrate_retry_enc_id: int | None = None
 
     @property
     def encoder(self) -> codec_mod.VideoEncoder | None:
@@ -100,6 +103,10 @@ class FrameEncoder:
     @property
     def fps_backoff(self) -> float:
         return self._fps_backoff
+
+    @property
+    def bitrate_backoff(self) -> float:
+        return self._bitrate_backoff
 
     def _tag(self) -> str:
         return ("频道[%s] 共享" % self._name) if self._name else ""
@@ -133,6 +140,10 @@ class FrameEncoder:
             self._size_backoff = 1.0
             if self._encoder is None:
                 self._enc_w, self._enc_h = 0, 0
+        if enc_id != self._bitrate_retry_enc_id:
+            self._bitrate_retry_enc_id = enc_id
+            self._bitrate_retry_at = 0.0
+            self._bitrate_backoff = 1.0
 
         if self._encoder is not None:
             if (w, h) != (self._enc_w, self._enc_h) and (self._enc_w, self._enc_h) != (0, 0):
@@ -161,10 +172,23 @@ class FrameEncoder:
                         self._fps_retry_at = now + self._fps_backoff
                         self._fps_backoff = min(30.0, self._fps_backoff * 2.0)
             if bitrate is not None:
-                try:
-                    self._encoder.set_bitrate(int(bitrate))
-                except Exception as exc:
-                    log.debug("%s码率下发失败（维持原码率）: %s", self._tag(), exc)
+                target_bps = max(64, int(bitrate))
+                cur_bps = int(getattr(self._encoder, "bitrate", 0) or 0)
+                # 先校验 15% 迟滞带，避免稳态未变码率误触发 set_bitrate 与假退避
+                if abs(target_bps - cur_bps) > cur_bps * codec_mod._BITRATE_HYSTERESIS:
+                    now = time.monotonic()
+                    if now >= self._bitrate_retry_at:
+                        try:
+                            ok = bool(self._encoder.set_bitrate(target_bps))
+                        except Exception as exc:
+                            log.debug("%s码率下发失败（维持原码率）: %s", self._tag(), exc)
+                            ok = False
+                        if ok:
+                            self._bitrate_retry_at = 0.0
+                            self._bitrate_backoff = 1.0
+                        else:
+                            self._bitrate_retry_at = now + self._bitrate_backoff
+                            self._bitrate_backoff = min(30.0, self._bitrate_backoff * 2.0)
             return
 
         if self._encoder_sel == "jpeg":
@@ -202,6 +226,9 @@ class FrameEncoder:
         self._size_retry_enc_id = id(enc)
         self._size_retry_at = 0.0
         self._size_backoff = 1.0
+        self._bitrate_retry_enc_id = id(enc)
+        self._bitrate_retry_at = 0.0
+        self._bitrate_backoff = 1.0
         if self._on_build is not None:
             try:
                 self._on_build(enc, w, h, build_bitrate)
