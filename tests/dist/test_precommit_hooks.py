@@ -1,0 +1,140 @@
+# -*- coding: utf-8 -*-
+"""pre-commit 本地校验脚本的单元测试：覆盖 .bat 编码、.py 编码头与敏感文件拦截。"""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from scripts.check_bat_encoding import check_bat_file
+from scripts.check_bat_encoding import main as bat_main
+from scripts.check_py_encoding import check_py_file
+from scripts.check_py_encoding import main as py_main
+from scripts.check_sensitive_files import check_sensitive_path
+from scripts.check_sensitive_files import main as sensitive_main
+
+
+class TestCheckBatEncoding(unittest.TestCase):
+    """验证 .bat 文件的 GBK (cp936) 编码与 chcp 936 校验。"""
+
+    def test_valid_gbk_with_chcp_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "ok.bat"
+            p.write_bytes("@echo off\r\nchcp 936 >nul\r\necho 联机一眼\r\n".encode("cp936"))
+            self.assertEqual(check_bat_file(p), [])
+            self.assertEqual(bat_main([str(p)]), 0)
+
+    def test_utf8_bom_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "bom.bat"
+            p.write_bytes(b"\xef\xbb\xbf@echo off\r\nchcp 936 >nul\r\n")
+            errors = check_bat_file(p)
+            self.assertTrue(errors)
+            self.assertIn("UTF-8 BOM", errors[0])
+            self.assertEqual(bat_main([str(p)]), 1)
+
+    def test_missing_chcp_936_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "nochcp.bat"
+            p.write_bytes("@echo off\r\nrem chcp 936 仅在注释里不算数\r\necho hi\r\n".encode("cp936"))
+            errors = check_bat_file(p)
+            self.assertTrue(errors)
+            self.assertIn("chcp 936", errors[0])
+            self.assertEqual(bat_main([str(p)]), 1)
+
+    def test_invalid_cp936_bytes_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "bad_bytes.bat"
+            # 0x80 在 cp936 中为非法单字节序列
+            p.write_bytes(b"@echo off\r\nchcp 936 >nul\r\necho \x80\r\n")
+            errors = check_bat_file(p)
+            self.assertTrue(errors)
+            self.assertIn("cp936", errors[0])
+            self.assertEqual(bat_main([str(p)]), 1)
+
+
+class TestCheckPyEncoding(unittest.TestCase):
+    """验证 .py 文件的 UTF-8 无 BOM 与首行编码声明校验。"""
+
+    def test_valid_py_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "ok.py"
+            p.write_bytes("# -*- coding: utf-8 -*-\nprint('中文')\n".encode())
+            self.assertEqual(check_py_file(p), [])
+            self.assertEqual(py_main([str(p)]), 0)
+
+    def test_utf8_bom_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "bom.py"
+            p.write_bytes(b"\xef\xbb\xbf# -*- coding: utf-8 -*-\npass\n")
+            errors = check_py_file(p)
+            self.assertTrue(errors)
+            self.assertIn("UTF-8 BOM", errors[0])
+            self.assertEqual(py_main([str(p)]), 1)
+
+    def test_missing_coding_header_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "no_header.py"
+            p.write_bytes(b"print('hello')\n")
+            errors = check_py_file(p)
+            self.assertTrue(errors)
+            self.assertIn("# -*- coding: utf-8 -*-", errors[0])
+            self.assertEqual(py_main([str(p)]), 1)
+
+    def test_non_utf8_bytes_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "gbk.py"
+            p.write_bytes("# -*- coding: utf-8 -*-\n# 中文\n".encode("cp936"))
+            errors = check_py_file(p)
+            self.assertTrue(errors)
+            self.assertIn("UTF-8", errors[0])
+            self.assertEqual(py_main([str(p)]), 1)
+
+
+class TestCheckSensitiveFiles(unittest.TestCase):
+    """验证敏感产物与本地缓存路径拦截规则。"""
+
+    def test_blocked_paths(self) -> None:
+        blocked = [
+            "image-request-test.json",
+            "image-request-v2.json",
+            "config.json",
+            "config.json.corrupt-123",
+            "config.json.1234.5678.tmp",
+            "accounts.json",
+            "accounts.json.bootstrap-used",
+            "config.json.e2e_bak",
+            ".mypy_cache/3.10/host.meta.json",
+            "certs/selfsigned.pfx",
+            "certs\\dev.key",
+            "logs/cooppeek.log",
+            "dist/CoopPeek.exe",
+            "build/temp.obj",
+            "docs/ui-preview/rendered/main.png",
+            "frpc.exe",
+            "_tmp_debug.py",
+        ]
+        for path in blocked:
+            with self.subTest(path=path):
+                self.assertIsNotNone(check_sensitive_path(path))
+                self.assertEqual(sensitive_main([path]), 1)
+
+    def test_allowed_paths(self) -> None:
+        allowed = [
+            "host.py",
+            "setup.bat",
+            "config.example.json",
+            "tests/dist/test_packaging.py",
+            "tests/dist/test_precommit_hooks.py",
+            "cooppeek/core/config.py",
+            "docs/README.md",
+        ]
+        for path in allowed:
+            with self.subTest(path=path):
+                self.assertIsNone(check_sensitive_path(path))
+                self.assertEqual(sensitive_main([path]), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

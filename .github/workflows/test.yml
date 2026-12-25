@@ -43,6 +43,11 @@ jobs:
           cache-dependency-path: requirements.txt
       - name: Install deps
         run: pip install -r requirements.txt
+      - name: Pre-commit guardrails (编码、敏感文件、私钥、合并冲突与 ruff 门禁)
+        run: |
+          pip install pre-commit==4.6.2
+          pre-commit validate-config
+          pre-commit run --all-files --show-diff-on-failure
       - name: Lint (全仓源码、脚本与测试目录；配置见 pyproject.toml)
         run: |
           pip install ruff==0.16.8

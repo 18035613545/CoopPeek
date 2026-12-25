@@ -1,0 +1,41 @@
+# CoopPeek pre-commit 门禁配置（与 .github/workflows/test.yml 保持一致）
+# 本地安装：pip install pre-commit==4.6.2 && pre-commit install
+# 全量手工检查：pre-commit run --all-files
+
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: 3e8a8703264a2f4a69428a0aa4dcb512790b2c8c  # v6.0.0
+    hooks:
+      - id: detect-private-key
+        # tests/core/test_diag.py 含用于测试日志脱敏的合成 PEM 夹具，非真实私钥
+        exclude: ^tests/core/test_diag\.py$
+      - id: check-merge-conflict
+      - id: check-added-large-files
+        args: ["--maxkb=500"]
+
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: 2eeb5678de71a00c0902cbda7105d328432f72cb  # v0.16.8（与 CI 一致）
+    hooks:
+      - id: ruff-check
+
+  - repo: local
+    hooks:
+      - id: check-bat-encoding
+        name: check .bat GBK (cp936) encoding and chcp 936
+        entry: python scripts/check_bat_encoding.py
+        language: python
+        files: \.bat$
+        types: [file]
+
+      - id: check-py-encoding
+        name: check .py UTF-8 (no BOM) and coding header
+        entry: python scripts/check_py_encoding.py
+        language: python
+        files: \.py$
+        types: [file]
+
+      - id: check-sensitive-files
+        name: block sensitive artifacts and local caches
+        entry: python scripts/check_sensitive_files.py
+        language: python
+        types: [file]
