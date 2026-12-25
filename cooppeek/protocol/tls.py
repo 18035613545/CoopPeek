@@ -21,6 +21,7 @@ from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 from cooppeek.core.config import acquire_file_lock, release_file_lock
 from cooppeek.core.logging import get_logger
 from cooppeek.core.paths import certs_dir
+from cooppeek.core.win32 import restrict_file_to_current_user
 
 _CERT_FILENAME = "host.crt"
 _KEY_FILENAME = "host.key"
@@ -106,25 +107,47 @@ def build_client_ssl_context() -> ssl.SSLContext:
     return ctx
 
 
-def _write_atomic(path: str, data: bytes, *, mode: int) -> None:
+def _write_atomic(
+    path: str,
+    data: bytes,
+    *,
+    mode: int,
+    restrict_to_current_user: bool = False,
+) -> None:
     """以受限权限原子写入密钥/证书文件，防止半写或临时文件残留。"""
     tmp = "%s.%d.%d.tmp" % (path, os.getpid(), threading.get_ident())
+    fd = -1
     try:
         fd = os.open(tmp, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, mode)
+        if restrict_to_current_user:
+            # 先收紧临时文件权限再写入私钥字节，消除 Windows 继承 ACL 下的短暂明文暴露窗口。
+            if not restrict_file_to_current_user(tmp):
+                raise OSError("无法设置仅当前用户可访问的密钥临时文件权限：%s" % tmp)
         with os.fdopen(fd, "wb") as stream:
+            fd = -1
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
-        try:
-            os.chmod(tmp, mode)
-        except OSError:
-            pass
+        if not restrict_to_current_user:
+            try:
+                os.chmod(tmp, mode)
+            except OSError:
+                pass
         os.replace(tmp, path)
-        try:
-            os.chmod(path, mode)
-        except OSError:
-            pass
+        if restrict_to_current_user:
+            if not restrict_file_to_current_user(path):
+                raise OSError("无法设置仅当前用户可访问的密钥文件权限：%s" % path)
+        else:
+            try:
+                os.chmod(path, mode)
+            except OSError:
+                pass
     finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         try:
             os.unlink(tmp)
         except FileNotFoundError:
@@ -197,10 +220,8 @@ def _existing_cert_valid(cert_path: str, key_path: str) -> str | None:
     try:
         build_server_ssl_context(cert_path, key_path)
         fp = cert_fingerprint_from_pem_file(cert_path)
-        try:
-            os.chmod(key_path, 0o600)
-        except OSError:
-            pass
+        if not restrict_file_to_current_user(key_path):
+            get_logger().warning("收紧现有主机 TLS 私钥权限失败：%s", key_path)
         return fp
     except Exception as exc:
         get_logger().warning("现有主机 TLS 证书无效或已损坏，将重新生成：%s", exc)
@@ -227,7 +248,7 @@ def ensure_host_certificate(cert_dir: str | None = None) -> tuple[str, str, str]
             if existing_fp is not None:
                 return cert_path, key_path, existing_fp
             cert_pem, key_pem, fp = _generate_self_signed_cert()
-            _write_atomic(key_path, key_pem, mode=0o600)
+            _write_atomic(key_path, key_pem, mode=0o600, restrict_to_current_user=True)
             _write_atomic(cert_path, cert_pem, mode=0o644)
             get_logger().info("已生成并持久化主机 TLS 证书（SHA-256 指纹前 16 位: %s…）", fp[:16])
             return cert_path, key_path, fp
