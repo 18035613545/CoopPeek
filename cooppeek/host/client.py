@@ -30,6 +30,9 @@ PING_BURST = 5.0
 #: 单个观看端被限流 WATCH_REJECT 回包的令牌桶速率（次/秒）与突发上限，防重复洪泛放大出站流量。
 WATCH_REJECT_RATE_PER_S = 0.5
 WATCH_REJECT_BURST = 2.0
+#: 单个观看端待机/恢复 WATCH 切换的滑动窗口突发上限与窗口时长，放行快速切频道并防洪泛。
+STANDBY_WATCH_BURST = 20
+STANDBY_WATCH_WINDOW_S = 10.0
 
 
 class ClientInfo:
@@ -83,6 +86,9 @@ class ClientInfo:
         self._ctrl_btimes: deque[float] = deque()
         self._ctrl_bdropped = 0
         self._ctrl_bwarn_at = 0.0
+        self._standby_wtimes: deque[float] = deque()
+        self._standby_wdropped = 0
+        self._standby_wwarn_at = 0.0
         self._fb_last_at = 0.0
         self._fb_dropped = 0
         self._fb_warn_at = 0.0
@@ -149,6 +155,30 @@ class ClientInfo:
                 )
             return False
         self._ctrl_btimes.append(cur)
+        return True
+
+    def allow_standby_watch(
+        self,
+        now: float | None = None,
+        burst: int = STANDBY_WATCH_BURST,
+        window: float = STANDBY_WATCH_WINDOW_S,
+    ) -> bool:
+        """限制单客户端待机/恢复 WATCH 切换频率（默认 10 秒内最多 20 次），放行快速切频道并防洪泛。"""
+        cur = time.monotonic() if now is None else now
+        cutoff = cur - window
+        while self._standby_wtimes and self._standby_wtimes[0] < cutoff:
+            self._standby_wtimes.popleft()
+        if len(self._standby_wtimes) >= burst:
+            self._standby_wdropped += 1
+            if cur - self._standby_wwarn_at >= 10.0:
+                self._standby_wwarn_at = cur
+                get_logger().warning(
+                    "客户端 %s 待机切换过于频繁（已丢弃 %d 条 watch）",
+                    self.addr,
+                    self._standby_wdropped,
+                )
+            return False
+        self._standby_wtimes.append(cur)
         return True
 
     def allow_feedback(

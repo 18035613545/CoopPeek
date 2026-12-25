@@ -2511,6 +2511,145 @@ class TestServerInternalHelpers(unittest.TestCase):
             self.assertEqual(float(rt.slot["scale"]), 1.0)
             self.assertEqual(int(rt.slot["bitrate"]), expected_bps)
 
+    def test_standby_watch_pauses_local_and_peer_demand_and_ignores_keyframe(self) -> None:
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["host"]["auth"]["enabled"] = False
+        rt = HostRuntime(cfg, accounts=None)
+        self.addCleanup(rt.shutdown)
+
+        s_sharer, c_sharer = socket.socketpair()
+        s_viewer, c_viewer = socket.socketpair()
+        for s in (s_sharer, c_sharer, s_viewer, c_viewer):
+            self.addCleanup(s.close)
+        info_sharer = ClientInfo(("127.0.0.1", 7901), username="sharer")
+        info_viewer = ClientInfo(("127.0.0.1", 7902), username="viewer")
+        with rt.clients_lock:
+            rt.clients[s_sharer] = info_sharer
+            rt.clients[s_viewer] = info_viewer
+        rt.sync_local_demand()
+        self.assertTrue(rt.local_demand_evt.is_set())
+
+        with patch.object(rt, "broadcast_room_state", return_value=None):
+            share_id = rt.register_sharer(info_sharer)
+
+        sharer_sent: list[dict[str, object]] = []
+        viewer_sent: list[dict[str, object]] = []
+        with (
+            patch.object(
+                info_sharer, "send_ctrl", side_effect=lambda _s, o, **_kw: sharer_sent.append(o)
+            ),
+            patch.object(
+                info_viewer, "send_ctrl", side_effect=lambda _s, o, **_kw: viewer_sent.append(o)
+            ),
+        ):
+            # 1) 两个客户端都切到 "none" 后，local_demand_evt 清零且 route_frame 不投递任何帧
+            _dispatch_ctrl(
+                s_sharer,
+                info_sharer,
+                rt,
+                {"action": Act.WATCH.value, "source": "none"},
+                info_sharer.addr,
+                {},
+            )
+            self.assertEqual(info_sharer.watch_source, "none")
+            self.assertTrue(rt.local_demand_evt.is_set())
+
+            info_viewer.enqueue_frame(pack_video(b"\x00\x00\x00\x01\x65", keyframe=True, seq=1))
+            _dispatch_ctrl(
+                s_viewer,
+                info_viewer,
+                rt,
+                {"action": Act.WATCH.value, "source": "none"},
+                info_viewer.addr,
+                {},
+            )
+            self.assertEqual(info_viewer.watch_source, "none")
+            self.assertIsNone(info_viewer.consume_frame())
+            self.assertFalse(rt.local_demand_evt.is_set())
+            self.assertEqual(viewer_sent, [])
+
+            delivered = route_frame(
+                rt, "local", pack_video(b"\x00\x00\x00\x01\x65", keyframe=True, seq=2), is_key=True
+            )
+            self.assertEqual(delivered, 0)
+
+            # 2) 待机态 REQ_KEYFRAME 与 FEEDBACK 均应忽略，不得唤醒编码器或写入反馈
+            with rt.slot_lock:
+                rt.force_key = False
+            rt.raw_evt.clear()
+            _dispatch_ctrl(
+                s_viewer,
+                info_viewer,
+                rt,
+                {"action": Act.REQ_KEYFRAME.value, "t": time.time_ns()},
+                info_viewer.addr,
+                {},
+            )
+            with rt.slot_lock:
+                self.assertFalse(rt.force_key)
+            self.assertFalse(rt.raw_evt.is_set())
+
+            _dispatch_ctrl(
+                s_viewer,
+                info_viewer,
+                rt,
+                {"action": Act.FEEDBACK.value, "fps": 0.0, "backlog_ms": 2000.0},
+                info_viewer.addr,
+                {},
+            )
+            self.assertEqual(info_viewer.latest_feedback(), (None, 0.0))
+
+            # 3) 观看队友流 -> 待机 -> 恢复：_demand_tick 应按需下发 SHARE_DEMAND(True/False)
+            _dispatch_ctrl(
+                s_viewer,
+                info_viewer,
+                rt,
+                {"action": Act.WATCH.value, "source": share_id},
+                info_viewer.addr,
+                {},
+            )
+            self.assertEqual(info_viewer.watch_source, share_id)
+            sharer_sent.clear()
+            _demand_tick(rt)
+            self.assertIn({"action": Act.SHARE_DEMAND.value, "active": True}, sharer_sent)
+
+            _dispatch_ctrl(
+                s_viewer,
+                info_viewer,
+                rt,
+                {"action": Act.WATCH.value, "source": "none"},
+                info_viewer.addr,
+                {},
+            )
+            sharer_sent.clear()
+            _demand_tick(rt)
+            self.assertIn({"action": Act.SHARE_DEMAND.value, "active": False}, sharer_sent)
+
+            # 4) 快速来回切频道（none <-> local）连续 8 轮（16 次 WATCH）不应触发节流 WATCH_REJECT
+            viewer_sent.clear()
+            for _ in range(8):
+                _dispatch_ctrl(
+                    s_viewer,
+                    info_viewer,
+                    rt,
+                    {"action": Act.WATCH.value, "source": "local"},
+                    info_viewer.addr,
+                    {},
+                )
+                self.assertEqual(info_viewer.watch_source, "local")
+                self.assertTrue(rt.local_demand_evt.is_set())
+                _dispatch_ctrl(
+                    s_viewer,
+                    info_viewer,
+                    rt,
+                    {"action": Act.WATCH.value, "source": "none"},
+                    info_viewer.addr,
+                    {},
+                )
+                self.assertEqual(info_viewer.watch_source, "none")
+                self.assertFalse(rt.local_demand_evt.is_set())
+            self.assertEqual(viewer_sent, [])
+
 
 if __name__ == "__main__":
     unittest.main()

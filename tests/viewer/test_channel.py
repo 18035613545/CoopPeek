@@ -366,20 +366,24 @@ class TestChannelUnit(unittest.TestCase):
             self.assertFalse(ch._resync)
             self.assertEqual(spy_reset.call_count, 1)
 
-            msg = recv_msg(server_sock, deadline=time.monotonic() + 2.0)
-            self.assertEqual(msg.get("action"), Act.REQ_KEYFRAME)
+            msg_watch = recv_msg(server_sock, deadline=time.monotonic() + 2.0)
+            self.assertEqual(msg_watch, {"action": Act.WATCH.value, "source": "local"})
+            msg_key = recv_msg(server_sock, deadline=time.monotonic() + 2.0)
+            self.assertEqual(msg_key.get("action"), Act.REQ_KEYFRAME)
 
             # 重复激活应为无操作，不重复 reset 或请求关键帧
             ch.set_active(True)
             self.assertEqual(spy_reset.call_count, 1)
 
-        # 停用应清除 _resync 并递增 _gen
+        # 停用应清除 _resync、递增 _gen 并下发待机 WATCH("none")
         ch._resync = True
         gen_active = ch._gen
         ch.set_active(False)
         self.assertFalse(ch.is_active)
         self.assertFalse(ch._resync)
         self.assertEqual(ch._gen, gen_active + 1)
+        msg_standby = recv_msg(server_sock, deadline=time.monotonic() + 2.0)
+        self.assertEqual(msg_standby, {"action": Act.WATCH.value, "source": "none"})
 
     def test_inactive_channel_skips_decode_and_processes_ctrl(self) -> None:
         owner = _FakeOwner()
@@ -1066,6 +1070,329 @@ class TestChannelUnit(unittest.TestCase):
         self.assertGreaterEqual(received_frames, 240)
         self.assertGreaterEqual(srv_received_msgs, 20)
         _ = (MSG_CTRL, MSG_VIDEO)
+
+    def test_standby_watch_preferred_source_restore_and_offline_fallback(self) -> None:
+        owner = _FakeOwner()
+        ch = Channel("切源待机", "127.0.0.1:5700", owner=owner, auto_start=False, active=True)
+        self.addCleanup(ch.stop)
+        client_sock, server_sock = socket.socketpair()
+        self.addCleanup(client_sock.close)
+        self.addCleanup(server_sock.close)
+        server_sock.settimeout(1.0)
+        ch._active_sock = client_sock
+        ch.room_state = RoomState(
+            room_name="测试房",
+            self_id="viewer:1",
+            members=[
+                RoomMember(id="peer:2", name="队友2", sharing=True, watching="local"),
+            ],
+        )
+
+        # 1) 激活态切换到 peer:2，随后停用：保留首选 watch_source="peer:2"，线上仅发 WATCH("none")
+        self.assertTrue(ch.switch_source("peer:2"))
+        self.assertEqual(
+            recv_msg(server_sock, deadline=time.monotonic() + 1.0),
+            {"action": Act.WATCH.value, "source": "peer:2"},
+        )
+        self.assertEqual(
+            recv_msg(server_sock, deadline=time.monotonic() + 1.0).get("action"),
+            Act.REQ_KEYFRAME,
+        )
+
+        ch.set_active(False)
+        self.assertEqual(ch.watch_source, "peer:2")
+        self.assertEqual(
+            recv_msg(server_sock, deadline=time.monotonic() + 1.0),
+            {"action": Act.WATCH.value, "source": "none"},
+        )
+
+        # 2) 重新激活时 peer:2 仍在线 -> 恢复 WATCH("peer:2") 并请求关键帧
+        ch.set_active(True)
+        self.assertEqual(ch.watch_source, "peer:2")
+        self.assertEqual(
+            recv_msg(server_sock, deadline=time.monotonic() + 1.0),
+            {"action": Act.WATCH.value, "source": "peer:2"},
+        )
+        self.assertEqual(
+            recv_msg(server_sock, deadline=time.monotonic() + 1.0).get("action"),
+            Act.REQ_KEYFRAME,
+        )
+
+        # 3) 再次停用后，若 peer:2 离线，ROOM_STATE 仅更新本地首选源而不向服务端发 WATCH("local")
+        ch.set_active(False)
+        self.assertEqual(
+            recv_msg(server_sock, deadline=time.monotonic() + 1.0),
+            {"action": Act.WATCH.value, "source": "none"},
+        )
+        ch._handle_ctrl(
+            json.dumps(
+                {
+                    "action": Act.ROOM_STATE.value,
+                    "room_name": "测试房",
+                    "self_id": "viewer:1",
+                    "members": [
+                        {"id": "viewer:1", "name": "我", "sharing": False, "watching": "none"},
+                    ],
+                }
+            ).encode("utf-8")
+        )
+        self.assertEqual(ch.watch_source, "local")
+        with self.assertRaises(TimeoutError):
+            recv_msg(server_sock, deadline=time.monotonic() + 0.15)
+
+        # 4) 重新激活时自动以 local 恢复订阅
+        ch.set_active(True)
+        self.assertEqual(
+            recv_msg(server_sock, deadline=time.monotonic() + 1.0),
+            {"action": Act.WATCH.value, "source": "local"},
+        )
+        self.assertEqual(
+            recv_msg(server_sock, deadline=time.monotonic() + 1.0).get("action"),
+            Act.REQ_KEYFRAME,
+        )
+
+        # 5) 即使 room_state 在重新激活瞬间显示 peer:3 已离线，set_active(True) 也会直接回退 local
+        ch.set_active(False)
+        self.assertEqual(
+            recv_msg(server_sock, deadline=time.monotonic() + 1.0),
+            {"action": Act.WATCH.value, "source": "none"},
+        )
+        ch.watch_source = "peer:3"
+        ch.set_active(True)
+        self.assertEqual(ch.watch_source, "local")
+        self.assertEqual(
+            recv_msg(server_sock, deadline=time.monotonic() + 1.0),
+            {"action": Act.WATCH.value, "source": "local"},
+        )
+        self.assertEqual(
+            recv_msg(server_sock, deadline=time.monotonic() + 1.0).get("action"),
+            Act.REQ_KEYFRAME,
+        )
+
+    def test_legacy_host_watch_reject_none_suppressed_and_parse_video_skipped(self) -> None:
+        owner = _FakeOwner()
+        owner.cfg = {
+            "viewer": {
+                "ping_interval_s": 0.2,
+                "feedback_interval_s": 0.2,
+                "net": {"read_idle_s": 5.0},
+            }
+        }
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+        self.addCleanup(srv.close)
+
+        cert_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(cert_tmp.cleanup)
+        cert_path, key_path, cert_fp = ensure_host_certificate(cert_tmp.name)
+        srv_ssl_ctx = build_server_ssl_context(cert_path, key_path)
+
+        received_msgs: list[dict[str, Any]] = []
+        server_done = threading.Event()
+        vid_packet = pack_video(
+            b"\x00\x00\x00\x01\x65" + b"X" * 2048,
+            ts=time.time_ns() // 1000,
+            keyframe=True,
+            codec=CODEC_H264,
+            seq=1,
+        )
+
+        def _legacy_host() -> None:
+            raw_conn, _ = srv.accept()
+            conn: socket.socket = raw_conn
+            try:
+                conn = wrap_server_socket(raw_conn, srv_ssl_ctx, timeout=3.0)
+                conn.settimeout(3.0)
+                server_handshake(conn, deadline=time.monotonic() + 3.0)
+                probe = recv_msg(conn, deadline=time.monotonic() + 3.0)
+                received_msgs.append(probe)
+                send_msg(conn, {"ok": True})
+
+                # 模拟旧版共享端：收到 WATCH("none") 后回复 WATCH_REJECT 并继续推视频帧
+                deadline = time.monotonic() + 2.0
+                conn.settimeout(0.15)
+                while time.monotonic() < deadline and not server_done.is_set():
+                    try:
+                        m = recv_msg(conn, deadline=time.monotonic() + 0.15)
+                    except (TimeoutError, OSError):
+                        continue
+                    received_msgs.append(m)
+                    if m.get("action") == Act.WATCH.value and m.get("source") == "none":
+                        send_msg(
+                            conn,
+                            {
+                                "action": Act.WATCH_REJECT.value,
+                                "source": "none",
+                                "reason": "invalid",
+                            },
+                        )
+                        for _ in range(10):
+                            conn.sendall(vid_packet)
+                        send_msg(
+                            conn,
+                            {
+                                "action": Act.ROOM_STATE.value,
+                                "room_name": "旧版房",
+                                "self_id": "viewer:1",
+                                "members": [
+                                    {
+                                        "id": "viewer:1",
+                                        "name": "我",
+                                        "sharing": False,
+                                        "watching": "local",
+                                    }
+                                ],
+                            },
+                        )
+                        break
+                server_done.wait(timeout=1.0)
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+        th = threading.Thread(target=_legacy_host, daemon=True)
+        th.start()
+
+        with patch("cooppeek.protocol.framing.parse_video") as spy_parse_video:
+            ch = Channel(
+                "旧版兼容",
+                "127.0.0.1:%d" % port,
+                cert_fp=cert_fp,
+                owner=owner,
+                auto_start=True,
+                active=False,
+            )
+            self.addCleanup(ch.stop)
+
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and ch.room_name != "旧版房":
+                time.sleep(0.02)
+            got_room_name = ch.room_name
+            got_frame = ch.get_frame()[1]
+
+            server_done.set()
+            th.join(timeout=2.0)
+
+            self.assertEqual(got_room_name, "旧版房")
+            self.assertEqual(spy_parse_video.call_count, 0)
+            self.assertEqual(owner.panel_msgs, [])
+            self.assertIn({"action": Act.WATCH.value, "source": "none"}, received_msgs)
+            self.assertIsNone(got_frame)
+
+    def test_inactive_connect_and_resume_with_real_host_runtime(self) -> None:
+        from cooppeek.host.server import route_frame
+
+        enc = VideoEncoder(160, 96, fps=30, bitrate=600_000, keyint=30, encoder_sel="x264")
+        self.addCleanup(enc.close)
+        if not enc.available:
+            self.skipTest("libx264 不可用")
+
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["host"]["auth"] = {"enabled": False}
+        rt = HostRuntime(cfg, accounts=None)
+        self.addCleanup(rt.shutdown)
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(4)
+        srv.settimeout(0.2)
+        port = srv.getsockname()[1]
+        self.addCleanup(srv.close)
+
+        stop_accept = threading.Event()
+        self.addCleanup(stop_accept.set)
+
+        def _accept_loop() -> None:
+            while not stop_accept.is_set():
+                try:
+                    cli, addr = srv.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                threading.Thread(target=handle_client, args=(cli, addr, rt), daemon=True).start()
+
+        threading.Thread(target=_accept_loop, daemon=True).start()
+
+        owner = _FakeOwner()
+        owner.cfg = {
+            "viewer": {
+                "ping_interval_s": 0.2,
+                "feedback_interval_s": 0.5,
+                "net": {"read_idle_s": 5.0},
+            }
+        }
+        ch = Channel(
+            "待机集成",
+            "127.0.0.1:%d" % port,
+            cert_fp=rt.get_cert_fingerprint(),
+            owner=owner,
+            auto_start=True,
+            active=False,
+        )
+        self.addCleanup(ch.stop)
+
+        # 1) 待机建连后：服务端 watch_source 变为 "none" 且 local_demand_evt 保持未置位
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            with rt.clients_lock:
+                infos = list(rt.clients.values())
+            if infos and infos[0].watch_source == "none":
+                break
+            time.sleep(0.02)
+        with rt.clients_lock:
+            infos = list(rt.clients.values())
+        self.assertEqual(len(infos), 1)
+        self.assertEqual(infos[0].watch_source, "none")
+        self.assertFalse(rt.local_demand_evt.is_set())
+
+        # 2) 待机期间 route_frame 投递数为 0
+        img = np.zeros((96, 160, 3), dtype=np.uint8)
+        img[:, :, 2] = 200
+        res1 = enc.encode(img, raw_ts=time.time_ns() // 1000, force_key=True)
+        self.assertIsNotNone(res1)
+        assert res1 is not None
+        nal, is_key, _ms, ts1 = res1
+        pkt = pack_video(nal, ts=ts1, keyframe=is_key, codec=CODEC_H264, seq=1)
+        self.assertEqual(route_frame(rt, "local", pkt, is_key=True), 0)
+
+        # 3) 激活频道：无需重连 TLS，恢复 local 订阅、置位 local_demand_evt 并解出实时画面
+        ch.set_active(True)
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if infos[0].watch_source == "local" and rt.local_demand_evt.is_set():
+                break
+            time.sleep(0.02)
+        self.assertEqual(infos[0].watch_source, "local")
+        self.assertTrue(rt.local_demand_evt.is_set())
+
+        res2 = enc.encode(img, raw_ts=time.time_ns() // 1000, force_key=True)
+        self.assertIsNotNone(res2)
+        assert res2 is not None
+        nal2, is_key2, _ms2, ts2 = res2
+        pkt2 = pack_video(nal2, ts=ts2, keyframe=is_key2, codec=CODEC_H264, seq=2)
+        self.assertEqual(route_frame(rt, "local", pkt2, is_key=True), 1)
+
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and ch.get_frame()[1] is None:
+            time.sleep(0.02)
+        self.assertIsNotNone(ch.get_frame()[1])
+
+        # 4) 再次切回待机：服务端回到 "none" 且 local_demand_evt 清除
+        ch.set_active(False)
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if infos[0].watch_source == "none" and not rt.local_demand_evt.is_set():
+                break
+            time.sleep(0.02)
+        self.assertEqual(infos[0].watch_source, "none")
+        self.assertFalse(rt.local_demand_evt.is_set())
 
 
 if __name__ == "__main__":

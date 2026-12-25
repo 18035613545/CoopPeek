@@ -480,9 +480,9 @@ class ViewerController:
                 self.active_idx = len(self.channels) - 1
             elif self.active_idx > idx:
                 self.active_idx -= 1
-        # 仅做非阻塞停用与停机信号，避免卡住 UI 主线程。
-        removed.set_active(False)
+        # 仅做非阻塞停机信号与停用，避免在拆连接时阻塞 UI 主线程发送待机控制帧。
         removed.request_stop()
+        removed.set_active(False)
         return removed
 
     def finalize_removed_channel(self, removed: Channel) -> None:

@@ -291,7 +291,7 @@ class Channel:
         return self._active
 
     def set_active(self, active: bool) -> None:
-        """切换频道的激活状态：非激活时跳过解码以省 CPU，重新激活时清解码器并请求关键帧。"""
+        """切换频道的激活状态：非激活时切入待机并跳过解析解码，重新激活时恢复订阅源并请求关键帧。"""
         want = bool(active)
         if want == self._active:
             return
@@ -301,18 +301,48 @@ class Channel:
             # 退出追新状态，防止非激活期间 _on_idle 因未解码关键帧而误判超时重连。
             self._resync = False
             self._resync_at = 0.0
+            sock = self._active_sock
+            if sock is not None and self._running and not self._stop_evt.is_set():
+                try:
+                    self._send_locked(
+                        sock,
+                        {"action": Act.WATCH.value, "source": "none"},
+                        timeout=1.2,
+                    )
+                except OSError:
+                    pass
             return
+        with self.lock:
+            target = self.watch_source or "local"
+            if target != "local" and self.room_state is not None:
+                live_sharers = {m.id for m in self.room_state.members if m.sharing}
+                if target not in live_sharers:
+                    target = "local"
+                    self.watch_source = "local"
         self._gen += 1
         self._got_key = False
         self._resync = False
         self._resync_at = 0.0
         self._lag_base_d = None
+        self._last_video_seq = None
+        self._video_seq_gaps = 0
+        self._gap_warned = False
+        self._fb_gaps = 0
+        self._fb_frames_seen = 0
         with self._dec_lock:
             self._decoder.reset()
         self._active = True
         sock = self._active_sock
         if sock is not None:
             self._key_requested_at = time.monotonic()
+            try:
+                self._send_locked(
+                    sock,
+                    {"action": Act.WATCH.value, "source": target},
+                    timeout=1.2,
+                )
+            except OSError:
+                pass
             try:
                 self._send_locked(
                     sock,
@@ -494,8 +524,10 @@ class Channel:
         return reason
 
     def switch_source(self, source: str) -> bool:
-        """切换当前订阅源（local / peer:<n>），异步请求关键帧并作废旧源帧。"""
+        """切换当前订阅源（local / peer:<n>），激活态下发 WATCH/关键帧并作废旧源帧。"""
         source = source or "local"
+        if source == "none":
+            return False
         with self.lock:
             prev = self.watch_source
             if source == prev:
@@ -514,7 +546,7 @@ class Channel:
         with self._dec_lock:
             self._decoder.reset()
         sock = self._active_sock
-        if sock is not None:
+        if sock is not None and self._active:
             try:
                 self._send_locked(sock, {"action": Act.WATCH.value, "source": source}, timeout=1.2)
             except OSError:
@@ -1466,6 +1498,9 @@ class Channel:
                 sess.set_demand(active)
         elif action == Act.WATCH_REJECT:
             rej = msg.get("source")
+            # 旧版共享端不认识待机目标 "none" 时会回 WATCH_REJECT，静默忽略以避免误报错误横幅。
+            if rej == "none":
+                return
             with self.lock:
                 watching = self.watch_source
             if isinstance(rej, str) and rej == watching and watching != "local":
@@ -1542,14 +1577,16 @@ class Channel:
                 self.multiview = False
                 self._cap_event.clear()
                 try:
-                    if self._active:
+                    self._send_locked(sock, {"action": Act.CAP_PROBE.value})
+                    if not self._active:
+                        self._send_locked(sock, {"action": Act.WATCH.value, "source": "none"})
+                    else:
+                        if self.watch_source != "local":
+                            self._send_locked(
+                                sock, {"action": Act.WATCH.value, "source": self.watch_source}
+                            )
                         self._send_locked(
                             sock, {"action": Act.REQ_KEYFRAME.value, "t": time.time_ns()}
-                        )
-                    self._send_locked(sock, {"action": Act.CAP_PROBE.value})
-                    if self.watch_source != "local":
-                        self._send_locked(
-                            sock, {"action": Act.WATCH.value, "source": self.watch_source}
                         )
                 except OSError:
                     pass
@@ -1605,6 +1642,8 @@ class Channel:
                 ) -> str | None:
                     nonlocal latest_jpeg
                     if kind == MSG_VIDEO:
+                        if not self._active:
+                            return None
                         try:
                             pkt = parse_video(payload)
                         except ValueError:
@@ -1613,12 +1652,11 @@ class Channel:
                         self._note_src_fps(pkt.ts)
                         video_batch.append(pkt)
                     elif kind == MSG_FRAME:
+                        if not self._active:
+                            return None
                         if len(payload) >= 8:
-                            if not self._active:
-                                latest_jpeg = (0, b"")
-                            else:
-                                (ts,) = struct.unpack_from(">Q", payload, 0)
-                                latest_jpeg = (ts, bytes(memoryview(payload)[8:]))
+                            (ts,) = struct.unpack_from(">Q", payload, 0)
+                            latest_jpeg = (ts, bytes(memoryview(payload)[8:]))
                     else:
                         self._handle_ctrl(payload)
                     return None
