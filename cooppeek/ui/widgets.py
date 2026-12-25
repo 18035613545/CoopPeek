@@ -803,14 +803,19 @@ class SourceRow(QAbstractButton):
     ) -> None:
         super().__init__(parent)
         self.source_id = source_id
+        self._title = title
+        self._detail = detail
+        self._active = bool(active)
+        self._live = bool(live)
+
         self.setCheckable(True)
-        self.setChecked(bool(active))
+        self.setChecked(self._active)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setText(title)
         self.setAccessibleName(title)
         self.setAccessibleDescription(detail)
         self.setProperty("role", "row")
-        self.setProperty("selected", "true" if active else "false")
+        self.setProperty("selected", "true" if self._active else "false")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
@@ -818,37 +823,74 @@ class SourceRow(QAbstractButton):
         lay.setContentsMargins(10, 7, 10, 7)
         lay.setSpacing(8)
 
-        dot = StatusDot("online" if live else "offline", size=7, parent=self)
-        dot.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        lay.addWidget(dot)
+        self._dot = StatusDot("online" if self._live else "offline", size=7, parent=self)
+        self._dot.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        lay.addWidget(self._dot)
 
         text_col = QVBoxLayout()
         text_col.setSpacing(1)
-        self._title_lbl = plain_label(title, self, role="accent" if active else "row-title")
+        self._title_lbl = plain_label(title, self, role="accent" if self._active else "row-title")
         self._title_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        d_lbl = plain_label(detail, self, role="hint")
-        d_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._detail_lbl = plain_label(detail, self, role="hint")
+        self._detail_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         text_col.addWidget(self._title_lbl)
-        text_col.addWidget(d_lbl)
+        text_col.addWidget(self._detail_lbl)
         lay.addLayout(text_col, 1)
 
-        if active:
-            badge = PillBadge("当前", tone="accent", parent=self)
-            badge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-            lay.addWidget(badge)
+        self._badge = PillBadge("当前", tone="accent", parent=self)
+        self._badge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._badge.setVisible(self._active)
+        lay.addWidget(self._badge)
 
         self.clicked.connect(self._on_clicked)
 
-    def _on_clicked(self) -> None:
-        # 画面源为单选切换：激活后保持选中态并同步动态属性，供 QSS 与无障碍状态一致
-        if not self.isChecked():
-            self.setChecked(True)
-        self.setProperty("selected", "true")
-        self._title_lbl.setProperty("role", "accent")
+    def _apply_active_state(self, active: bool) -> None:
+        active_flag = bool(active)
+        changed = active_flag != self._active or self.isChecked() != active_flag
+        self._active = active_flag
+        if self.isChecked() != active_flag:
+            self.setChecked(active_flag)
+        self._badge.setVisible(active_flag)
+        if not changed:
+            return
+        self.setProperty("selected", "true" if active_flag else "false")
+        self._title_lbl.setProperty("role", "accent" if active_flag else "row-title")
         self.style().unpolish(self)
         self.style().polish(self)
         self._title_lbl.style().unpolish(self._title_lbl)
         self._title_lbl.style().polish(self._title_lbl)
+
+    def set_state(
+        self,
+        title: str,
+        detail: str,
+        *,
+        active: bool,
+        live: bool,
+    ) -> None:
+        """原地更新画面源标题、状态点、选中态与无障碍属性，避免销毁重建导致键盘焦点丢失。"""
+        if title != self._title:
+            self._title = title
+            self.setText(title)
+            self._title_lbl.setText(title)
+            self.setAccessibleName(title)
+            get_announcer().notify_name_changed(self)
+
+        if detail != self._detail:
+            self._detail = detail
+            self._detail_lbl.setText(detail)
+            self.setAccessibleDescription(detail)
+
+        live_flag = bool(live)
+        if live_flag != self._live:
+            self._live = live_flag
+            self._dot.set_state("online" if live_flag else "offline")
+
+        self._apply_active_state(active)
+
+    def _on_clicked(self) -> None:
+        # 画面源为单选切换：激活后保持选中态并同步动态属性，供 QSS 与无障碍状态一致
+        self._apply_active_state(True)
         self.selected.emit(self.source_id)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
@@ -884,33 +926,119 @@ class MemberRow(QFrame):
         super().__init__(parent)
         self.member_id = member_id
         self.action_btn: QPushButton | None = None
+        self._name = name
+        self._state = state
+        self._subtitle = subtitle
+        self._action_text = ""
+        self._action_enabled = bool(action_enabled)
+        self._on_action: Callable[[str], None] | None = None
         self.setProperty("role", "row")
 
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(10, 6, 8, 6)
-        lay.setSpacing(8)
+        self._layout = QHBoxLayout(self)
+        self._layout.setContentsMargins(10, 6, 8, 6)
+        self._layout.setSpacing(8)
 
-        dot = StatusDot(state, size=7, parent=self)
-        lay.addWidget(dot)
+        self._dot = StatusDot(state, size=7, parent=self)
+        self._layout.addWidget(self._dot)
 
         col = QVBoxLayout()
         col.setSpacing(1)
-        name_lbl = plain_label(name, self)
-        name_lbl.setStyleSheet(f"color: {T.FG_PRIMARY}; font-weight: 500; background: transparent;")
-        sub_lbl = plain_label(subtitle, self, role="hint")
-        col.addWidget(name_lbl)
-        col.addWidget(sub_lbl)
-        lay.addLayout(col, 1)
+        self._name_lbl = plain_label(name, self)
+        self._name_lbl.setStyleSheet(
+            f"color: {T.FG_PRIMARY}; font-weight: 500; background: transparent;"
+        )
+        self._sub_lbl = plain_label(subtitle, self, role="hint")
+        col.addWidget(self._name_lbl)
+        col.addWidget(self._sub_lbl)
+        self._layout.addLayout(col, 1)
 
-        if action_text and on_action is not None:
-            btn = QPushButton(action_text, self)
-            btn.setProperty("variant", "row-action")
-            btn.setMinimumSize(T.MIN_TARGET_SIZE, T.MIN_TARGET_SIZE)
-            btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.setEnabled(bool(action_enabled))
-            btn.clicked.connect(lambda: on_action(member_id))
-            lay.addWidget(btn)
-            self.action_btn = btn
+        self._sync_action_button(
+            action_text=action_text,
+            on_action=on_action,
+            action_enabled=action_enabled,
+            notify_a11y=False,
+        )
+
+    def _invoke_action(self) -> None:
+        if self._on_action is not None:
+            self._on_action(self.member_id)
+
+    def _sync_action_button(
+        self,
+        *,
+        action_text: str,
+        on_action: Callable[[str], None] | None,
+        action_enabled: bool,
+        notify_a11y: bool,
+    ) -> None:
+        has_action = bool(action_text) and on_action is not None
+        self._on_action = on_action if has_action else None
+        self._action_text = action_text if has_action else ""
+        self._action_enabled = bool(action_enabled) if has_action else False
+
+        if has_action:
+            if self.action_btn is None:
+                btn = QPushButton(action_text, self)
+                btn.setProperty("variant", "row-action")
+                btn.setAutoDefault(True)
+                btn.setMinimumSize(T.MIN_TARGET_SIZE, T.MIN_TARGET_SIZE)
+                btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                btn.clicked.connect(self._invoke_action)
+                self._layout.addWidget(btn)
+                self.action_btn = btn
+            else:
+                if self.action_btn.text() != action_text:
+                    self.action_btn.setText(action_text)
+                if self.action_btn.isHidden():
+                    self.action_btn.setVisible(True)
+            self.action_btn.setEnabled(self._action_enabled)
+            acc_name = "%s %s" % (action_text, self._name)
+            if acc_name != self.action_btn.accessibleName():
+                self.action_btn.setAccessibleName(acc_name)
+                if notify_a11y:
+                    get_announcer().notify_name_changed(self.action_btn)
+        elif self.action_btn is not None:
+            self.action_btn.setEnabled(False)
+            if not self.action_btn.isHidden():
+                self.action_btn.setVisible(False)
+
+    def set_action_state(self, action_text: str, *, enabled: bool) -> None:
+        """原地更新成员操作按钮文案、启用态与无障碍名称（供邀请冷却切换复用）。"""
+        if self.action_btn is None or self._on_action is None:
+            return
+        self._sync_action_button(
+            action_text=action_text,
+            on_action=self._on_action,
+            action_enabled=enabled,
+            notify_a11y=True,
+        )
+
+    def set_state(
+        self,
+        name: str,
+        state: str,
+        subtitle: str,
+        *,
+        action_text: str = "",
+        on_action: Callable[[str], None] | None = None,
+        action_enabled: bool = True,
+    ) -> None:
+        """原地更新成员名称、状态点、副标题与操作按钮，避免销毁重建导致键盘焦点丢失。"""
+        if name != self._name:
+            self._name = name
+            self._name_lbl.setText(name)
+        if state != self._state:
+            self._state = state
+            self._dot.set_state(state)
+        if subtitle != self._subtitle:
+            self._subtitle = subtitle
+            self._sub_lbl.setText(subtitle)
+        self._sync_action_button(
+            action_text=action_text,
+            on_action=on_action,
+            action_enabled=action_enabled,
+            notify_a11y=True,
+        )
 
 
 class ToggleSwitch(QCheckBox):
@@ -1278,13 +1406,16 @@ class EmptyStateCard(QFrame):
         cta.setCursor(Qt.CursorShape.PointingHandCursor)
         cta.clicked.connect(on_cta)
         btn_row.addWidget(cta)
+        self.cta_btn = cta
 
+        self.secondary_btn: QPushButton | None = None
         if secondary_text and on_secondary is not None:
             sec = QPushButton(secondary_text, self)
             sec.setMinimumHeight(34)
             sec.setCursor(Qt.CursorShape.PointingHandCursor)
             sec.clicked.connect(on_secondary)
             btn_row.addWidget(sec)
+            self.secondary_btn = sec
         lay.addLayout(btn_row)
 
 
