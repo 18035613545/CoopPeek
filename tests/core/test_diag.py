@@ -119,16 +119,16 @@ class TestDiagnosticArchive(unittest.TestCase):
         good = self._log(12, data=data)
         unreadable = self._log(12, suffix=".1")
         self._log(13)
-        read_bytes = Path.read_bytes
+        orig_open = Path.open
 
-        def read_checked(path: Path) -> bytes:
+        def open_checked(path: Path, *args: object, **kwargs: object) -> object:
             if path == unreadable:
                 raise PermissionError("日志正在轮转")
-            return read_bytes(path)
+            return orig_open(path, *args, **kwargs)  # type: ignore[arg-type]
 
         with (
             mock.patch.object(time, "time", return_value=self.now),
-            mock.patch.object(Path, "read_bytes", read_checked),
+            mock.patch.object(Path, "open", open_checked),
         ):
             result = diag.build_report_zip(
                 self.dest,
@@ -273,15 +273,87 @@ class TestDiagnosticArchive(unittest.TestCase):
             self.assertIn("logs/" + own_log.name, names)
             self.assertIn("logs/" + other_log.name, names)
 
+    def test_streaming_flushes_unclosed_pem_at_eof_and_handles_inline_pem(self) -> None:
+        inline_and_unclosed = (
+            b"before\r\n"
+            b"-----BEGIN PRIVATE KEY-----abc-----END PRIVATE KEY-----\r\n"
+            b"-----BEGIN RSA PRIVATE KEY-----\r\n"
+            b"unclosed body token=LEAKED_TOKEN_999\r\n"
+            b"trailing line\r\n"
+        )
+        log_file = self._log(88, data=inline_and_unclosed)
+        with mock.patch.object(time, "time", return_value=self.now):
+            result = diag.build_report_zip(
+                self.dest,
+                config={},
+                logs_dir=self.logs,
+                pid=88,
+            )
+        with zipfile.ZipFile(result) as archive:
+            raw = archive.read("logs/" + log_file.name).decode("utf-8")
+        self.assertIn("before\r\n***\r\n", raw)
+        self.assertIn("-----BEGIN RSA PRIVATE KEY-----\r\n", raw)
+        self.assertIn("unclosed body token=***\r\n", raw)
+        self.assertIn("trailing line\r\n", raw)
+        self.assertNotIn("LEAKED_TOKEN_999", raw)
+        self.assertEqual(raw.count("\r\n"), 5)
+
+    def test_redact_text_30mib_completes_under_one_second(self) -> None:
+        clean_line = (
+            "2026-10-24 12:34:56,789 INFO [host.server] "
+            "frame=123456 fps=59.8 bitrate_kbps=4500 clients=2 rtt_ms=12.4\r\n"
+        )
+        secret_line = (
+            "2026-10-24 12:34:56,789 INFO [host.frp] "
+            "token=ROTATED_BENCH_SECRET_12345 invite=CP3:benchCode_99\r\n"
+        )
+        target_bytes = 30 * 1024 * 1024
+        repeat = (target_bytes // len(clean_line)) + 10
+        lines = [secret_line if idx % 10000 == 0 else clean_line for idx in range(repeat)]
+        payload = "".join(lines)
+        self.assertGreaterEqual(len(payload), target_bytes)
+
+        pattern = diag._secret_pattern({"host": {"frp": {"token": "ACTIVE_BENCH_TOKEN_777"}}})
+        t0 = time.perf_counter()
+        redacted = diag._redact_text(payload, pattern)
+        elapsed = time.perf_counter() - t0
+
+        self.assertLess(elapsed, 1.0, "30 MiB 日志脱敏耗时 %.3fs，超过 1 秒上限" % elapsed)
+        self.assertNotIn("ROTATED_BENCH_SECRET_12345", redacted)
+        self.assertNotIn("benchCode_99", redacted)
+        self.assertEqual(redacted.count("\r\n"), repeat)
+
     def test_host_console_export_diag_passes_current_pid_and_redacts_fallback(self) -> None:
         from cooppeek.ui import host_console
 
         statuses: list[tuple[str, bool]] = []
         copied: list[str] = []
+        btn_states: list[bool] = []
 
         class _FakeClipboard:
             def setText(self, text: str) -> None:
                 copied.append(text)
+
+        class _FakeButton:
+            def setEnabled(self, enabled: bool) -> None:
+                btn_states.append(enabled)
+
+        class _SyncPool:
+            def submit(self, fn: object) -> None:
+                assert callable(fn)
+                fn()
+
+        class _FakeSignal:
+            def __init__(self, owner: object) -> None:
+                self._owner = owner
+
+            def emit(self, ok: bool, msg: str, fallback_text: str) -> None:
+                host_console.HostConsoleWindow._on_diag_export_done(
+                    self._owner,  # type: ignore[arg-type]
+                    ok,
+                    msg,
+                    fallback_text,
+                )
 
         class _FakeRuntime:
             cfg = {"host": {"frp": {"token": "INERT_HOST_TOKEN_55555"}}}
@@ -290,7 +362,13 @@ class TestDiagnosticArchive(unittest.TestCase):
                 return {"clients": [{}]}
 
         class _FakeConsole:
-            runtime = _FakeRuntime()
+            def __init__(self) -> None:
+                self.runtime = _FakeRuntime()
+                self._shutting_down = False
+                self._diag_export_in_flight = False
+                self._diag_btn = _FakeButton()
+                self._worker_pool = _SyncPool()
+                self.sig_diag_export_done = _FakeSignal(self)
 
             def set_status(self, msg: str, error: bool = False) -> None:
                 statuses.append((msg, error))
@@ -310,6 +388,9 @@ class TestDiagnosticArchive(unittest.TestCase):
 
         mock_zip.assert_called_once()
         self.assertEqual(mock_zip.call_args.kwargs.get("pid"), os.getpid())
+        self.assertIsNot(mock_zip.call_args.kwargs.get("config"), fake.runtime.cfg)
+        self.assertEqual(btn_states, [False, True])
+        self.assertFalse(fake._diag_export_in_flight)
 
         # 打包失败回退剪贴板时，应由 build_report_text 自动脱敏
         with (
@@ -327,3 +408,5 @@ class TestDiagnosticArchive(unittest.TestCase):
         self.assertEqual(len(copied), 1)
         self.assertNotIn("INERT_HOST_TOKEN_55555", copied[0])
         self.assertIn("在线客户端数: 1", copied[0])
+        self.assertEqual(btn_states, [False, True, False, True])
+        self.assertTrue(statuses[-1][1])

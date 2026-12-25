@@ -109,6 +109,7 @@ class HostConsoleWindow(QWidget):
     sig_config_save_done = Signal(bool, str, str)
     sig_lan_ip_detected = Signal(object)
     sig_rebind_done = Signal(str, int, bool, str, object)
+    sig_diag_export_done = Signal(bool, str, str)
 
     def __init__(
         self,
@@ -136,6 +137,7 @@ class HostConsoleWindow(QWidget):
         self._pending_frp_local_port: int | None = None
         self._shutting_down = False
         self._frp_toggle_in_flight = False
+        self._diag_export_in_flight = False
         self._lan_probe_in_flight = False
         self._pending_fill_lan = False
         self._pending_fill_lan_and_save = False
@@ -161,6 +163,9 @@ class HostConsoleWindow(QWidget):
             self._on_lan_ip_detected, Qt.ConnectionType.QueuedConnection
         )
         self.sig_rebind_done.connect(self._on_rebind_done, Qt.ConnectionType.QueuedConnection)
+        self.sig_diag_export_done.connect(
+            self._on_diag_export_done, Qt.ConnectionType.QueuedConnection
+        )
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -226,10 +231,10 @@ class HostConsoleWindow(QWidget):
 
         nav_lay.addStretch(1)
 
-        diag_btn = QPushButton("导出诊断包", nav)
-        diag_btn.setProperty("variant", "ghost")
-        diag_btn.clicked.connect(self._on_export_diag)
-        nav_lay.addWidget(diag_btn)
+        self._diag_btn = QPushButton("导出诊断包", nav)
+        self._diag_btn.setProperty("variant", "ghost")
+        self._diag_btn.clicked.connect(self._on_export_diag)
+        nav_lay.addWidget(self._diag_btn)
 
         about_btn = QPushButton("关于 CoopPeek", nav)
         about_btn.setProperty("variant", "ghost")
@@ -1585,29 +1590,62 @@ class HostConsoleWindow(QWidget):
             self.set_status("实时日志已复制到剪贴板")
 
     def _on_export_diag(self) -> None:
-        dest = QFileDialog.getExistingDirectory(self, "选择诊断包保存目录")
-        if not dest:
+        if self._diag_export_in_flight or self._shutting_down:
             return
-        cfg = self.runtime.cfg if self.runtime is not None else None
+        dest = QFileDialog.getExistingDirectory(self, "选择诊断包保存目录")
+        if not dest or self._shutting_down or self._diag_export_in_flight:
+            return
+        cfg = copy.deepcopy(self.runtime.cfg) if self.runtime is not None else None
         extra = ""
         if self.runtime is not None:
             snap = self.runtime.get_snapshot()
             extra = "在线客户端数: %d\n" % len(snap.get("clients", []))
+        log_root = logs_dir()
+        pid = os.getpid()
+
+        self._diag_export_in_flight = True
+        self._diag_btn.setEnabled(False)
+        self.set_status("正在导出诊断包…")
+
+        def _work() -> None:
+            ok = False
+            msg = ""
+            fallback_text = ""
+            try:
+                out = build_report_zip(
+                    dest,
+                    config=cfg,
+                    logs_dir=log_root,
+                    extra_text=extra,
+                    pid=pid,
+                )
+                ok = True
+                msg = "诊断包已导出：%s" % out.name
+            except Exception as exc:
+                fallback_text = build_report_text(cfg, extra_text=extra)
+                msg = "打包失败（已复制文本诊断）：%s" % exc
+            if not self._shutting_down:
+                try:
+                    self.sig_diag_export_done.emit(ok, msg, fallback_text)
+                except RuntimeError:
+                    pass
+
         try:
-            out = build_report_zip(
-                dest,
-                config=cfg,
-                logs_dir=logs_dir(),
-                extra_text=extra,
-                pid=os.getpid(),
-            )
-            self.set_status("诊断包已导出：%s" % out.name)
-        except Exception as exc:
-            text = build_report_text(cfg, extra_text=extra)
+            self._worker_pool.submit(_work)
+        except RuntimeError:
+            self._diag_export_in_flight = False
+            self._diag_btn.setEnabled(True)
+
+    def _on_diag_export_done(self, ok: bool, msg: str, fallback_text: str) -> None:
+        self._diag_export_in_flight = False
+        self._diag_btn.setEnabled(True)
+        if self._shutting_down:
+            return
+        if not ok and fallback_text:
             cb = QGuiApplication.clipboard()
             if cb is not None:
-                cb.setText(text)
-            self.set_status("打包失败（已复制文本诊断）：%s" % exc, error=True)
+                cb.setText(fallback_text)
+        self.set_status(msg, error=not ok)
 
     def _on_open_about(self) -> None:
         dlg = AboutDialog(
