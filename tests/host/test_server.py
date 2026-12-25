@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+from collections import deque
 from unittest.mock import patch
 
 import numpy as np
@@ -28,12 +29,17 @@ from cooppeek.host.client import FEEDBACK_MIN_INTERVAL_S, ClientInfo, client_sen
 from cooppeek.host.runtime import HostRuntime
 from cooppeek.host.server import (
     _accept_loop,
+    _auth_required_phase,
     _capture_loop,
     _demand_tick,
     _dispatch_ctrl,
+    _drop_encoder_bitrate,
     _encode_loop,
+    _encode_static_keyframe,
     _forward_feedback_to_peer,
+    _fps_from_window,
     _perf_tick,
+    _send_auth_result,
     _send_loop,
     _worst_local_feedback,
     bind_listener,
@@ -285,6 +291,8 @@ class TestListenTarget(unittest.TestCase):
         rt = HostRuntime(cfg, accounts=None)
         self.addCleanup(rt.shutdown)
         self.assertIsNotNone(bind_listener(rt))
+        initial_servers = len(rt._servers)
+        self.assertIn(initial_servers, (1, 2))
 
         # 模拟一个已认证在线客户端，验证重绑失败时不会被断开
         s_srv, s_cli = socket.socketpair()
@@ -302,7 +310,7 @@ class TestListenTarget(unittest.TestCase):
         self.assertEqual(rt.cfg["host"]["port"], port1)
         self.assertEqual(rt.bound_addr, "127.0.0.1")
         self.assertIsNone(rt.startup_error)
-        self.assertEqual(len(rt._servers), 1 if not rt.listen_dual_loopback else 2)
+        self.assertEqual(len(rt._servers), initial_servers)
         with rt.clients_lock:
             self.assertIn(s_srv, rt.clients)
         self.assertGreaterEqual(s_srv.fileno(), 0)
@@ -1889,7 +1897,7 @@ class TestLocalDemandGating(unittest.TestCase):
                     self.assertGreater(force_key_calls, fk_before)
 
                     # 3b) 移除最后一个 local 观看者（drop_client），再次暂停并归零快照
-                    self.assertTrue(rt.drop_client(local_s, local_info, "测试断开"))
+                    self.assertTrue(rt.drop_client(local_s, "测试断开"))
                     self.assertFalse(rt.local_demand_evt.is_set())
                     self.assertTrue(
                         self._wait_until(
@@ -2292,6 +2300,216 @@ class TestAbrFeedbackQuorumAndRateLimit(unittest.TestCase):
             self.assertEqual(
                 len([m for m in sharer_ctrls if m.get("action") == Act.FB_ADJUST.value]), 2
             )
+
+
+class TestServerInternalHelpers(unittest.TestCase):
+    def test_send_auth_result_returns_status_and_handles_oserror(self) -> None:
+        s_srv, s_cli = socket.socketpair()
+        self.addCleanup(s_srv.close)
+        self.addCleanup(s_cli.close)
+        s_cli.settimeout(2.0)
+
+        self.assertTrue(_send_auth_result(s_srv, True, "认证通过"))
+        reply = recv_msg(s_cli, deadline=time.monotonic() + 2.0)
+        self.assertEqual(reply["action"], Act.AUTH_RESULT.value)
+        self.assertTrue(reply["ok"])
+        self.assertEqual(reply["msg"], "认证通过")
+
+        with patch("cooppeek.host.server.send_msg", side_effect=OSError("broken pipe")):
+            self.assertFalse(_send_auth_result(s_srv, False, "发送失败"))
+
+    def test_auth_required_phase_aborts_immediately_on_chal_reply_oserror(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = AccountStore(os.path.join(tmp.name, "accounts.json"))
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["host"]["auth"]["enabled"] = True
+        cfg["host"]["auth"]["allow_register"] = "closed"
+        rt = HostRuntime(cfg, accounts=store)
+        self.addCleanup(rt.shutdown)
+
+        proto = list(PROTOCOL_VERSION)
+        cases = [
+            (
+                "invalid_mode",
+                {"action": Act.CHAL.value, "mode": "bad", "user": "a", "proto": proto},
+            ),
+            (
+                "register_closed",
+                {"action": Act.CHAL.value, "mode": "register", "user": "alice", "proto": proto},
+            ),
+        ]
+        for label, chal_msg in cases:
+            with self.subTest(case=label):
+                s_srv, s_cli = socket.socketpair()
+                self.addCleanup(s_srv.close)
+                self.addCleanup(s_cli.close)
+                with (
+                    patch(
+                        "cooppeek.host.server.recv_msg",
+                        side_effect=[chal_msg, AssertionError("断线后不应继续读取下一条消息")],
+                    ) as mock_recv,
+                    patch("cooppeek.host.server.send_msg", side_effect=OSError("dead socket")),
+                ):
+                    ok, user = _auth_required_phase(
+                        s_srv, ("127.0.0.1", 46001), rt, cfg["host"]["auth"]
+                    )
+                self.assertEqual((ok, user), (False, None))
+                self.assertEqual(mock_recv.call_count, 1)
+
+    def test_encode_static_keyframe_populates_slot_dimensions_for_video_and_jpeg(self) -> None:
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        rt = HostRuntime(cfg, accounts=None)
+        self.addCleanup(rt.shutdown)
+
+        class _StubEncoder:
+            codec_id = CODEC_H264
+            bitrate = 1_500_000
+
+        class _StubFrameEncoder:
+            def __init__(self, encoder: object | None, res: object) -> None:
+                self.encoder = encoder
+                self._res = res
+
+            def force_idr(self, _frame: np.ndarray) -> tuple[object, None]:
+                return self._res, None
+
+        # 1) 视频 IDR 路径须经 _store_encoded 写入 out_w / out_h 与 stats["encode_ms"]
+        video_frame = np.zeros((360, 640, 3), dtype=np.uint8)
+        with rt.slot_lock:
+            rt.force_key = True
+            rt.slot["out_w"] = 0
+            rt.slot["out_h"] = 0
+        rt.enc_evt.clear()
+        fe_video = _StubFrameEncoder(
+            _StubEncoder(), (b"\x00\x00\x00\x01\x65idr", True, 2.5, 123456)
+        )
+        _encode_static_keyframe(rt, fe_video, video_frame, 0.0)  # type: ignore[arg-type]
+        self.assertTrue(rt.enc_evt.is_set())
+        with rt.slot_lock:
+            self.assertEqual(rt.slot["video"], b"\x00\x00\x00\x01\x65idr")
+            self.assertEqual(rt.slot["video_ts"], 123456)
+            self.assertTrue(rt.slot["is_key"])
+            self.assertEqual(rt.slot["video_codec"], CODEC_H264)
+            self.assertEqual(rt.slot["bitrate"], 1_500_000)
+            self.assertEqual(rt.slot["encode_ms"], 2.5)
+            self.assertEqual(rt.slot["out_w"], 640)
+            self.assertEqual(rt.slot["out_h"], 360)
+        with rt.stats_lock:
+            self.assertEqual(rt.stats["encode_ms"], 2.5)
+
+        # 2) JPEG 回退路径同样经 _store_encoded 写入 jpeg、bitrate=0 与 out_w / out_h
+        jpeg_frame = np.zeros((240, 320, 3), dtype=np.uint8)
+        with rt.slot_lock:
+            rt.force_key = True
+            rt.slot["out_w"] = 0
+            rt.slot["out_h"] = 0
+        rt.enc_evt.clear()
+        fe_jpeg = _StubFrameEncoder(None, None)
+        _encode_static_keyframe(rt, fe_jpeg, jpeg_frame, 0.0)  # type: ignore[arg-type]
+        self.assertTrue(rt.enc_evt.is_set())
+        with rt.slot_lock:
+            self.assertIsInstance(rt.slot["jpeg"], bytes)
+            self.assertGreater(len(rt.slot["jpeg"]), 0)
+            self.assertEqual(rt.slot["bitrate"], 0)
+            self.assertEqual(rt.slot["out_w"], 320)
+            self.assertEqual(rt.slot["out_h"], 240)
+
+    def test_fps_from_window_supports_float_and_tuple_windows(self) -> None:
+        empty_win: deque[float] = deque()
+        self.assertEqual(_fps_from_window(empty_win, 10.0), 0.0)
+
+        single_win: deque[float] = deque([10.0])
+        self.assertEqual(_fps_from_window(single_win, 10.0), 1.0)
+
+        float_win: deque[float] = deque([9.5, 10.0, 10.5, 11.0])
+        self.assertAlmostEqual(_fps_from_window(float_win, 11.0), 2.0, places=6)
+        self.assertEqual(list(float_win), [10.0, 10.5, 11.0])
+
+        zero_span: deque[float] = deque([10.0, 10.0])
+        self.assertEqual(_fps_from_window(zero_span, 10.0), 2.0)
+
+        tuple_win: deque[tuple[float, float]] = deque(
+            [(9.2, 5.0), (10.0, 4.0), (10.5, 6.0), (11.0, 2.0)]
+        )
+        self.assertAlmostEqual(
+            _fps_from_window(tuple_win, 11.0, lambda item: item[0]), 2.0, places=6
+        )
+        self.assertEqual(list(tuple_win), [(10.0, 4.0), (10.5, 6.0), (11.0, 2.0)])
+
+    def test_drop_encoder_bitrate_and_both_perf_tick_video_branches(self) -> None:
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["host"]["auth"]["enabled"] = False
+        cfg["host"]["perf"]["adaptive"] = True
+        cfg["host"]["fps"] = 30
+        cfg["host"]["scale"] = 1.0
+        cfg["host"]["codec"]["bitrate_kbps"] = 2000
+        rt = HostRuntime(cfg, accounts=None)
+        self.addCleanup(rt.shutdown)
+        params = PipelineParams.from_config(cfg)
+
+        enc = _DummyVideoEncoder(2_000_000)
+        with rt.codec_lock:
+            rt.video_encoder = enc  # type: ignore[assignment]
+            rt.target_bitrate = 2_000_000
+
+        # 直接验证 _drop_encoder_bitrate：无出口上限按 0.7 系数降档，有出口上限取 0.9*egress
+        self.assertTrue(_drop_encoder_bitrate(rt, 2_000_000, params.min_bitrate, 0.0))
+        self.assertEqual(enc.calls[-1], 1_400_000)
+        self.assertTrue(_drop_encoder_bitrate(rt, 1_400_000, params.min_bitrate, 1_000_000.0))
+        self.assertEqual(enc.calls[-1], 900_000)
+        self.assertFalse(_drop_encoder_bitrate(rt, params.min_bitrate, params.min_bitrate, 0.0))
+
+        # 分支 1：video_mode 且 prefer_scale，在 scale 与 fps 均已触底时走码率降档兜底
+        s_srv, s_cli = socket.socketpair()
+        self.addCleanup(s_srv.close)
+        self.addCleanup(s_cli.close)
+        viewer = ClientInfo(("127.0.0.1", 7801), username="viewer")
+        viewer.watch_source = "local"
+        with rt.clients_lock:
+            rt.clients[s_srv] = viewer
+
+        enc.calls.clear()
+        enc.bitrate = 2_000_000
+        with rt.codec_lock:
+            rt.target_bitrate = 2_000_000
+        with rt.slot_lock:
+            rt.slot["scale"] = params.scale_min
+            rt.slot["fps"] = params.fps_min
+            rt.slot["bitrate"] = 2_000_000
+        viewer.note_feedback(
+            QualityFeedback(
+                fps=10.0, src_fps=30.0, backlog_ms=1500.0, drop_pct=15.0, decode_ms=45.0
+            ),
+            now=time.monotonic(),
+        )
+        _perf_tick(rt, params)
+        self.assertEqual(enc.calls, [1_400_000])
+        with rt.slot_lock:
+            self.assertEqual(int(rt.slot["bitrate"]), 1_400_000)
+
+        # 分支 2：video_mode 且非解码受限拥塞（prefer_scale=False），受出口带宽上限约束降码率
+        enc.calls.clear()
+        enc.bitrate = 2_000_000
+        with rt.codec_lock:
+            rt.target_bitrate = 2_000_000
+        with rt.slot_lock:
+            rt.slot["scale"] = 1.0
+            rt.slot["fps"] = 30
+            rt.slot["bitrate"] = 2_000_000
+        viewer.note_feedback(
+            QualityFeedback(
+                fps=20.0, src_fps=30.0, backlog_ms=1500.0, drop_pct=15.0, decode_ms=5.0
+            ),
+            now=time.monotonic(),
+        )
+        with patch.object(viewer, "rate_kbps", return_value=125.0):
+            _perf_tick(rt, params)
+        expected_bps = int(125.0 * 8192.0 * 0.9)
+        self.assertEqual(enc.calls, [expected_bps])
+        with rt.slot_lock:
+            self.assertEqual(float(rt.slot["scale"]), 1.0)
+            self.assertEqual(int(rt.slot["bitrate"]), expected_bps)
 
 
 if __name__ == "__main__":

@@ -98,7 +98,6 @@ class ViewerPanelWindow(QWidget):
         self.resize(940, 610)
 
         self._active_idx = 0
-        self._channel_count = 0
         self._share_enabled = False
         self._share_pending = False
         self._last_share_state: tuple[bool, bool] | None = None
@@ -883,7 +882,6 @@ class ViewerPanelWindow(QWidget):
             self._members_empty_label = None
 
     def set_channels(self, snapshots: list[ChannelSnapshot], active_idx: int) -> None:
-        self._channel_count = len(snapshots)
         self._active_idx = max(0, min(active_idx, max(0, len(snapshots) - 1)))
 
         has_any = bool(snapshots)

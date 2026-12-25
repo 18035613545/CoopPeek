@@ -9,17 +9,8 @@ import sys
 from cooppeek.core.config import cfg_section, load_config, save_config
 from cooppeek.core.constants import APP_NAME
 from cooppeek.core.logging import get_logger, install_excepthooks, setup_logger
+from cooppeek.ui.bootstrap import notify_gui_crash, splash_session
 from cooppeek.ui.dpi import hand_over_to_qt
-
-
-def _notify_gui_crash(title: str, body: str) -> None:
-    try:
-        from PySide6.QtWidgets import QApplication, QMessageBox
-
-        if QApplication.instance() is not None:
-            QMessageBox.critical(None, title, body)
-    except Exception:
-        pass
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -30,7 +21,7 @@ def main(argv: list[str] | None = None) -> int:
     cfg = load_config()
     setup_logger(cfg)
     log = get_logger()
-    install_excepthooks(APP_NAME, on_error=_notify_gui_crash)
+    install_excepthooks(APP_NAME, on_error=notify_gui_crash)
 
     addr_override: str | None = None
     if args.addr:
@@ -46,22 +37,13 @@ def main(argv: list[str] | None = None) -> int:
     # 先提升 DPI 感知，再建 QApplication 与启动画面
     hand_over_to_qt(warn_log=log.warning)
 
-    splash = None
-    try:
-        from cooppeek.ui.splash import SplashWindow
-        from cooppeek.ui.viewer_app import ViewerApp, ensure_qt_app
+    with splash_session(["cooppeek-viewer"], "正在加载观看端界面…") as splash:
+        from cooppeek.ui.viewer_app import ViewerApp
 
-        ensure_qt_app(["cooppeek-viewer"])
-        splash = SplashWindow("正在加载观看端界面…")
-        splash.show()
-        splash.set_status("正在加载观看端界面…")
         app = ViewerApp(cfg, addr_override=addr_override)
-        splash.set_status("正在准备主界面…")
-        return app.run(splash=splash)
-    except BaseException:
         if splash is not None:
-            splash.finish()
-        raise
+            splash.set_status("正在准备主界面…")
+        return app.run(splash=splash)
 
 
 if __name__ == "__main__":

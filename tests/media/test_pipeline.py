@@ -125,3 +125,43 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(params.base_fps, 30)
         self.assertEqual(params.min_bitrate, 1_000_000)
         self.assertEqual(params.max_bitrate, 5_000_000)
+
+    def test_pipeline_params_still_frames_upper_bound_and_normalization(self) -> None:
+        cfg: dict[str, Any] = {
+            "host": {
+                "fps": 999,
+                "jpeg_quality": 150,
+                "codec": {
+                    "encoder": "libx264",
+                    "target_width": 1280,
+                    "min_bitrate_kbps": 32,
+                    "max_bitrate_kbps": 8000,
+                    "keyint": 9999,
+                    "preset": "fast",
+                },
+                "perf": {
+                    "still": {
+                        "enabled": True,
+                        "probe_fps": 5,
+                        "still_frames": 9999,
+                        "point_thr": 300,
+                        "ratio_thr": 2.5,
+                    }
+                },
+            }
+        }
+        params = pipeline.PipelineParams.from_config(cfg)
+        self.assertEqual(params.base_fps, 240)
+        self.assertEqual(params.base_quality, 100)
+        self.assertEqual(params.encoder_sel, "x264")
+        self.assertEqual(params.target_width, 1280)
+        self.assertEqual(params.min_bitrate, 64_000)
+        self.assertEqual(params.max_bitrate, 8_000_000)
+        self.assertEqual(params.keyint, 3600)
+        self.assertEqual(params.codec_preset, "fast")
+        self.assertTrue(params.still_enabled)
+        self.assertAlmostEqual(params.still_probe_interval, 0.2)
+        # still_frames 上限为 3600，按 probe_fps=5 折算为 720.0 秒
+        self.assertAlmostEqual(params.still_quiet_s, 3600 * 0.2)
+        self.assertEqual(params.point_thr, 255)
+        self.assertAlmostEqual(params.ratio_thr, 1.0)

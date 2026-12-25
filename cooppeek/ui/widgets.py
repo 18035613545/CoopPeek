@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
-from typing import Any, Literal
+from typing import Literal
 
 import numpy as np
 from PySide6.QtCore import QPoint, QRect, QRectF, QSize, Qt, Signal
@@ -672,11 +672,9 @@ class SectionCard(QFrame):
         title_box.setSpacing(2)
         self.title_label = plain_label(title, self, role="heading")
         title_box.addWidget(self.title_label)
-        self.subtitle_label: QLabel | None = None
         if subtitle:
             sub = plain_label(subtitle, self, role="hint", word_wrap=True)
             title_box.addWidget(sub)
-            self.subtitle_label = sub
         self.header_row.addLayout(title_box, 1)
         self._root.addLayout(self.header_row)
 
@@ -1612,10 +1610,3 @@ class VideoCanvas(QWidget):
             p.setPen(QPen(QColor(T.BORDER_SUBTLE), 1))
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawRoundedRect(rect.adjusted(0, 0, -1, -1), T.RADIUS_SM, T.RADIUS_SM)
-
-    def debug_state(self) -> dict[str, Any]:
-        return {
-            "has_frame": self.has_frame,
-            "img_shape": self._img_shape,
-            "placeholder": self._placeholder,
-        }

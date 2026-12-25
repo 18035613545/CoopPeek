@@ -30,28 +30,7 @@ _NVENC_PRESET = "p5"
 _X264_PRESET = "veryfast"
 _X265_PRESET = "veryfast"
 
-_NVENC_PRESETS = frozenset(
-    {
-        "p1",
-        "p2",
-        "p3",
-        "p4",
-        "p5",
-        "p6",
-        "p7",
-        "default",
-        "lossless",
-        "slow",
-        "medium",
-        "fast",
-        "hq",
-        "ll",
-        "llhq",
-        "llhp",
-        "hp",
-        "bd",
-    }
-)
+_NVENC_PRESETS = frozenset({"p1", "p2", "p3", "p4", "p5", "p6", "p7"})
 _SW_PRESETS = frozenset(
     {
         "ultrafast",
@@ -272,27 +251,13 @@ class VideoEncoder:
                 log_note("视频编码器 %s 初始化失败: %s" % (name, exc))
         return None, ""
 
-    @staticmethod
-    def _retire_ctx(ctx: Any) -> None:
-        if ctx is None:
-            return
-        close = getattr(ctx, "close", None)
-        if callable(close):
-            try:
-                close()
-            except Exception:
-                pass
-
     def _install_ctx(self, ctx: Any, name: str, bitrate: int) -> None:
-        old = self._ctx
         self._ctx = ctx
         self.name = name
         self._last_bitrate = int(bitrate)
-        self._retire_ctx(old)
 
     def _close_ctx(self) -> None:
-        ctx, self._ctx = self._ctx, None
-        self._retire_ctx(ctx)
+        self._ctx = None
 
     def _recreate(self, bitrate: int, keep_old_on_failure: bool = False) -> bool:
         if self._permafailed or self._closed:
@@ -347,7 +312,6 @@ class VideoEncoder:
             return False
         with self._lock:
             if self._closed or self._permafailed:
-                self._retire_ctx(ctx)
                 return False
             self._install_ctx(ctx, name, result)
             return True
@@ -598,12 +562,6 @@ class VideoDecoder:
         if callable(flush):
             try:
                 flush()
-            except Exception:
-                pass
-        close = getattr(ctx, "close", None)
-        if callable(close):
-            try:
-                close()
             except Exception:
                 pass
         del ctx
