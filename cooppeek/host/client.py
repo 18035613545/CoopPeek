@@ -24,6 +24,12 @@ _CTRL_QUEUE_MAX = 64
 FEEDBACK_MIN_INTERVAL_S = 1.0
 #: 单个观看端触发队友流 FB_ADJUST 转发的最小间隔（秒），防止单人反复重置共享者码率恢复计时器。
 PEER_FB_MIN_INTERVAL_S = 2.0
+#: 单个观看端 PING 心跳令牌桶持续速率（次/秒）与突发上限，放行正常保活并丢弃洪泛。
+PING_RATE_PER_S = 2.0
+PING_BURST = 5.0
+#: 单个观看端被限流 WATCH_REJECT 回包的令牌桶速率（次/秒）与突发上限，防重复洪泛放大出站流量。
+WATCH_REJECT_RATE_PER_S = 0.5
+WATCH_REJECT_BURST = 2.0
 
 
 class ClientInfo:
@@ -81,6 +87,13 @@ class ClientInfo:
         self._fb_dropped = 0
         self._fb_warn_at = 0.0
         self._peer_fb_at = 0.0
+        self._ping_tokens = 0.0
+        self._ping_at: float | None = None
+        self._ping_dropped = 0
+        self._ping_warn_at = 0.0
+        self._watch_rej_tokens = 0.0
+        self._watch_rej_at: float | None = None
+        self._watch_rej_dropped = 0
 
     @property
     def member_id(self) -> str:
@@ -177,6 +190,63 @@ class ClientInfo:
             if self._peer_fb_at > 0.0 and (cur - self._peer_fb_at) < interval:
                 return False
             self._peer_fb_at = cur
+            return True
+
+    def allow_ping(
+        self,
+        now: float | None = None,
+        rate: float = PING_RATE_PER_S,
+        burst: float = PING_BURST,
+    ) -> bool:
+        """单客户端 PING 回包令牌桶，放行正常心跳保活并拦截高频 PING 洪泛。"""
+        cur = time.monotonic() if now is None else now
+        rate_s = max(0.0, float(rate))
+        cap = max(1.0, float(burst))
+        warn_dropped = 0
+        with self._lock:
+            if self._ping_at is None:
+                self._ping_tokens = cap
+            else:
+                elapsed = max(0.0, cur - self._ping_at)
+                self._ping_tokens = min(cap, self._ping_tokens + elapsed * rate_s)
+            self._ping_at = cur
+            if self._ping_tokens < 1.0:
+                self._ping_dropped += 1
+                if cur - self._ping_warn_at >= 10.0:
+                    self._ping_warn_at = cur
+                    warn_dropped = self._ping_dropped
+            else:
+                self._ping_tokens -= 1.0
+                return True
+        if warn_dropped > 0:
+            get_logger().warning(
+                "客户端 %s PING 心跳过于频繁（已丢弃 %d 条 ping）",
+                self.addr,
+                warn_dropped,
+            )
+        return False
+
+    def allow_watch_reject(
+        self,
+        now: float | None = None,
+        rate: float = WATCH_REJECT_RATE_PER_S,
+        burst: float = WATCH_REJECT_BURST,
+    ) -> bool:
+        """限制单客户端被限流后的 WATCH_REJECT 回包频率，避免重复洪泛触发出站放大。"""
+        cur = time.monotonic() if now is None else now
+        rate_s = max(0.0, float(rate))
+        cap = max(1.0, float(burst))
+        with self._lock:
+            if self._watch_rej_at is None:
+                self._watch_rej_tokens = cap
+            else:
+                elapsed = max(0.0, cur - self._watch_rej_at)
+                self._watch_rej_tokens = min(cap, self._watch_rej_tokens + elapsed * rate_s)
+            self._watch_rej_at = cur
+            if self._watch_rej_tokens < 1.0:
+                self._watch_rej_dropped += 1
+                return False
+            self._watch_rej_tokens -= 1.0
             return True
 
     def note_feedback(self, fb: QualityFeedback, now: float | None = None) -> None:

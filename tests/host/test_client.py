@@ -61,6 +61,28 @@ class TestClientInfo(unittest.TestCase):
         self.assertFalse(info.allow_ctrl_broadcast(now=t0, burst=3, window=10.0))
         self.assertTrue(info.allow_ctrl_broadcast(now=t0 + 10.5, burst=3, window=10.0))
 
+    def test_ping_token_bucket_allows_keepalive_and_drops_flood(self) -> None:
+        info = ClientInfo(("127.0.0.1", 10011))
+        t0 = 3000.0
+        for _ in range(5):
+            self.assertTrue(info.allow_ping(now=t0, rate=2.0, burst=5.0))
+        # 突发耗尽后立即洪泛被拦截
+        self.assertFalse(info.allow_ping(now=t0, rate=2.0, burst=5.0))
+        self.assertFalse(info.allow_ping(now=t0 + 0.2, rate=2.0, burst=5.0))
+        # 经过 0.5 秒补回 1 个令牌后恢复放行
+        self.assertTrue(info.allow_ping(now=t0 + 0.5, rate=2.0, burst=5.0))
+        self.assertFalse(info.allow_ping(now=t0 + 0.5, rate=2.0, burst=5.0))
+
+    def test_watch_reject_token_bucket_bounds_throttled_replies(self) -> None:
+        info = ClientInfo(("127.0.0.1", 10012))
+        t0 = 4000.0
+        self.assertTrue(info.allow_watch_reject(now=t0, rate=0.5, burst=2.0))
+        self.assertTrue(info.allow_watch_reject(now=t0, rate=0.5, burst=2.0))
+        self.assertFalse(info.allow_watch_reject(now=t0, rate=0.5, burst=2.0))
+        # 经过 2.0 秒补回 1 个令牌后允许再回 1 条
+        self.assertTrue(info.allow_watch_reject(now=t0 + 2.0, rate=0.5, burst=2.0))
+        self.assertFalse(info.allow_watch_reject(now=t0 + 2.0, rate=0.5, burst=2.0))
+
     def test_sender_loop_delivers_ctrl_and_video(self) -> None:
         s1, s2 = self._make_pair()
         info = ClientInfo(("127.0.0.1", 10004))
