@@ -13,6 +13,7 @@ from PySide6.QtWidgets import QApplication, QFrame, QLabel, QVBoxLayout, QWidget
 from cooppeek.core.constants import APP_NAME, APP_VERSION
 from cooppeek.core.paths import exe_dir
 from cooppeek.ui import tokens as T
+from cooppeek.ui.widgets import get_announcer
 
 
 def find_splash_image() -> str | None:
@@ -41,6 +42,7 @@ class SplashWindow(QWidget):
             | Qt.WindowType.SplashScreen
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, False)
+        self.setAccessibleName("%s 启动画面" % APP_NAME)
         self.setFixedSize(420, 220)
         self.setStyleSheet(f"background-color: {T.BG_DEEP}; border: 1px solid {T.BORDER_SUBTLE};")
 
@@ -48,11 +50,13 @@ class SplashWindow(QWidget):
         lay.setContentsMargins(24, 24, 24, 20)
         lay.setSpacing(10)
 
+        self._img_lbl: QLabel | None = None
         img_path = find_splash_image()
         pix = QPixmap(img_path) if img_path else QPixmap()
         if not pix.isNull():
             img_lbl = QLabel(self)
             img_lbl.setTextFormat(Qt.TextFormat.PlainText)
+            img_lbl.setAccessibleName("%s 启动画面图像" % APP_NAME)
             img_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
             img_lbl.setPixmap(
                 pix.scaled(
@@ -62,6 +66,7 @@ class SplashWindow(QWidget):
                     Qt.TransformationMode.SmoothTransformation,
                 )
             )
+            self._img_lbl = img_lbl
             lay.addWidget(img_lbl, 1)
         else:
             card = QFrame(self)
@@ -90,8 +95,11 @@ class SplashWindow(QWidget):
             cl.addStretch(1)
             lay.addWidget(card, 1)
 
+        self._last_status = subtitle
         self._status = QLabel(subtitle, self)
         self._status.setTextFormat(Qt.TextFormat.PlainText)
+        self._status.setAccessibleName("启动进度")
+        self._status.setAccessibleDescription(subtitle)
         self._status.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._status.setStyleSheet(
             f"color: {T.FG_SECONDARY}; font-size: {T.FS_SMALL}px; border: none;"
@@ -109,7 +117,11 @@ class SplashWindow(QWidget):
         self.move(x, y)
 
     def set_status(self, text: str) -> None:
+        changed = text != self._last_status
+        self._last_status = text
         self._status.setText(text)
+        if changed:
+            get_announcer().announce(self._status, text, urgency="polite")
         app = QApplication.instance()
         if app is not None:
             app.processEvents()

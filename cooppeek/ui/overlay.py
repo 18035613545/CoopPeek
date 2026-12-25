@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (
 from cooppeek.core.logging import get_logger
 from cooppeek.media.capture import FrameBGR
 from cooppeek.ui import tokens as T
-from cooppeek.ui.widgets import PillBadge, VideoCanvas, plain_label
+from cooppeek.ui.widgets import PillBadge, VideoCanvas, get_announcer, plain_label
 from cooppeek.viewer.controller import WIDTH_MAX, WIDTH_MIN, fit_display_width
 
 #: 贴边余量（px）
@@ -120,6 +120,7 @@ class OverlayWindow(QWidget):
             | Qt.WindowType.WindowDoesNotAcceptFocus
         )
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setAccessibleName("队友画面悬浮窗")
         self.setMouseTracking(True)
         self.setStyleSheet(
             f"OverlayWindow {{ background-color: {T.BG_DEEP}; border: 1px solid {T.BORDER_SUBTLE}; }}"
@@ -161,7 +162,13 @@ class OverlayWindow(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        self.canvas = VideoCanvas(placeholder=title, keep_aspect=False, rounded=False, parent=self)
+        self.canvas = VideoCanvas(
+            placeholder=title,
+            keep_aspect=False,
+            rounded=False,
+            accessible_name="悬浮窗实时画面",
+            parent=self,
+        )
         self.canvas.setMinimumSize(160, 90)
         self.canvas.setMouseTracking(True)
         root.addWidget(self.canvas, 1)
@@ -180,6 +187,7 @@ class OverlayWindow(QWidget):
         hud_lay.setSpacing(6)
 
         self.status_label = plain_label("—", self.hud_bar, role="mono")
+        self.status_label.setAccessibleName("悬浮窗状态")
         self.status_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.status_label.setStyleSheet(
             f"color: {T.FG_PRIMARY}; font-size: {T.FS_SMALL}px; border: none; background: transparent;"
@@ -204,16 +212,17 @@ class OverlayWindow(QWidget):
         qb_lay = QHBoxLayout(self._quick_box)
         qb_lay.setContentsMargins(0, 0, 0, 0)
         qb_lay.setSpacing(6)
-        for text, cb in (
-            ("切源", on_next_source),
-            ("面板", on_toggle_panel),
-            ("穿透", on_toggle_click_through),
-            ("隐藏", on_toggle_visible),
+        for text, acc_name, cb in (
+            ("切源", "切换下一个画面源", on_next_source),
+            ("面板", "显示或隐藏观看端控制面板", on_toggle_panel),
+            ("穿透", "切换悬浮窗鼠标穿透", on_toggle_click_through),
+            ("隐藏", "隐藏悬浮窗", on_toggle_visible),
         ):
             if cb is None:
                 continue
             b = QPushButton(text, self._quick_box)
             b.setProperty("variant", "overlay-quick")
+            b.setAccessibleName(acc_name)
             b.setMinimumSize(T.MIN_TARGET_SIZE, T.MIN_TARGET_SIZE)
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             b.clicked.connect(cb)
@@ -525,11 +534,13 @@ class OverlayWindow(QWidget):
         self.has_frame = False
         self._last_pos_size = None
         self.canvas.set_placeholder(text)
+        get_announcer().announce(self, text, urgency="polite")
 
     def update_status(self, text: str, codec: str = "—", *, warn: bool = False) -> None:
         if text != self._last_status_text:
             self._last_status_text = text
             self.status_label.setText(text)
+            get_announcer().announce(self.status_label, text, urgency="polite")
         self.codec_badge.setText(codec or "—")
         if warn:
             self.codec_badge.set_tone("busy")
