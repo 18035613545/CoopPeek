@@ -48,13 +48,10 @@ class TestTokensAndTheme(unittest.TestCase):
             ratio = T.ui_contrast_ratio(T.FG_ON_ACCENT, getattr(T, name))
             self.assertGreaterEqual(ratio, 4.5, "FG_ON_ACCENT on %s: %.2f < 4.5" % (name, ratio))
 
-    def test_parse_hex_and_rgba_validation(self) -> None:
+    def test_parse_hex_validation(self) -> None:
         self.assertEqual(T.parse_hex("#102030"), (16, 32, 48))
-        self.assertEqual(T.rgba("#102030", 0.5), "rgba(16, 32, 48, 0.5)")
         with self.assertRaises(ValueError):
             T.parse_hex("#123")
-        with self.assertRaises(ValueError):
-            T.rgba("#102030", 1.5)
 
     def test_build_qss_contains_only_token_colors_and_valid_braces(self) -> None:
         qss = build_qss()

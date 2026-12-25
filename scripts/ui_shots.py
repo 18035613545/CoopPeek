@@ -80,7 +80,6 @@ def _fake_snapshots() -> list[object]:
             backlog_ms=0.0,
             drop_pct=0.0,
             room_name="周末开黑小队",
-            member_count=4,
         ),
         ChannelSnapshot(
             name="备用线路",
@@ -98,7 +97,6 @@ def _fake_snapshots() -> list[object]:
             backlog_ms=0.0,
             drop_pct=0.0,
             room_name="备用房",
-            member_count=0,
         ),
         ChannelSnapshot(
             name="本机回环",
@@ -116,7 +114,6 @@ def _fake_snapshots() -> list[object]:
             backlog_ms=0.0,
             drop_pct=0.0,
             room_name="",
-            member_count=0,
         ),
     ]
 

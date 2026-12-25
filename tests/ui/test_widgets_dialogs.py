@@ -209,7 +209,6 @@ class TestDialogsAndPanels(unittest.TestCase):
             backlog_ms=0.0,
             drop_pct=0.0,
             room_name="小队",
-            member_count=2,
         )
         panel.set_channels([snap], 0)
         self.assertEqual(panel._stage_stack.currentIndex(), 1)
@@ -561,7 +560,6 @@ class TestAccessibilityWidgetsAndDialogs(unittest.TestCase):
             backlog_ms=0.0,
             drop_pct=0.0,
             room_name="小队",
-            member_count=0,
         )
         events, ctx = self._capture_events()
         with ctx:  # type: ignore[attr-defined]
@@ -800,7 +798,6 @@ class TestAccessibilityLabeling(unittest.TestCase):
             backlog_ms=0.0,
             drop_pct=0.0,
             room_name="周末开黑小队",
-            member_count=2,
         )
         panel.set_channels([snap], 0)
         n_forms, n_icons = self._assert_container_accessible(panel)
