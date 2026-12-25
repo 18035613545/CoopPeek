@@ -991,6 +991,7 @@ class ShareInviteBanner(QFrame):
         self.setProperty("role", "invite-banner")
         self.setAccessibleName("待处理共享邀请")
         self._invites: list[tuple[str, str, str, Callable[[], None], Callable[[], None]]] = []
+        self._announced_state: tuple[str, str, str, int] | None = None
 
         lay = QHBoxLayout(self)
         lay.setContentsMargins(14, 10, 14, 10)
@@ -1052,16 +1053,36 @@ class ShareInviteBanner(QFrame):
 
     def _sync_view(self) -> None:
         if not self._invites:
+            prev = self._announced_state
+            self._announced_state = None
+            self.setAccessibleName("待处理共享邀请")
             self.setVisible(False)
+            if prev is not None:
+                prev_ch = prev[2]
+                close_msg = (
+                    "频道「%s」共享邀请已关闭" % prev_ch if prev_ch else "待处理共享邀请已关闭"
+                )
+                get_announcer().announce(self, close_msg, urgency="polite")
             return
-        _iid, requester, channel_name, _acc, _dec = self._invites[0]
-        extra = "（另有 %d 条）" % (len(self._invites) - 1) if len(self._invites) > 1 else ""
+        iid, requester, channel_name, _acc, _dec = self._invites[0]
+        count = len(self._invites)
+        extra = "（另有 %d 条）" % (count - 1) if count > 1 else ""
         self._badge.setText("共享邀请%s" % extra)
         self._body_lbl.setText(
             "%s 在频道「%s」中邀请你开启屏幕共享（Enter 确认，Esc 婉拒）。"
             % (requester, channel_name)
         )
+        summary = "共享邀请（共 %d 条待处理）：%s 在频道「%s」中邀请你开启屏幕共享" % (
+            count,
+            requester,
+            channel_name,
+        )
+        self.setAccessibleName(summary)
         self.setVisible(True)
+        state = (iid, requester, channel_name, count)
+        if state != self._announced_state:
+            self._announced_state = state
+            get_announcer().announce(self, summary, urgency="polite")
 
     def _on_accept_clicked(self) -> None:
         if not self._invites:
