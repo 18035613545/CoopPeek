@@ -19,8 +19,9 @@ from cooppeek.ui.share_picker import ShareSelection
 from cooppeek.ui.theme import apply_theme, build_qss
 from cooppeek.ui.viewer_app import ViewerApp
 from cooppeek.ui.viewer_panel import ViewerPanelWindow
-from cooppeek.ui.widgets import MemberRow, SourceRow
+from cooppeek.ui.widgets import ChannelRailButton, MemberRow, SourceRow
 from cooppeek.viewer.channel import ChannelSnapshot
+from cooppeek.viewer.controller import LAYOUT_PRESETS
 
 
 def setUpModule() -> None:
@@ -143,6 +144,7 @@ class TestKeyboardAccessibility(unittest.TestCase):
         self.assertIn('QAbstractButton[role="row"]:focus', qss)
         self.assertIn("QPushButton:focus", qss)
         self.assertIn(T.BORDER_FOCUS, qss)
+        self.assertNotIn('[active="true"]', qss)
 
     def test_share_invite_mirrored_in_panel_banner_keyboard_accept_and_escape(self) -> None:
         cfg = copy.deepcopy(DEFAULT_CONFIG)
@@ -717,6 +719,136 @@ class TestKeyboardAccessibility(unittest.TestCase):
         assert focused_after_pending is not None
         self.assertTrue(focused_after_pending.isEnabled())
         self.assertIsNot(focused_after_pending, panel._share_btn)
+
+    def test_layout_preset_buttons_expose_native_checkable_and_checked_state(self) -> None:
+        panel = ViewerPanelWindow()
+        panel.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        self.addCleanup(panel.close)
+        panel.set_channels([_sample_snapshot()], 0)
+        panel.show()
+        QApplication.processEvents()
+
+        def _assert_checked_preset(expected_key: str | None) -> None:
+            for key, btn in panel._preset_buttons.items():
+                expected = key == expected_key
+                self.assertTrue(btn.isCheckable())
+                self.assertEqual(btn.isChecked(), expected)
+                iface = QAccessible.queryAccessibleInterface(btn)
+                self.assertIsNotNone(iface)
+                assert iface is not None
+                state = iface.state()
+                self.assertTrue(bool(state.checkable))
+                self.assertEqual(bool(state.checked), expected)
+
+        # 匹配预设宽度（含 ±6 px 容差）时仅对应预设按钮选中
+        for key, (_label, width, _alpha) in LAYOUT_PRESETS.items():
+            panel.set_width_value(width)
+            QApplication.processEvents()
+            _assert_checked_preset(key)
+
+        # 滑块拖到距离所有预设超过 6 px 的自定义宽度时，所有预设按钮全部取消选中
+        panel._width_slider.setValue(520)
+        QApplication.processEvents()
+        _assert_checked_preset(None)
+
+        # 点击预设按钮发射信号且重复点击已选中预设不会将其反选
+        clicked_keys: list[str] = []
+        panel.sig_preset_clicked.connect(clicked_keys.append)
+        panel._preset_buttons["standard"].click()
+        QApplication.processEvents()
+        _assert_checked_preset("standard")
+        panel._preset_buttons["standard"].click()
+        QApplication.processEvents()
+        _assert_checked_preset("standard")
+        self.assertEqual(clicked_keys, ["standard", "standard"])
+
+    def test_channel_rail_button_and_panel_expose_native_checkable_and_checked_state(self) -> None:
+        # 1. 独立 ChannelRailButton：构造、set_state 与重复点击已激活按钮
+        rail = ChannelRailButton("主房", status="receiving", active=True)
+        rail.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        self.addCleanup(rail.close)
+        rail.show()
+        QApplication.processEvents()
+
+        self.assertTrue(rail._btn.isCheckable())
+        self.assertTrue(rail._btn.isChecked())
+        iface = QAccessible.queryAccessibleInterface(rail._btn)
+        self.assertIsNotNone(iface)
+        assert iface is not None
+        self.assertTrue(bool(iface.state().checkable))
+        self.assertTrue(bool(iface.state().checked))
+        self.assertIn("主房", rail._btn.accessibleName())
+        self.assertIn("当前频道", rail._btn.accessibleName())
+
+        # 重复点击当前活跃频道按钮不会将其反选
+        clicks: list[int] = []
+        rail.clicked.connect(lambda: clicks.append(1))
+        rail._btn.click()
+        QApplication.processEvents()
+        self.assertEqual(len(clicks), 1)
+        self.assertTrue(rail._btn.isChecked())
+        self.assertTrue(bool(iface.state().checked))
+
+        # set_state 切换为非活跃且需要登录时同步更新 checked 与无障碍名称
+        rail.set_state("auth", active=False, auth_required=True)
+        QApplication.processEvents()
+        self.assertFalse(rail._btn.isChecked())
+        self.assertFalse(bool(iface.state().checked))
+        self.assertIn("需要登录", rail._btn.accessibleName())
+
+        rail.set_state("receiving", active=True, auth_required=False)
+        QApplication.processEvents()
+        self.assertTrue(rail._btn.isChecked())
+        self.assertTrue(bool(iface.state().checked))
+
+        # 2. ViewerPanelWindow.set_channels 互斥协调
+        panel = ViewerPanelWindow()
+        panel.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        self.addCleanup(panel.close)
+
+        s1 = _sample_snapshot()
+        s2 = ChannelSnapshot(
+            name="二房",
+            addr="127.0.0.1:5702",
+            status="auth",
+            auth_msg="需要登录",
+            fps=0.0,
+            latency_ms=0.0,
+            latency_p50=0.0,
+            latency_p95=0.0,
+            video_mode=True,
+            codec_name="H.264",
+            watch_source="local",
+            sharing=False,
+            backlog_ms=0.0,
+            drop_pct=0.0,
+            room_name="小队2",
+            auth_pending=True,
+        )
+        panel.set_channels([s1, s2], 0)
+        panel.show()
+        QApplication.processEvents()
+
+        def _assert_active_rail(expected_idx: int) -> None:
+            for idx, rbtn in enumerate(panel._rail_buttons):
+                expected = idx == expected_idx
+                self.assertTrue(rbtn._btn.isCheckable())
+                self.assertEqual(rbtn._btn.isChecked(), expected)
+                r_iface = QAccessible.queryAccessibleInterface(rbtn._btn)
+                self.assertIsNotNone(r_iface)
+                assert r_iface is not None
+                self.assertTrue(bool(r_iface.state().checkable))
+                self.assertEqual(bool(r_iface.state().checked), expected)
+
+        _assert_active_rail(0)
+        panel._rail_buttons[0]._btn.click()
+        QApplication.processEvents()
+        _assert_active_rail(0)
+
+        panel.set_channels([s1, s2], 1)
+        QApplication.processEvents()
+        _assert_active_rail(1)
+        self.assertIn("需要登录", panel._rail_buttons[1]._btn.accessibleName())
 
 
 if __name__ == "__main__":
