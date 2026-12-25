@@ -132,6 +132,16 @@ QFrame[role="dock"] {{
     border-top: 1px solid {T.DIVIDER};
 }}
 
+QFrame[role="log-drawer"] {{
+    background-color: {T.BG_SIDEBAR};
+    border-top: 1px solid {T.DIVIDER};
+}}
+
+QWidget#splash-window {{
+    background-color: {T.BG_DEEP};
+    border: 1px solid {T.BORDER_SUBTLE};
+}}
+
 QWidget[role="transparent"] {{
     background: transparent;
 }}
@@ -294,6 +304,11 @@ QPushButton[variant="ghost"]:hover {{
     color: {T.FG_PRIMARY};
 }}
 
+QPushButton[variant="ghost"]:pressed {{
+    background-color: {T.BG_ACTIVE};
+    color: {T.FG_PRIMARY};
+}}
+
 QPushButton[variant="ghost"]:focus {{
     border: {T.FOCUS_RING_WIDTH}px solid {T.FOCUS_RING_COLOR};
     padding: 3px 7px;
@@ -313,6 +328,11 @@ QPushButton[variant="row-action"] {{
 
 QPushButton[variant="row-action"]:hover {{
     background-color: {T.BG_HOVER};
+    color: {T.FG_PRIMARY};
+}}
+
+QPushButton[variant="row-action"]:pressed {{
+    background-color: {T.BG_ACTIVE};
     color: {T.FG_PRIMARY};
 }}
 
@@ -336,6 +356,11 @@ QPushButton[variant="overlay-quick"] {{
 QPushButton[variant="overlay-quick"]:hover {{
     background-color: {T.BG_ACTIVE};
     border-color: {T.BORDER_CONTROL_HOVER};
+}}
+
+QPushButton[variant="overlay-quick"]:pressed {{
+    background-color: {T.BG_RAISED};
+    border-color: {T.BORDER_CONTROL};
 }}
 
 QPushButton[variant="overlay-quick"]:focus {{

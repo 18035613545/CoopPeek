@@ -44,6 +44,7 @@ from cooppeek.core.logging import BoundedLogQueueHandler, get_logger
 from cooppeek.core.paths import logs_dir
 from cooppeek.core.update import (
     RELEASES_URL,
+    check_release,
     extract_url,
     hint_headline,
     open_url,
@@ -191,6 +192,7 @@ class HostConsoleWindow(QWidget):
     sig_lan_ip_detected = Signal(object)
     sig_rebind_done = Signal(str, int, bool, str, object)
     sig_diag_export_done = Signal(bool, str, str)
+    sig_manual_update_done = Signal(object)
 
     def __init__(
         self,
@@ -229,6 +231,7 @@ class HostConsoleWindow(QWidget):
         self._shutting_down = False
         self._frp_toggle_in_flight = False
         self._diag_export_in_flight = False
+        self._update_check_in_flight = False
         self._lan_probe_in_flight = False
         self._pending_fill_lan = False
         self._pending_fill_lan_and_save = False
@@ -256,6 +259,9 @@ class HostConsoleWindow(QWidget):
         self.sig_rebind_done.connect(self._on_rebind_done, Qt.ConnectionType.QueuedConnection)
         self.sig_diag_export_done.connect(
             self._on_diag_export_done, Qt.ConnectionType.QueuedConnection
+        )
+        self.sig_manual_update_done.connect(
+            self._on_manual_update_done, Qt.ConnectionType.QueuedConnection
         )
 
         root = QVBoxLayout(self)
@@ -349,9 +355,7 @@ class HostConsoleWindow(QWidget):
 
         # ==================== 底部运行日志抽屉 ====================
         log_frame = QFrame(self)
-        log_frame.setStyleSheet(
-            f"background-color: {T.BG_SIDEBAR}; border-top: 1px solid {T.DIVIDER};"
-        )
+        log_frame.setProperty("role", "log-drawer")
         lf_lay = QVBoxLayout(log_frame)
         lf_lay.setContentsMargins(14, 8, 14, 10)
         lf_lay.setSpacing(6)
@@ -593,6 +597,24 @@ class HostConsoleWindow(QWidget):
         self._clients_box.addWidget(self._empty_clients_lbl)
         cli_card.body.addLayout(self._clients_box)
         lay.addWidget(cli_card)
+
+        update_card = SectionCard(
+            "应用更新",
+            "默认关闭联网检查以保护隐私；开启后启动时检查 GitHub Releases，也可随时手动检查",
+            parent=page,
+        )
+        upd_row = QHBoxLayout()
+        upd_row.setSpacing(12)
+        self._update_en_chk = ToggleSwitch("启动时自动检查更新（GitHub Releases）", update_card)
+        self._update_en_chk.toggled.connect(self._on_update_check_toggled)
+        self._check_update_btn = QPushButton("立即检查更新", update_card)
+        self._check_update_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._check_update_btn.clicked.connect(self._on_manual_update_check)
+        upd_row.addWidget(self._update_en_chk, 1)
+        upd_row.addWidget(self._check_update_btn)
+        update_card.body.addLayout(upd_row)
+        lay.addWidget(update_card)
+
         lay.addStretch(1)
         return self._wrap_scroll(page)
 
@@ -1176,6 +1198,9 @@ class HostConsoleWindow(QWidget):
             pidx = self._reg_policy_combo.findData(pol)
             if pidx >= 0:
                 self._reg_policy_combo.setCurrentIndex(pidx)
+
+            update_cfg = cfg_section(self.runtime.cfg, "update_check")
+            self._update_en_chk.setChecked(bool(update_cfg.get("enabled", False)))
         finally:
             self._loading_forms = False
         self._refresh_lan_ip_options()
@@ -2400,10 +2425,61 @@ class HostConsoleWindow(QWidget):
         )
         dlg.exec()
 
+    def _on_update_check_toggled(self, checked: bool) -> None:
+        if self._loading_forms or self.runtime is None:
+            return
+        update_cfg = cfg_section(self.runtime.cfg, "update_check")
+        update_cfg["enabled"] = bool(checked)
+        self.runtime.cfg["update_check"] = update_cfg
+        msg = "已开启启动时自动检查更新" if checked else "已关闭启动时自动检查更新"
+        self._submit_config_save(msg, "更新检查配置写盘失败")
+
+    def _on_manual_update_check(self) -> None:
+        if self._update_check_in_flight or self._shutting_down:
+            return
+        self._update_check_in_flight = True
+        self._check_update_btn.setEnabled(False)
+        self.set_status("正在检查 GitHub Releases 新版本…")
+
+        def _work() -> None:
+            info: object
+            try:
+                info = check_release("host", current=APP_VERSION)
+            except Exception as exc:
+                info = {"update": False, "source": "none", "error": str(exc)}
+            if not self._shutting_down:
+                try:
+                    self.sig_manual_update_done.emit(info)
+                except RuntimeError:
+                    pass
+
+        try:
+            self._worker_pool.submit(_work)
+        except RuntimeError:
+            self._update_check_in_flight = False
+            self._check_update_btn.setEnabled(True)
+
+    def _on_manual_update_done(self, info: object) -> None:
+        self._update_check_in_flight = False
+        self._check_update_btn.setEnabled(True)
+        if self._shutting_down:
+            return
+        if isinstance(info, dict) and info.get("update"):
+            tag = str(info.get("tag") or info.get("version") or "").strip()
+            url = str(info.get("url") or RELEASES_URL).strip()
+            self._on_update_hint("有新版 %s 可下载（GitHub Releases） - %s" % (tag, url))
+            return
+        if isinstance(info, dict) and info.get("source") == "releases":
+            self.set_status("当前已是最新版本（v%s）" % APP_VERSION)
+            return
+        self.set_status("检查更新失败，请检查网络或前往 GitHub 发布页查看", error=True)
+
     def _on_update_hint(self, msg: str) -> None:
         self._update_url = extract_url(msg) or ""
         head = hint_headline(msg)
-        self._update_btn.setText(head.replace("有新版 ", "").split(" ")[0] if head else "新版本")
+        raw_ver = head.replace("有新版 ", "").split(" ")[0].strip() if head else ""
+        ver = raw_ver.lstrip("vV")
+        self._update_btn.setText(("新版本 v%s" % ver) if ver else "新版本")
         self._update_btn.setVisible(True)
         self.set_status(head or msg)
 

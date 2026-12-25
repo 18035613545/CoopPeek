@@ -246,7 +246,7 @@ class ShareInviteManager(QObject):
         return True
 
     def visible_toasts(self) -> list[ShareInviteToast]:
-        """返回当前可见的悬浮邀请条列表（按从底到顶的堆叠顺序）。"""
+        """返回当前可见的悬浮邀请条列表（按从上到下的堆叠顺序）。"""
         return [
             entry.toast
             for key in self._order
@@ -274,7 +274,7 @@ class ShareInviteManager(QObject):
         visible = self.visible_toasts()
         if len(visible) >= self.MAX_VISIBLE_TOASTS:
             return
-        bottom_offset = self._compute_next_bottom_offset(visible)
+        top_offset = self._compute_next_top_offset(visible)
         toast = ShareInviteToast(
             entry.requester,
             entry.channel.name,
@@ -285,12 +285,12 @@ class ShareInviteManager(QObject):
         entry.toast = toast
         # 横幅作为唯一读屏播报源，避免悬浮 Toast 与横幅同时出现时在 NVDA/Narrator 下重复朗读
         toast.show_corner(
-            bottom_offset=bottom_offset,
+            top_offset=top_offset,
             right_offset=self.TOAST_MARGIN,
             announce=False,
         )
 
-    def _compute_next_bottom_offset(self, visible: list[ShareInviteToast]) -> int:
+    def _compute_next_top_offset(self, visible: list[ShareInviteToast]) -> int:
         offset = self.TOAST_MARGIN
         for toast in visible:
             toast.adjustSize()
@@ -301,7 +301,7 @@ class ShareInviteManager(QObject):
     def _reflow_toasts(self) -> None:
         offset = self.TOAST_MARGIN
         for toast in self.visible_toasts():
-            toast.move_to_corner(bottom_offset=offset, right_offset=self.TOAST_MARGIN)
+            toast.move_to_corner(top_offset=offset, right_offset=self.TOAST_MARGIN)
             h = max(toast.height(), toast.sizeHint().height())
             offset += h + self.TOAST_GAP
 

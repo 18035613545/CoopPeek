@@ -65,6 +65,7 @@ from cooppeek.ui.widgets import (
     get_announcer,
 )
 from cooppeek.viewer.channel import ChannelSnapshot
+from cooppeek.viewer.hotkeys import HOTKEY_ACTION_LABELS, HOTKEY_SPECS
 
 
 def setUpModule() -> None:
@@ -1204,6 +1205,98 @@ class TestVideoCanvasSharingAndPainting(unittest.TestCase):
             vapp._on_remove_channel(0)
         self.assertEqual(len(vapp.controller.channels), 1)
         self.assertEqual(vapp.controller.channels[0].name, "二房")
+
+    def test_theme_scoped_rules_and_pressed_states(self) -> None:
+        qss = build_qss()
+        self.assertIn('QFrame[role="log-drawer"]', qss)
+        self.assertIn("QWidget#splash-window", qss)
+        self.assertIn('QPushButton[variant="ghost"]:pressed', qss)
+        self.assertIn('QPushButton[variant="row-action"]:pressed', qss)
+        self.assertIn('QPushButton[variant="overlay-quick"]:pressed', qss)
+
+    def test_about_dialog_renders_all_hotkey_specs(self) -> None:
+        dlg = AboutDialog(version="3.0.0", links=[("GitHub 发布页", RELEASES_URL)])
+        self.addCleanup(dlg.close)
+        texts = [lbl.text() for lbl in dlg.findChildren(QLabel)]
+        joined = "\n".join(texts)
+        self.assertIn("全局快捷键", joined)
+        for _hk_id, _mods, _vk, label, action in HOTKEY_SPECS:
+            self.assertIn(label, texts)
+            desc = HOTKEY_ACTION_LABELS.get(action, action)
+            self.assertIn(desc, texts)
+
+    def test_share_invite_toast_top_right_placement(self) -> None:
+        toast = ShareInviteToast(
+            "队友A",
+            "开黑房",
+            lambda: None,
+            lambda: None,
+        )
+        self.addCleanup(toast.close)
+        toast.show_corner(top_offset=16)
+        QApplication.processEvents()
+        self.assertTrue(toast.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating))
+        screen = QApplication.primaryScreen()
+        assert screen is not None
+        geo = screen.availableGeometry()
+        self.assertEqual(toast.y(), geo.top() + 16)
+        self.assertLessEqual(toast.x() + toast.width(), geo.right() + 1)
+
+    def test_version_badge_normalization_panel_and_viewer_app(self) -> None:
+        panel = ViewerPanelWindow()
+        self.addCleanup(panel.close)
+        for raw in ("v3.1.0", "V3.1.0", "3.1.0"):
+            panel.set_update_available(raw)
+            self.assertEqual(panel._update_btn.text(), "新版本 v3.1.0")
+        panel.set_update_available("新版本")
+        self.assertEqual(panel._update_btn.text(), "新版本")
+
+        vapp = ViewerApp(
+            copy.deepcopy(DEFAULT_CONFIG),
+            auto_start_channels=False,
+            enable_hotkeys=False,
+        )
+        self.addCleanup(vapp.panel.close)
+        self.addCleanup(vapp.overlay.close)
+        vapp._on_update_msg(f"有新版 v3.2.0 可下载（GitHub Releases） - {RELEASES_URL}")
+        self.assertEqual(vapp.panel._update_btn.text(), "新版本 v3.2.0")
+
+    def test_host_console_scoped_log_drawer_and_update_controls(self) -> None:
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        runtime = HostRuntime(cfg, accounts=None)
+        win = HostConsoleWindow(runtime, monitors=["0: 全部屏幕 (1920x1080)"])
+        self.addCleanup(win.close)
+
+        # 日志抽屉采用 role="log-drawer"，无未限定内联样式表
+        log_drawer = win._log_view.parentWidget()
+        self.assertIsNotNone(log_drawer)
+        assert log_drawer is not None
+        self.assertEqual(log_drawer.property("role"), "log-drawer")
+        self.assertEqual(log_drawer.styleSheet(), "")
+
+        # 更新检查开关默认关闭，切换后持久化到 config["update_check"]["enabled"]
+        self.assertFalse(win._update_en_chk.isChecked())
+        self.assertFalse(runtime.cfg["update_check"]["enabled"])
+        with patch("cooppeek.ui.host_console.save_config") as mock_save:
+            win._update_en_chk.setChecked(True)
+            QApplication.processEvents()
+        self.assertTrue(runtime.cfg["update_check"]["enabled"])
+        mock_save.assert_called()
+
+        # 手动检查更新：发现新版本时标准化为 "新版本 v3.2.0"
+        rel = {"update": True, "tag": "v3.2.0", "url": RELEASES_URL, "source": "releases"}
+        with patch("cooppeek.ui.host_console.check_release", return_value=rel):
+            win._on_manual_update_check()
+            self.assertTrue(_pump_until(lambda: win._check_update_btn.isEnabled()))
+        self.assertEqual(win._update_btn.text(), "新版本 v3.2.0")
+        self.assertTrue(win._update_btn.isVisibleTo(win))
+
+        # 手动检查更新：无更新时状态栏提示已是最新
+        no_rel = {"update": False, "source": "releases"}
+        with patch("cooppeek.ui.host_console.check_release", return_value=no_rel):
+            win._on_manual_update_check()
+            self.assertTrue(_pump_until(lambda: win._check_update_btn.isEnabled()))
+        self.assertIn("最新", win._status_lbl.text())
 
 
 if __name__ == "__main__":

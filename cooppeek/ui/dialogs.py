@@ -11,6 +11,7 @@ from PySide6.QtGui import QCloseEvent, QGuiApplication
 from PySide6.QtWidgets import (
     QDialog,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLineEdit,
     QListWidget,
@@ -42,6 +43,7 @@ from cooppeek.ui.widgets import (
     get_announcer,
     plain_label,
 )
+from cooppeek.viewer.hotkeys import HOTKEY_ACTION_LABELS, HOTKEY_SPECS
 
 
 class LoginDialog(QDialog):
@@ -659,6 +661,30 @@ class AboutDialog(QDialog):
         )
         lay.addWidget(proto)
 
+        hk_card = QFrame(self)
+        hk_card.setProperty("role", "card")
+        hk_lay = QVBoxLayout(hk_card)
+        hk_lay.setContentsMargins(14, 10, 14, 12)
+        hk_lay.setSpacing(6)
+        hk_lay.addWidget(plain_label("全局快捷键（观看端）", hk_card, role="section-cap"))
+
+        hk_grid = QGridLayout()
+        hk_grid.setContentsMargins(0, 2, 0, 0)
+        hk_grid.setHorizontalSpacing(16)
+        hk_grid.setVerticalSpacing(4)
+        for row_idx, (_hk_id, _mods, _vk, key_label, action) in enumerate(HOTKEY_SPECS):
+            key_lbl = plain_label(key_label, hk_card, role="mono")
+            desc_lbl = plain_label(
+                HOTKEY_ACTION_LABELS.get(action, action),
+                hk_card,
+                role="muted",
+            )
+            hk_grid.addWidget(key_lbl, row_idx, 0, Qt.AlignmentFlag.AlignLeft)
+            hk_grid.addWidget(desc_lbl, row_idx, 1, Qt.AlignmentFlag.AlignLeft)
+        hk_grid.setColumnStretch(1, 1)
+        hk_lay.addLayout(hk_grid)
+        lay.addWidget(hk_card)
+
         link_row = QHBoxLayout()
         link_row.setSpacing(8)
         for label, url in links or []:
@@ -760,8 +786,8 @@ class ShareInviteToast(QWidget):
             cb()
         super().closeEvent(event)
 
-    def move_to_corner(self, *, bottom_offset: int = 16, right_offset: int = 16) -> None:
-        """按指定的右下角偏移定位通知条，供多条邀请纵向堆叠与重排使用。"""
+    def move_to_corner(self, *, top_offset: int = 16, right_offset: int = 16) -> None:
+        """按指定的右上角偏移定位通知条，供多条邀请自上而下纵向堆叠与重排使用。"""
         self.adjustSize()
         screen = QGuiApplication.primaryScreen()
         if screen is not None:
@@ -769,17 +795,18 @@ class ShareInviteToast(QWidget):
             w = max(self.width(), self.sizeHint().width())
             h = max(self.height(), self.sizeHint().height())
             x = max(geo.left() + 16, geo.right() - w - right_offset)
-            y = max(geo.top() + 16, geo.bottom() - h - bottom_offset)
+            max_y = max(geo.top() + 16, geo.bottom() - h - 16)
+            y = min(max(geo.top() + 16, geo.top() + top_offset), max_y)
             self.move(x, y)
 
     def show_corner(
         self,
         *,
-        bottom_offset: int = 16,
+        top_offset: int = 16,
         right_offset: int = 16,
         announce: bool = True,
     ) -> None:
-        self.move_to_corner(bottom_offset=bottom_offset, right_offset=right_offset)
+        self.move_to_corner(top_offset=top_offset, right_offset=right_offset)
         self.show()
         if announce:
             get_announcer().announce(self, self._announce_text, urgency="polite")

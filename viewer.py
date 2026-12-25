@@ -54,7 +54,9 @@ def main(argv: list[str] | None = None) -> int:
         ensure_qt_app(["cooppeek-viewer"])
         splash = SplashWindow("正在加载观看端界面…")
         splash.show()
+        splash.set_status("正在加载观看端界面…")
         app = ViewerApp(cfg, addr_override=addr_override)
+        splash.set_status("正在准备主界面…")
         return app.run(splash=splash)
     except BaseException:
         if splash is not None:

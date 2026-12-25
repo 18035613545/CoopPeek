@@ -59,6 +59,7 @@ def main(argv: list[str] | None = None) -> int:
             ensure_qt_app(["cooppeek-host"])
             splash = SplashWindow("正在启动共享端服务…")
             splash.show()
+            splash.set_status("正在启动共享端服务…")
         except Exception:
             log.debug("启动画面初始化失败，跳过", exc_info=True)
             splash = None
@@ -66,8 +67,12 @@ def main(argv: list[str] | None = None) -> int:
     try:
         runtime = HostRuntime(cfg)
         if cfg_section(cfg_section(cfg, "host"), "frp").get("auto_start"):
+            if splash is not None:
+                splash.set_status("正在启动内网穿透隧道…")
             ok, msg = runtime.frp.start()
             (log.info if ok else log.warning)("%s", msg)
+        if splash is not None:
+            splash.set_status("正在启动共享监听服务…")
         runtime.start_server()
 
         if args.console:
