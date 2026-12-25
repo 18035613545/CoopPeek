@@ -2,10 +2,13 @@
 """设计令牌 WCAG 对比度与主题 QSS 生成锁定测试。"""
 
 import re
+import sys
 import unittest
 
+from PySide6.QtGui import QPalette
+
 from cooppeek.ui import tokens as T
-from cooppeek.ui.theme import build_qss
+from cooppeek.ui.theme import build_palette, build_qss
 
 
 class TestTokensAndTheme(unittest.TestCase):
@@ -277,6 +280,68 @@ class TestTokensAndTheme(unittest.TestCase):
         ):
             block = _rule_block(sel)
             self.assertIn(T.BORDER_SUBTLE, block, "%s 应保留 BORDER_SUBTLE" % sel)
+
+    def test_dark_palette_and_placeholder_contrast_meet_wcag_aa(self) -> None:
+        pal = build_palette()
+        self.assertEqual(
+            pal.color(QPalette.ColorGroup.Active, QPalette.ColorRole.PlaceholderText)
+            .name()
+            .upper(),
+            T.FG_TERTIARY.upper(),
+        )
+        self.assertEqual(
+            pal.color(QPalette.ColorGroup.Disabled, QPalette.ColorRole.PlaceholderText)
+            .name()
+            .upper(),
+            T.FG_DISABLED.upper(),
+        )
+        self.assertEqual(
+            pal.color(QPalette.ColorGroup.Active, QPalette.ColorRole.Window).name().upper(),
+            T.BG_BASE.upper(),
+        )
+        self.assertEqual(
+            pal.color(QPalette.ColorGroup.Active, QPalette.ColorRole.Base).name().upper(),
+            T.BG_INPUT.upper(),
+        )
+        self.assertGreaterEqual(T.ui_contrast_ratio(T.FG_TERTIARY, T.BG_INPUT), 6.12)
+
+        qss = build_qss()
+        self.assertIn(f"placeholder-text-color: {T.FG_TERTIARY};", qss)
+        self.assertNotIn("PySide6.QtSvg", sys.modules)
+
+    def test_slider_focus_contrast_and_scrollbar_spinbox_24px_targets(self) -> None:
+        qss = build_qss()
+        px = f"{T.MIN_TARGET_SIZE}px"
+
+        def _rule_block(selector: str) -> str:
+            m = re.search(rf"{re.escape(selector)}\s*\{{([^}}]*)\}}", qss)
+            self.assertIsNotNone(m, "QSS 缺少规则块: %s" % selector)
+            assert m is not None
+            return m.group(1)
+
+        slider_focus = _rule_block("QSlider::handle:horizontal:focus")
+        self.assertIn(f"background-color: {T.ACCENT};", slider_focus)
+        self.assertIn(T.FOCUS_RING_ON_FILL, slider_focus)
+        self.assertGreaterEqual(T.ui_contrast_ratio(T.ACCENT, T.FG_PRIMARY), 3.0)
+        self.assertGreaterEqual(T.ui_contrast_ratio(T.FOCUS_RING_ON_FILL, T.ACCENT), 3.0)
+
+        vbar = _rule_block("QScrollBar:vertical")
+        self.assertIn(f"width: {px};", vbar)
+        vhandle = _rule_block("QScrollBar::handle:vertical")
+        self.assertIn(f"min-height: {px};", vhandle)
+
+        hbar = _rule_block("QScrollBar:horizontal")
+        self.assertIn(f"height: {px};", hbar)
+        hhandle = _rule_block("QScrollBar::handle:horizontal")
+        self.assertIn(f"min-width: {px};", hhandle)
+
+        for sel in (
+            "QSpinBox::up-button, QDoubleSpinBox::up-button",
+            "QSpinBox::down-button, QDoubleSpinBox::down-button",
+        ):
+            block = _rule_block(sel)
+            self.assertIn(f"width: {px};", block)
+            self.assertIn(f"height: {px};", block)
 
 
 if __name__ == "__main__":
