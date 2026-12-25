@@ -73,6 +73,26 @@ _ENCODER_CHAIN: dict[str, list[str]] = {
     "x264": ["libx264"],
     "hevc": ["hevc_nvenc", "libx265", "h264_nvenc", "libx264"],
 }
+CANONICAL_ENCODERS: tuple[str, ...] = ("auto", "nvenc", "hevc", "x264", "jpeg")
+_LEGACY_ENCODER_MAP: dict[str, str] = {
+    "auto": "auto",
+    "nvenc": "nvenc",
+    "h264_nvenc": "nvenc",
+    "hevc": "hevc",
+    "hevc_nvenc": "hevc",
+    "libx265": "hevc",
+    "x264": "x264",
+    "libx264": "x264",
+    "jpeg": "jpeg",
+}
+
+
+def normalize_encoder_sel(value: Any) -> str:
+    """将编码器配置项规范化为受支持的规范键，兼容旧版原始 FFmpeg 名称。"""
+    raw = str(value or "").strip().lower()
+    return _LEGACY_ENCODER_MAP.get(raw, "auto")
+
+
 _CODEC_BY_NAME: dict[str, int] = {
     "hevc_nvenc": CODEC_HEVC,
     "libx265": CODEC_HEVC,
@@ -127,7 +147,7 @@ class VideoEncoder:
         self._fps = max(1, int(fps))
         self._bitrate = int(bitrate)
         self._keyint = max(1, int(keyint))
-        self._encoder_sel = encoder_sel
+        self._encoder_sel = normalize_encoder_sel(encoder_sel)
         self._preset = (preset or "").strip()
         self._ctx: Any = None
         self._lock = threading.RLock()

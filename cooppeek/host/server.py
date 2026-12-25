@@ -34,7 +34,7 @@ from cooppeek.core.constants import (
 from cooppeek.core.logging import get_logger
 from cooppeek.core.win32 import parse_addr
 from cooppeek.host.client import ClientInfo, client_sender_loop
-from cooppeek.host.runtime import HostRuntime
+from cooppeek.host.runtime import HostRuntime, SelfcheckStartResult
 from cooppeek.media.capture import FrameBGR, encode_bgr
 from cooppeek.media.codec import VideoEncoder
 from cooppeek.media.pipeline import (
@@ -1528,32 +1528,74 @@ def _sock_alive(sock: socket.socket) -> bool:
         return False
 
 
-def start_tunnel_selfcheck(runtime: HostRuntime, port: int, delay: float = 3.0) -> None:
-    """异步验证公网隧道回连握手（CP03/OK03），结果同步到 runtime._net_status。"""
-    prev = runtime._selfcheck_thread
-    if prev is not None and prev.is_alive():
-        return
+def start_tunnel_selfcheck(
+    runtime: HostRuntime, port: int, delay: float = 3.0
+) -> SelfcheckStartResult:
+    """异步验证公网隧道回连握手（CP03/OK03），支持唤醒与最新公网地址重读。"""
+    if runtime.stop_event.is_set():
+        return SelfcheckStartResult(False, "stopped", "共享服务已停止，无法发起连通性自检")
+    if not runtime.frp.is_running():
+        return SelfcheckStartResult(
+            False, "frp_not_running", "内网穿透隧道（frpc）未运行，请先启动隧道后再自检"
+        )
     raw_pub = str(
         cfg_section(cfg_section(runtime.cfg, "host"), "frp").get("public_addr", "") or ""
     ).strip()
-    if not raw_pub or not runtime.frp.is_running():
-        return
+    if not raw_pub:
+        return SelfcheckStartResult(
+            False, "empty_public_addr", "公网地址为空，请先填写公网地址后再自检"
+        )
     try:
-        pub_host, pub_port = parse_addr(raw_pub)
+        parse_addr(raw_pub)
     except ValueError:
-        return
+        return SelfcheckStartResult(
+            False,
+            "invalid_public_addr",
+            "公网地址格式无效（%s），应为 主机:端口" % raw_pub,
+        )
+
+    def _wait_next(timeout_s: float) -> bool:
+        """等待下一轮探测；若收到停止信号返回 True，若被手动唤醒或超时返回 False。"""
+        deadline = time.monotonic() + max(0.0, timeout_s)
+        while True:
+            if runtime.stop_event.is_set():
+                return True
+            if runtime._selfcheck_wake.is_set():
+                runtime._selfcheck_wake.clear()
+                return False
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                return False
+            if runtime._selfcheck_wake.wait(min(rem, 0.25)):
+                runtime._selfcheck_wake.clear()
+                return runtime.stop_event.is_set()
 
     def _probe() -> None:
         log = get_logger()
-        next_delay = float(delay)
+        next_delay = max(0.0, float(delay))
         try:
             while not runtime.stop_event.is_set():
+                if _wait_next(next_delay):
+                    return
+                next_delay = 600.0
                 if not runtime.frp.is_running():
                     log.info("公网隧道自检停止：frpc 已不在运行")
                     return
-                if runtime.stop_event.wait(max(0.0, next_delay)):
-                    return
-                next_delay = 600.0
+                cur_pub = str(
+                    cfg_section(cfg_section(runtime.cfg, "host"), "frp").get("public_addr", "")
+                    or ""
+                ).strip()
+                if not cur_pub:
+                    runtime.set_net_status("fail", "公网地址为空，无法完成外网连通性自检")
+                    continue
+                try:
+                    pub_host, pub_port = parse_addr(cur_pub)
+                except ValueError:
+                    runtime.set_net_status(
+                        "fail", "公网地址格式无效（%s），应为 主机:端口" % cur_pub
+                    )
+                    continue
+                cur_local_port = int(runtime._selfcheck_port)
                 try:
                     raw_sock = socket.create_connection((pub_host, pub_port), timeout=8.0)
                 except OSError as exc:
@@ -1578,9 +1620,15 @@ def start_tunnel_selfcheck(runtime: HostRuntime, port: int, delay: float = 3.0) 
                     runtime.set_net_status("fail", "返回非本服务证书（端口映射指向了其他服务？）")
                 except (OSError, TimeoutError) as exc:
                     log.warning(
-                        "公网隧道自检失败（%s:%d -> 本地 %d）：%s", pub_host, pub_port, port, exc
+                        "公网隧道自检失败（%s:%d -> 本地 %d）：%s",
+                        pub_host,
+                        pub_port,
+                        cur_local_port,
+                        exc,
                     )
-                    runtime.set_net_status("fail", "TLS 握手失败（隧道本地端口未指向 %d）" % port)
+                    runtime.set_net_status(
+                        "fail", "TLS 握手失败（隧道本地端口未指向 %d）" % cur_local_port
+                    )
                 finally:
                     try:
                         sock.close()
@@ -1589,9 +1637,19 @@ def start_tunnel_selfcheck(runtime: HostRuntime, port: int, delay: float = 3.0) 
         except Exception:
             log.exception("公网隧道自检线程异常退出")
 
-    th = threading.Thread(target=_probe, name="frp-selfcheck", daemon=True)
-    runtime._selfcheck_thread = th
-    th.start()
+    with runtime._selfcheck_lock:
+        runtime._selfcheck_port = int(port)
+        prev = runtime._selfcheck_thread
+        if prev is not None and prev.is_alive():
+            runtime._selfcheck_wake.set()
+            return SelfcheckStartResult(
+                True, "woken", "已唤醒外网连通性自检，正在探测 %s…" % raw_pub
+            )
+        runtime._selfcheck_wake.clear()
+        th = threading.Thread(target=_probe, name="frp-selfcheck", daemon=True)
+        runtime._selfcheck_thread = th
+        th.start()
+        return SelfcheckStartResult(True, "started", "已发起外网连通性自检（%s）…" % raw_pub)
 
 
 def _fps_from_window(window: deque[float], now: float) -> float:
@@ -1974,9 +2032,12 @@ def _set_encoder_bitrate(runtime: HostRuntime, bps: int, cooldown: float = 0.0) 
         get_logger().warning("ABR 码率调整失败: %s", exc)
         return False
     if changed:
-        if _subscriber_count(runtime, "local") > 0:
-            with runtime.slot_lock:
+        has_local_sub = _subscriber_count(runtime, "local") > 0
+        with runtime.slot_lock:
+            runtime.slot["bitrate"] = bps
+            if has_local_sub:
                 runtime.force_key = True
+        if has_local_sub:
             runtime.raw_evt.set()
         with runtime.stats_lock:
             runtime.stats["abr_changes"] = int(runtime.stats["abr_changes"]) + 1
@@ -2130,12 +2191,14 @@ def _perf_tick(runtime: HostRuntime, params: PipelineParams) -> None:
         and not fb_stuck
         and effective_ms < budget_ms * 0.5
     ):
+        with runtime.codec_lock:
+            max_bitrate = int(runtime.max_bitrate)
         if fps_now < base_fps:
             fps_now = min(base_fps, fps_now * 2)
         elif scale < base_scale:
             scale = min(base_scale, round(scale / 0.8, 3))
-        elif video_mode and cur_bitrate < params.max_bitrate:
-            new_b = min(params.max_bitrate, int(cur_bitrate * 1.3))
+        elif video_mode and cur_bitrate < max_bitrate:
+            new_b = min(max_bitrate, int(cur_bitrate * 1.3))
             _set_encoder_bitrate(runtime, new_b, cooldown=2.0)
             return
         elif not video_mode and quality < base_quality:

@@ -8,8 +8,8 @@ import copy
 import logging
 import os
 import threading
-from collections.abc import Callable
-from typing import Any
+from collections.abc import Callable, Sequence
+from typing import Any, cast
 
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QCloseEvent, QGuiApplication
@@ -62,7 +62,9 @@ from cooppeek.host.server import (
     normalize_connection_mode,
 )
 from cooppeek.media.capture import list_monitor_rects
+from cooppeek.media.codec import normalize_encoder_sel
 from cooppeek.protocol.invite import InviteError, make_invite, parse_frpc_config
+from cooppeek.protocol.messages import QualityFeedback, feedback_is_stuck
 from cooppeek.ui import tokens as T
 from cooppeek.ui.dialogs import AboutDialog, AccountsDialog
 from cooppeek.ui.splash import SplashWindow
@@ -83,6 +85,80 @@ from cooppeek.ui.widgets import (
 _MAX_LOG_LINES = 400
 _LOG_FMT = logging.Formatter("%(asctime)s %(levelname)-5s %(message)s", "%H:%M:%S")
 _SERVER_DETECT_LAN_IPV4 = detect_lan_ipv4
+_ENCODER_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("auto", "自动选择（硬件优先）"),
+    ("nvenc", "NVENC（H.264 硬件编码）"),
+    ("hevc", "HEVC / H.265（高压缩）"),
+    ("x264", "x264（CPU 软件编码）"),
+    ("jpeg", "JPEG（逐帧兼容模式）"),
+)
+_ENCODER_LABEL_MAP: dict[str, str] = dict(_ENCODER_OPTIONS)
+_NET_PILL_MAX_CHARS = 22
+_VIEWER_WARN_RTT_MS = 150.0
+_VIEWER_WARN_BACKLOG_MS = 120.0
+_VIEWER_WARN_DROP_PCT = 1.0
+_VIEWER_ERR_DROPPED_FRAMES = 10
+
+
+def _encoder_label(key: str) -> str:
+    norm = normalize_encoder_sel(key)
+    return _ENCODER_LABEL_MAP.get(norm, norm)
+
+
+def _format_viewer_health(
+    drops: int,
+    fb: QualityFeedback | None,
+) -> tuple[str, bool, str, str]:
+    """根据服务端丢帧数与观看端 QualityFeedback 生成状态文案、健康标记、徽章色调与悬浮详情。"""
+    stuck = feedback_is_stuck(fb)
+    rtt_ms = fb.rtt_ms if fb is not None else None
+    backlog_ms = fb.backlog_ms if fb is not None else None
+    drop_pct = fb.drop_pct if fb is not None else None
+
+    if stuck:
+        tone = "error"
+        if drops > 0:
+            qual = "卡顿 · 丢帧 %d" % drops
+        elif drop_pct is not None and drop_pct >= _VIEWER_WARN_DROP_PCT:
+            qual = "卡顿 · 丢包 %.0f%%" % drop_pct
+        elif backlog_ms is not None and backlog_ms > 0.0:
+            qual = "卡顿 · 积压 %.0fms" % backlog_ms
+        else:
+            qual = "播放卡顿"
+    elif drops >= _VIEWER_ERR_DROPPED_FRAMES:
+        tone = "error"
+        qual = "严重丢帧 %d" % drops
+    elif drops > 0:
+        tone = "busy"
+        qual = "丢帧 %d" % drops
+    elif drop_pct is not None and drop_pct >= _VIEWER_WARN_DROP_PCT:
+        tone = "busy"
+        qual = "丢包 %.1f%%" % drop_pct
+    elif backlog_ms is not None and backlog_ms >= _VIEWER_WARN_BACKLOG_MS:
+        tone = "busy"
+        qual = "积压 %.0fms" % backlog_ms
+    elif rtt_ms is not None and rtt_ms >= _VIEWER_WARN_RTT_MS:
+        tone = "busy"
+        qual = "延迟 %.0fms" % rtt_ms
+    else:
+        tone = "online"
+        qual = "正常"
+
+    tip_lines: list[str] = ["服务端丢帧：%d" % drops]
+    if fb is not None:
+        if rtt_ms is not None:
+            tip_lines.append("往返延迟 (RTT)：%.0f ms" % rtt_ms)
+        if backlog_ms is not None:
+            tip_lines.append("解码积压：%.0f ms" % backlog_ms)
+        if drop_pct is not None:
+            tip_lines.append("观看端丢帧率：%.1f%%" % drop_pct)
+        if fb.fps is not None:
+            tip_lines.append("观看帧率：%.1f fps" % fb.fps)
+        if fb.decode_ms is not None:
+            tip_lines.append("解码耗时：%.1f ms" % fb.decode_ms)
+        if stuck:
+            tip_lines.append("状态：播放卡顿（积压或丢帧率超过阈值）")
+    return qual, tone == "online", tone, "\n".join(tip_lines)
 
 
 def _format_uptime(seconds: float) -> str:
@@ -134,8 +210,11 @@ class HostConsoleWindow(QWidget):
         self._log_handler: BoundedLogQueueHandler | None = None
         self._monitors = monitors if monitors is not None else self._probe_monitors()
         self._last_server_status: tuple[str, str] | None = None
-        self._last_net_status: tuple[str, str] | None = None
+        self._last_net_status: tuple[str, str, str] | None = None
         self._last_frp_running: bool | None = None
+        self._startup_encoder = self._resolve_startup_encoder()
+        self._saved_encoder = self._startup_encoder
+        self._last_enc_restart_msg = ""
         self._loading_forms = False
         self._detected_lan_ip: str | None = None
         self._detected_lan_ips: list[str] = []
@@ -519,7 +598,7 @@ class HostConsoleWindow(QWidget):
 
         card = SectionCard(
             "编码与自适应码率",
-            "修改后保存并热应用至配置（分辨率/编码器重启或重连生效）",
+            "帧率、缩放与码率保存后实时生效；切换编码器需重启共享端后生效",
             parent=page,
         )
 
@@ -555,13 +634,14 @@ class HostConsoleWindow(QWidget):
 
         r2 = QHBoxLayout()
         self._enc_combo = QComboBox(card)
-        for item in ("auto", "h264_nvenc", "hevc_nvenc", "h264_qsv", "h264_amf", "libx264", "jpeg"):
-            self._enc_combo.addItem(item)
+        for key, label in _ENCODER_OPTIONS:
+            self._enc_combo.addItem(label, key)
+        self._enc_combo.currentIndexChanged.connect(self._on_encoder_selection_changed)
         r2.addWidget(
             bind_accessible_label(
                 "编码器偏好",
                 self._enc_combo,
-                description="优先使用的视频编码后端",
+                description="优先使用的视频编码后端（切换后需重启共享端生效）",
                 parent=card,
             )
         )
@@ -582,6 +662,16 @@ class HostConsoleWindow(QWidget):
         r2.addWidget(self._br_spin)
         r2.addStretch(1)
         card.body.addLayout(r2)
+
+        self._enc_restart_banner = QFrame(card)
+        self._enc_restart_banner.setProperty("role", "warning-banner")
+        self._enc_restart_banner.setVisible(False)
+        enc_b_lay = QHBoxLayout(self._enc_restart_banner)
+        enc_b_lay.setContentsMargins(12, 8, 12, 8)
+        enc_b_lay.setSpacing(8)
+        self._enc_restart_lbl = plain_label("", self._enc_restart_banner, word_wrap=True)
+        enc_b_lay.addWidget(self._enc_restart_lbl, 1)
+        card.body.addWidget(self._enc_restart_banner)
 
         self._abr_chk = ToggleSwitch("开启自适应降档/恢复（ABR：网络或解码吃紧时自动调节）", card)
         self._abr_chk.setChecked(True)
@@ -911,10 +1001,11 @@ class HostConsoleWindow(QWidget):
             self._scale_spin.setValue(
                 safe_float(host.get("scale", 0.75), 0.75, 0.25, 1.0, warn=False)
             )
-            enc = str(codec.get("encoder", "auto") or "auto")
-            eidx = self._enc_combo.findText(enc)
+            enc = normalize_encoder_sel(codec.get("encoder", "auto"))
+            eidx = self._enc_combo.findData(enc)
             if eidx >= 0:
                 self._enc_combo.setCurrentIndex(eidx)
+            self._saved_encoder = enc
             self._br_spin.setValue(
                 safe_int(codec.get("bitrate_kbps", 2000), 2000, 300, 12000, warn=False)
             )
@@ -949,6 +1040,48 @@ class HostConsoleWindow(QWidget):
             self._loading_forms = False
         self._refresh_lan_ip_options()
         self._refresh_connection_guidance()
+        self._refresh_encoder_restart_banner(announce=False)
+
+    def _resolve_startup_encoder(self) -> str:
+        if self.runtime is None:
+            return "auto"
+        startup = getattr(self.runtime, "startup_encoder", None)
+        if isinstance(startup, str) and startup:
+            return normalize_encoder_sel(startup)
+        codec = cfg_section(cfg_section(self.runtime.cfg, "host"), "codec")
+        return normalize_encoder_sel(codec.get("encoder", "auto"))
+
+    def _current_encoder_key(self) -> str:
+        data = self._enc_combo.currentData()
+        return normalize_encoder_sel(data if isinstance(data, str) else "auto")
+
+    def _on_encoder_selection_changed(self, _index: int) -> None:
+        if self._loading_forms:
+            return
+        self._refresh_encoder_restart_banner(announce=True)
+
+    def _refresh_encoder_restart_banner(self, *, announce: bool = True) -> None:
+        selected = self._current_encoder_key()
+        startup = self._startup_encoder
+        saved = self._saved_encoder
+        if saved != startup and selected == saved:
+            msg = "需重启共享端生效：当前运行编码器为「%s」，已保存编码器偏好为「%s」。" % (
+                _encoder_label(startup),
+                _encoder_label(saved),
+            )
+        elif selected != startup:
+            msg = (
+                "切换编码器需重启共享端：当前运行「%s」，所选「%s」将在保存并重启共享端后生效。"
+                % (_encoder_label(startup), _encoder_label(selected))
+            )
+        else:
+            msg = ""
+        visible = bool(msg)
+        self._enc_restart_lbl.setText(msg)
+        self._enc_restart_banner.setVisible(visible)
+        if visible and announce and msg != self._last_enc_restart_msg:
+            get_announcer().announce(self._enc_restart_lbl, msg, urgency="polite")
+        self._last_enc_restart_msg = msg
 
     # ------------------------- 公开更新方法（也供截图脚本直接调用） -------------------------
 
@@ -969,18 +1102,33 @@ class HostConsoleWindow(QWidget):
         self._perf_pill.setText(text)
         self._perf_pill.set_tone(tone)
 
-    def set_net_status(self, text: str, state: str = "neutral") -> None:
-        key = (text, state)
+    def set_net_status(
+        self,
+        text: str,
+        state: str = "neutral",
+        *,
+        tooltip: str = "",
+    ) -> None:
+        norm_state = {
+            "ok": "ok",
+            "error": "error",
+            "fail": "error",
+            "busy": "busy",
+            "neutral": "neutral",
+            "unknown": "neutral",
+        }.get(state, "neutral")
+        key = (text, norm_state, tooltip)
         if key == self._last_net_status:
             return
         self._last_net_status = key
         self._net_pill.setText(text)
-        tone = {"ok": "online", "busy": "busy", "error": "error"}.get(state, "neutral")
+        self._net_pill.setToolTip(tooltip)
+        tone = {"ok": "online", "busy": "busy", "error": "error"}.get(norm_state, "neutral")
         self._net_pill.set_tone(tone)
         get_announcer().announce(
             self._net_pill,
-            "网络状态：%s" % text,
-            urgency="assertive" if state == "error" else "polite",
+            "网络状态：%s" % (tooltip or text),
+            urgency="assertive" if norm_state == "error" else "polite",
         )
 
     def set_frp_status(self, running: bool) -> None:
@@ -1001,7 +1149,13 @@ class HostConsoleWindow(QWidget):
         self._room_name_in.setText(room_name)
         self._public_addr_in.setText(public_addr)
 
-    def set_clients(self, rows: list[tuple[str, str, str, str, str, str, bool]]) -> None:
+    def set_clients(
+        self,
+        rows: Sequence[
+            tuple[str, str, str, str, str, str, bool]
+            | tuple[str, str, str, str, str, str, bool, str, str]
+        ],
+    ) -> None:
         self._clients_count_pill.setText("%d 人在线" % len(rows))
         self._clients_count_pill.set_tone("online" if rows else "neutral")
         self._empty_clients_lbl.setVisible(not rows)
@@ -1012,7 +1166,30 @@ class HostConsoleWindow(QWidget):
             self._client_rows.append(row)
         for idx, widget in enumerate(self._client_rows):
             if idx < len(rows):
-                widget.update_data(*rows[idx])
+                item = rows[idx]
+                if len(item) == 9:
+                    ext = cast(tuple[str, str, str, str, str, str, bool, str, str], item)
+                    widget.update_data(
+                        ext[0],
+                        ext[1],
+                        ext[2],
+                        ext[3],
+                        ext[4],
+                        ext[5],
+                        ext[6],
+                        tone=ext[7],
+                        tooltip=ext[8],
+                    )
+                else:
+                    widget.update_data(
+                        item[0],
+                        item[1],
+                        item[2],
+                        item[3],
+                        item[4],
+                        item[5],
+                        item[6],
+                    )
                 widget.setVisible(True)
             else:
                 widget.setVisible(False)
@@ -1065,28 +1242,37 @@ class HostConsoleWindow(QWidget):
         )
 
         net = snap.get("net_status", {})
-        net_state = str(net.get("state", "unknown"))
-        net_detail = str(net.get("detail", "未自检"))
-        self.set_net_status(
-            net_detail[:22],
-            "ok" if net_state == "ok" else ("error" if net_state == "error" else "busy"),
+        net_state = str(net.get("state", "unknown") or "unknown")
+        net_detail = str(net.get("detail", "未自检") or "未自检")
+        pill_label = (
+            net_detail[: _NET_PILL_MAX_CHARS - 1] + "…"
+            if len(net_detail) > _NET_PILL_MAX_CHARS
+            else net_detail
         )
+        ui_net_state = {
+            "ok": "ok",
+            "fail": "error",
+            "error": "error",
+            "unknown": "neutral",
+        }.get(net_state, "busy")
+        self.set_net_status(pill_label, ui_net_state, tooltip=net_detail)
 
         if not self._frp_toggle_in_flight:
             self.set_frp_status(bool(snap.get("frp_running", False)))
         self._refresh_connection_guidance(snap=snap)
 
-        rows: list[tuple[str, str, str, str, str, str, bool]] = []
+        rows: list[tuple[str, str, str, str, str, str, bool, str, str]] = []
         for cli in snap.get("clients", []):
             name = str(cli.get("username") or "匿名")
             addr = str(cli.get("addr") or "")
             up = _format_uptime(float(cli.get("uptime_s", 0.0)))
             rate = _format_rate(float(cli.get("rate_kbps", 0.0)))
             total = _format_mb(float(cli.get("total_mb", 0.0)))
-            drops = int(cli.get("dropped", 0))
-            ok = drops == 0
-            qual = "正常" if ok else ("丢帧 %d" % drops)
-            rows.append((name, addr, up, rate, total, qual, ok))
+            drops = int(cli.get("dropped_frames", 0) or 0)
+            raw_fb = cli.get("fb")
+            fb = raw_fb if isinstance(raw_fb, QualityFeedback) else None
+            qual, ok, tone, tooltip = _format_viewer_health(drops, fb)
+            rows.append((name, addr, up, rate, total, qual, ok, tone, tooltip))
         self.set_clients(rows)
 
     # ------------------------- 表单交互动作 -------------------------
@@ -1677,26 +1863,59 @@ class HostConsoleWindow(QWidget):
         if self.runtime is None:
             return
         self._save_room_info(update_status_on_ok=False)
-        self.runtime.ensure_tunnel_selfcheck()
-        self.set_status("已发起外网连通性自检…")
+        result = self.runtime.ensure_tunnel_selfcheck()
+        if not result.started:
+            self.set_status(result.message, error=True)
+            return
+        self.set_status(result.message, error=False)
 
     def _on_save_video(self) -> None:
         if self.runtime is None:
             return
-        host = cfg_section(self.runtime.cfg, "host")
-        codec = cfg_section(host, "codec")
-        perf = cfg_section(host, "perf")
-        host["fps"] = int(self._fps_spin.value())
-        host["scale"] = round(float(self._scale_spin.value()), 2)
-        codec["encoder"] = self._enc_combo.currentText()
-        codec["bitrate_kbps"] = int(self._br_spin.value())
-        perf["adaptive"] = bool(self._abr_chk.isChecked())
-        host["codec"] = codec
-        host["perf"] = perf
-        self.runtime.cfg["host"] = host
-        with self.runtime.slot_lock:
-            self.runtime.slot["fps"] = host["fps"]
-            self.runtime.slot["scale"] = host["scale"]
+        runtime = self.runtime
+        fps = int(self._fps_spin.value())
+        scale = round(float(self._scale_spin.value()), 2)
+        encoder = self._current_encoder_key()
+        bitrate_kbps = int(self._br_spin.value())
+        adaptive = bool(self._abr_chk.isChecked())
+
+        update_video = getattr(runtime, "update_video", None)
+        if callable(update_video):
+            update_video(
+                fps=fps,
+                scale=scale,
+                encoder=encoder,
+                bitrate_kbps=bitrate_kbps,
+                adaptive=adaptive,
+                persist=False,
+                apply_bitrate=False,
+            )
+        else:
+            host = cfg_section(runtime.cfg, "host")
+            codec = cfg_section(host, "codec")
+            perf = cfg_section(host, "perf")
+            host["fps"] = fps
+            host["scale"] = scale
+            codec["encoder"] = encoder
+            codec["bitrate_kbps"] = bitrate_kbps
+            perf["adaptive"] = adaptive
+            host["codec"] = codec
+            host["perf"] = perf
+            runtime.cfg["host"] = host
+            with runtime.slot_lock:
+                runtime.slot["fps"] = fps
+                runtime.slot["scale"] = scale
+
+        self._saved_encoder = encoder
+        self._refresh_encoder_restart_banner(announce=True)
+
+        apply_bitrate = getattr(runtime, "apply_target_bitrate", None)
+        if callable(apply_bitrate) and not self._shutting_down:
+            try:
+                self._worker_pool.submit(apply_bitrate)
+            except RuntimeError:
+                pass
+
         self._submit_config_save("画质与编码配置已保存", "画质配置写盘失败")
 
     def _on_apply_capture(self) -> None:
