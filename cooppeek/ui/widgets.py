@@ -1467,6 +1467,9 @@ class ClientMetricRow(QFrame):
         total: str,
         quality: str,
         quality_ok: bool = True,
+        *,
+        tone: str | None = None,
+        tooltip: str = "",
     ) -> None:
         self._name.setText(name)
         self._addr.setText(addr)
@@ -1474,12 +1477,18 @@ class ClientMetricRow(QFrame):
         self._rate.setText(rate)
         self._total.setText(total)
         self._badge.setText(quality)
-        if quality_ok:
-            self._dot.set_state("online")
-            self._badge.set_tone("online")
-        else:
-            self._dot.set_state("busy")
-            self._badge.set_tone("busy")
+        resolved_tone = (
+            tone
+            if tone in ("online", "busy", "error", "neutral")
+            else ("online" if quality_ok else "busy")
+        )
+        dot_state = {"online": "online", "busy": "busy", "error": "error"}.get(
+            resolved_tone, "offline"
+        )
+        self._dot.set_state(dot_state)
+        self._badge.set_tone(resolved_tone)
+        self.setToolTip(tooltip)
+        self._badge.setToolTip(tooltip)
 
 
 class VideoCanvas(QWidget):

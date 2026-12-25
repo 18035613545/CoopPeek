@@ -351,6 +351,137 @@ class TestHostRuntime(unittest.TestCase):
         self.assertIn("codec_name", snap["perf"])
         self.assertIn("net_status", snap)
 
+    def test_update_video_persists_applies_live_bitrate_and_updates_abr_ceiling(self) -> None:
+        from cooppeek.host.server import _perf_tick
+        from cooppeek.media.pipeline import PipelineParams
+
+        class _DummyEnc:
+            available = True
+
+            def __init__(self, bps: int) -> None:
+                self.bitrate = bps
+                self.calls: list[int] = []
+
+            def set_bitrate(self, bps: int) -> bool:
+                self.calls.append(bps)
+                self.bitrate = bps
+                return True
+
+        rt = self._make_runtime()
+        enc = _DummyEnc(2_000_000)
+        with rt.codec_lock:
+            rt.video_encoder = enc  # type: ignore[assignment]
+        with rt.slot_lock:
+            rt.slot["bitrate"] = 2_000_000
+
+        # 构造一个本地观看者并让发送链路保持健康，使 ABR 走恢复分支
+        s1, s2 = socket.socketpair()
+        self.addCleanup(s1.close)
+        self.addCleanup(s2.close)
+        viewer = ClientInfo(("127.0.0.1", 61001), username="v1")
+        viewer.watch_source = "local"
+        with rt.clients_lock:
+            rt.clients[s1] = viewer
+        with rt.stats_lock:
+            rt.stats["send_fps"] = 30.0
+            rt.stats["avg_send_ms"] = 2.0
+
+        # 启动期 params.max_bitrate 固定为 2500 kbps
+        rt.cfg["host"]["codec"]["max_bitrate_kbps"] = 2500
+        params = PipelineParams.from_config(rt.cfg)
+        self.assertEqual(params.max_bitrate, 2_500_000)
+
+        # 用户调高码率至 4000 kbps 并保存旧版 FFmpeg 名称 h264_nvenc
+        with patch("cooppeek.host.runtime.save_config", return_value=True) as mock_save:
+            saved = rt.update_video(
+                fps=45,
+                scale=0.8,
+                encoder="h264_nvenc",
+                bitrate_kbps=4000,
+                adaptive=True,
+            )
+        self.assertTrue(saved)
+        mock_save.assert_called_once()
+        self.assertEqual(rt.cfg["host"]["codec"]["encoder"], "nvenc")
+        self.assertEqual(rt.slot["fps"], 45)
+        self.assertAlmostEqual(float(rt.slot["scale"]), 0.8)
+        self.assertEqual(rt.target_bitrate, 4_000_000)
+        self.assertEqual(rt.max_bitrate, 4_000_000)
+        self.assertEqual(enc.calls, [4_000_000])
+
+        # 模拟拥塞后当前码率降到 2400 kbps，ABR 应能恢复超过启动期 2500 kbps 上限直达 4000 kbps
+        with rt.slot_lock:
+            rt.slot["bitrate"] = 2_400_000
+        with rt.stats_lock:
+            rt.stats["last_abr_at"] = 0.0
+        _perf_tick(rt, params)
+        self.assertGreater(enc.bitrate, params.max_bitrate)
+        self.assertLessEqual(enc.bitrate, 4_000_000)
+
+        # 用户主动调低目标码率至 1500 kbps 后，ABR 不得再将其拉高到 1500 kbps 以上
+        with patch("cooppeek.host.runtime.save_config", return_value=True):
+            rt.update_video(bitrate_kbps=1500)
+        self.assertEqual(rt.max_bitrate, 1_500_000)
+        self.assertEqual(enc.bitrate, 1_500_000)
+        with rt.stats_lock:
+            rt.stats["last_abr_at"] = 0.0
+        calls_before = len(enc.calls)
+        _perf_tick(rt, params)
+        self.assertEqual(len(enc.calls), calls_before)
+
+    def test_tunnel_selfcheck_structured_rejections_wake_and_reread_public_addr(self) -> None:
+        rt = self._make_runtime()
+
+        # 1. frpc 未运行时必须返回结构化拒绝
+        with patch.object(rt.frp, "is_running", return_value=False):
+            res = rt.ensure_tunnel_selfcheck()
+        self.assertFalse(res.started)
+        self.assertEqual(res.reason, "frp_not_running")
+
+        # 2. public_addr 为空或无效时返回结构化拒绝
+        with patch.object(rt.frp, "is_running", return_value=True):
+            rt.cfg["host"]["frp"]["public_addr"] = ""
+            res_empty = rt.ensure_tunnel_selfcheck()
+            self.assertFalse(res_empty.started)
+            self.assertEqual(res_empty.reason, "empty_public_addr")
+
+            rt.cfg["host"]["frp"]["public_addr"] = "example.com:99999"
+            res_bad = rt.ensure_tunnel_selfcheck()
+            self.assertFalse(res_bad.started)
+            self.assertEqual(res_bad.reason, "invalid_public_addr")
+
+            # 3. 首次启动探测旧地址，随后进入 600s 休眠；更新地址后再次触发应立即唤醒并重读新地址
+            probed: list[tuple[str, int]] = []
+            first_done = threading.Event()
+            second_done = threading.Event()
+
+            def _fake_connect(addr: tuple[str, int], timeout: float = 8.0) -> socket.socket:
+                del timeout
+                probed.append(addr)
+                if len(probed) == 1:
+                    first_done.set()
+                else:
+                    second_done.set()
+                raise OSError("simulated unreachable")
+
+            rt.cfg["host"]["frp"]["public_addr"] = "old.example.test:20001"
+            with patch("cooppeek.host.server.socket.create_connection", side_effect=_fake_connect):
+                res_start = rt.ensure_tunnel_selfcheck(delay=0.0)
+                self.assertTrue(res_start.started)
+                self.assertEqual(res_start.reason, "started")
+                self.assertTrue(first_done.wait(timeout=2.0))
+                self.assertEqual(probed[0], ("old.example.test", 20001))
+
+                # 修改 public_addr 并再次触发：应立即唤醒休眠线程并探测新地址
+                rt.cfg["host"]["frp"]["public_addr"] = "new.example.test:20002"
+                t0 = time.monotonic()
+                res_wake = rt.ensure_tunnel_selfcheck(delay=0.0)
+                self.assertTrue(res_wake.started)
+                self.assertEqual(res_wake.reason, "woken")
+                self.assertTrue(second_done.wait(timeout=2.0))
+                self.assertLess(time.monotonic() - t0, 2.0)
+                self.assertEqual(probed[-1], ("new.example.test", 20002))
+
 
 class TestAuthRateLimiter(unittest.TestCase):
     def test_sliding_window_progressive_backoff_and_recovery(self) -> None:

@@ -18,13 +18,23 @@ from cooppeek.core.logging import get_logger
 from cooppeek.host.client import ClientInfo
 from cooppeek.host.frp import FrpManager
 from cooppeek.media.capture import MonitorRect
-from cooppeek.media.codec import VideoEncoder
+from cooppeek.media.codec import VideoEncoder, normalize_encoder_sel
 from cooppeek.protocol.auth import AccountStore
 from cooppeek.protocol.messages import RoomMember, RoomStateBroadcaster
 from cooppeek.protocol.tls import build_server_ssl_context, ensure_host_certificate
 
 #: 区分"参数未传"与"显式传 None（清空局部区域回全屏）"的哨兵。
 UNSET: Any = object()
+
+
+@dataclass(frozen=True)
+class SelfcheckStartResult:
+    """外网隧道连通性自检发起结果。"""
+
+    started: bool
+    reason: str
+    message: str
+
 
 #: 共享成员超过该时长无上行帧则标记为 stale（无信号）。
 MEMBER_STALE_S = 10.0
@@ -403,6 +413,9 @@ class HostRuntime:
         self.video_encoder: VideoEncoder | None = None
         self.codec_lock = threading.Lock()
         self.target_bitrate = base_kbps * 1000
+        max_kbps = safe_int(codec_cfg.get("max_bitrate_kbps", 6000), 6000, 64)
+        self.max_bitrate = max(base_kbps, max_kbps) * 1000
+        self.startup_encoder = normalize_encoder_sel(codec_cfg.get("encoder", "auto"))
 
         self.stats: dict[str, Any] = {
             "capture_fps": 0.0,
@@ -434,6 +447,9 @@ class HostRuntime:
         self._rebind_event = threading.Event()
         self._server_thread: threading.Thread | None = None
         self._selfcheck_thread: threading.Thread | None = None
+        self._selfcheck_lock = threading.Lock()
+        self._selfcheck_wake = threading.Event()
+        self._selfcheck_port = safe_int(host.get("port", 5700), 5700, 1, 65535)
         self.startup_error: str | None = None
         self.bound_addr = ""
         self.listen_dual_loopback = False
@@ -745,18 +761,97 @@ class HostRuntime:
                 self.slot["backend"] = backend
         return saved
 
+    def update_video(
+        self,
+        *,
+        fps: Any = UNSET,
+        scale: Any = UNSET,
+        encoder: Any = UNSET,
+        bitrate_kbps: Any = UNSET,
+        adaptive: Any = UNSET,
+        persist: bool = True,
+        apply_bitrate: bool = True,
+    ) -> bool:
+        """线程安全地更新画质与编码配置，热应用帧率/缩放/码率并刷新 ABR 上限。"""
+        host = cfg_section(self.cfg, "host")
+        if self.cfg.get("host") is not host:
+            self.cfg["host"] = host
+        codec = cfg_section(host, "codec")
+        if host.get("codec") is not codec:
+            host["codec"] = codec
+        perf = cfg_section(host, "perf")
+        if host.get("perf") is not perf:
+            host["perf"] = perf
+
+        new_fps: int | None = None
+        new_scale: float | None = None
+        new_bitrate_bps: int | None = None
+
+        if fps is not UNSET:
+            new_fps = safe_int(fps, 30, 1, 240)
+            host["fps"] = new_fps
+        if scale is not UNSET:
+            new_scale = round(safe_float(scale, 1.0, 0.05, 4.0), 2)
+            host["scale"] = new_scale
+        if encoder is not UNSET:
+            codec["encoder"] = normalize_encoder_sel(encoder)
+        if bitrate_kbps is not UNSET:
+            kbps = safe_int(bitrate_kbps, 2500, 64)
+            codec["bitrate_kbps"] = kbps
+            new_bitrate_bps = kbps * 1000
+        if adaptive is not UNSET:
+            perf["adaptive"] = bool(adaptive)
+
+        saved = True
+        if persist:
+            saved = save_config(self.cfg, "host")
+            if not saved:
+                get_logger().warning("画质配置未能落盘：本次运行内已生效，重启后可能恢复旧值")
+
+        if new_fps is not None or new_scale is not None:
+            with self.slot_lock:
+                if new_fps is not None:
+                    self.slot["fps"] = new_fps
+                if new_scale is not None:
+                    self.slot["scale"] = new_scale
+
+        if new_bitrate_bps is not None:
+            with self.codec_lock:
+                self.target_bitrate = new_bitrate_bps
+                self.max_bitrate = new_bitrate_bps
+            if apply_bitrate:
+                from cooppeek.host.server import _set_encoder_bitrate
+
+                _set_encoder_bitrate(self, new_bitrate_bps)
+
+        return saved
+
+    def apply_target_bitrate(self) -> bool:
+        """将当前目标码率下发至运行中的编码器（可在后台线程调用以避免阻塞 UI）。"""
+        from cooppeek.host.server import _set_encoder_bitrate
+
+        with self.codec_lock:
+            target_bps = int(self.target_bitrate)
+        return _set_encoder_bitrate(self, target_bps)
+
     def set_net_status(self, state: str, detail: str) -> None:
         with self.stats_lock:
             self._net_status = {"state": state, "detail": detail, "ts": time.time()}
 
-    def ensure_tunnel_selfcheck(self, port: int | None = None) -> None:
+    def ensure_tunnel_selfcheck(
+        self,
+        port: int | None = None,
+        *,
+        delay: float = 0.0,
+    ) -> SelfcheckStartResult:
         from cooppeek.host.server import listen_target, start_tunnel_selfcheck
 
         target_port = listen_target(self.cfg)[1] if port is None else int(port)
         try:
-            start_tunnel_selfcheck(self, target_port)
+            return start_tunnel_selfcheck(self, target_port, delay=delay)
         except Exception as exc:
             get_logger().debug("启动隧道自检失败: %s", exc)
+            return SelfcheckStartResult(False, "error", "启动隧道自检失败：%s" % exc)
 
     def get_snapshot(self) -> dict[str, Any]:
         """线程安全地导出供 Host 控制台渲染的状态快照（统计计算在锁外完成）。"""
@@ -824,6 +919,7 @@ class HostRuntime:
 
     def shutdown(self) -> None:
         self.stop_event.set()
+        self._selfcheck_wake.set()
         self.local_demand_evt.set()
         self.raw_evt.set()
         self.enc_evt.set()

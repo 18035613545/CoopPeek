@@ -396,6 +396,188 @@ class TestHostConsoleLanAndFrp(unittest.TestCase):
                 QApplication.processEvents()
         self.assertTrue(win._shutting_down)
 
+    def test_encoder_dropdown_canonical_keys_legacy_load_and_restart_banner(self) -> None:
+        from PySide6.QtWidgets import QLabel
+
+        from cooppeek.media.codec import _ENCODER_CHAIN, CANONICAL_ENCODERS
+
+        rt, win = self._make_console()
+        # 1. 下拉选项必须全部映射到规范键（非 jpeg 键均在 _ENCODER_CHAIN 中）
+        keys = [win._enc_combo.itemData(i) for i in range(win._enc_combo.count())]
+        self.assertEqual(tuple(keys), CANONICAL_ENCODERS)
+        for key in keys:
+            if key != "jpeg":
+                self.assertIn(key, _ENCODER_CHAIN)
+
+        # 2. 画质卡片副标题不再声称重连生效，而应明确提示切换编码器需重启共享端
+        video_page = win._stack.widget(1)
+        labels_text = " ".join(lbl.text() for lbl in video_page.findChildren(QLabel))
+        self.assertIn("重启共享端", labels_text)
+        self.assertNotIn("重连生效", labels_text)
+
+        # 3. 加载旧版原始 FFmpeg 名称时自动映射为规范键
+        for legacy, expected in (
+            ("h264_nvenc", "nvenc"),
+            ("hevc_nvenc", "hevc"),
+            ("libx264", "x264"),
+            ("h264_qsv", "auto"),
+            ("jpeg", "jpeg"),
+        ):
+            rt.cfg["host"]["codec"]["encoder"] = legacy
+            win._load_config_into_forms()
+            self.assertEqual(win._enc_combo.currentData(), expected)
+
+        # 4. 切换编码器应展示重启提示横幅，保存并重载后仍保留；切回启动编码器并保存后隐藏
+        rt.cfg["host"]["codec"]["encoder"] = "auto"
+        win._load_config_into_forms()
+        self.assertTrue(win._enc_restart_banner.isHidden())
+
+        nvenc_idx = win._enc_combo.findData("nvenc")
+        self.assertGreaterEqual(nvenc_idx, 0)
+        win._enc_combo.setCurrentIndex(nvenc_idx)
+        self.assertFalse(win._enc_restart_banner.isHidden())
+        self.assertIn("重启共享端", win._enc_restart_lbl.text())
+
+        with patch("cooppeek.ui.host_console.save_config", return_value=True):
+            win._on_save_video()
+            self.assertTrue(_pump_until(lambda: win._pending_config_saves == 0))
+        self.assertEqual(rt.cfg["host"]["codec"]["encoder"], "nvenc")
+        win._load_config_into_forms()
+        self.assertEqual(win._enc_combo.currentData(), "nvenc")
+        self.assertFalse(win._enc_restart_banner.isHidden())
+
+        auto_idx = win._enc_combo.findData("auto")
+        win._enc_combo.setCurrentIndex(auto_idx)
+        with patch("cooppeek.ui.host_console.save_config", return_value=True):
+            win._on_save_video()
+            self.assertTrue(_pump_until(lambda: win._pending_config_saves == 0))
+        self.assertTrue(win._enc_restart_banner.isHidden())
+
+    def test_save_video_applies_live_bitrate_asynchronously(self) -> None:
+        applied = threading.Event()
+        calls: list[int] = []
+
+        class _DummyEnc:
+            available = True
+
+            def set_bitrate(self, bps: int) -> bool:
+                calls.append(bps)
+                applied.set()
+                return True
+
+        rt, win = self._make_console()
+        with rt.codec_lock:
+            rt.video_encoder = _DummyEnc()  # type: ignore[assignment]
+
+        win._br_spin.setValue(3600)
+        with patch("cooppeek.ui.host_console.save_config", return_value=True):
+            win._on_save_video()
+            self.assertTrue(applied.wait(timeout=1.0))
+            self.assertTrue(_pump_until(lambda: win._pending_config_saves == 0))
+
+        self.assertEqual(rt.target_bitrate, 3_600_000)
+        self.assertEqual(rt.max_bitrate, 3_600_000)
+        self.assertEqual(calls, [3_600_000])
+
+    def test_poll_reads_dropped_frames_and_quality_feedback_badges(self) -> None:
+        from cooppeek.protocol.messages import QualityFeedback
+
+        rt, win = self._make_console()
+        fake_snap = rt.get_snapshot()
+        fake_snap["clients"] = [
+            {
+                "username": "小明",
+                "addr": "10.0.0.1:5001",
+                "uptime_s": 65.0,
+                "rate_kbps": 800.0,
+                "total_mb": 12.5,
+                "dropped_frames": 0,
+                "fb": QualityFeedback(rtt_ms=22.0, backlog_ms=12.0, drop_pct=0.0, fps=30.0),
+            },
+            {
+                "username": "小红",
+                "addr": "10.0.0.2:5002",
+                "uptime_s": 120.0,
+                "rate_kbps": 420.0,
+                "total_mb": 40.0,
+                "dropped_frames": 4,
+                "fb": QualityFeedback(rtt_ms=180.0, backlog_ms=80.0, drop_pct=0.5, fps=28.0),
+            },
+            {
+                "username": "阿杰",
+                "addr": "10.0.0.3:5003",
+                "uptime_s": 30.0,
+                "rate_kbps": 150.0,
+                "total_mb": 3.0,
+                "dropped_frames": 0,
+                "fb": QualityFeedback(rtt_ms=240.0, backlog_ms=950.0, drop_pct=15.0, fps=10.0),
+            },
+        ]
+        with patch.object(rt, "get_snapshot", return_value=fake_snap):
+            win._on_poll()
+
+        self.assertEqual(len(win._client_rows), 3)
+        row_ok, row_warn, row_err = win._client_rows[:3]
+        self.assertEqual(row_ok._badge.text(), "正常")
+        self.assertEqual(row_ok._badge._tone, "online")
+
+        self.assertEqual(row_warn._badge.text(), "丢帧 4")
+        self.assertEqual(row_warn._badge._tone, "busy")
+        self.assertIn("服务端丢帧：4", row_warn.toolTip())
+        self.assertIn("180 ms", row_warn.toolTip())
+
+        self.assertIn("卡顿", row_err._badge.text())
+        self.assertEqual(row_err._badge._tone, "error")
+        self.assertIn("950 ms", row_err.toolTip())
+        self.assertIn("15.0%", row_err.toolTip())
+
+    def test_probe_tunnel_rejections_and_net_pill_status_mapping_and_tooltip(self) -> None:
+        from PySide6.QtGui import QAccessible, QAccessibleEvent
+
+        rt, win = self._make_console()
+
+        # 1. frpc 未运行时点击自检，状态栏必须报错误而非声称已发起
+        with (
+            patch.object(rt.frp, "is_running", return_value=False),
+            patch("cooppeek.ui.host_console.save_config", return_value=True),
+        ):
+            win._on_probe_tunnel()
+            self.assertTrue(_pump_until(lambda: win._pending_config_saves == 0))
+        self.assertTrue(win._status_lbl.is_error())
+        self.assertIn("frpc", win._status_lbl.text())
+
+        # 2. frpc 运行但公网地址为空时，状态栏同样报错误
+        win._public_addr_in.setText("")
+        with (
+            patch.object(rt.frp, "is_running", return_value=True),
+            patch("cooppeek.ui.host_console.save_config", return_value=True),
+        ):
+            win._on_probe_tunnel()
+            self.assertTrue(_pump_until(lambda: win._pending_config_saves == 0))
+        self.assertTrue(win._status_lbl.is_error())
+        self.assertIn("公网地址为空", win._status_lbl.text())
+
+        # 3. _on_poll 映射 unknown -> neutral，fail -> error（含 assertive 播报 + 完整未截断 tooltip）
+        rt.set_net_status("unknown", "未运行自检")
+        win._on_poll()
+        self.assertEqual(win._net_pill._tone, "neutral")
+        self.assertEqual(win._net_pill.toolTip(), "未运行自检")
+
+        full_detail = "无法连接 frp.example.com:20001（隧道未就绪或本地端口未指向 5700）"
+        recorded: list[tuple[object, QAccessible.Event]] = []
+
+        def _fake_update(ev: QAccessibleEvent) -> None:
+            recorded.append((ev.object(), ev.type()))
+
+        rt.set_net_status("fail", full_detail)
+        with patch.object(QAccessible, "updateAccessibility", side_effect=_fake_update):
+            win._on_poll()
+
+        self.assertEqual(win._net_pill._tone, "error")
+        self.assertEqual(win._net_pill.toolTip(), full_detail)
+        self.assertLessEqual(len(win._net_pill._raw_text), 22)
+        self.assertIn((win._net_pill, QAccessible.Event.Alert), recorded)
+
 
 if __name__ == "__main__":
     unittest.main()

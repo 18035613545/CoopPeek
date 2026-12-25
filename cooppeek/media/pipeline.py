@@ -583,7 +583,7 @@ class PipelineParams:
             still_quiet_s=still_frames * probe_interval,
             point_thr=safe_int(still_cfg.get("point_thr", 10), 10, 0, 255),
             ratio_thr=safe_float(still_cfg.get("ratio_thr", 0.005), 0.005, 0.0, 1.0),
-            encoder_sel=str(codec_cfg.get("encoder", "auto") or "auto"),
+            encoder_sel=codec_mod.normalize_encoder_sel(codec_cfg.get("encoder", "auto")),
             min_bitrate=min_b,
             max_bitrate=max_b,
             keyint=safe_int(codec_cfg.get("keyint", 60), 60, 1, 3600),
