@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import copy
 import socket
+import time
 import unittest
+from collections.abc import Callable
 from unittest.mock import patch
 
 from PySide6.QtCore import Qt
@@ -22,6 +24,17 @@ from cooppeek.ui.host_console import HostConsoleWindow
 def setUpModule() -> None:
     if QApplication.instance() is None:
         QApplication([])
+
+
+def _pump_until(pred: Callable[[], bool], timeout: float = 2.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        QApplication.processEvents()
+        if pred():
+            return True
+        time.sleep(0.005)
+    QApplication.processEvents()
+    return bool(pred())
 
 
 def _free_port() -> int:
@@ -53,6 +66,7 @@ class TestHostConsoleLanAndFrp(unittest.TestCase):
 
         with patch("cooppeek.ui.host_console.detect_lan_ipv4", return_value=lan_ip):
             win = HostConsoleWindow(runtime=rt, monitors=["0: 全部屏幕 (1920x1080)"])
+            self.assertTrue(_pump_until(lambda: not win._lan_probe_in_flight))
         win.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
         self.addCleanup(win.close)
         return rt, win
@@ -66,6 +80,7 @@ class TestHostConsoleLanAndFrp(unittest.TestCase):
         with patch("cooppeek.host.server.save_config", return_value=True):
             win._port_spin.setValue(new_port)
             win._lan_mode_chk.setChecked(True)
+            self.assertTrue(_pump_until(lambda: not win._rebind_in_flight))
         self.assertEqual(rt.cfg["host"]["listen_host"], "0.0.0.0")
         self.assertEqual(rt.cfg["host"]["port"], new_port)
         self.assertEqual(rt.bound_addr, "0.0.0.0")
@@ -85,6 +100,7 @@ class TestHostConsoleLanAndFrp(unittest.TestCase):
         win._room_name_in.setText("周末开黑房")
         with patch("cooppeek.ui.host_console.save_config", return_value=True) as mock_save:
             win._on_copy_invite()
+            self.assertTrue(_pump_until(lambda: win._pending_config_saves == 0))
         mock_save.assert_called_once()
         self.assertEqual(rt.cfg["host"]["room_name"], "周末开黑房")
         self.assertEqual(cb.text(), "SENTINEL")
@@ -98,6 +114,7 @@ class TestHostConsoleLanAndFrp(unittest.TestCase):
                 win._public_addr_in.setText(bad_addr)
                 with patch("cooppeek.ui.host_console.save_config", return_value=True):
                     win._on_copy_invite()
+                    self.assertTrue(_pump_until(lambda: win._pending_config_saves == 0))
                 self.assertEqual(cb.text(), "SENTINEL")
                 self.assertFalse(win._invite_warn_frame.isHidden())
                 self.assertTrue(win._status_lbl.is_error())
@@ -106,6 +123,7 @@ class TestHostConsoleLanAndFrp(unittest.TestCase):
         win._public_addr_in.setText("192.168.1.25:5700")
         with patch("cooppeek.ui.host_console.save_config", return_value=True):
             win._on_copy_invite()
+            self.assertTrue(_pump_until(lambda: win._pending_config_saves == 0))
         self.assertEqual(rt.cfg["host"]["frp"]["public_addr"], "192.168.1.25:5700")
         self.assertFalse(win._invite_warn_frame.isHidden())
         self.assertTrue(win._status_lbl.is_error())
@@ -119,7 +137,9 @@ class TestHostConsoleLanAndFrp(unittest.TestCase):
             patch("cooppeek.ui.host_console.save_config", return_value=True),
         ):
             win._lan_mode_chk.setChecked(True)
+            self.assertTrue(_pump_until(lambda: not win._rebind_in_flight))
             win._on_copy_invite()
+            self.assertTrue(_pump_until(lambda: win._pending_config_saves == 0))
         self.assertTrue(win._invite_warn_frame.isHidden())
         self.assertFalse(win._status_lbl.is_error())
 
@@ -141,6 +161,7 @@ class TestHostConsoleLanAndFrp(unittest.TestCase):
         win._frp_paste_in.setPlainText(snippet)
         with patch("cooppeek.ui.host_console.save_config", return_value=True):
             win._on_import_frpc_config()
+            self.assertTrue(_pump_until(lambda: win._pending_config_saves == 0))
 
         # token、tunnel_ids、Overview 的 public_addr 全部自动填充，且明文粘贴框已清空
         self.assertEqual(win._frp_token_in.text(), secret_token)
@@ -157,6 +178,7 @@ class TestHostConsoleLanAndFrp(unittest.TestCase):
         self.assertEqual(win._pending_frp_local_port, aligned_port)
         with patch("cooppeek.host.server.save_config", return_value=True):
             win._on_align_frp_port()
+            self.assertTrue(_pump_until(lambda: not win._rebind_in_flight))
         self.assertEqual(rt.cfg["host"]["port"], aligned_port)
         self.assertEqual(win._port_spin.value(), aligned_port)
         self.assertTrue(win._frp_port_warn_frame.isHidden())
@@ -185,6 +207,7 @@ class TestHostConsoleLanAndFrp(unittest.TestCase):
             patch("cooppeek.core.config.dpapi_decrypt", return_value="decrypted-token-1"),
         ):
             win = HostConsoleWindow(runtime=rt, monitors=["0: 全部屏幕 (1920x1080)"])
+            self.assertTrue(_pump_until(lambda: not win._lan_probe_in_flight))
         win.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
         self.addCleanup(win.close)
 
@@ -196,6 +219,7 @@ class TestHostConsoleLanAndFrp(unittest.TestCase):
             patch("cooppeek.ui.host_console.save_config", return_value=True) as mock_save,
         ):
             win._on_save_frp()
+            self.assertTrue(_pump_until(lambda: win._pending_config_saves == 0))
         mock_save.assert_called_once()
         self.assertEqual(rt.cfg["host"]["frp"]["token"], "")
         self.assertEqual(rt.cfg["host"]["frp"]["token_enc"], "NEW_ENC_BLOB")
@@ -204,6 +228,7 @@ class TestHostConsoleLanAndFrp(unittest.TestCase):
         win._frp_token_in.setText("")
         with patch("cooppeek.ui.host_console.save_config", return_value=True):
             win._on_save_frp()
+            self.assertTrue(_pump_until(lambda: win._pending_config_saves == 0))
         self.assertEqual(rt.cfg["host"]["frp"]["token"], "")
         self.assertEqual(rt.cfg["host"]["frp"]["token_enc"], "")
 

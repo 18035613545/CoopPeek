@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import copy
+import os
 import socket
+import tempfile
 import threading
 import time
 import unittest
@@ -15,7 +17,9 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication
 
 from cooppeek.core.constants import DEFAULT_CONFIG
+from cooppeek.protocol.auth import AccountStore
 from cooppeek.protocol.messages import RoomMember, RoomState
+from cooppeek.ui.dialogs import AccountsDialog, QuickJoinDialog
 from cooppeek.ui.host_console import HostConsoleWindow
 from cooppeek.ui.viewer_app import ViewerApp
 
@@ -37,23 +41,55 @@ def _pump_until(pred: Any, timeout: float = 2.0) -> bool:
 
 
 class _FakeHostRuntime:
-    """最小化 HostRuntime 替身，用于测试 HostConsoleWindow._on_toggle_frp 异步行为。"""
+    """最小化 HostRuntime 替身，用于测试 HostConsoleWindow 异步卸载行为。"""
 
     def __init__(self, frp: Any) -> None:
         self.cfg = copy.deepcopy(DEFAULT_CONFIG)
         self.frp = frp
+        self.slot_lock = threading.Lock()
+        self.slot: dict[str, Any] = {"fps": 30, "scale": 1.0, "monitor": 1, "region": None, "backend": "mss"}
+        self.rebind_calls: list[tuple[str, int]] = []
+        self.update_capture_calls: list[dict[str, Any]] = []
+        self._rebind_impl: Any = None
 
     def get_snapshot(self) -> dict[str, Any]:
         return {
             "startup_error": None,
             "server_up": True,
-            "bound_addr": "127.0.0.1",
-            "port": 5700,
+            "bound_addr": self.cfg["host"]["listen_host"],
+            "port": self.cfg["host"]["port"],
             "perf": {},
             "net_status": {"state": "ok", "detail": "就绪"},
             "frp_running": bool(self.frp.is_running()),
             "clients": [],
         }
+
+    def broadcast_room_state(self) -> None:
+        return None
+
+    def update_capture(
+        self,
+        monitor: Any = None,
+        region: Any = None,
+        backend: Any = None,
+        *,
+        persist: bool = True,
+    ) -> bool:
+        self.update_capture_calls.append(
+            {"monitor": monitor, "region": region, "backend": backend, "persist": persist}
+        )
+        self.cfg["host"]["capture"]["monitor"] = monitor
+        self.cfg["host"]["capture"]["region"] = region
+        self.cfg["host"]["capture"]["backend"] = backend
+        return True
+
+    def rebind_listener(self, listen_host: str, port: int) -> tuple[bool, str]:
+        self.rebind_calls.append((listen_host, port))
+        if self._rebind_impl is not None:
+            return self._rebind_impl(listen_host, port)
+        self.cfg["host"]["listen_host"] = listen_host
+        self.cfg["host"]["port"] = port
+        return True, "已热切换监听至 %s:%d" % (listen_host, port)
 
 
 class TestAsyncUiIo(unittest.TestCase):
@@ -294,6 +330,381 @@ class TestAsyncUiIo(unittest.TestCase):
             self.assertTrue(win._frp_toggle_btn.isEnabled())
             self.assertTrue(win._status_lbl.is_error())
             self.assertIn("停止超时", win._status_lbl.text())
+
+    def test_host_console_all_config_rebind_and_lan_handlers_return_under_5ms(self) -> None:
+        gate = threading.Event()
+        frp = MagicMock()
+        frp.is_running.return_value = False
+        frp.start.side_effect = lambda: (gate.wait(timeout=1.0), (True, "ok"))[1]
+
+        rt = _FakeHostRuntime(frp)
+        rt._rebind_impl = lambda h, p: (gate.wait(timeout=1.0), (True, "已热切换监听至 %s:%d" % (h, p)))[1]
+
+        def _slow_save(*_args: Any, **_kwargs: Any) -> bool:
+            gate.wait(timeout=1.0)
+            return True
+
+        def _slow_lan() -> str:
+            gate.wait(timeout=1.0)
+            return "192.168.1.99"
+
+        with (
+            patch("cooppeek.ui.host_console.detect_lan_ipv4", side_effect=_slow_lan),
+            patch("cooppeek.ui.host_console.save_config", side_effect=_slow_save),
+        ):
+            win = HostConsoleWindow(runtime=rt, monitors=["0: 全部屏幕 (1920x1080)"])  # type: ignore[arg-type]
+            win.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+            self.addCleanup(win.close)
+            self.addCleanup(gate.set)
+
+            # 等初始化探测结束或直接在受控门控下测试
+            win._frp_paste_in.setPlainText(
+                'serverAddr = "frp.example.test"\n'
+                '[auth]\ntoken = "tok-123"\n'
+                '[[proxies]]\nname = "1001"\nlocalPort = 5700\nremotePort = 20001\n'
+            )
+
+            handlers = (
+                ("_refresh_detected_lan_ip", win._refresh_detected_lan_ip),
+                ("_apply_listen_target", lambda: win._apply_listen_target("0.0.0.0", 5700)),
+                ("_on_apply_capture", win._on_apply_capture),
+                ("_on_save_room_info", win._on_save_room_info),
+                ("_on_save_video", win._on_save_video),
+                ("_on_import_frpc_config", win._on_import_frpc_config),
+                ("_on_save_frp", win._on_save_frp),
+                ("_on_save_auth", win._on_save_auth),
+                ("_on_toggle_frp", win._on_toggle_frp),
+            )
+            for label, fn in handlers:
+                t0 = time.perf_counter()
+                fn()
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                self.assertLess(
+                    elapsed_ms,
+                    5.0,
+                    "%s 阻塞主线程 %.2fms（应 < 5ms）" % (label, elapsed_ms),
+                )
+
+            # update_capture 应以 persist=False 调用，避免在主线程写盘
+            self.assertEqual(len(rt.update_capture_calls), 1)
+            self.assertFalse(rt.update_capture_calls[0]["persist"])
+
+            gate.set()
+            self.assertTrue(
+                _pump_until(
+                    lambda: (
+                        not win._lan_probe_in_flight
+                        and not win._rebind_in_flight
+                        and not win._frp_toggle_in_flight
+                        and win._pending_config_saves == 0
+                    )
+                )
+            )
+
+    def test_host_console_serialized_config_write_order_and_close_drains(self) -> None:
+        first_entered = threading.Event()
+        gate = threading.Event()
+        active_writers = 0
+        max_concurrent = 0
+        snapshots: list[tuple[str, int, str]] = []
+        rec_lock = threading.Lock()
+
+        def _recording_save(cfg: dict[str, Any], _section: str = "") -> bool:
+            nonlocal active_writers, max_concurrent
+            with rec_lock:
+                active_writers += 1
+                max_concurrent = max(max_concurrent, active_writers)
+                idx = len(snapshots)
+            if idx == 0:
+                first_entered.set()
+                gate.wait(timeout=1.5)
+            with rec_lock:
+                host = cfg["host"]
+                snapshots.append(
+                    (host["room_name"], int(host["fps"]), host["auth"]["allow_register"])
+                )
+                active_writers -= 1
+            return True
+
+        frp = MagicMock()
+        frp.is_running.return_value = False
+        rt = _FakeHostRuntime(frp)
+
+        with (
+            patch("cooppeek.ui.host_console.detect_lan_ipv4", return_value="192.168.1.50"),
+            patch("cooppeek.ui.host_console.save_config", side_effect=_recording_save),
+        ):
+            win = HostConsoleWindow(runtime=rt, monitors=["0: 全部屏幕 (1920x1080)"])  # type: ignore[arg-type]
+            win.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+            self.addCleanup(win.close)
+            self.addCleanup(gate.set)
+            self.assertTrue(_pump_until(lambda: not win._lan_probe_in_flight))
+
+            # 连续触发 3 次配置写入：应按 FIFO 顺序串行落盘且深拷贝快照互不覆盖
+            win._room_name_in.setText("一房")
+            win._on_save_room_info()
+            self.assertTrue(first_entered.wait(timeout=1.0))
+
+            win._fps_spin.setValue(45)
+            win._on_save_video()
+
+            idx_closed = win._reg_policy_combo.findData("closed")
+            win._reg_policy_combo.setCurrentIndex(idx_closed)
+            win._on_save_auth()
+
+            # 在窗口关闭时放行写盘：closeEvent 必须排空全部已入队写盘而非丢弃
+            timer = threading.Timer(0.05, gate.set)
+            timer.start()
+            self.addCleanup(timer.cancel)
+            win.close()
+
+        self.assertEqual(max_concurrent, 1)
+        self.assertEqual(len(snapshots), 3)
+        self.assertEqual(snapshots[0][0], "一房")
+        self.assertEqual(snapshots[1][0], "一房")
+        self.assertEqual(snapshots[1][1], 45)
+        self.assertEqual(snapshots[2], ("一房", 45, "closed"))
+
+    def test_host_console_rebind_and_lan_probe_guards_followups_and_errors(self) -> None:
+        lan_started = threading.Event()
+        lan_gate = threading.Event()
+        lan_calls = 0
+
+        def _slow_lan() -> str:
+            nonlocal lan_calls
+            lan_calls += 1
+            lan_started.set()
+            lan_gate.wait(timeout=1.0)
+            return "192.168.1.77"
+
+        rebind_started = threading.Event()
+        rebind_gate = threading.Event()
+        rebind_ok = [True]
+
+        def _slow_rebind(host: str, port: int) -> tuple[bool, str]:
+            rebind_started.set()
+            rebind_gate.wait(timeout=1.0)
+            if not rebind_ok[0]:
+                return False, "端口已被占用"
+            rt.cfg["host"]["listen_host"] = host
+            rt.cfg["host"]["port"] = port
+            return True, "已热切换监听至 %s:%d" % (host, port)
+
+        frp = MagicMock()
+        frp.is_running.return_value = False
+        rt = _FakeHostRuntime(frp)
+        rt._rebind_impl = _slow_rebind
+
+        with (
+            patch("cooppeek.ui.host_console.detect_lan_ipv4", side_effect=_slow_lan),
+            patch("cooppeek.ui.host_console.save_config", return_value=False),
+        ):
+            win = HostConsoleWindow(runtime=rt, monitors=["0: 全部屏幕 (1920x1080)"])  # type: ignore[arg-type]
+            win.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+            self.addCleanup(win.close)
+            self.addCleanup(rebind_gate.set)
+            self.addCleanup(lan_gate.set)
+
+            # 1) LAN 探测防重入
+            self.assertTrue(lan_started.wait(timeout=1.0))
+            win._refresh_detected_lan_ip()
+            self.assertEqual(lan_calls, 1)
+            lan_gate.set()
+            self.assertTrue(_pump_until(lambda: not win._lan_probe_in_flight))
+            self.assertEqual(win._detected_lan_ip, "192.168.1.77")
+
+            # 2) _on_quick_enable_lan 触发重绑：防重入 + 成功后自动填入局域网地址
+            win._on_quick_enable_lan()
+            self.assertTrue(rebind_started.wait(timeout=1.0))
+            self.assertFalse(win._apply_listen_btn.isEnabled())
+            win._apply_listen_target("127.0.0.1", 5700)
+            self.assertEqual(len(rt.rebind_calls), 1)
+            rebind_gate.set()
+            self.assertTrue(_pump_until(lambda: not win._rebind_in_flight and win._pending_config_saves == 0))
+            self.assertTrue(win._apply_listen_btn.isEnabled())
+            self.assertEqual(win._public_addr_in.text(), "192.168.1.77:5700")
+            # save_config 返回 False 时应通过队列信号在状态栏报错
+            self.assertTrue(_pump_until(lambda: win._status_lbl.is_error()))
+
+            # 3) 重绑失败应报错且不隐藏告警
+            rebind_ok[0] = False
+            rebind_started.clear()
+            rebind_gate.clear()
+            win._pending_frp_local_port = 5800
+            win._frp_port_warn_frame.setVisible(True)
+            win._on_align_frp_port()
+            self.assertTrue(rebind_started.wait(timeout=1.0))
+            rebind_gate.set()
+            self.assertTrue(_pump_until(lambda: not win._rebind_in_flight))
+            self.assertTrue(win._status_lbl.is_error())
+            self.assertIn("端口已被占用", win._status_lbl.text())
+            self.assertEqual(win._pending_frp_local_port, 5800)
+
+    def test_accounts_dialog_add_and_delete_return_under_5ms_with_guard_and_errors(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = AccountStore(os.path.join(tmp.name, "accounts.json"))
+        dlg = AccountsDialog(store)
+        dlg.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+
+        add_started = threading.Event()
+        add_gate = threading.Event()
+        del_started = threading.Event()
+        del_gate = threading.Event()
+        self.addCleanup(dlg.close)
+        self.addCleanup(del_gate.set)
+        self.addCleanup(add_gate.set)
+
+        orig_register = store.register
+        orig_remove = store.remove
+        reg_calls = 0
+        rem_calls = 0
+
+        def _slow_register(u: str, p: str) -> tuple[bool, str]:
+            nonlocal reg_calls
+            reg_calls += 1
+            add_started.set()
+            add_gate.wait(timeout=1.0)
+            return orig_register(u, p)
+
+        def _slow_remove(u: str) -> tuple[bool, str]:
+            nonlocal rem_calls
+            rem_calls += 1
+            del_started.set()
+            del_gate.wait(timeout=1.0)
+            if rem_calls == 1:
+                return False, "模拟锁超时"
+            return orig_remove(u)
+
+        with (
+            patch.object(store, "register", side_effect=_slow_register),
+            patch.object(store, "remove", side_effect=_slow_remove),
+        ):
+            # 1) 添加账号 < 5ms 返回，控件禁用且拦截重复提交
+            dlg._user_in.setText("alice")
+            dlg._pwd_in.setText("secret123")
+            t0 = time.perf_counter()
+            dlg._on_add()
+            self.assertLess((time.perf_counter() - t0) * 1000.0, 5.0)
+            self.assertTrue(add_started.wait(timeout=1.0))
+            self.assertFalse(dlg._add_btn.isEnabled())
+            self.assertFalse(dlg._del_btn.isEnabled())
+            dlg._on_add()
+            self.assertEqual(reg_calls, 1)
+
+            add_gate.set()
+            self.assertTrue(_pump_until(lambda: not dlg._busy))
+            self.assertTrue(dlg._add_btn.isEnabled())
+            self.assertTrue(dlg._del_btn.isEnabled())
+            self.assertEqual(store.count(), 1)
+            self.assertTrue(dlg._msg.text().startswith("[成功]"))
+
+            # 2) 删除账号失败（错误回传）< 5ms 返回
+            dlg._list.setCurrentRow(0)
+            t1 = time.perf_counter()
+            dlg._on_delete()
+            self.assertLess((time.perf_counter() - t1) * 1000.0, 5.0)
+            self.assertTrue(del_started.wait(timeout=1.0))
+            self.assertFalse(dlg._del_btn.isEnabled())
+            dlg._on_delete()
+            self.assertEqual(rem_calls, 1)
+
+            del_gate.set()
+            self.assertTrue(_pump_until(lambda: not dlg._busy))
+            self.assertTrue(dlg._msg.text().startswith("[错误]"))
+            self.assertIn("模拟锁超时", dlg._msg.text())
+
+            # 3) 再次删除成功
+            del_started.clear()
+            dlg._list.setCurrentRow(0)
+            dlg._on_delete()
+            self.assertTrue(_pump_until(lambda: not dlg._busy))
+            self.assertEqual(store.count(), 0)
+            self.assertTrue(dlg._msg.text().startswith("[成功]"))
+
+    def test_viewer_add_channel_and_switch_account_under_5ms_error_and_shutdown_drain(self) -> None:
+        vapp = self._make_viewer_app([{"name": "主房", "addr": "127.0.0.1:5701"}])
+        vapp._refresh_all_views()
+        vapp._sync_overlay_visibility()
+        QApplication.processEvents()
+        active = vapp.controller.active_channel
+        assert active is not None
+        active.auth = {"user": "bob", "token": "tok"}
+
+        first_entered = threading.Event()
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        save_calls = 0
+
+        def _slow_save_channels() -> None:
+            nonlocal save_calls
+            save_calls += 1
+            if save_calls == 1:
+                first_entered.set()
+                gate.wait(timeout=1.5)
+            elif save_calls == 2:
+                raise OSError("磁盘已满")
+
+        class _FakeJoinDialog:
+            DialogCode = QuickJoinDialog.DialogCode
+
+            def __init__(self, parent: Any = None) -> None:
+                self.result_channel = ("二房", "127.0.0.1:5702")
+                self.result_cert_fp = ""
+
+            def exec(self) -> Any:
+                return QuickJoinDialog.DialogCode.Accepted
+
+        orig_add = vapp.controller.add_channel
+        with (
+            patch("cooppeek.ui.viewer_app.QuickJoinDialog", _FakeJoinDialog),
+            patch.object(
+                vapp.controller,
+                "add_channel",
+                side_effect=lambda name, addr, cert_fp="", persist=True: orig_add(
+                    name, addr, cert_fp=cert_fp, auto_start=False, persist=persist
+                ),
+            ),
+            patch.object(vapp.controller, "save_channels", side_effect=_slow_save_channels),
+        ):
+            # 1) _on_switch_account 立即清凭据且 < 5ms 返回
+            t0 = time.perf_counter()
+            vapp._on_switch_account()
+            self.assertLess((time.perf_counter() - t0) * 1000.0, 5.0)
+            self.assertEqual(active.auth, {})
+            self.assertTrue(first_entered.wait(timeout=1.0))
+
+            # 2) _on_add_channel 立即入列且 < 5ms 返回，其写盘排队在第 1 次之后
+            t1 = time.perf_counter()
+            vapp._on_add_channel()
+            self.assertLess((time.perf_counter() - t1) * 1000.0, 5.0)
+            self.assertEqual(len(vapp.controller.channels), 2)
+
+            gate.set()
+            self.assertTrue(_pump_until(lambda: vapp._pending_persist_count == 0))
+            self.assertTrue(_pump_until(lambda: vapp.panel._status_bar_label.is_error()))
+            self.assertIn("磁盘已满", vapp.panel._status_bar_label.text())
+            self.assertEqual(save_calls, 2)
+
+        # 3) shutdown() 必须排空待落盘任务而非 cancel_futures 丢弃
+        drain_gate = threading.Event()
+        drained = threading.Event()
+
+        def _slow_final_save() -> None:
+            drain_gate.wait(timeout=1.5)
+            drained.set()
+
+        vapp2 = self._make_viewer_app([{"name": "主房", "addr": "127.0.0.1:5701"}])
+        ch2 = vapp2.controller.active_channel
+        assert ch2 is not None
+        ch2.auth = {"user": "carol", "token": "tok2"}
+        with patch.object(vapp2.controller, "save_channels", side_effect=_slow_final_save):
+            vapp2._on_switch_account()
+            timer = threading.Timer(0.05, drain_gate.set)
+            timer.start()
+            self.addCleanup(timer.cancel)
+            vapp2.shutdown()
+        self.assertTrue(drained.is_set())
 
 
 if __name__ == "__main__":

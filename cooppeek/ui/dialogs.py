@@ -3,9 +3,10 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 from collections.abc import Callable
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QCloseEvent, QGuiApplication
 from PySide6.QtWidgets import (
     QDialog,
@@ -383,11 +384,21 @@ class CertConfirmDialog(QDialog):
 
 
 class AccountsDialog(QDialog):
-    """共享端账户准入管理弹窗（直接操作 AccountStore）。"""
+    """共享端账户准入管理弹窗（将 PBKDF2 派生与写盘卸载至单工作线程）。"""
+
+    sig_add_done = Signal(str, bool, str)
+    sig_delete_done = Signal(str, bool, str)
 
     def __init__(self, store: AccountStore, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._store = store
+        self._closed = False
+        self._busy = False
+        self._worker_shutdown = False
+        self._worker_pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix="cooppeek-accounts-ui",
+        )
         self.setWindowTitle("账户管理")
         self.setMinimumSize(460, 380)
 
@@ -425,29 +436,44 @@ class AccountsDialog(QDialog):
             description="新增授权观看账号的登录密码",
             parent=self,
         )
-        add_btn = QPushButton("添加", self)
-        add_btn.setProperty("variant", "primary")
-        add_btn.clicked.connect(self._on_add)
+        self._add_btn = QPushButton("添加", self)
+        self._add_btn.setProperty("variant", "primary")
+        self._add_btn.clicked.connect(self._on_add)
         add_row.addWidget(user_field, 1)
         add_row.addWidget(pwd_field, 1)
-        add_row.addWidget(add_btn, 0, Qt.AlignmentFlag.AlignBottom)
+        add_row.addWidget(self._add_btn, 0, Qt.AlignmentFlag.AlignBottom)
         lay.addLayout(add_row)
 
         self._msg = ValidationBanner(self)
         lay.addWidget(self._msg)
 
         foot = QHBoxLayout()
-        del_btn = QPushButton("删除选中账号", self)
-        del_btn.setProperty("variant", "danger")
-        del_btn.clicked.connect(self._on_delete)
+        self._del_btn = QPushButton("删除选中账号", self)
+        self._del_btn.setProperty("variant", "danger")
+        self._del_btn.clicked.connect(self._on_delete)
         close_btn = QPushButton("完成", self)
         close_btn.clicked.connect(self.accept)
-        foot.addWidget(del_btn)
+        foot.addWidget(self._del_btn)
         foot.addStretch(1)
         foot.addWidget(close_btn)
         lay.addLayout(foot)
 
+        self.sig_add_done.connect(self._on_add_done, Qt.ConnectionType.QueuedConnection)
+        self.sig_delete_done.connect(self._on_delete_done, Qt.ConnectionType.QueuedConnection)
+
         self.refresh()
+
+    def _set_busy(self, busy: bool) -> None:
+        self._busy = busy
+        self._add_btn.setEnabled(not busy)
+        self._del_btn.setEnabled(not busy)
+
+    def _shutdown_worker(self) -> None:
+        self._closed = True
+        if self._worker_shutdown:
+            return
+        self._worker_shutdown = True
+        self._worker_pool.shutdown(wait=True, cancel_futures=False)
 
     def refresh(self) -> None:
         self._list.clear()
@@ -458,6 +484,8 @@ class AccountsDialog(QDialog):
             self._list.addItem(item)
 
     def _on_add(self) -> None:
+        if self._busy or self._closed:
+            return
         user = self._user_in.text().strip()
         pwd = self._pwd_in.text()
         if not user:
@@ -466,7 +494,31 @@ class AccountsDialog(QDialog):
         if not pwd:
             self._msg.show_error("密码不能为空，请输入密码", target=self._pwd_in)
             return
-        ok, msg = self._store.register(user, pwd)
+        self._set_busy(True)
+
+        def _work() -> None:
+            ok = False
+            msg = ""
+            try:
+                ok, msg = self._store.register(user, pwd)
+            except Exception as exc:
+                ok = False
+                msg = str(exc)
+            if not self._closed:
+                try:
+                    self.sig_add_done.emit(user, ok, msg)
+                except RuntimeError:
+                    pass
+
+        try:
+            self._worker_pool.submit(_work)
+        except RuntimeError:
+            self._set_busy(False)
+
+    def _on_add_done(self, user: str, ok: bool, msg: str) -> None:
+        if self._closed:
+            return
+        self._set_busy(False)
         if ok:
             self._user_in.clear()
             self._pwd_in.clear()
@@ -478,17 +530,51 @@ class AccountsDialog(QDialog):
         self._msg.show_error("添加账号失败（%s）：%s" % (field_name, msg), target=target)
 
     def _on_delete(self) -> None:
+        if self._busy or self._closed:
+            return
         item = self._list.currentItem()
         if item is None:
             self._msg.show_error("账号列表未选中账号，请先选择要删除的账号", target=self._list)
             return
         user = str(item.data(Qt.ItemDataRole.UserRole) or "")
-        ok, msg = self._store.remove(user)
+        self._set_busy(True)
+
+        def _work() -> None:
+            ok = False
+            msg = ""
+            try:
+                ok, msg = self._store.remove(user)
+            except Exception as exc:
+                ok = False
+                msg = str(exc)
+            if not self._closed:
+                try:
+                    self.sig_delete_done.emit(user, ok, msg)
+                except RuntimeError:
+                    pass
+
+        try:
+            self._worker_pool.submit(_work)
+        except RuntimeError:
+            self._set_busy(False)
+
+    def _on_delete_done(self, user: str, ok: bool, msg: str) -> None:
+        if self._closed:
+            return
+        self._set_busy(False)
         if ok:
             self.refresh()
             self._msg.show_success("已删除账号「%s」：%s" % (user, msg))
             return
         self._msg.show_error("删除账号「%s」失败：%s" % (user, msg), target=self._list)
+
+    def done(self, r: int) -> None:
+        self._shutdown_worker()
+        super().done(r)
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        self._shutdown_worker()
+        super().closeEvent(event)
 
 
 class AboutDialog(QDialog):

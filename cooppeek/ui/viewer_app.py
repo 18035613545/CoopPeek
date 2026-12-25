@@ -92,6 +92,7 @@ class ViewerApp(QObject):
     sig_member_share_result = Signal(object, bool, str)
     sig_share_health_result = Signal(object)
     sig_remove_channel_result = Signal(object, str)
+    sig_persist_channels_error = Signal(str)
 
     def __init__(
         self,
@@ -127,6 +128,11 @@ class ViewerApp(QObject):
         self._source_gen: dict[int, int] = {}
         self._pending_source_reqs: dict[int, tuple[str, Any, str, int]] = {}
         self._source_switch_in_flight: set[int] = set()
+        self._pending_persist_count = 0
+        self._persist_executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix="cooppeek-viewer-cfg",
+        )
         self._worker_pool = concurrent.futures.ThreadPoolExecutor(
             max_workers=4,
             thread_name_prefix="cooppeek-viewer-ui",
@@ -168,6 +174,9 @@ class ViewerApp(QObject):
         )
         self.sig_remove_channel_result.connect(
             self._on_remove_channel_result, Qt.ConnectionType.QueuedConnection
+        )
+        self.sig_persist_channels_error.connect(
+            self._on_persist_channels_error, Qt.ConnectionType.QueuedConnection
         )
 
         self.controller.on_ui_wake = self.sig_ui_wake.emit
@@ -413,6 +422,7 @@ class ViewerApp(QObject):
             self._hotkeys.stop()
         self._share_controller.shutdown()
         self._invite_manager.clear()
+        self._persist_executor.shutdown(wait=True, cancel_futures=False)
         self.controller.shutdown()
         self._worker_pool.shutdown(wait=False, cancel_futures=True)
 
@@ -677,6 +687,36 @@ class ViewerApp(QObject):
         if err_msg:
             self.panel.set_status(err_msg, error=True)
 
+    def _persist_channels_async(self, err_prefix: str) -> None:
+        """将频道配置落盘提交至单线程串行写盘队列，避免在 Qt 主线程阻塞文件锁与 fsync。"""
+        if self._shutting_down:
+            return
+        with self._io_lock:
+            self._pending_persist_count += 1
+
+        def _work() -> None:
+            try:
+                self.controller.save_channels()
+            except Exception as exc:
+                get_logger().warning("%s: %s", err_prefix, exc)
+                self._safe_emit(self.sig_persist_channels_error, "%s：%s" % (err_prefix, exc))
+            finally:
+                with self._io_lock:
+                    if self._pending_persist_count > 0:
+                        self._pending_persist_count -= 1
+
+        try:
+            self._persist_executor.submit(_work)
+        except RuntimeError:
+            with self._io_lock:
+                if self._pending_persist_count > 0:
+                    self._pending_persist_count -= 1
+
+    def _on_persist_channels_error(self, err_msg: str) -> None:
+        if self._shutting_down:
+            return
+        self.panel.set_status(err_msg, error=True)
+
     # ------------------------- 跨线程事件槽 -------------------------
 
     def _on_ui_wake(self) -> None:
@@ -913,7 +953,7 @@ class ViewerApp(QObject):
             return
         name, addr = dlg.result_channel
         try:
-            self.controller.add_channel(name, addr, cert_fp=dlg.result_cert_fp)
+            self.controller.add_channel(name, addr, cert_fp=dlg.result_cert_fp, persist=False)
         except ValueError as exc:
             self.panel.set_status(str(exc), error=True)
             return
@@ -922,6 +962,7 @@ class ViewerApp(QObject):
         self._refresh_all_views()
         self._sync_overlay_visibility()
         self.panel.set_status("已加入频道「%s」(%s)" % (name, addr))
+        self._persist_channels_async("保存频道「%s」配置失败" % name)
 
     def _on_remove_channel(self, index: int) -> None:
         removed = self.controller.detach_channel(index)
@@ -1068,10 +1109,13 @@ class ViewerApp(QObject):
         active = self.controller.active_channel
         if active is None:
             return
-        active.switch_account()
+        had_saved = bool(active.auth)
+        active.switch_account(persist=False)
         self._last_drawn_serial = (-1, -1)
         self._refresh_all_views()
         self.panel.set_status("已清除频道「%s」登录凭据，请重新登录" % active.name)
+        if had_saved:
+            self._persist_channels_async("清除频道「%s」凭据写盘失败" % active.name)
 
     # ------------------------- 全局热键动作 -------------------------
 
