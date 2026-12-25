@@ -31,8 +31,16 @@ class TestInvite(unittest.TestCase):
             parse_invite(make_invite("  Example.TEST:05700  ")),
             InviteInfo("example.test:5700"),
         )
-        for addr in ("", "example.test", "example.test:", "example.test:0", "example.test:65536",
-                     "example.test:５７００", "[2001:db8::1]", "[2001:db8::1:5700"):
+        for addr in (
+            "",
+            "example.test",
+            "example.test:",
+            "example.test:0",
+            "example.test:65536",
+            "example.test:５７００",
+            "[2001:db8::1]",
+            "[2001:db8::1:5700",
+        ):
             with self.subTest(addr=addr), self.assertRaises(InviteError):
                 make_invite(addr)
 
@@ -81,7 +89,12 @@ class TestInvite(unittest.TestCase):
             remote_port = 12000
         """
         config = FrpcConfig(
-            "unit-test-token", "", 5701, 65535, "relay.example.test:7000", "relay.example.test:65535",
+            "unit-test-token",
+            "",
+            5701,
+            65535,
+            "relay.example.test:7000",
+            "relay.example.test:65535",
         )
         self.assertEqual(parse_frpc_config(ini), config)
         self.assertNotIn(config.token, repr(config))
@@ -100,7 +113,9 @@ class TestInvite(unittest.TestCase):
         # 第一条代理缺失本地端口时取默认值，不能借用第二条代理的端口。
         self.assertEqual(
             parse_frpc_config(toml),
-            FrpcConfig("unit-test-token", "coop", 5700, 12000, "2001:db8::1", "[2001:db8::1]:12000"),
+            FrpcConfig(
+                "unit-test-token", "coop", 5700, 12000, "2001:db8::1", "[2001:db8::1]:12000"
+            ),
         )
 
     def test_frpc_rejects_missing_tunnel_info_and_defaults_invalid_ports(self) -> None:

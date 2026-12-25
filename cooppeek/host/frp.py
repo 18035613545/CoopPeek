@@ -165,7 +165,9 @@ class FrpManager:
         search_dirs: list[str] = []
         raw_dir = os.path.dirname(frpc_path)
         if raw_dir:
-            search_dirs.append(raw_dir if os.path.isabs(raw_dir) else os.path.join(exe_dir(), raw_dir))
+            search_dirs.append(
+                raw_dir if os.path.isabs(raw_dir) else os.path.join(exe_dir(), raw_dir)
+            )
         search_dirs.extend(app_dirs())
         for env_name in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA", "ProgramW6432"):
             base = os.environ.get(env_name)
@@ -341,7 +343,10 @@ class FrpManager:
                     self._temp_config_path = None
             if failed_cfg:
                 self._unlink_temp_config(failed_cfg)
-            detail = self._last_frpc_line or "详见日志（常见为 token、隧道 ID 错误或当前 frpc 不支持 -c 配置文件）"
+            detail = (
+                self._last_frpc_line
+                or "详见日志（常见为 token、隧道 ID 错误或当前 frpc 不支持 -c 配置文件）"
+            )
             return False, "frpc 启动后立即退出（rc=%s）：%s" % (proc.returncode, detail)
         return True, "frpc 已启动（隧道: %s）" % tunnel_ids
 

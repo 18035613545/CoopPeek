@@ -60,7 +60,9 @@ class CodecTests(unittest.TestCase):
             self.assertTrue(enc.available)
 
     def test_preset_mismatch_falls_back_to_family_default(self) -> None:
-        enc = codec.VideoEncoder(160, 96, fps=30, bitrate=600_000, encoder_sel="jpeg", preset="veryfast")
+        enc = codec.VideoEncoder(
+            160, 96, fps=30, bitrate=600_000, encoder_sel="jpeg", preset="veryfast"
+        )
         opts = enc._build_options("h264_nvenc", 1_000_000)
         self.assertEqual(opts["preset"], codec._NVENC_PRESET)
         enc2 = codec.VideoEncoder(160, 96, fps=30, bitrate=600_000, encoder_sel="jpeg", preset="p5")

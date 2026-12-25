@@ -107,9 +107,7 @@ class TestShareControllerAndInvites(unittest.TestCase):
                 vapp._on_telemetry_tick()
                 self.assertTrue(_pump_until(lambda: "share_health" not in vapp._in_flight_actions))
 
-            error_calls = [
-                c for c in spy_status.call_args_list if c.kwargs.get("error") is True
-            ]
+            error_calls = [c for c in spy_status.call_args_list if c.kwargs.get("error") is True]
             self.assertEqual(error_calls, [])
             self.assertEqual(alerts, [])
             self.assertFalse(vapp.panel._status_bar_label.is_error())
@@ -159,7 +157,9 @@ class TestShareControllerAndInvites(unittest.TestCase):
         self.assertFalse(vapp.panel._share_enabled)
         self.assertTrue(vapp.panel._status_bar_label.is_error())
 
-    def test_toggle_share_with_multiview_false_returns_under_50ms_and_surfaces_timeout(self) -> None:
+    def test_toggle_share_with_multiview_false_returns_under_50ms_and_surfaces_timeout(
+        self,
+    ) -> None:
         vapp = self._make_viewer_app([{"name": "主房", "addr": "127.0.0.1:5701"}])
         active = vapp.controller.active_channel
         assert active is not None
@@ -323,7 +323,9 @@ class TestShareControllerAndInvites(unittest.TestCase):
         self.assertEqual(vapp.panel.invite_banner.pending_count(), 1)
         vapp.panel.invite_banner.accept_btn.click()
         self.assertTrue(
-            _pump_until(lambda: ch1.set_share.call_count == 1 and not vapp._share_controller.has_in_flight())
+            _pump_until(
+                lambda: ch1.set_share.call_count == 1 and not vapp._share_controller.has_in_flight()
+            )
         )
         ch1.set_share.assert_called_once_with(True)
         # 活跃频道 ch0 的共享按钮必须保持 False（未被后台频道共享污染）
@@ -340,8 +342,22 @@ class TestShareControllerAndInvites(unittest.TestCase):
 
         panel.set_channels([_make_snap("主房", "127.0.0.1:5701")], 0)
         members = [
-            RoomMember(id="peer:2", name="小明", addr="10.0.0.2", sharing=False, watching="local", stale=False),
-            RoomMember(id="peer:3", name="小红", addr="10.0.0.3", sharing=False, watching="local", stale=False),
+            RoomMember(
+                id="peer:2",
+                name="小明",
+                addr="10.0.0.2",
+                sharing=False,
+                watching="local",
+                stale=False,
+            ),
+            RoomMember(
+                id="peer:3",
+                name="小红",
+                addr="10.0.0.3",
+                sharing=False,
+                watching="local",
+                stale=False,
+            ),
         ]
         panel.set_room("小队", members, "local")
 

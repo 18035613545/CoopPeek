@@ -47,7 +47,13 @@ class _FakeHostRuntime:
         self.cfg = copy.deepcopy(DEFAULT_CONFIG)
         self.frp = frp
         self.slot_lock = threading.Lock()
-        self.slot: dict[str, Any] = {"fps": 30, "scale": 1.0, "monitor": 1, "region": None, "backend": "mss"}
+        self.slot: dict[str, Any] = {
+            "fps": 30,
+            "scale": 1.0,
+            "monitor": 1,
+            "region": None,
+            "backend": "mss",
+        }
         self.rebind_calls: list[tuple[str, int]] = []
         self.update_capture_calls: list[dict[str, Any]] = []
         self._rebind_impl: Any = None
@@ -117,8 +123,22 @@ class TestAsyncUiIo(unittest.TestCase):
             room_name="开黑房",
             self_id="peer:self",
             members=[
-                RoomMember(id="peer:2", name="队友A", addr="10.0.0.2", sharing=True, watching="local", stale=False),
-                RoomMember(id="peer:3", name="队友B", addr="10.0.0.3", sharing=False, watching="local", stale=False),
+                RoomMember(
+                    id="peer:2",
+                    name="队友A",
+                    addr="10.0.0.2",
+                    sharing=True,
+                    watching="local",
+                    stale=False,
+                ),
+                RoomMember(
+                    id="peer:3",
+                    name="队友B",
+                    addr="10.0.0.3",
+                    sharing=False,
+                    watching="local",
+                    stale=False,
+                ),
             ],
         )
 
@@ -147,7 +167,9 @@ class TestAsyncUiIo(unittest.TestCase):
         active._share = fake_share
         active.share_enabled = True
 
-        with patch.object(vapp.controller, "save_channels", side_effect=lambda: release_evt.wait(timeout=1.0)):
+        with patch.object(
+            vapp.controller, "save_channels", side_effect=lambda: release_evt.wait(timeout=1.0)
+        ):
             for label, fn in (
                 ("_on_select_source", lambda: vapp._on_select_source("peer:2")),
                 ("_step_source", lambda: vapp._step_source(1)),
@@ -338,7 +360,10 @@ class TestAsyncUiIo(unittest.TestCase):
         frp.start.side_effect = lambda: (gate.wait(timeout=1.0), (True, "ok"))[1]
 
         rt = _FakeHostRuntime(frp)
-        rt._rebind_impl = lambda h, p: (gate.wait(timeout=1.0), (True, "已热切换监听至 %s:%d" % (h, p)))[1]
+        rt._rebind_impl = lambda h, p: (
+            gate.wait(timeout=1.0),
+            (True, "已热切换监听至 %s:%d" % (h, p)),
+        )[1]
 
         def _slow_save(*_args: Any, **_kwargs: Any) -> bool:
             gate.wait(timeout=1.0)
@@ -520,7 +545,9 @@ class TestAsyncUiIo(unittest.TestCase):
             win._apply_listen_target("127.0.0.1", 5700)
             self.assertEqual(len(rt.rebind_calls), 1)
             rebind_gate.set()
-            self.assertTrue(_pump_until(lambda: not win._rebind_in_flight and win._pending_config_saves == 0))
+            self.assertTrue(
+                _pump_until(lambda: not win._rebind_in_flight and win._pending_config_saves == 0)
+            )
             self.assertTrue(win._apply_listen_btn.isEnabled())
             self.assertEqual(win._public_addr_in.text(), "192.168.1.77:5700")
             # save_config 返回 False 时应通过队列信号在状态栏报错

@@ -96,8 +96,22 @@ class TestKeyboardAccessibility(unittest.TestCase):
         panel.set_room(
             "小队",
             [
-                RoomMember(id="peer:2", name="小明", addr="10.0.0.2", sharing=True, watching="local", stale=False),
-                RoomMember(id="peer:3", name="小红", addr="10.0.0.3", sharing=True, watching="local", stale=False),
+                RoomMember(
+                    id="peer:2",
+                    name="小明",
+                    addr="10.0.0.2",
+                    sharing=True,
+                    watching="local",
+                    stale=False,
+                ),
+                RoomMember(
+                    id="peer:3",
+                    name="小红",
+                    addr="10.0.0.3",
+                    sharing=True,
+                    watching="local",
+                    stale=False,
+                ),
             ],
             "local",
         )
@@ -268,7 +282,14 @@ class TestKeyboardAccessibility(unittest.TestCase):
             room_name="小队",
             self_id="viewer:self",
             members=[
-                RoomMember(id="peer:2", name="小明", addr="10.0.0.2", sharing=True, watching="local", stale=False),
+                RoomMember(
+                    id="peer:2",
+                    name="小明",
+                    addr="10.0.0.2",
+                    sharing=True,
+                    watching="local",
+                    stale=False,
+                ),
             ],
         )
         vapp._refresh_all_views()

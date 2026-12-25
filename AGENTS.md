@@ -10,6 +10,7 @@
 - 打包: `build_exe.bat` → `build_installer.bat` → `sign_exe.ps1`（可选；仅当配置 `TEAMVIEW_PFX` 时签名，否则跳过）
 - 测试: `run_tests.bat`
 - Lint: `ruff check host.py viewer.py gen_assets.py cooppeek scripts tests`（与 CI 保持一致，无历史 `per-file-ignores` 豁免）
+- 格式化: `ruff format host.py viewer.py gen_assets.py cooppeek scripts tests`（检查口径与 CI 一致：`ruff format --check host.py viewer.py gen_assets.py cooppeek scripts tests`）
 - 类型检查: `python -m mypy`（覆盖 `cooppeek/` 全包及根入口 `host.py`、`viewer.py`，启用 `check_untyped_defs = true` 与 `disallow_untyped_defs = true`）
 - 界面预览截图: `python scripts/ui_shots.py`（输出至 `docs/ui-preview/rendered/`，使用原生字体 + `WA_DontShowOnScreen`）
 
@@ -50,4 +51,4 @@
 
 - 敏感与本地产物（`config.json*`、`accounts.json*`、`certs/`、`logs/`、`vendor/`、`dist/`、`frpc.exe`、`image-request*.json`、`*.e2e_bak`、`.mypy_cache/` 等）已被 `.gitignore` 与 `.pre-commit-config.yaml` 双重拦截，任何情况下不入库。
 - 首次克隆后务必执行 `pre-commit install`，提交时自动校验 `ruff`、私钥、合并冲突标记、大文件、`.bat` GBK（`cp936`）+ `chcp 936`、`.py` UTF-8 无 BOM + 编码头与敏感文件名；手工全量复核可运行 `pre-commit run --all-files`（与 CI 门禁口径一致）。
-- 推送前运行 `ruff`、`python -m mypy` 与 `run_tests.bat`；提交信息沿用 conventional commits。
+- 推送前运行 `ruff format --check host.py viewer.py gen_assets.py cooppeek scripts tests`（如需自动格式化请先执行 `ruff format host.py viewer.py gen_assets.py cooppeek scripts tests`）、`ruff check host.py viewer.py gen_assets.py cooppeek scripts tests`、`python -m mypy` 与 `run_tests.bat`；提交信息沿用 conventional commits。

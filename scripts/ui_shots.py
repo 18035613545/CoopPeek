@@ -18,7 +18,9 @@ def _synthetic_game_frame(w: int = 854, h: int = 480) -> np.ndarray:
     """生成带渐层网格与战术小地图色块的合成 BGR 帧（顺带验证 854 非 4 字节对齐宽度）。"""
     yy, xx = np.mgrid[0:h, 0:w]
     b = np.clip((40 + (xx * 70) // max(1, w) + (yy * 30) // max(1, h)), 0, 255).astype(np.uint8)
-    g = np.clip((28 + ((w - xx) * 55) // max(1, w) + (yy * 40) // max(1, h)), 0, 255).astype(np.uint8)
+    g = np.clip((28 + ((w - xx) * 55) // max(1, w) + (yy * 40) // max(1, h)), 0, 255).astype(
+        np.uint8
+    )
     r = np.clip((26 + (yy * 60) // max(1, h)), 0, 255).astype(np.uint8)
     img = np.stack([b, g, r], axis=2)
     # 战术十字准星与模拟小地图块，视觉上更接近真实游戏画面
@@ -123,10 +125,29 @@ def _fake_members() -> list[object]:
     from cooppeek.protocol.messages import RoomMember
 
     return [
-        RoomMember(id="peer:2", name="小明", addr="10.0.0.7", sharing=True, watching="local", stale=False),
-        RoomMember(id="peer:3", name="小红", addr="10.0.0.9", sharing=True, watching="peer:2", stale=False),
-        RoomMember(id="viewer:4", name="阿杰", addr="10.0.0.12", sharing=False, watching="peer:2", stale=False),
-        RoomMember(id="viewer:5", name="我", addr="10.0.0.15", sharing=False, watching="peer:2", stale=False, is_self=True),
+        RoomMember(
+            id="peer:2", name="小明", addr="10.0.0.7", sharing=True, watching="local", stale=False
+        ),
+        RoomMember(
+            id="peer:3", name="小红", addr="10.0.0.9", sharing=True, watching="peer:2", stale=False
+        ),
+        RoomMember(
+            id="viewer:4",
+            name="阿杰",
+            addr="10.0.0.12",
+            sharing=False,
+            watching="peer:2",
+            stale=False,
+        ),
+        RoomMember(
+            id="viewer:5",
+            name="我",
+            addr="10.0.0.15",
+            sharing=False,
+            watching="peer:2",
+            stale=False,
+            is_self=True,
+        ),
     ]
 
 
@@ -164,7 +185,12 @@ def shot_viewer_overlay(out_dir: str) -> bool:
     from cooppeek.ui.viewer_app import ensure_qt_app
 
     ensure_qt_app(["ui_shots"])
-    w = OverlayWindow("等待连接…", on_toggle_panel=lambda: None, on_next_source=lambda: None, on_toggle_click_through=lambda: None)
+    w = OverlayWindow(
+        "等待连接…",
+        on_toggle_panel=lambda: None,
+        on_next_source=lambda: None,
+        on_toggle_click_through=lambda: None,
+    )
     w.set_display_width(480)
     w.show_frame(_synthetic_game_frame())
     w.update_status("周末开黑 · 小明 · 60fps · 16ms P95:24", "H.264")
@@ -176,7 +202,9 @@ def shot_host_console(out_dir: str) -> bool:
     from cooppeek.ui.viewer_app import ensure_qt_app
 
     ensure_qt_app(["ui_shots"])
-    c = HostConsoleWindow(runtime=None, monitors=["0: 全部屏幕 (2560x1440)", "1: 主显示器 (2560x1440)"])
+    c = HostConsoleWindow(
+        runtime=None, monitors=["0: 全部屏幕 (2560x1440)", "1: 主显示器 (2560x1440)"]
+    )
     c.set_server_status("运行中 · 127.0.0.1:5700", "ok")
     c.set_perf_text("60fps · 1.2 MB/s · h264_nvenc", "online")
     c.set_net_status("外网连通正常", "ok")
@@ -220,7 +248,12 @@ def shot_cred_dialog(out_dir: str) -> bool:
     from cooppeek.ui.viewer_app import ensure_qt_app
 
     ensure_qt_app(["ui_shots"])
-    d = LoginDialog("周末开黑小队", "frp.example.com:20001", initial_user="hero", error_text="用户名或密码错误（用户名区分大小写）")
+    d = LoginDialog(
+        "周末开黑小队",
+        "frp.example.com:20001",
+        initial_user="hero",
+        error_text="用户名或密码错误（用户名区分大小写）",
+    )
     d.adjustSize()
     return _save(d, os.path.join(out_dir, "cred-dialog.png"))
 

@@ -108,7 +108,9 @@ class _RecordingOwner:
     def post_ui(self, fn: Any) -> None:
         fn()
 
-    def enqueue_cred_request(self, channel: Channel, done: threading.Event, box: dict[str, Any]) -> None:
+    def enqueue_cred_request(
+        self, channel: Channel, done: threading.Event, box: dict[str, Any]
+    ) -> None:
         self.prompts.append(
             (
                 channel.username or channel._last_auth_user,

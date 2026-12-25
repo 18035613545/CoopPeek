@@ -240,7 +240,10 @@ class TestTrayRecoveryAndPanelLayout(unittest.TestCase):
                 fake_geo = QRect(0, 0, sw, sh)
                 fake_screen = _FakeScreen(fake_geo)
                 with (
-                    patch("cooppeek.ui.viewer_app.QGuiApplication.primaryScreen", return_value=fake_screen),
+                    patch(
+                        "cooppeek.ui.viewer_app.QGuiApplication.primaryScreen",
+                        return_value=fake_screen,
+                    ),
                     patch.object(vapp.overlay, "_screen_geometry", return_value=fake_geo),
                 ):
                     vapp.overlay.show()

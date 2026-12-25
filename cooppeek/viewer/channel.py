@@ -242,7 +242,9 @@ class Channel:
         self._running = True
         self._stop_evt.clear()
         self._recv_thread = threading.Thread(
-            target=self._receiver_loop, name="channel-recv-%s" % self.name, daemon=True,
+            target=self._receiver_loop,
+            name="channel-recv-%s" % self.name,
+            daemon=True,
         )
         self._recv_thread.start()
 
@@ -307,11 +309,15 @@ class Channel:
             self._key_requested_at = time.monotonic()
             try:
                 self._send_locked(
-                    sock, {"action": Act.REQ_KEYFRAME.value, "t": time.time_ns()}, timeout=1.2,
+                    sock,
+                    {"action": Act.REQ_KEYFRAME.value, "t": time.time_ns()},
+                    timeout=1.2,
                 )
             except OSError:
                 pass
-        elif (self._auth_pending or self.status == "auth") and time.monotonic() >= self._prompt_blocked_until:
+        elif (
+            self._auth_pending or self.status == "auth"
+        ) and time.monotonic() >= self._prompt_blocked_until:
             # 切到待认证后台频道时立刻唤醒重连，无需等待退避定时器
             self.wake_reconnect()
 
@@ -498,7 +504,9 @@ class Channel:
                     self.watch_source = prev
                 return False
             try:
-                self._send_locked(sock, {"action": Act.REQ_KEYFRAME.value, "t": time.time_ns()}, timeout=1.2)
+                self._send_locked(
+                    sock, {"action": Act.REQ_KEYFRAME.value, "t": time.time_ns()}, timeout=1.2
+                )
             except OSError:
                 pass
         self._notify_status()
@@ -511,7 +519,9 @@ class Channel:
             return False
         try:
             self._send_locked(
-                sock, {"action": Act.SHARE_REQUEST.value, "target": member_id}, timeout=1.2,
+                sock,
+                {"action": Act.SHARE_REQUEST.value, "target": member_id},
+                timeout=1.2,
             )
             return True
         except OSError:
@@ -684,7 +694,9 @@ class Channel:
                 if not self._gap_warned and self._video_seq_gaps >= _GAP_WARN_THRESHOLD:
                     self._gap_warned = True
                     get_logger().warning(
-                        "频道[%s] 视频帧序号缺口累计 %d 帧", self.name, self._video_seq_gaps,
+                        "频道[%s] 视频帧序号缺口累计 %d 帧",
+                        self.name,
+                        self._video_seq_gaps,
                     )
         self._last_video_seq = seq
         self._fb_frames_seen += 1
@@ -716,7 +728,9 @@ class Channel:
             self._lag_base_d = 0.995 * self._lag_base_d + 0.005 * oldest_d
         backlog_ms = max(0.0, oldest_d - self._lag_base_d)
         self._fb_backlog_ms = backlog_ms
-        if not self._resync and (backlog_ms >= _BACKLOG_LAG_MS or len(batch) >= _BACKLOG_BATCH_THRESHOLD):
+        if not self._resync and (
+            backlog_ms >= _BACKLOG_LAG_MS or len(batch) >= _BACKLOG_BATCH_THRESHOLD
+        ):
             self._resync = True
             self._resync_at = time.monotonic()
             with self._dec_lock:
@@ -725,7 +739,9 @@ class Channel:
             self._request_keyframe(sock)
             get_logger().warning(
                 "频道[%s] 检测到解码积压（%.0f ms / %d 帧），进入追新模式",
-                self.name, backlog_ms, len(batch),
+                self.name,
+                backlog_ms,
+                len(batch),
             )
 
     def _maybe_send_feedback(self, sock: socket.socket) -> None:
@@ -806,7 +822,11 @@ class Channel:
     def _enqueue_video(self, sock: socket.socket, frame: bytes) -> bool:
         """原子覆盖单槽待发视频帧（丢旧保新），不阻塞共享上传线程或控制发送。"""
         with self._send_cond:
-            if not self._sender_active or self._sender_sock is not sock or self._sender_stop.is_set():
+            if (
+                not self._sender_active
+                or self._sender_sock is not sock
+                or self._sender_stop.is_set()
+            ):
                 return False
             self._pending_video = frame
             self._send_cond.notify()
@@ -872,7 +892,11 @@ class Channel:
             raw = pack_msg(obj)
             overflow = False
             with self._send_cond:
-                if not self._sender_active or self._sender_sock is not sock or self._sender_stop.is_set():
+                if (
+                    not self._sender_active
+                    or self._sender_sock is not sock
+                    or self._sender_stop.is_set()
+                ):
                     raise OSError("频道发送通道已关闭")
                 if len(self._ctrl_queue) >= self._ctrl_queue_max:
                     self._sender_stop.set()
@@ -914,7 +938,9 @@ class Channel:
             return
         self._key_requested_at = now
         try:
-            self._send_locked(sock, {"action": Act.REQ_KEYFRAME.value, "t": time.time_ns()}, timeout=2.0)
+            self._send_locked(
+                sock, {"action": Act.REQ_KEYFRAME.value, "t": time.time_ns()}, timeout=2.0
+            )
         except OSError:
             pass
 
@@ -1011,7 +1037,8 @@ class Channel:
                     self.cert_fp = peer_fp
                     get_logger().info(
                         "频道[%s] 首次连接已通过 TOFU 固定主机证书指纹（%s…）",
-                        self.name, peer_fp[:16],
+                        self.name,
+                        peer_fp[:16],
                     )
                     if self.owner is not None:
                         try:
@@ -1331,7 +1358,11 @@ class Channel:
             if isinstance(t, int) and t > 0:
                 with self._ping_lock:
                     t0 = self._ping_sent.pop(t, None)
-                rtt = (time.monotonic() - t0) * 1000.0 if t0 is not None else (time.time_ns() - t) / 1_000_000.0
+                rtt = (
+                    (time.monotonic() - t0) * 1000.0
+                    if t0 is not None
+                    else (time.time_ns() - t) / 1_000_000.0
+                )
                 if 0.0 < rtt < 60_000.0:
                     self.round_trip_ms = rtt
         elif action == Act.CAP:
@@ -1365,14 +1396,15 @@ class Channel:
             ):
                 return
             self._last_share_invite_at = now
-            requester = (
-                _clamp_ui_text(msg.get("from"), _MAX_INVITE_FROM_LEN)
-                or _clamp_ui_text(msg.get("from_addr"), _MAX_INVITE_FROM_LEN, default="队友")
+            requester = _clamp_ui_text(msg.get("from"), _MAX_INVITE_FROM_LEN) or _clamp_ui_text(
+                msg.get("from_addr"), _MAX_INVITE_FROM_LEN, default="队友"
             )
             invite_owner = self.owner
             if invite_owner is not None:
+
                 def _ask_invite() -> None:
                     invite_owner.ask_share_invite(self, requester)
+
                 invite_owner.post_ui(_ask_invite)
         elif action == Act.SHARE_DEMAND:
             active = bool(msg.get("active", True))
@@ -1388,10 +1420,13 @@ class Channel:
                 self.switch_source("local")
                 reject_owner = self.owner
                 if reject_owner is not None:
+
                     def _show_reject() -> None:
                         reject_owner.show_panel_status(
-                            "无法观看该队友，频道[%s]已切回本地画面" % self.name, error=True,
+                            "无法观看该队友，频道[%s]已切回本地画面" % self.name,
+                            error=True,
                         )
+
                     reject_owner.post_ui(_show_reject)
         elif action == Act.FB_ADJUST:
             fb = parse_feedback(msg)
@@ -1419,7 +1454,10 @@ class Channel:
 
                 if self._auth_error_text:
                     self.auth_msg = self._auth_error_text
-                elif not (time.monotonic() < self._prompt_blocked_until and self.auth_msg) and not self._auth_pending:
+                elif (
+                    not (time.monotonic() < self._prompt_blocked_until and self.auth_msg)
+                    and not self._auth_pending
+                ):
                     self.auth_msg = ""
                 authed_sock = self._authenticate(sock, host, port)
                 if authed_sock is None:
@@ -1434,7 +1472,10 @@ class Channel:
                 self._active_sock = sock
                 self._start_sender(sock)
                 threading.Thread(
-                    target=self._control_ping_loop, args=(sock,), name="channel-ping", daemon=True,
+                    target=self._control_ping_loop,
+                    args=(sock,),
+                    name="channel-ping",
+                    daemon=True,
                 ).start()
 
                 self.status = "receiving"
@@ -1450,15 +1491,21 @@ class Channel:
                 self._cap_event.clear()
                 try:
                     if self._active:
-                        self._send_locked(sock, {"action": Act.REQ_KEYFRAME.value, "t": time.time_ns()})
+                        self._send_locked(
+                            sock, {"action": Act.REQ_KEYFRAME.value, "t": time.time_ns()}
+                        )
                     self._send_locked(sock, {"action": Act.CAP_PROBE.value})
                     if self.watch_source != "local":
-                        self._send_locked(sock, {"action": Act.WATCH.value, "source": self.watch_source})
+                        self._send_locked(
+                            sock, {"action": Act.WATCH.value, "source": self.watch_source}
+                        )
                 except OSError:
                     pass
                 if self._share_sync_timer is not None:
                     self._share_sync_timer.cancel()
-                self._share_sync_timer = threading.Timer(2.0, self._share_sync_after_connect, args=(sock,))
+                self._share_sync_timer = threading.Timer(
+                    2.0, self._share_sync_after_connect, args=(sock,)
+                )
                 self._share_sync_timer.daemon = True
                 self._share_sync_timer.start()
                 self._notify_status()
@@ -1473,7 +1520,11 @@ class Channel:
                         raise ConnectionError("追新超时未等到关键帧，重连恢复")
                     if (now - last_media_rx) > 1.0:
                         self._note_no_media()
-                    if self._active and self.status == "receiving" and (now - last_media_rx) > self._read_idle_s:
+                    if (
+                        self._active
+                        and self.status == "receiving"
+                        and (now - last_media_rx) > self._read_idle_s
+                    ):
                         self._request_keyframe(sock)
                     if (now - last_rx) > self._read_idle_s:
                         raise ConnectionError("%.0f 秒未收到数据，连接停滞" % self._read_idle_s)
@@ -1497,7 +1548,9 @@ class Channel:
                     latest_jpeg = None
                     video_batch.clear()
 
-                def _on_message(kind: int, payload: bytes | memoryview, _raw: bytes | None) -> str | None:
+                def _on_message(
+                    kind: int, payload: bytes | memoryview, _raw: bytes | None
+                ) -> str | None:
                     nonlocal latest_jpeg
                     if kind == MSG_VIDEO:
                         try:

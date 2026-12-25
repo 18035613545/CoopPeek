@@ -119,7 +119,9 @@ def _send_ctrl_safe(runtime: HostRuntime, sock: socket.socket | None, obj: dict[
         return False
 
 
-def _find_member_sock(runtime: HostRuntime, member_id: str) -> tuple[socket.socket | None, ClientInfo | None]:
+def _find_member_sock(
+    runtime: HostRuntime, member_id: str
+) -> tuple[socket.socket | None, ClientInfo | None]:
     with runtime.clients_lock:
         for sock, info in runtime.clients.items():
             if info.share_id == member_id or info.viewer_id == member_id:
@@ -376,11 +378,13 @@ def _auth_required_phase(
                 continue
             try:
                 from cooppeek.protocol.auth import challenge_mac, is_hex_str
+
                 if not is_hex_str(dk_hex, 64):
                     raise ValueError("dk 非 64 位十六进制")
                 proof = b64d(raw_proof)
                 expected = challenge_mac(bytes.fromhex(dk_hex), nonce, user)
                 import hmac
+
                 if not hmac.compare_digest(expected, proof):
                     send_msg(sock, auth_result_body(False, "注册挑战校验失败"))
                     continue
@@ -392,7 +396,10 @@ def _auth_required_phase(
                 continue
             policy = register_policy(auth_cfg)
             ok, text = runtime.accounts.register_derived(
-                user, salt_hex, dk_hex, bootstrap=(policy == "bootstrap"),
+                user,
+                salt_hex,
+                dk_hex,
+                bootstrap=(policy == "bootstrap"),
             )
             try:
                 send_msg(sock, auth_result_body(ok, text))
@@ -539,9 +546,15 @@ def _aggregate_feedback(
     drop = _median_or_none([fb.drop_pct for fb in samples if fb.drop_pct is not None])
     lat = _median_or_none([fb.lat_ms for fb in samples if fb.lat_ms is not None])
     rtt = _median_or_none([fb.rtt_ms for fb in samples if fb.rtt_ms is not None])
-    if stuck_quorum and (backlog or 0.0) < FB_STUCK_BACKLOG_MS and (drop or 0.0) < FB_STUCK_DROP_PCT:
+    if (
+        stuck_quorum
+        and (backlog or 0.0) < FB_STUCK_BACKLOG_MS
+        and (drop or 0.0) < FB_STUCK_DROP_PCT
+    ):
         # 多数派同时包含“仅高积压”与“仅高丢帧”两类卡顿时，分别取中位数可能双双落到阈值以下，回退取峰值保真。
-        max_backlog = max((fb.backlog_ms for fb in samples if fb.backlog_ms is not None), default=None)
+        max_backlog = max(
+            (fb.backlog_ms for fb in samples if fb.backlog_ms is not None), default=None
+        )
         max_drop = max((fb.drop_pct for fb in samples if fb.drop_pct is not None), default=None)
         if max_backlog is not None and max_backlog >= FB_STUCK_BACKLOG_MS:
             backlog = max_backlog
@@ -550,7 +563,9 @@ def _aggregate_feedback(
     if decode_bound_quorum and decode_bound_fbs:
         fps = _median_or_none([fb.fps for fb in decode_bound_fbs if fb.fps is not None])
         src_fps = _median_or_none([fb.src_fps for fb in decode_bound_fbs if fb.src_fps is not None])
-        decode_ms = _median_or_none([fb.decode_ms for fb in decode_bound_fbs if fb.decode_ms is not None])
+        decode_ms = _median_or_none(
+            [fb.decode_ms for fb in decode_bound_fbs if fb.decode_ms is not None]
+        )
         agg = QualityFeedback(
             fps=fps,
             src_fps=src_fps,
@@ -664,7 +679,9 @@ def _ctrl_share_request(
 ) -> bool:
     """转发"请队友开启共享"请求：允许指定房间内任意其他在线成员（viewer:<n> 或 peer:<n>）。"""
     target = msg.get("target")
-    if not isinstance(target, str) or not (target.startswith("viewer:") or target.startswith("peer:")):
+    if not isinstance(target, str) or not (
+        target.startswith("viewer:") or target.startswith("peer:")
+    ):
         return False
     if target == info.member_id or target == info.share_id or target == info.viewer_id:
         return False
@@ -714,7 +731,11 @@ def _dispatch_ctrl(
             if not _reply_ctrl(
                 sock,
                 info,
-                {"action": Act.WATCH_REJECT.value, "source": msg.get("source"), "reason": "throttled"},
+                {
+                    "action": Act.WATCH_REJECT.value,
+                    "source": msg.get("source"),
+                    "reason": "throttled",
+                },
                 addr,
             ):
                 return "控制消息写入失败"
@@ -722,13 +743,19 @@ def _dispatch_ctrl(
         src = msg.get("source") or "local"
         if not isinstance(src, str):
             if not _reply_ctrl(
-                sock, info, {"action": Act.WATCH_REJECT.value, "source": None, "reason": "invalid"}, addr,
+                sock,
+                info,
+                {"action": Act.WATCH_REJECT.value, "source": None, "reason": "invalid"},
+                addr,
             ):
                 return "控制消息写入失败"
             return None
         if src != "local" and src == info.share_id:
             if not _reply_ctrl(
-                sock, info, {"action": Act.WATCH_REJECT.value, "source": src, "reason": "self"}, addr,
+                sock,
+                info,
+                {"action": Act.WATCH_REJECT.value, "source": src, "reason": "self"},
+                addr,
             ):
                 return "控制消息写入失败"
             return None
@@ -750,7 +777,10 @@ def _dispatch_ctrl(
                 _request_peer_keyframe(runtime, src)
             return None
         if not _reply_ctrl(
-            sock, info, {"action": Act.WATCH_REJECT.value, "source": src, "reason": "invalid"}, addr,
+            sock,
+            info,
+            {"action": Act.WATCH_REJECT.value, "source": src, "reason": "invalid"},
+            addr,
         ):
             return "控制消息写入失败"
         return None
@@ -789,7 +819,9 @@ def _dispatch_ctrl(
             if not _reply_ctrl(sock, info, auth_result_body(False, "需要登录"), addr):
                 return "控制消息写入失败"
         else:
-            if not _reply_ctrl(sock, info, auth_result_body(True, "账户准入已关闭，无需登录"), addr):
+            if not _reply_ctrl(
+                sock, info, auth_result_body(True, "账户准入已关闭，无需登录"), addr
+            ):
                 return "控制消息写入失败"
     return None
 
@@ -1138,7 +1170,9 @@ def _bind_target_sockets(
             primary = _make_listener(socket.AF_INET, ("127.0.0.1", port), backlog)
             servers = [primary]
             try:
-                servers.append(_make_listener(socket.AF_INET6, ("::1", port), backlog, dual_v6only=1))
+                servers.append(
+                    _make_listener(socket.AF_INET6, ("::1", port), backlog, dual_v6only=1)
+                )
                 loopback_dual = True
             except OSError as exc:
                 log.warning("IPv6 回环 [::1]:%d 监听失败（%s）", port, exc)
@@ -1177,7 +1211,11 @@ def bind_listener(runtime: HostRuntime) -> list[socket.socket] | None:
             runtime._server = None
             runtime._servers = []
             runtime.listen_dual_loopback = False
-            runtime.startup_error = "无法监听 %s:%d（%s）；端口可能已被占用" % (bound_addr, port, exc)
+            runtime.startup_error = "无法监听 %s:%d（%s）；端口可能已被占用" % (
+                bound_addr,
+                port,
+                exc,
+            )
             runtime._listener_gen += 1
             runtime._rebind_event.set()
         log.error("服务启动失败：%s", runtime.startup_error)
@@ -1196,7 +1234,9 @@ def bind_listener(runtime: HostRuntime) -> list[socket.socket] | None:
 def rebind_listener(runtime: HostRuntime, listen_host: str, port: int) -> tuple[bool, str]:
     """在线重绑监听套接字并持久化配置；关闭旧监听后再绑定，失败时尝试恢复旧监听且不断开已认证客户端。"""
     log = get_logger()
-    target_host = listen_host.strip() if isinstance(listen_host, str) and listen_host.strip() else "127.0.0.1"
+    target_host = (
+        listen_host.strip() if isinstance(listen_host, str) and listen_host.strip() else "127.0.0.1"
+    )
     if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
         return False, "监听端口必须在 1~65535 范围内"
 
@@ -1231,13 +1271,17 @@ def rebind_listener(runtime: HostRuntime, listen_host: str, port: int) -> tuple[
         _close_listeners(old_servers)
 
         try:
-            new_servers, bound_addr, loopback_dual = _bind_target_sockets(target_host, port, backlog)
+            new_servers, bound_addr, loopback_dual = _bind_target_sockets(
+                target_host, port, backlog
+            )
         except OSError as exc:
             bind_err = "无法监听 %s:%d（%s）；端口可能已被占用" % (target_display, port, exc)
             log.error("在线重绑失败：%s", bind_err)
             if had_listeners:
                 try:
-                    restored, prev_bound, prev_dual = _bind_target_sockets(prev_host, prev_port, backlog)
+                    restored, prev_bound, prev_dual = _bind_target_sockets(
+                        prev_host, prev_port, backlog
+                    )
                 except OSError as restore_exc:
                     runtime.listen_dual_loopback = False
                     runtime.startup_error = bind_err
@@ -1396,7 +1440,9 @@ def start_tunnel_selfcheck(runtime: HostRuntime, port: int, delay: float = 3.0) 
     prev = runtime._selfcheck_thread
     if prev is not None and prev.is_alive():
         return
-    raw_pub = str(cfg_section(cfg_section(runtime.cfg, "host"), "frp").get("public_addr", "") or "").strip()
+    raw_pub = str(
+        cfg_section(cfg_section(runtime.cfg, "host"), "frp").get("public_addr", "") or ""
+    ).strip()
     if not raw_pub or not runtime.frp.is_running():
         return
     try:
@@ -1419,13 +1465,17 @@ def start_tunnel_selfcheck(runtime: HostRuntime, port: int, delay: float = 3.0) 
                     raw_sock = socket.create_connection((pub_host, pub_port), timeout=8.0)
                 except OSError as exc:
                     log.warning("公网隧道自检失败：无法连接 %s:%d（%s）", pub_host, pub_port, exc)
-                    runtime.set_net_status("fail", "无法连接 %s:%d（隧道未就绪？）" % (pub_host, pub_port))
+                    runtime.set_net_status(
+                        "fail", "无法连接 %s:%d（隧道未就绪？）" % (pub_host, pub_port)
+                    )
                     continue
                 sock: socket.socket = raw_sock
                 try:
                     expected_fp = runtime.get_cert_fingerprint()
                     sock, _peer_fp = wrap_client_socket(
-                        raw_sock, expected_fp=expected_fp, timeout=8.0,
+                        raw_sock,
+                        expected_fp=expected_fp,
+                        timeout=8.0,
                     )
                     client_handshake(sock, deadline=time.monotonic() + 8.0)
                     log.info("公网隧道自检通过：%s:%d TLS 回连握手成功", pub_host, pub_port)
@@ -1434,7 +1484,9 @@ def start_tunnel_selfcheck(runtime: HostRuntime, port: int, delay: float = 3.0) 
                     log.warning("公网隧道自检证书不匹配（%s:%d）：%s", pub_host, pub_port, exc)
                     runtime.set_net_status("fail", "返回非本服务证书（端口映射指向了其他服务？）")
                 except (OSError, TimeoutError) as exc:
-                    log.warning("公网隧道自检失败（%s:%d -> 本地 %d）：%s", pub_host, pub_port, port, exc)
+                    log.warning(
+                        "公网隧道自检失败（%s:%d -> 本地 %d）：%s", pub_host, pub_port, port, exc
+                    )
                     runtime.set_net_status("fail", "TLS 握手失败（隧道本地端口未指向 %d）" % port)
                 finally:
                     try:
@@ -1469,8 +1521,12 @@ def _capture_loop(runtime: HostRuntime, params: PipelineParams) -> None:
         runtime.capture_factory(backend, monitor, region)
         if runtime.capture_factory is not None
         else CaptureSource(
-            backend, monitor, region,
-            none_rebuild_s=5.0, none_rebuild_requires_dead=True, none_warn_s=30.0,
+            backend,
+            monitor,
+            region,
+            none_rebuild_s=5.0,
+            none_rebuild_requires_dead=True,
+            none_warn_s=30.0,
         )
     )
     if not src.working():
@@ -1484,7 +1540,9 @@ def _capture_loop(runtime: HostRuntime, params: PipelineParams) -> None:
         with runtime.stats_lock:
             runtime.stats["still"] = in_still
 
-    gate = StillGate(params.point_thr, params.ratio_thr, params.still_quiet_s, on_edge=_on_still_edge)
+    gate = StillGate(
+        params.point_thr, params.ratio_thr, params.still_quiet_s, on_edge=_on_still_edge
+    )
     paused = False
     try:
         while not runtime.stop_event.is_set():
@@ -1494,7 +1552,10 @@ def _capture_loop(runtime: HostRuntime, params: PipelineParams) -> None:
                     fps_window.clear()
                     # 暂停期间重置静止门控，避免恢复后沿用旧参考帧误判静止而漏发首帧
                     gate = StillGate(
-                        params.point_thr, params.ratio_thr, params.still_quiet_s, on_edge=_on_still_edge,
+                        params.point_thr,
+                        params.ratio_thr,
+                        params.still_quiet_s,
+                        on_edge=_on_still_edge,
                     )
                     with runtime.stats_lock:
                         runtime.stats["capture_fps"] = 0.0
@@ -1637,7 +1698,14 @@ def _encode_loop(runtime: HostRuntime, params: PipelineParams) -> None:
         with runtime.stats_lock:
             runtime.stats["codec_name"] = enc.name
             runtime.stats["keyint"] = params.keyint
-        log.info("启用视频编码器: %s（%dx%d，%d Kbps，keyint %d）", enc.name, w, h, bitrate // 1000, params.keyint)
+        log.info(
+            "启用视频编码器: %s（%dx%d，%d Kbps，keyint %d）",
+            enc.name,
+            w,
+            h,
+            bitrate // 1000,
+            params.keyint,
+        )
 
     def _on_error(err: Exception) -> None:
         nonlocal cooldown_until
@@ -1678,7 +1746,9 @@ def _encode_loop(runtime: HostRuntime, params: PipelineParams) -> None:
                 fps_now = safe_int(runtime.slot["fps"], params.base_fps, 1, 240, warn=False)
             if raw is None or raw_ts == last_raw_ts:
                 if runtime.force_key:
-                    cooldown_until = _encode_static_keyframe(runtime, fe, last_frame, cooldown_until)
+                    cooldown_until = _encode_static_keyframe(
+                        runtime, fe, last_frame, cooldown_until
+                    )
                 runtime.raw_evt.wait(0.05)
                 runtime.raw_evt.clear()
                 continue
@@ -1688,7 +1758,13 @@ def _encode_loop(runtime: HostRuntime, params: PipelineParams) -> None:
             with runtime.codec_lock:
                 target_b = runtime.target_bitrate
             ef = fe.encode(
-                raw, raw_ts, force_key=force_key, scale=scale, quality=quality, fps=fps_now, bitrate=target_b,
+                raw,
+                raw_ts,
+                force_key=force_key,
+                scale=scale,
+                quality=quality,
+                fps=fps_now,
+                bitrate=target_b,
             )
             if ef is None:
                 if force_key:
@@ -1742,7 +1818,9 @@ def _send_loop(runtime: HostRuntime) -> None:
         if video is not None and video_ts != last_video_ts:
             send_start = time.perf_counter()
             try:
-                pkt = pack_video(video, video_ts, keyframe=is_key, codec=video_codec, seq=local_seq.next())
+                pkt = pack_video(
+                    video, video_ts, keyframe=is_key, codec=video_codec, seq=local_seq.next()
+                )
                 delivered = route_frame(runtime, "local", pkt, is_key=is_key, send_timeout=2.0)
                 last_video_ts = video_ts
             except Exception as exc:
@@ -1751,7 +1829,11 @@ def _send_loop(runtime: HostRuntime) -> None:
             send_start = time.perf_counter()
             try:
                 delivered = route_frame(
-                    runtime, "local", pack_frame(jpeg, ts), is_jpeg=True, send_timeout=2.0,
+                    runtime,
+                    "local",
+                    pack_frame(jpeg, ts),
+                    is_jpeg=True,
+                    send_timeout=2.0,
                 )
                 last_jpeg_ts = ts
             except Exception as exc:
@@ -1898,7 +1980,11 @@ def _perf_tick(runtime: HostRuntime, params: PipelineParams) -> None:
 
     host_cfg = cfg_section(runtime.cfg, "host")
     perf_cfg = cfg_section(host_cfg, "perf")
-    if not bool(perf_cfg.get("adaptive", True)) or bool(stats.get("still", False)) or subscribers <= 0:
+    if (
+        not bool(perf_cfg.get("adaptive", True))
+        or bool(stats.get("still", False))
+        or subscribers <= 0
+    ):
         return
     base_fps = safe_int(host_cfg.get("fps", 30), 30, 1, 240, warn=False)
     base_quality = safe_int(host_cfg.get("jpeg_quality", 80), 80, 1, 100, warn=False)
@@ -1907,11 +1993,14 @@ def _perf_tick(runtime: HostRuntime, params: PipelineParams) -> None:
     lag_us = (time.time_ns() // 1000 - frame_ts) if frame_ts > 0 else 0
     fb_worst, _ = _worst_local_feedback(runtime, now_mono)
     fb_stuck = feedback_is_stuck(fb_worst)
-    congested = effective_ms > budget_ms or recent_drop or (frame_ts > 0 and lag_us > 800_000) or fb_stuck
+    congested = (
+        effective_ms > budget_ms or recent_drop or (frame_ts > 0 and lag_us > 800_000) or fb_stuck
+    )
 
     if congested:
         prefer_scale = fb_stuck and feedback_is_decode_bound(
-            fb_worst, fps=fb_worst.src_fps if fb_worst else None,
+            fb_worst,
+            fps=fb_worst.src_fps if fb_worst else None,
         )
         if video_mode and prefer_scale:
             if scale > params.scale_min:
@@ -1991,7 +2080,9 @@ def _demand_tick(runtime: HostRuntime) -> None:
             continue
         runtime._demand_state[share_id] = active
         _send_ctrl_safe(runtime, sock, {"action": Act.SHARE_DEMAND.value, "active": active})
-        get_logger().info("成员 %s 当前%s订阅者，已下发按需共享状态", share_id, "有" if active else "无")
+        get_logger().info(
+            "成员 %s 当前%s订阅者，已下发按需共享状态", share_id, "有" if active else "无"
+        )
 
 
 def _room_state_tick(runtime: HostRuntime) -> None:
@@ -2024,14 +2115,26 @@ def run_server(runtime: HostRuntime) -> None:
     if not servers:
         return
     _listen_host, port, _bind_all = listen_target(runtime.cfg)
-    log.info("服务已启动，监听 %s:%d（fps=%d 质量=%d）", runtime.bound_addr, port, params.base_fps, params.base_quality)
+    log.info(
+        "服务已启动，监听 %s:%d（fps=%d 质量=%d）",
+        runtime.bound_addr,
+        port,
+        params.base_fps,
+        params.base_quality,
+    )
     start_tunnel_selfcheck(runtime, port)
 
     runtime.sync_local_demand()
     threads = [
-        threading.Thread(target=_accept_loop, args=(servers, runtime), name="host-accept", daemon=True),
-        threading.Thread(target=_capture_loop, args=(runtime, params), name="host-capture", daemon=True),
-        threading.Thread(target=_encode_loop, args=(runtime, params), name="host-encode", daemon=True),
+        threading.Thread(
+            target=_accept_loop, args=(servers, runtime), name="host-accept", daemon=True
+        ),
+        threading.Thread(
+            target=_capture_loop, args=(runtime, params), name="host-capture", daemon=True
+        ),
+        threading.Thread(
+            target=_encode_loop, args=(runtime, params), name="host-encode", daemon=True
+        ),
         threading.Thread(target=_send_loop, args=(runtime,), name="host-send", daemon=True),
         threading.Thread(target=_perf_loop, args=(runtime, params), name="host-perf", daemon=True),
         threading.Thread(target=_room_state_loop, args=(runtime,), name="host-room", daemon=True),

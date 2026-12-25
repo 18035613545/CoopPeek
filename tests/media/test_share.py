@@ -95,7 +95,9 @@ class ShareSessionTests(unittest.TestCase):
     def test_send_fn_callback_bypasses_socket_timeout_toggling_and_handles_close(self) -> None:
         sock = _FakeSock(initial_timeout=None)
         queued: list[bytes] = []
-        sess = ScreenShareSession(sock, None, {}, "cb", send_fn=lambda data: (queued.append(data) or True))
+        sess = ScreenShareSession(
+            sock, None, {}, "cb", send_fn=lambda data: queued.append(data) or True
+        )
         self.assertTrue(sess._send_msg(b"frame-1"))
         self.assertEqual(queued, [b"frame-1"])
         self.assertEqual(sock.timeouts_seen, [])

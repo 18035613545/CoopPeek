@@ -34,7 +34,9 @@ class _E2EOwner:
     def post_ui(self, fn: Any) -> None:
         fn()
 
-    def enqueue_cred_request(self, channel: Any, done: threading.Event, box: dict[str, Any]) -> None:
+    def enqueue_cred_request(
+        self, channel: Any, done: threading.Event, box: dict[str, Any]
+    ) -> None:
         if self.creds is None:
             box["result"] = None
         else:

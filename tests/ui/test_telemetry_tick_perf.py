@@ -88,7 +88,9 @@ class TestTelemetryTickPerf(unittest.TestCase):
             orig_tip(widget, tip)
 
         with (
-            patch.object(ChannelRailButton, "__init__", autospec=True, side_effect=ChannelRailButton.__init__) as mock_init,
+            patch.object(
+                ChannelRailButton, "__init__", autospec=True, side_effect=ChannelRailButton.__init__
+            ) as mock_init,
             patch.object(QWidget, "deleteLater", new=_spy_del),
             patch.object(style_cls, "unpolish", autospec=True) as mock_unpolish,
             patch.object(style_cls, "polish", autospec=True) as mock_polish,
@@ -196,9 +198,19 @@ class TestTelemetryTickPerf(unittest.TestCase):
 
         status_widget = panel._status_bar_label
         with (
-            patch.object(status_widget._text_lbl, "setText", wraps=status_widget._text_lbl.setText) as mock_text,
-            patch.object(status_widget._text_lbl, "setStyleSheet", wraps=status_widget._text_lbl.setStyleSheet) as mock_text_ss,
-            patch.object(status_widget._icon_lbl, "setStyleSheet", wraps=status_widget._icon_lbl.setStyleSheet) as mock_icon_ss,
+            patch.object(
+                status_widget._text_lbl, "setText", wraps=status_widget._text_lbl.setText
+            ) as mock_text,
+            patch.object(
+                status_widget._text_lbl,
+                "setStyleSheet",
+                wraps=status_widget._text_lbl.setStyleSheet,
+            ) as mock_text_ss,
+            patch.object(
+                status_widget._icon_lbl,
+                "setStyleSheet",
+                wraps=status_widget._icon_lbl.setStyleSheet,
+            ) as mock_icon_ss,
         ):
             # 同文本同 error 状态：零 setText、零 setStyleSheet
             panel.set_status("就绪", error=False)
@@ -245,7 +257,10 @@ class TestTelemetryTickPerf(unittest.TestCase):
         deadline = time.monotonic() + 1.0
         while time.monotonic() < deadline:
             QApplication.processEvents()
-            if active.check_share_health.call_count >= 1 and "share_health" not in vapp._in_flight_actions:
+            if (
+                active.check_share_health.call_count >= 1
+                and "share_health" not in vapp._in_flight_actions
+            ):
                 break
             time.sleep(0.005)
         self.assertEqual(vapp.panel._status_bar_label.text(), "正在观看主房")
@@ -315,7 +330,9 @@ class TestTelemetryTickPerf(unittest.TestCase):
         # toggle_panel() 重新打开隐藏面板时立即同步全部视图
         vapp.controller.get_snapshots = MagicMock(return_value=[snap])  # type: ignore[method-assign]
         vapp.panel.hide()
-        with patch.object(vapp, "_refresh_all_views", wraps=vapp._refresh_all_views) as mock_refresh:
+        with patch.object(
+            vapp, "_refresh_all_views", wraps=vapp._refresh_all_views
+        ) as mock_refresh:
             vapp.toggle_panel()
             self.assertTrue(vapp.panel.isVisible())
             self.assertEqual(mock_refresh.call_count, 1)

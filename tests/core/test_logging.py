@@ -137,8 +137,13 @@ class HandlerTests(unittest.TestCase):
         self.assertEqual(stderr.getvalue(), "")
 
     def test_masks_secrets_at_length_boundaries(self):
-        for secret, expected in ((None, "****"), ("a" * 8, "****"), ("a" * 7 + "yz", "****yz"),
-                                 ("a" * 22 + "yz", "****yz"), ("abcd" + "x" * 17 + "wxyz", "abcd****wxyz")):
+        for secret, expected in (
+            (None, "****"),
+            ("a" * 8, "****"),
+            ("a" * 7 + "yz", "****yz"),
+            ("a" * 22 + "yz", "****yz"),
+            ("abcd" + "x" * 17 + "wxyz", "abcd****wxyz"),
+        ):
             with self.subTest(secret=secret):
                 self.assertEqual(app_logging.mask_secret(secret), expected)
         self.assertEqual(app_logging.mask_secret("a" * 24 + "z", keep=0), "a****z")
@@ -253,7 +258,9 @@ class ExceptionHookTests(unittest.TestCase):
         app_logging.install_excepthooks("CoopPeek", callback)
         exc = RuntimeError("模拟线程异常")
         worker = threading.Thread(name="test-worker")
-        args = SimpleNamespace(exc_type=RuntimeError, exc_value=exc, exc_traceback=None, thread=worker)
+        args = SimpleNamespace(
+            exc_type=RuntimeError, exc_value=exc, exc_traceback=None, thread=worker
+        )
         threading.excepthook(args)
         args.exc_type, args.exc_value = SystemExit, SystemExit()
         threading.excepthook(args)

@@ -33,7 +33,7 @@ class ConfigTests(unittest.TestCase):
         self.assertIs(first["update_check"]["enabled"], False)
         self.path.write_bytes(b"[broken")
         self.assertEqual(c.load_config(str(self.path)), first)
-        backup, = self.path.parent.glob("config.json.corrupt-*")
+        (backup,) = self.path.parent.glob("config.json.corrupt-*")
         self.assertEqual(backup.read_bytes(), b"[broken")
         self.assertEqual(json.loads(self.path.read_bytes()), first)
 
@@ -53,8 +53,10 @@ class ConfigTests(unittest.TestCase):
         path = str(self.path)
         fd = c.acquire_file_lock(path, 0)
         self.assertIsNotNone(fd)
-        script = ("import sys; from cooppeek.core.config import acquire_file_lock; "
-                  "raise SystemExit(acquire_file_lock(sys.argv[1], 0.05) is None)")
+        script = (
+            "import sys; from cooppeek.core.config import acquire_file_lock; "
+            "raise SystemExit(acquire_file_lock(sys.argv[1], 0.05) is None)"
+        )
         command = [sys.executable, "-B", "-c", script, path]
         try:
             self.assertEqual(subprocess.run(command, timeout=10).returncode, 1)
@@ -140,8 +142,12 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(list(self.path.parent.glob("*.tmp")), [])
 
     def test_load_normalizes_switches_without_rewriting_valid_json(self) -> None:
-        raw = {"config_version": 1, "host": {"auth": {"enabled": 0, "allow_register": []}},
-               "update_check": {"enabled": 1}, "extra": {"标签": "保留"}}
+        raw = {
+            "config_version": 1,
+            "host": {"auth": {"enabled": 0, "allow_register": []}},
+            "update_check": {"enabled": 1},
+            "extra": {"标签": "保留"},
+        }
         original = json.dumps(raw, ensure_ascii=False).encode("utf-8")
         self.path.write_bytes(original)
         with patch.object(c, "config_path", return_value=str(self.path)):
@@ -168,8 +174,13 @@ class ConfigTests(unittest.TestCase):
             callback(*args)
             save.assert_not_called()
             self.assertFalse(saver.flush())
-            self.assertEqual(save.call_args_list, [call({"viewer": {"value": 1}}, None, path),
-                                                  call({"viewer": {"value": 2}}, "viewer", path)])
+            self.assertEqual(
+                save.call_args_list,
+                [
+                    call({"viewer": {"value": 1}}, None, path),
+                    call({"viewer": {"value": 2}}, "viewer", path),
+                ],
+            )
             self.assertTrue(saver.flush())
             self.assertEqual(save.call_count, 2)
 
@@ -224,4 +235,3 @@ class ConfigTests(unittest.TestCase):
         self.assertTrue(c.store_frp_token(frp, ""))
         self.assertEqual(frp["token"], "")
         self.assertEqual(frp["token_enc"], "")
-

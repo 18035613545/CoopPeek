@@ -36,8 +36,12 @@ Result = tuple[bool, str]
 
 
 def is_hex_str(text: Any, length: int | None = None) -> TypeGuard[str]:
-    return (isinstance(text, str) and bool(text) and (length is None or len(text) == length)
-            and all(c in "0123456789abcdefABCDEF" for c in text))
+    return (
+        isinstance(text, str)
+        and bool(text)
+        and (length is None or len(text) == length)
+        and all(c in "0123456789abcdefABCDEF" for c in text)
+    )
 
 
 def _valid_iter(iterations: Any) -> TypeGuard[int]:
@@ -49,13 +53,17 @@ def derive_dk(password: str, salt_hex: str, iterations: int = PBKDF2_ITERATIONS)
         raise ValueError("KDF 迭代次数必须为 %d~%d 的整数" % (KDF_ITER_MIN, KDF_ITER_MAX))
     if not is_hex_str(salt_hex, KDF_SALT_HEX_LEN):
         raise ValueError("盐必须为 %d 位十六进制字符串" % KDF_SALT_HEX_LEN)
-    return hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), bytes.fromhex(salt_hex), iterations)
+    return hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), bytes.fromhex(salt_hex), iterations
+    )
 
 
 def challenge_mac(dk: bytes, nonce: bytes, user: str = "") -> bytes:
     # 长度前缀使可变长度用户名与 nonce 的边界唯一，不受分隔字符影响。
     name = user.encode("utf-8", "replace")
-    return hmac.digest(dk, b"cooppeek-auth-v3|" + len(name).to_bytes(4, "big") + name + nonce, "sha256")
+    return hmac.digest(
+        dk, b"cooppeek-auth-v3|" + len(name).to_bytes(4, "big") + name + nonce, "sha256"
+    )
 
 
 def b64e(data: bytes) -> str:
@@ -183,8 +191,13 @@ class AccountStore:
         for user, record in self._read_for_display_or_auth().items():
             created = record.get("created") if isinstance(record, dict) else None
             last = record.get("last_login") if isinstance(record, dict) else None
-            rows.append((user, created if isinstance(created, str) else "",
-                         last if isinstance(last, str) else ""))
+            rows.append(
+                (
+                    user,
+                    created if isinstance(created, str) else "",
+                    last if isinstance(last, str) else "",
+                )
+            )
         return sorted(rows, key=lambda row: (row[1], row[0]))
 
     def challenge_for(self, user: str) -> tuple[str, int]:
@@ -193,7 +206,7 @@ class AccountStore:
         # 缺失与损坏行下发同形态、同进程内稳定的伪盐；重复探测不会只让假盐变化。
         fake = hmac.digest(_DUMMY_SECRET, user.encode("utf-8", "replace"), "sha256")
         if fields is None:
-            return fake[:KDF_SALT_HEX_LEN // 2].hex(), PBKDF2_ITERATIONS
+            return fake[: KDF_SALT_HEX_LEN // 2].hex(), PBKDF2_ITERATIONS
         return fields[0], fields[2]
 
     def verify_login_proof(self, user: str, nonce: bytes, proof: bytes) -> Result:
@@ -228,20 +241,34 @@ class AccountStore:
             return False, "密码格式无效"
         return self.register_derived(user, salt, dk, bootstrap=bootstrap)
 
-    def register_derived(self, user: str, salt_hex: str, dk_hex: str,
-                         iterations: int = PBKDF2_ITERATIONS, *, bootstrap: bool = False) -> Result:
+    def register_derived(
+        self,
+        user: str,
+        salt_hex: str,
+        dk_hex: str,
+        iterations: int = PBKDF2_ITERATIONS,
+        *,
+        bootstrap: bool = False,
+    ) -> Result:
         user = user.strip()
         if not _valid_user(user):
             return False, "用户名无效（最多 %d 字符）" % MAX_USERNAME_LEN
-        if not (is_hex_str(salt_hex, KDF_SALT_HEX_LEN) and is_hex_str(dk_hex, 64)
-                and _valid_iter(iterations)):
+        if not (
+            is_hex_str(salt_hex, KDF_SALT_HEX_LEN)
+            and is_hex_str(dk_hex, 64)
+            and _valid_iter(iterations)
+        ):
             return False, "派生凭据格式无效"
 
         def insert(users: UserTable) -> Result:
             if user in users:
                 return False, "用户名已存在"
-            users[user] = {"salt": salt_hex.lower(), "hash": dk_hex.lower(), "iter": iterations,
-                           "created": _stamp()}
+            users[user] = {
+                "salt": salt_hex.lower(),
+                "hash": dk_hex.lower(),
+                "iter": iterations,
+                "created": _stamp(),
+            }
             return True, "注册成功"
 
         return self._mutate(insert, bootstrap=bootstrap)

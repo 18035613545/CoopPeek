@@ -120,15 +120,22 @@ class TestPlainTextAstGuard(unittest.TestCase):
 
             # 2. 检查所有直接 QLabel(...) 调用：仅允许 widgets.py:plain_label 与独立启动页 splash.py
             for node in tree.body:
-                if isinstance(node, ast.FunctionDef) and py_file.name == "widgets.py" and node.name == "plain_label":
+                if (
+                    isinstance(node, ast.FunctionDef)
+                    and py_file.name == "widgets.py"
+                    and node.name == "plain_label"
+                ):
                     if not any(_is_plaintext_call(n) for n in ast.walk(node)):
-                        violations.append(f"{py_file.name}:{node.lineno} plain_label 未调用 setTextFormat(PlainText)")
+                        violations.append(
+                            f"{py_file.name}:{node.lineno} plain_label 未调用 setTextFormat(PlainText)"
+                        )
                     continue
 
                 if py_file.name == "splash.py":
                     # splash.py 为避免启动期提前拉入 numpy，独立调用 QLabel，但每处都必须紧跟 PlainText
                     qlabel_calls = [
-                        n for n in ast.walk(node)
+                        n
+                        for n in ast.walk(node)
                         if isinstance(n, ast.Call) and _call_target_name(n) == "QLabel"
                     ]
                     pt_calls = [n for n in ast.walk(node) if _is_plaintext_call(n)]
@@ -233,7 +240,9 @@ class TestPlainTextRuntimeWidgets(unittest.TestCase):
         toast = ShareInviteToast(MARKER, UNC_MARKER, lambda: None, lambda: None)
         self.addCleanup(toast.close)
         toast_labels = self._assert_all_qlabels_plain(toast)
-        self.assertTrue(any(MARKER in lbl.text() and UNC_MARKER in lbl.text() for lbl in toast_labels))
+        self.assertTrue(
+            any(MARKER in lbl.text() and UNC_MARKER in lbl.text() for lbl in toast_labels)
+        )
 
         about = AboutDialog(version="3.0.0")
         self.addCleanup(about.close)
@@ -352,7 +361,9 @@ class TestChannelUiTextClamping(unittest.TestCase):
             auto_start=False,
         )
         # 短标记原样保留
-        payload_short = json.dumps({"action": Act.SHARE_INVITE.value, "from": MARKER}).encode("utf-8")
+        payload_short = json.dumps({"action": Act.SHARE_INVITE.value, "from": MARKER}).encode(
+            "utf-8"
+        )
         ch_short._handle_ctrl(payload_short)
         # 超长用户名被安全截断（换独立频道避免触发单频道冷却）
         ch_long = Channel(
@@ -361,7 +372,9 @@ class TestChannelUiTextClamping(unittest.TestCase):
             owner=owner,  # type: ignore[arg-type]
             auto_start=False,
         )
-        payload_long = json.dumps({"action": Act.SHARE_INVITE.value, "from": "X" * 200}).encode("utf-8")
+        payload_long = json.dumps({"action": Act.SHARE_INVITE.value, "from": "X" * 200}).encode(
+            "utf-8"
+        )
         ch_long._handle_ctrl(payload_long)
 
         self.assertEqual(received[0], MARKER)

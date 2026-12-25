@@ -70,11 +70,19 @@ def _validate_codec(codec: int) -> None:
         raise ValueError("不支持的视频编码：%d" % codec)
 
 
-def pack_video(video_bytes: bytes | memoryview, ts: int | None = None,
-               keyframe: bool = False, codec: int = CODEC_H264, seq: int = 0) -> bytes:
+def pack_video(
+    video_bytes: bytes | memoryview,
+    ts: int | None = None,
+    keyframe: bool = False,
+    codec: int = CODEC_H264,
+    seq: int = 0,
+) -> bytes:
     _validate_codec(codec)
-    return _pack(MSG_VIDEO, _VIDEO.pack(_timestamp(ts), codec, VIDEO_FLAG_KEY if keyframe else 0,
-                                       seq & _U32), video_bytes)
+    return _pack(
+        MSG_VIDEO,
+        _VIDEO.pack(_timestamp(ts), codec, VIDEO_FLAG_KEY if keyframe else 0, seq & _U32),
+        video_bytes,
+    )
 
 
 def peek_video_header(payload: BytesLike) -> tuple[int, int, int, int]:
@@ -87,7 +95,7 @@ def peek_video_header(payload: BytesLike) -> tuple[int, int, int, int]:
 
 def parse_video(payload: BytesLike) -> VideoPacket:
     ts, codec, flags, seq = peek_video_header(payload)
-    return VideoPacket(ts, codec, flags, seq, bytes(memoryview(payload)[_VIDEO.size:]))
+    return VideoPacket(ts, codec, flags, seq, bytes(memoryview(payload)[_VIDEO.size :]))
 
 
 class SeqCounter:
@@ -183,8 +191,13 @@ def server_handshake(sock: socket.socket, deadline: float | None = None) -> None
     _send_magic(sock, MAGIC_SERVER, deadline)
 
 
-def tune_socket(sock: socket.socket, sndbuf: int | None = None, rcvbuf: int | None = None,
-                keepalive: bool = True, keepalive_idle: int = 60) -> None:
+def tune_socket(
+    sock: socket.socket,
+    sndbuf: int | None = None,
+    rcvbuf: int | None = None,
+    keepalive: bool = True,
+    keepalive_idle: int = 60,
+) -> None:
     def set_option(level: int, option: int, value: int) -> bool:
         try:
             sock.setsockopt(level, option, value)
@@ -208,7 +221,11 @@ def tune_socket(sock: socket.socket, sndbuf: int | None = None, rcvbuf: int | No
             sock.ioctl(socket.SIO_KEEPALIVE_VALS, (1, keepalive_idle * 1000, interval * 1000))
         except (OSError, ValueError, TypeError, OverflowError):
             pass
-    for name, value in (("TCP_KEEPIDLE", keepalive_idle), ("TCP_KEEPINTVL", interval), ("TCP_KEEPCNT", 3)):
+    for name, value in (
+        ("TCP_KEEPIDLE", keepalive_idle),
+        ("TCP_KEEPINTVL", interval),
+        ("TCP_KEEPCNT", 3),
+    ):
         option = getattr(socket, name, None)
         if option is not None:
             set_option(socket.IPPROTO_TCP, option, value)
@@ -225,7 +242,7 @@ def _parse(buf: BytesLike, offset: int, raw: bool) -> ParsedMessage:
     if available < consumed:
         return 0, None, None
     start = offset if raw else offset + _HEADER.size
-    return consumed, kind, bytes(memoryview(buf)[start:offset + consumed])
+    return consumed, kind, bytes(memoryview(buf)[start : offset + consumed])
 
 
 class RecvBuffer:
@@ -241,7 +258,9 @@ class RecvBuffer:
     def extend(self, chunk: BytesLike) -> None:
         self._buf.extend(chunk)
 
-    def pop(self, raw_kinds: frozenset[int] = frozenset()) -> tuple[int, bytes | memoryview, bytes | None] | None:
+    def pop(
+        self, raw_kinds: frozenset[int] = frozenset()
+    ) -> tuple[int, bytes | memoryview, bytes | None] | None:
         raw = bool(len(self) and self._buf[self._offset] in raw_kinds)
         consumed, kind, data = _parse(self._buf, self._offset, raw)
         if kind is None or data is None:
@@ -251,14 +270,16 @@ class RecvBuffer:
             self._buf.clear()
             self._offset = 0
         elif self._offset >= _COMPACT_AT and self._offset * 2 >= len(self._buf):
-            del self._buf[:self._offset]
+            del self._buf[: self._offset]
             self._offset = 0
         # 只物化一次可跨线程持有的整包 bytes；载荷视图与中继共用其存储。
-        return (kind, memoryview(data)[_HEADER.size:], data) if raw else (kind, data, None)
+        return (kind, memoryview(data)[_HEADER.size :], data) if raw else (kind, data, None)
 
 
 def message_pump(
-    sock: socket.socket, *, should_stop: Callable[[], bool],
+    sock: socket.socket,
+    *,
+    should_stop: Callable[[], bool],
     on_idle: Callable[[float, RecvBuffer], str | None],
     on_message: Callable[[int, bytes | memoryview, bytes | None], str | None],
     on_rx: Callable[[float], None] | None = None,

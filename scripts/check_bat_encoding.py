@@ -44,9 +44,7 @@ def check_bat_file(path: Path) -> list[str]:
 
     has_chcp = any(_CHCP_936_RE.match(line) for line in text.splitlines())
     if not has_chcp:
-        errors.append(
-            f"{path}: 缺少有效的 `chcp 936` 指令（建议放在第 2 行，如 `chcp 936 >nul`）"
-        )
+        errors.append(f"{path}: 缺少有效的 `chcp 936` 指令（建议放在第 2 行，如 `chcp 936 >nul`）")
 
     return errors
 

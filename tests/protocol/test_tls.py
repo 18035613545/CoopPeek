@@ -246,7 +246,11 @@ class TestTlsCertAndPinning(unittest.TestCase):
         def _start_host(cert_dir: str) -> tuple[HostRuntime, int, threading.Event]:
             host_cfg = copy.deepcopy(DEFAULT_CONFIG)
             host_cfg["host"]["auth"]["enabled"] = False
-            rt = HostRuntime(host_cfg, accounts=AccountStore(os.path.join(tmp.name, "acc.json")), cert_dir=cert_dir)
+            rt = HostRuntime(
+                host_cfg,
+                accounts=AccountStore(os.path.join(tmp.name, "acc.json")),
+                cert_dir=cert_dir,
+            )
             srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             srv.bind(("127.0.0.1", 0))
@@ -263,7 +267,9 @@ class TestTlsCertAndPinning(unittest.TestCase):
                         continue
                     except OSError:
                         break
-                    threading.Thread(target=handle_client, args=(cli, addr, rt), daemon=True).start()
+                    threading.Thread(
+                        target=handle_client, args=(cli, addr, rt), daemon=True
+                    ).start()
 
             threading.Thread(target=_loop, daemon=True).start()
             self.addCleanup(rt.shutdown)
@@ -332,13 +338,17 @@ class TestTlsCertAndPinning(unittest.TestCase):
 
         # 2) 明文客户端连接 TLS 服务端 -> 服务端关闭连接
         host_cfg = copy.deepcopy(DEFAULT_CONFIG)
-        rt = HostRuntime(host_cfg, accounts=AccountStore(os.path.join(tmp.name, "a.json")), cert_dir=tmp.name)
+        rt = HostRuntime(
+            host_cfg, accounts=AccountStore(os.path.join(tmp.name, "a.json")), cert_dir=tmp.name
+        )
         self.addCleanup(rt.shutdown)
         s_srv, s_cli = socket.socketpair()
         self.addCleanup(s_srv.close)
         self.addCleanup(s_cli.close)
         s_cli.settimeout(2.0)
-        h_th = threading.Thread(target=handle_client, args=(s_srv, ("127.0.0.1", 55555), rt), daemon=True)
+        h_th = threading.Thread(
+            target=handle_client, args=(s_srv, ("127.0.0.1", 55555), rt), daemon=True
+        )
         h_th.start()
         # 发送完整的明文 CP03 握手 + 控制帧头（>= 5 字节），OpenSSL 须立即识别为非法 TLS 记录并拒绝
         s_cli.sendall(b"CP03\x02\x00\x00\x02{}")
@@ -366,7 +376,9 @@ class TestTlsCertAndPinning(unittest.TestCase):
         cfg["host"]["listen_host"] = "127.0.0.1"
         cfg["host"]["port"] = port
         cfg["host"]["frp"]["public_addr"] = "127.0.0.1:%d" % port
-        rt = HostRuntime(cfg, accounts=AccountStore(os.path.join(tmp.name, "acc.json")), cert_dir=cert_dir_host)
+        rt = HostRuntime(
+            cfg, accounts=AccountStore(os.path.join(tmp.name, "acc.json")), cert_dir=cert_dir_host
+        )
         self.addCleanup(rt.shutdown)
 
         servers = bind_listener(rt)
@@ -411,7 +423,9 @@ class TestTlsCertAndPinning(unittest.TestCase):
         threading.Thread(target=_accept_one, daemon=True).start()
         cfg2 = copy.deepcopy(DEFAULT_CONFIG)
         cfg2["host"]["frp"]["public_addr"] = "127.0.0.1:%d" % other_port
-        rt2 = HostRuntime(cfg2, accounts=AccountStore(os.path.join(tmp.name, "acc3.json")), cert_dir=cert_dir_host)
+        rt2 = HostRuntime(
+            cfg2, accounts=AccountStore(os.path.join(tmp.name, "acc3.json")), cert_dir=cert_dir_host
+        )
         self.addCleanup(rt2.shutdown)
         with patch.object(rt2.frp, "is_running", return_value=True):
             start_tunnel_selfcheck(rt2, port, delay=0.01)

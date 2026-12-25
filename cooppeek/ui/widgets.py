@@ -703,9 +703,7 @@ class ChannelRailButton(QWidget):
         self._indicator = QFrame(self)
         self._indicator.setFixedSize(3, 24 if self._active else 0)
         self._indicator.move(0, 11)
-        self._indicator.setStyleSheet(
-            f"background-color: {T.ACCENT_TEXT}; border-radius: 2px;"
-        )
+        self._indicator.setStyleSheet(f"background-color: {T.ACCENT_TEXT}; border-radius: 2px;")
 
         monogram = (label.strip()[:2] or "?").upper()
         self._btn = QPushButton(monogram, self)
@@ -978,7 +976,9 @@ class ToggleSwitch(QCheckBox):
             p.setPen(QColor(T.FG_PRIMARY if enabled else T.FG_DISABLED))
             text_x = tx + tw + self._RING_PAD + T.SP_S
             text_rect = QRect(text_x, 0, max(0, self.width() - text_x), self.height())
-            p.drawText(text_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, self.text())
+            p.drawText(
+                text_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, self.text()
+            )
 
 
 class ShareInviteBanner(QFrame):
@@ -1055,7 +1055,10 @@ class ShareInviteBanner(QFrame):
         _iid, requester, channel_name, _acc, _dec = self._invites[0]
         extra = "（另有 %d 条）" % (len(self._invites) - 1) if len(self._invites) > 1 else ""
         self._badge.setText("共享邀请%s" % extra)
-        self._body_lbl.setText("%s 在频道「%s」中邀请你开启屏幕共享（Enter 确认，Esc 婉拒）。" % (requester, channel_name))
+        self._body_lbl.setText(
+            "%s 在频道「%s」中邀请你开启屏幕共享（Enter 确认，Esc 婉拒）。"
+            % (requester, channel_name)
+        )
         self.setVisible(True)
 
     def _on_accept_clicked(self) -> None:
@@ -1193,7 +1196,10 @@ class HotkeyConflictBanner(QFrame):
             self.setVisible(False)
             return
         joined = "、".join(cleaned)
-        msg = "热键 %s 已被其他软件占用；可通过系统托盘图标显隐控制面板、切换鼠标穿透或退出。" % joined
+        msg = (
+            "热键 %s 已被其他软件占用；可通过系统托盘图标显隐控制面板、切换鼠标穿透或退出。"
+            % joined
+        )
         self._body_lbl.setText(msg)
         self.setAccessibleName("部分全局热键注册失败：%s" % msg)
         self.setVisible(True)
@@ -1273,7 +1279,9 @@ class ClientMetricRow(QFrame):
         lay.addWidget(self._dot)
 
         self._name = plain_label("", self)
-        self._name.setStyleSheet(f"color: {T.FG_PRIMARY}; font-weight: 600; background: transparent;")
+        self._name.setStyleSheet(
+            f"color: {T.FG_PRIMARY}; font-weight: 600; background: transparent;"
+        )
         self._name.setMinimumWidth(84)
         lay.addWidget(self._name)
 

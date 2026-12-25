@@ -54,12 +54,8 @@ CONFIG_VERSION = 3
 # 默认仅监听回环，并要求准入；联网检查和静止停发均须显式选择。
 DEFAULT_CONFIG: dict[str, Any] = {
     "config_version": CONFIG_VERSION,
-    "logs": {
-        "level": "info"
-    },
-    "update_check": {
-        "enabled": False
-    },
+    "logs": {"level": "info"},
+    "update_check": {"enabled": False},
     "host": {
         "listen_host": "127.0.0.1",
         "port": 5700,
@@ -67,11 +63,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "fps": 30,
         "jpeg_quality": 80,
         "scale": 1.0,
-        "capture": {
-            "monitor": 1,
-            "region": None,
-            "backend": "dxgi"
-        },
+        "capture": {"monitor": 1, "region": None, "backend": "dxgi"},
         "net": {
             "sndbuf_kb": 1024,
             "rcvbuf_kb": 2048,
@@ -80,7 +72,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "max_clients": 32,
             "msg_timeout_s": 15.0,
             "upstream_max_kbps": 0,
-            "upstream_max_fps": 0
+            "upstream_max_fps": 0,
         },
         "perf": {
             "adaptive": True,
@@ -92,8 +84,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
                 "probe_fps": 5,
                 "still_frames": 3,
                 "point_thr": 10,
-                "ratio_thr": 0.005
-            }
+                "ratio_thr": 0.005,
+            },
         },
         "codec": {
             "encoder": "auto",
@@ -102,7 +94,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "min_bitrate_kbps": 400,
             "max_bitrate_kbps": 6000,
             "target_width": 854,
-            "preset": ""
+            "preset": "",
         },
         "frp": {
             "auto_start": False,
@@ -110,13 +102,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "token": "",
             "token_enc": "",
             "tunnel_ids": "",
-            "public_addr": ""
+            "public_addr": "",
         },
         "auth": {
             "enabled": True,
             "allow_register": "bootstrap",
-            "auth_timeout": AUTH_TIMEOUT_DEFAULT_S
-        }
+            "auth_timeout": AUTH_TIMEOUT_DEFAULT_S,
+        },
     },
     "viewer": {
         "server_addr": "",
@@ -126,19 +118,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "channels": [],
         "wizard_done": False,
         "panel_topmost": True,
-        "hotkeys": {
-            "direct": True
-        },
-        "net": {
-            "rcvbuf_kb": 4096,
-            "read_idle_s": 5.0
-        },
+        "hotkeys": {"direct": True},
+        "net": {"rcvbuf_kb": 4096, "read_idle_s": 5.0},
         "ping_interval_s": 2.0,
         "feedback_interval_s": 3.0,
-        "reconnect": {
-            "base_s": 1.0,
-            "max_s": 30.0,
-            "factor": 2.0
-        }
-    }
+        "reconnect": {"base_s": 1.0, "max_s": 30.0, "factor": 2.0},
+    },
 }

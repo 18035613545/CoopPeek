@@ -52,6 +52,8 @@ jobs:
         run: |
           pip install ruff==0.16.8
           ruff check host.py viewer.py gen_assets.py cooppeek scripts tests
+      - name: Format check (全仓源码、脚本与测试目录；复用 ruff==0.16.8)
+        run: ruff format --check host.py viewer.py gen_assets.py cooppeek scripts tests
       - name: Type check (mypy 严格检查 cooppeek 全包及根入口)
         run: |
           pip install mypy==1.17.1

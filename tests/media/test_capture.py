@@ -45,6 +45,7 @@ class CaptureHelperTests(unittest.TestCase):
         self.assertGreater(len(jpg), 100)
         self.assertGreaterEqual(ms, 0.0)
         import cv2
+
         decoded = cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_COLOR)
         self.assertIsNotNone(decoded)
         assert decoded is not None
@@ -96,9 +97,13 @@ class CaptureManagerTests(unittest.TestCase):
         mgr = self._make_stub_manager()
         desktop = [{"left": 0, "top": 0, "width": 1280, "height": 720}]
         with patch.object(capture, "probe_geometry", return_value=desktop):
-            clamped = mgr._fit_region_to_desktop({"left": 1000, "top": 500, "width": 600, "height": 400})
+            clamped = mgr._fit_region_to_desktop(
+                {"left": 1000, "top": 500, "width": 600, "height": 400}
+            )
             self.assertEqual(clamped, {"left": 1000, "top": 500, "width": 280, "height": 220})
-            offscreen = mgr._fit_region_to_desktop({"left": 2000, "top": 2000, "width": 300, "height": 200})
+            offscreen = mgr._fit_region_to_desktop(
+                {"left": 2000, "top": 2000, "width": 300, "height": 200}
+            )
             self.assertEqual(offscreen, {"left": 0, "top": 0, "width": 1280, "height": 720})
 
     def test_refresh_geometry_invalidates_mss_monitors(self) -> None:

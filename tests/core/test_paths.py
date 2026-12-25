@@ -24,9 +24,11 @@ class PathTests(unittest.TestCase):
             root = Path(temp)
             exe = root / "install" / "viewer"
             local = root / "appdata"
-            with (patch.object(sys, "frozen", True, create=True),
-                  patch.object(sys, "executable", str(exe / "viewer.exe")),
-                  patch.dict(os.environ, LOCALAPPDATA=str(local))):
+            with (
+                patch.object(sys, "frozen", True, create=True),
+                patch.object(sys, "executable", str(exe / "viewer.exe")),
+                patch.dict(os.environ, LOCALAPPDATA=str(local)),
+            ):
                 self.assertEqual(paths.app_dirs(), [str(exe), str(exe.parent)])
                 self.assertEqual(paths.data_dir(), str(local / "CoopPeek"))
                 self.assertEqual(paths.config_path(), str(local / "CoopPeek" / "config.json"))
@@ -49,8 +51,10 @@ class PathTests(unittest.TestCase):
             self.assertEqual(list(ok.iterdir()), [])
 
     def test_injected_candidates_do_not_poison_cache(self) -> None:
-        with (patch.object(paths, "_default_candidates", side_effect=[["a"], ["b"]]),
-              patch.object(paths, "probe_writable", return_value=True) as probe):
+        with (
+            patch.object(paths, "_default_candidates", side_effect=[["a"], ["b"]]),
+            patch.object(paths, "probe_writable", return_value=True) as probe,
+        ):
             self.assertEqual(paths.data_dir(), "a")
             self.assertEqual(paths.data_dir(["test"]), "test")
             self.assertEqual(paths.data_dir(), "a")
@@ -96,4 +100,3 @@ class PathTests(unittest.TestCase):
             existing.write_bytes(b"existing")
             self.assertFalse(paths.probe_writable(temp))
             self.assertEqual(existing.read_bytes(), b"existing")
-

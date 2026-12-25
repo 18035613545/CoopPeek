@@ -55,7 +55,9 @@ class _FakeOwner:
         self.ui_calls.append(fn)
         fn()
 
-    def enqueue_cred_request(self, channel: Any, done: threading.Event, box: dict[str, Any]) -> None:
+    def enqueue_cred_request(
+        self, channel: Any, done: threading.Event, box: dict[str, Any]
+    ) -> None:
         box["result"] = None
         done.set()
 
@@ -130,12 +132,16 @@ class TestChannelUnit(unittest.TestCase):
 
         # 2) WATCH_REJECT 对当前非 local 视角回滚并提示错误
         ch.watch_source = "peer:9"
-        ch._handle_ctrl(json.dumps({"action": Act.WATCH_REJECT.value, "source": "peer:9"}).encode("utf-8"))
+        ch._handle_ctrl(
+            json.dumps({"action": Act.WATCH_REJECT.value, "source": "peer:9"}).encode("utf-8")
+        )
         self.assertEqual(ch.watch_source, "local")
         self.assertTrue(any(err for _msg, err in owner.panel_msgs))
 
         # 3) SHARE_INVITE 触发 UI 提示回调
-        ch._handle_ctrl(json.dumps({"action": Act.SHARE_INVITE.value, "from": "队长"}).encode("utf-8"))
+        ch._handle_ctrl(
+            json.dumps({"action": Act.SHARE_INVITE.value, "from": "队长"}).encode("utf-8")
+        )
         self.assertEqual(len(owner.invites), 1)
         self.assertEqual(owner.invites[0][1], "队长")
 
@@ -145,8 +151,23 @@ class TestChannelUnit(unittest.TestCase):
             room_name="R",
             self_id="viewer:3",
             members=[
-                RoomMember(id="peer:2", name="队友A", addr="1.2.3.4", sharing=True, watching="local", stale=False),
-                RoomMember(id="viewer:3", name="队友B", addr="1.2.3.5", sharing=False, watching="local", stale=False, is_self=True),
+                RoomMember(
+                    id="peer:2",
+                    name="队友A",
+                    addr="1.2.3.4",
+                    sharing=True,
+                    watching="local",
+                    stale=False,
+                ),
+                RoomMember(
+                    id="viewer:3",
+                    name="队友B",
+                    addr="1.2.3.5",
+                    sharing=False,
+                    watching="local",
+                    stale=False,
+                    is_self=True,
+                ),
             ],
         )
         self.assertEqual([m.id for m in ch.sharer_members], ["peer:2"])
@@ -198,7 +219,9 @@ class TestChannelUnit(unittest.TestCase):
                 self.mainloop_ready = threading.Event()
                 self.mainloop_ready.set()
 
-            def enqueue_cred_request(self, channel: Any, done: threading.Event, box: dict[str, Any]) -> None:
+            def enqueue_cred_request(
+                self, channel: Any, done: threading.Event, box: dict[str, Any]
+            ) -> None:
                 # 弹窗期间探测连接应已关闭，服务端 pending 槽位回到 0
                 deadline = time.monotonic() + 2.0
                 while rt._pending_count > 0 and time.monotonic() < deadline:
@@ -272,7 +295,9 @@ class TestChannelUnit(unittest.TestCase):
         self.addCleanup(client_sock.close)
         self.addCleanup(server_sock.close)
 
-        with patch.object(VideoDecoder, "frame_to_bgr", wraps=VideoDecoder.frame_to_bgr) as spy_conv:
+        with patch.object(
+            VideoDecoder, "frame_to_bgr", wraps=VideoDecoder.frame_to_bgr
+        ) as spy_conv:
             ch._decode_video_batch(client_sock, batch)
             self.assertEqual(spy_conv.call_count, 1)
 
@@ -343,7 +368,11 @@ class TestChannelUnit(unittest.TestCase):
         self.assertTrue(ok_jpg)
         now_us = time.time_ns() // 1000
         vid_packet = pack_video(
-            b"\x00\x00\x00\x01\x65\x88", ts=now_us, keyframe=True, codec=CODEC_H264, seq=1,
+            b"\x00\x00\x00\x01\x65\x88",
+            ts=now_us,
+            keyframe=True,
+            codec=CODEC_H264,
+            seq=1,
         )
         jpg_packet = pack_frame(jpg_buf.tobytes(), ts=now_us)
 
@@ -573,9 +602,13 @@ class TestChannelUnit(unittest.TestCase):
         self.assertEqual(got[0][0], MSG_VIDEO)
         self.assertTrue(got[0][1].endswith(big_payload))
         self.assertEqual(got[1][0], MSG_CTRL)
-        self.assertEqual(json.loads(got[1][1].decode("utf-8")), {"action": Act.PING.value, "t": ping_ts_ns})
+        self.assertEqual(
+            json.loads(got[1][1].decode("utf-8")), {"action": Act.PING.value, "t": ping_ts_ns}
+        )
         self.assertEqual(got[2][0], MSG_CTRL)
-        self.assertEqual(json.loads(got[2][1].decode("utf-8")), {"action": Act.REQ_KEYFRAME.value, "t": 1})
+        self.assertEqual(
+            json.loads(got[2][1].decode("utf-8")), {"action": Act.REQ_KEYFRAME.value, "t": 1}
+        )
 
         # PING 写出后 _ping_sent 应已记录实际发包时间戳，且发送线程零每帧超时切换
         with ch._ping_lock:
@@ -595,7 +628,9 @@ class TestChannelUnit(unittest.TestCase):
 
         # 1) 已开启共享时应直接忽略邀请
         ch.share_enabled = True
-        ch._handle_ctrl(json.dumps({"action": Act.SHARE_INVITE.value, "from": "队友1"}).encode("utf-8"))
+        ch._handle_ctrl(
+            json.dumps({"action": Act.SHARE_INVITE.value, "from": "队友1"}).encode("utf-8")
+        )
         self.assertEqual(owner.invites, [])
 
         # 2) 关闭共享后：去除不可打印控制字符、截断至 MAX_USERNAME_LEN，并在冷却窗口内丢弃突发邀请
@@ -610,7 +645,9 @@ class TestChannelUnit(unittest.TestCase):
             for i in range(10):
                 clock[0] += 0.5
                 ch._handle_ctrl(
-                    json.dumps({"action": Act.SHARE_INVITE.value, "from": f"peer-{i}"}).encode("utf-8")
+                    json.dumps({"action": Act.SHARE_INVITE.value, "from": f"peer-{i}"}).encode(
+                        "utf-8"
+                    )
                 )
             self.assertEqual(len(owner.invites), 1)
             self.assertEqual(len(owner.invites[0][1]), MAX_USERNAME_LEN)

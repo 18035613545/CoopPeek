@@ -46,7 +46,11 @@ class PipelineTests(unittest.TestCase):
 
     def test_frame_encoder_build_backoff_and_jpeg_fallback(self) -> None:
         fe = pipeline.FrameEncoder(
-            fps=30, bitrate=1_000_000, keyint=60, encoder_sel="auto", target_width=320,
+            fps=30,
+            bitrate=1_000_000,
+            keyint=60,
+            encoder_sel="auto",
+            target_width=320,
         )
         img = np.full((180, 320, 3), 80, dtype=np.uint8)
         with patch.object(codec, "VideoEncoder", side_effect=RuntimeError("no gpu")) as ctor:
@@ -90,7 +94,10 @@ class PipelineTests(unittest.TestCase):
         fake_cap.consecutive_errors = 0
         fake_cap.grab.side_effect = RuntimeError("fail")
         src = pipeline.CaptureSource(
-            capture=fake_cap, owned=False, rebuild_on_errors=2, sleep_on_error=0.0,
+            capture=fake_cap,
+            owned=False,
+            rebuild_on_errors=2,
+            sleep_on_error=0.0,
         )
         with patch.object(pipeline, "CaptureManager") as cm:
             self.assertIsNone(src.grab())

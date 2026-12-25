@@ -29,7 +29,9 @@ class TestFraming(unittest.TestCase):
         self.assertEqual(len(buf), 0)
 
         video = framing.pack_video(b"nal", ts=42, keyframe=True, codec=CODEC_HEVC, seq=2**32 + 7)
-        self.assertEqual(video, bytes.fromhex("03 00000011 000000000000002a 02 01 00000007") + b"nal")
+        self.assertEqual(
+            video, bytes.fromhex("03 00000011 000000000000002a 02 01 00000007") + b"nal"
+        )
         buf.extend(video)
         item = buf.pop(frozenset({MSG_VIDEO}))
         assert item is not None
@@ -172,10 +174,14 @@ class TestFraming(unittest.TestCase):
         with reader, writer:
             writer.sendall(control + video)
             writer.shutdown(socket.SHUT_WR)
-            reason = framing.message_pump(reader, should_stop=lambda: False,
-                                          on_idle=lambda now, buf: "空闲超时",
-                                          on_message=on_message, on_eof=lambda: "连接结束",
-                                          raw_kinds=(MSG_VIDEO,))
+            reason = framing.message_pump(
+                reader,
+                should_stop=lambda: False,
+                on_idle=lambda now, buf: "空闲超时",
+                on_message=on_message,
+                on_eof=lambda: "连接结束",
+                raw_kinds=(MSG_VIDEO,),
+            )
         self.assertEqual(reason, "连接结束")
         self.assertEqual(seen, [(MSG_CTRL, control[5:], None), (MSG_VIDEO, video[5:], video)])
 

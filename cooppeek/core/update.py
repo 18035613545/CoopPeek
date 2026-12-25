@@ -36,10 +36,15 @@ _ROLE_TOKENS = {
 class ReleaseResponse(Protocol):
     """网络替身只需实现读取和上下文管理，便于离线测试。"""
 
-    def __enter__(self) -> 'ReleaseResponse': ...
+    def __enter__(self) -> "ReleaseResponse": ...
 
-    def __exit__(self, exc_type: type[BaseException] | None, exc: BaseException | None,
-                 traceback: TracebackType | None, /) -> bool | None: ...
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+        /,
+    ) -> bool | None: ...
 
     def read(self) -> str | bytes: ...
 
@@ -80,8 +85,12 @@ def _http_url(value: object) -> str | None:
         return None
     try:
         parts = urlsplit(value)
-        if (parts.scheme not in ("http", "https") or not parts.hostname
-                or parts.username is not None or "%" in parts.hostname):
+        if (
+            parts.scheme not in ("http", "https")
+            or not parts.hostname
+            or parts.username is not None
+            or "%" in parts.hostname
+        ):
             return None
         # urlsplit 将端口错误延迟到属性访问时抛出。
         _ = parts.port
@@ -260,15 +269,25 @@ def _select_release(role: str, releases: list[object], current: str) -> ReleaseI
     if not is_newer(tag, current):
         return {"update": False, "current": current, "source": "releases", "version": version}
     return {
-        "update": True, "source": "releases", "current": current, "version": version,
-        "tag": tag, "url": _http_url(release.get("html_url")) or RELEASES_URL,
-        "download_url": _http_url(chosen_asset.get("browser_download_url")) if chosen_asset else None,
+        "update": True,
+        "source": "releases",
+        "current": current,
+        "version": version,
+        "tag": tag,
+        "url": _http_url(release.get("html_url")) or RELEASES_URL,
+        "download_url": _http_url(chosen_asset.get("browser_download_url"))
+        if chosen_asset
+        else None,
     }
 
 
-def check_release(role: str, current: str = APP_VERSION, now: float | None = None,
-                  opener: ReleaseOpener | None = None,
-                  cache_path: str | os.PathLike[str] | None = None) -> ReleaseInfo:
+def check_release(
+    role: str,
+    current: str = APP_VERSION,
+    now: float | None = None,
+    opener: ReleaseOpener | None = None,
+    cache_path: str | os.PathLike[str] | None = None,
+) -> ReleaseInfo:
     """执行一次检查，断网时继续从过期缓存给出该角色的判定。"""
     try:
         if cache_path is None:
@@ -276,8 +295,11 @@ def check_release(role: str, current: str = APP_VERSION, now: float | None = Non
             if not base:
                 return {"update": False, "source": "none"}
             cache_path = Path(base) / CACHE_NAME
-        releases = _release_list(urllib.request.urlopen if opener is None else opener,
-                                 Path(cache_path), time.time() if now is None else now)
+        releases = _release_list(
+            urllib.request.urlopen if opener is None else opener,
+            Path(cache_path),
+            time.time() if now is None else now,
+        )
         if releases:
             return _select_release(role, releases, current)
     except Exception as exc:
@@ -285,10 +307,13 @@ def check_release(role: str, current: str = APP_VERSION, now: float | None = Non
     return {"update": False, "source": "none"}
 
 
-def check_update(cfg: object = None, now: float | None = None,
-                 opener: ReleaseOpener | None = None,
-                 cache_path: str | os.PathLike[str] | None = None,
-                 role: str = "host") -> str | None:
+def check_update(
+    cfg: object = None,
+    now: float | None = None,
+    opener: ReleaseOpener | None = None,
+    cache_path: str | os.PathLike[str] | None = None,
+    role: str = "host",
+) -> str | None:
     """按配置开关返回可显示的新版提示，未开启或无新版时返回 None。"""
     if not enabled(cfg):
         return None
@@ -298,8 +323,9 @@ def check_update(cfg: object = None, now: float | None = None,
     return None
 
 
-def start_background_check(cfg: object, post_msg: Callable[[str], None],
-                           role: str = "host") -> threading.Thread | None:
+def start_background_check(
+    cfg: object, post_msg: Callable[[str], None], role: str = "host"
+) -> threading.Thread | None:
     """仅在开启时启动守护线程，回调由调用方转交界面主线程。"""
     if not enabled(cfg):
         return None

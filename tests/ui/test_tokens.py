@@ -26,7 +26,8 @@ class TestTokensAndTheme(unittest.TestCase):
             self.assertGreaterEqual(
                 ratio,
                 4.5,
-                "FG_TERTIARY (%s) 对 %s (%s) 对比度 %.2f < 4.50" % (T.FG_TERTIARY, bg_name, bg, ratio),
+                "FG_TERTIARY (%s) 对 %s (%s) 对比度 %.2f < 4.50"
+                % (T.FG_TERTIARY, bg_name, bg, ratio),
             )
         self.assertLess(
             T.relative_luminance(T.FG_TERTIARY),
@@ -67,18 +68,30 @@ class TestTokensAndTheme(unittest.TestCase):
             if isinstance(v, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", v)
         }
         used_hexes = {m.upper() for m in re.findall(r"#[0-9a-fA-F]{6}", qss)}
-        self.assertTrue(used_hexes.issubset(token_hexes), "QSS 中存在未入 tokens 的游离色值: %s" % (used_hexes - token_hexes))
+        self.assertTrue(
+            used_hexes.issubset(token_hexes),
+            "QSS 中存在未入 tokens 的游离色值: %s" % (used_hexes - token_hexes),
+        )
 
     def test_focus_tokens_meet_wcag_non_text_contrast(self) -> None:
         self.assertGreaterEqual(T.FOCUS_RING_WIDTH, 2)
         self.assertGreaterEqual(T.FOCUS_CONTRAST_MIN, 3.0)
 
-        for bg_name in ("BG_DEEP", "BG_SIDEBAR", "BG_BASE", "BG_RAISED", "BG_HOVER", "BG_INPUT", "ACCENT_MUTED"):
+        for bg_name in (
+            "BG_DEEP",
+            "BG_SIDEBAR",
+            "BG_BASE",
+            "BG_RAISED",
+            "BG_HOVER",
+            "BG_INPUT",
+            "ACCENT_MUTED",
+        ):
             ratio = T.ui_contrast_ratio(T.FOCUS_RING_COLOR, getattr(T, bg_name))
             self.assertGreaterEqual(
                 ratio,
                 T.FOCUS_CONTRAST_MIN,
-                "FOCUS_RING_COLOR on %s 对比度 %.2f < %.2f" % (bg_name, ratio, T.FOCUS_CONTRAST_MIN),
+                "FOCUS_RING_COLOR on %s 对比度 %.2f < %.2f"
+                % (bg_name, ratio, T.FOCUS_CONTRAST_MIN),
             )
 
         for fill_name in (
@@ -97,7 +110,8 @@ class TestTokensAndTheme(unittest.TestCase):
             self.assertGreaterEqual(
                 ratio,
                 T.FOCUS_CONTRAST_MIN,
-                "FOCUS_RING_ON_FILL on %s 对比度 %.2f < %.2f" % (fill_name, ratio, T.FOCUS_CONTRAST_MIN),
+                "FOCUS_RING_ON_FILL on %s 对比度 %.2f < %.2f"
+                % (fill_name, ratio, T.FOCUS_CONTRAST_MIN),
             )
 
     def test_qss_covers_focus_for_all_interactive_widgets_and_forbids_outline_none(self) -> None:

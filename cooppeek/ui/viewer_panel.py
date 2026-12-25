@@ -333,7 +333,9 @@ class ViewerPanelWindow(QWidget):
         tb_badges_row = QHBoxLayout()
         tb_badges_row.setContentsMargins(0, 0, 0, 0)
         tb_badges_row.setSpacing(6)
-        self._badge_status = PillBadge("未连接", tone="neutral", show_tone_marker=True, parent=topbar)
+        self._badge_status = PillBadge(
+            "未连接", tone="neutral", show_tone_marker=True, parent=topbar
+        )
         self._badge_metrics = PillBadge("— fps · — ms", tone="neutral", parent=topbar)
         self._badge_codec = PillBadge("—", tone="neutral", parent=topbar)
         tb_badges_row.addWidget(self._badge_status)
@@ -358,7 +360,9 @@ class ViewerPanelWindow(QWidget):
         ci_lay.setSpacing(14)
 
         # 实时画面预览卡片
-        preview_card = SectionCard("当前视角预览", "与右上角悬浮窗保持实时同步", parent=content_inner)
+        preview_card = SectionCard(
+            "当前视角预览", "与右上角悬浮窗保持实时同步", parent=content_inner
+        )
         self.preview_canvas = VideoCanvas(
             placeholder="连接成功后此处实时预览队友画面",
             keep_aspect=True,
@@ -529,7 +533,9 @@ class ViewerPanelWindow(QWidget):
         else:
             span = max(1, T.VIEWER_COMPACT_BREAKPOINT - T.VIEWER_PANEL_MIN_W)
             ratio = (width - T.VIEWER_PANEL_MIN_W) / float(span)
-            target_sb_w = int(round(T.SIDEBAR_W_COMPACT + (T.SIDEBAR_W - T.SIDEBAR_W_COMPACT) * ratio))
+            target_sb_w = int(
+                round(T.SIDEBAR_W_COMPACT + (T.SIDEBAR_W - T.SIDEBAR_W_COMPACT) * ratio)
+            )
         if self._sidebar.width() != target_sb_w:
             self._sidebar.setFixedWidth(target_sb_w)
 
@@ -747,7 +753,9 @@ class ViewerPanelWindow(QWidget):
             self._badge_metrics.set_tone("neutral")
 
         self._badge_codec.setText(cur.codec_name or "—")
-        self._badge_codec.set_tone("accent" if cur.codec_name and cur.codec_name != "—" else "neutral")
+        self._badge_codec.set_tone(
+            "accent" if cur.codec_name and cur.codec_name != "—" else "neutral"
+        )
         if not self._share_pending:
             self.set_share_state(cur.sharing)
 
@@ -805,7 +813,9 @@ class ViewerPanelWindow(QWidget):
                 sub = "共享中 · 画面静默" if m.stale else "正在共享屏幕"
             else:
                 state = "online"
-                watch_label = "房主" if m.watching == "local" else name_map.get(m.watching, m.watching)
+                watch_label = (
+                    "房主" if m.watching == "local" else name_map.get(m.watching, m.watching)
+                )
                 sub = "观看 %s" % watch_label
             action_text = ""
             on_action = None
@@ -894,7 +904,9 @@ class ViewerPanelWindow(QWidget):
         self._highlight_preset(width)
 
     def set_alpha_value(self, alpha: float) -> None:
-        pct = max(int(round(ALPHA_MIN * 100)), min(int(round(ALPHA_MAX * 100)), int(round(alpha * 100))))
+        pct = max(
+            int(round(ALPHA_MIN * 100)), min(int(round(ALPHA_MAX * 100)), int(round(alpha * 100)))
+        )
         self._alpha_slider.blockSignals(True)
         self._alpha_slider.setValue(pct)
         self._alpha_slider.blockSignals(False)

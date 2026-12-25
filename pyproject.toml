@@ -18,6 +18,10 @@ ignore = [
     "B023",   # 同步回调闭包误报豁免（message_pump 栈内回调不跨迭代逃逸）
 ]
 
+[tool.ruff.format]
+# 兼容 Windows 与跨平台开发，沿用 [tool.ruff] 的 target-version 与 line-length
+line-ending = "auto"
+
 [tool.mypy]
 python_version = "3.10"
 files = ["cooppeek", "host.py", "viewer.py"]
