@@ -21,7 +21,6 @@ from cooppeek.core.paths import data_dir
 REPO = "18035613545/CoopPeek"
 RELEASES_LIST_URL = "https://api.github.com/repos/%s/releases?per_page=10" % REPO
 RELEASES_URL = "https://github.com/%s/releases" % REPO
-PANEL_URL = "https://console.natfrp.com/"
 CACHE_NAME = "update_check.json"
 CACHE_TTL_S = 24 * 3600.0
 HTTP_TIMEOUT_S = 5.0
@@ -70,11 +69,6 @@ def enabled(cfg: object) -> bool:
     """默认关闭，避免未经选择就向 GitHub 发请求。"""
     sec = cfg.get("update_check") if isinstance(cfg, dict) else None
     return isinstance(sec, dict) and sec.get("enabled") is True
-
-
-def release_url() -> str:
-    """远端没有提供可打开的页面时，回退到固定的 Releases 页。"""
-    return RELEASES_URL
 
 
 def _http_url(value: object) -> str | None:
