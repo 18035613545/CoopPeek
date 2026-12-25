@@ -291,6 +291,8 @@ class TestListenTarget(unittest.TestCase):
         rt = HostRuntime(cfg, accounts=None)
         self.addCleanup(rt.shutdown)
         self.assertIsNotNone(bind_listener(rt))
+        initial_servers = len(rt._servers)
+        self.assertIn(initial_servers, (1, 2))
 
         # 模拟一个已认证在线客户端，验证重绑失败时不会被断开
         s_srv, s_cli = socket.socketpair()
@@ -308,7 +310,7 @@ class TestListenTarget(unittest.TestCase):
         self.assertEqual(rt.cfg["host"]["port"], port1)
         self.assertEqual(rt.bound_addr, "127.0.0.1")
         self.assertIsNone(rt.startup_error)
-        self.assertEqual(len(rt._servers), 1 if not rt.listen_dual_loopback else 2)
+        self.assertEqual(len(rt._servers), initial_servers)
         with rt.clients_lock:
             self.assertIn(s_srv, rt.clients)
         self.assertGreaterEqual(s_srv.fileno(), 0)
@@ -1895,7 +1897,7 @@ class TestLocalDemandGating(unittest.TestCase):
                     self.assertGreater(force_key_calls, fk_before)
 
                     # 3b) 移除最后一个 local 观看者（drop_client），再次暂停并归零快照
-                    self.assertTrue(rt.drop_client(local_s, local_info, "测试断开"))
+                    self.assertTrue(rt.drop_client(local_s, "测试断开"))
                     self.assertFalse(rt.local_demand_evt.is_set())
                     self.assertTrue(
                         self._wait_until(

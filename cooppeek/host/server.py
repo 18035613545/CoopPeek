@@ -135,7 +135,7 @@ def _send_ctrl_safe(runtime: HostRuntime, sock: socket.socket | None, obj: dict[
         return True
     except OSError as exc:
         get_logger().debug("跨连接发送控制消息失败: %s", exc)
-        runtime.drop_client(sock, target, "控制消息写入失败")
+        runtime.drop_client(sock, "控制消息写入失败")
         return False
 
 
@@ -511,7 +511,7 @@ def route_frame(
                 info.send_raw_sync(sock, frame, send_timeout=send_timeout)
                 info.record_sent(len(frame))
             except OSError:
-                runtime.drop_client(sock, info, "发送失败")
+                runtime.drop_client(sock, "发送失败")
     if need_peer_key:
         _request_peer_keyframe(runtime, source)
     return len(targets)
@@ -1013,7 +1013,7 @@ def _handle_client_inner(
         reason = "异常: %s" % exc
         log.warning("客户端 %s 处理异常: %s", addr, exc)
     finally:
-        runtime.drop_client(sock, info, reason)
+        runtime.drop_client(sock, reason)
 
 
 def is_loopback_host(host: str) -> bool:
@@ -1216,13 +1216,12 @@ def _bind_target_sockets(
     listen_host: str,
     port: int,
     backlog: int,
-) -> tuple[list[socket.socket], str, bool]:
-    """按目标地址与端口创建监听套接字，返回 (servers, bound_addr, dual_loopback)。"""
+) -> tuple[list[socket.socket], str]:
+    """按目标地址与端口创建监听套接字，返回 (servers, bound_addr)。"""
     log = get_logger()
     bind_all = listen_host in ("0.0.0.0", "::")
     bound_addr = "0.0.0.0" if bind_all else listen_host
     servers: list[socket.socket] = []
-    loopback_dual = False
     try:
         if bind_all:
             try:
@@ -1236,7 +1235,6 @@ def _bind_target_sockets(
                 servers.append(
                     _make_listener(socket.AF_INET6, ("::1", port), backlog, dual_v6only=1)
                 )
-                loopback_dual = True
             except OSError as exc:
                 log.warning("IPv6 回环 [::1]:%d 监听失败（%s）", port, exc)
             bound_addr = "127.0.0.1"
@@ -1246,7 +1244,7 @@ def _bind_target_sockets(
     except OSError:
         _close_listeners(servers)
         raise
-    return servers, bound_addr, loopback_dual
+    return servers, bound_addr
 
 
 def bind_listener(runtime: HostRuntime) -> list[socket.socket] | None:
@@ -1258,7 +1256,6 @@ def bind_listener(runtime: HostRuntime) -> list[socket.socket] | None:
         with runtime._listener_lock:
             runtime._server = None
             runtime._servers = []
-            runtime.listen_dual_loopback = False
             runtime.startup_error = "TLS 证书初始化失败（%s）" % exc
             runtime._listener_gen += 1
             runtime._rebind_event.set()
@@ -1268,12 +1265,11 @@ def bind_listener(runtime: HostRuntime) -> list[socket.socket] | None:
     bound_addr = "0.0.0.0" if bind_all else listen_host
     backlog = max(16, min(128, runtime.max_clients * 2))
     try:
-        servers, bound_addr, loopback_dual = _bind_target_sockets(listen_host, port, backlog)
+        servers, bound_addr = _bind_target_sockets(listen_host, port, backlog)
     except OSError as exc:
         with runtime._listener_lock:
             runtime._server = None
             runtime._servers = []
-            runtime.listen_dual_loopback = False
             runtime.startup_error = "无法监听 %s:%d（%s）；端口可能已被占用" % (
                 bound_addr,
                 port,
@@ -1286,7 +1282,6 @@ def bind_listener(runtime: HostRuntime) -> list[socket.socket] | None:
     with runtime._listener_lock:
         runtime._server = servers[0]
         runtime._servers = servers
-        runtime.listen_dual_loopback = loopback_dual
         runtime.startup_error = None
         runtime.bound_addr = bound_addr
         runtime._listener_gen += 1
@@ -1347,19 +1342,14 @@ def rebind_listener(
         _close_listeners(old_servers)
 
         try:
-            new_servers, bound_addr, loopback_dual = _bind_target_sockets(
-                target_host, port, backlog
-            )
+            new_servers, bound_addr = _bind_target_sockets(target_host, port, backlog)
         except OSError as exc:
             bind_err = "无法监听 %s:%d（%s）；端口可能已被占用" % (target_display, port, exc)
             log.error("在线重绑失败：%s", bind_err)
             if had_listeners:
                 try:
-                    restored, prev_bound, prev_dual = _bind_target_sockets(
-                        prev_host, prev_port, backlog
-                    )
+                    restored, prev_bound = _bind_target_sockets(prev_host, prev_port, backlog)
                 except OSError as restore_exc:
-                    runtime.listen_dual_loopback = False
                     runtime.startup_error = bind_err
                     runtime._listener_gen += 1
                     runtime._rebind_event.set()
@@ -1368,12 +1358,10 @@ def rebind_listener(
                 runtime._servers = restored
                 runtime._server = restored[0]
                 runtime.bound_addr = prev_bound
-                runtime.listen_dual_loopback = prev_dual
                 runtime.startup_error = None
                 runtime._listener_gen += 1
                 runtime._rebind_event.set()
                 return False, "%s；已恢复原监听 %s:%d" % (bind_err, prev_bound, prev_port)
-            runtime.listen_dual_loopback = False
             runtime.startup_error = bind_err
             runtime._listener_gen += 1
             runtime._rebind_event.set()
@@ -1389,7 +1377,6 @@ def rebind_listener(
         runtime._servers = new_servers
         runtime._server = new_servers[0]
         runtime.bound_addr = bound_addr
-        runtime.listen_dual_loopback = loopback_dual
         runtime.startup_error = None
         runtime._listener_gen += 1
         runtime._rebind_event.set()
