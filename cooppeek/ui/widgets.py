@@ -686,6 +686,81 @@ class SectionCard(QFrame):
         self._root.addLayout(self.body)
 
 
+class CollapsibleSection(QWidget):
+    """可折叠高级设置区：基于原生可勾选 QPushButton，支持键盘空格/回车展开与无障碍播报。"""
+
+    toggled = Signal(bool)
+
+    def __init__(
+        self,
+        title: str,
+        *,
+        expanded: bool = False,
+        description: str = "",
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setProperty("role", "transparent")
+        self._title = title.strip()
+        self._expanded = bool(expanded)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 4, 0, 0)
+        root.setSpacing(T.SP_S)
+
+        self.toggle_btn = QPushButton(self)
+        self.toggle_btn.setProperty("variant", "ghost")
+        self.toggle_btn.setCheckable(True)
+        self.toggle_btn.setChecked(self._expanded)
+        self.toggle_btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.toggle_btn.setStyleSheet("QPushButton { text-align: left; font-weight: 600; }")
+        if description:
+            self.toggle_btn.setAccessibleDescription(description)
+        self.toggle_btn.toggled.connect(self._on_toggled)
+        root.addWidget(self.toggle_btn, 0, Qt.AlignmentFlag.AlignLeft)
+
+        self.content = QWidget(self)
+        self.content.setProperty("role", "transparent")
+        self.body = QVBoxLayout(self.content)
+        self.body.setContentsMargins(12, 4, 0, 4)
+        self.body.setSpacing(T.SP_S)
+        self.content.setVisible(self._expanded)
+        root.addWidget(self.content)
+
+        self._sync_header(notify=False)
+
+    def _sync_header(self, *, notify: bool = True) -> None:
+        arrow = "▾" if self._expanded else "▸"
+        action = "收起" if self._expanded else "展开"
+        self.toggle_btn.setText("%s %s" % (arrow, self._title))
+        acc_name = "%s%s" % (action, self._title)
+        if acc_name != self.toggle_btn.accessibleName():
+            self.toggle_btn.setAccessibleName(acc_name)
+            if notify:
+                get_announcer().notify_name_changed(self.toggle_btn)
+
+    def _on_toggled(self, checked: bool) -> None:
+        self._expanded = bool(checked)
+        self.content.setVisible(self._expanded)
+        self._sync_header(notify=True)
+        self.toggled.emit(self._expanded)
+
+    def is_expanded(self) -> bool:
+        """返回当前高级区域是否处于展开状态。"""
+        return self._expanded
+
+    def set_expanded(self, expanded: bool) -> None:
+        """以编程方式展开或折叠内容区，保持按钮状态与无障碍名称同步。"""
+        flag = bool(expanded)
+        if flag != self.toggle_btn.isChecked():
+            self.toggle_btn.setChecked(flag)
+        else:
+            self._expanded = flag
+            self.content.setVisible(flag)
+            self._sync_header(notify=False)
+
+
 class ChannelRailButton(QWidget):
     """左侧 KOOK/Discord 频道图标轨单槽（含左侧激活条与右下在线圆点）。"""
 

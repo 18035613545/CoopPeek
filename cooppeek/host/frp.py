@@ -268,18 +268,29 @@ class FrpManager:
             if not token or not tunnel_ids:
                 if stale_cfg:
                     self._unlink_temp_config(stale_cfg)
-                return False, "host.frp 缺少 token 或 tunnel_ids，请先在隧道设置中填写"
+                return (
+                    False,
+                    "尚未填写 SakuraFrp 访问密钥或隧道 ID，请前往「内网穿透」页粘贴配置或手动填写后重试",
+                )
             frpc_path = self._locate_frpc(str(frp.get("frpc_path", "frpc.exe") or "frpc.exe"))
             if not os.path.exists(frpc_path):
                 if stale_cfg:
                     self._unlink_temp_config(stale_cfg)
-                return False, "未找到 frpc 程序: %s" % frpc_path
+                return (
+                    False,
+                    "未找到 frpc.exe 程序（当前路径：%s），请在「内网穿透」页点击「浏览…」选择 frpc.exe，或先安装 SakuraFrp 启动器"
+                    % frpc_path,
+                )
             try:
                 temp_cfg = self._write_temp_config(token, tunnel_ids)
             except Exception as exc:
                 if stale_cfg:
                     self._unlink_temp_config(stale_cfg)
-                return False, "创建 frpc 受限临时配置失败: %s" % sanitize_secret(str(exc), token)
+                return (
+                    False,
+                    "无法创建临时隧道配置文件，请检查系统临时目录权限：%s"
+                    % sanitize_secret(str(exc), token),
+                )
             try:
                 proc = subprocess.Popen(
                     [frpc_path, "-c", temp_cfg],
@@ -293,7 +304,11 @@ class FrpManager:
                 self._unlink_temp_config(temp_cfg)
                 if stale_cfg:
                     self._unlink_temp_config(stale_cfg)
-                return False, "启动 frpc 失败: %s" % sanitize_secret(str(exc), token)
+                return (
+                    False,
+                    "无法启动 frpc.exe，请确认程序完整且未被安全软件拦截：%s"
+                    % sanitize_secret(str(exc), token),
+                )
             # 自持有子进程与外部托管互斥，立即复位 latch 防孤儿进程无法停止。
             self._external_running = False
             self._last_frpc_line = ""
@@ -343,12 +358,17 @@ class FrpManager:
                     self._temp_config_path = None
             if failed_cfg:
                 self._unlink_temp_config(failed_cfg)
-            detail = (
-                self._last_frpc_line
-                or "详见日志（常见为 token、隧道 ID 错误或当前 frpc 不支持 -c 配置文件）"
+            if self._last_frpc_line:
+                return (
+                    False,
+                    "隧道启动失败并已退出，请展开底部「实时日志」查看详情（%s）"
+                    % sanitize_secret(self._last_frpc_line, token),
+                )
+            return (
+                False,
+                "隧道启动失败并已退出，请核对访问密钥、隧道 ID 或 frpc.exe 版本，并可展开底部「实时日志」排查",
             )
-            return False, "frpc 启动后立即退出（rc=%s）：%s" % (proc.returncode, detail)
-        return True, "frpc 已启动（隧道: %s）" % tunnel_ids
+        return True, "隧道已启动（隧道 ID：%s）" % tunnel_ids
 
     def _read_output(
         self,
