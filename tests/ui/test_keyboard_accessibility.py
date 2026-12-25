@@ -7,19 +7,33 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from PySide6.QtCore import QPoint, QRect, Qt
-from PySide6.QtGui import QAccessible
+from PySide6.QtGui import QAccessible, QColor, QPalette
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QAbstractButton, QApplication
+from PySide6.QtWidgets import (
+    QAbstractButton,
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDoubleSpinBox,
+    QProxyStyle,
+    QScrollBar,
+    QSpinBox,
+    QStyle,
+    QStyleOptionButton,
+    QStyleOptionComboBox,
+    QStyleOptionSlider,
+    QStyleOptionSpinBox,
+)
 
 from cooppeek.core.constants import DEFAULT_CONFIG
 from cooppeek.protocol.messages import RoomMember, RoomState
 from cooppeek.ui import tokens as T
 from cooppeek.ui.overlay import NUDGE_STEP, OverlayWindow
 from cooppeek.ui.share_picker import ShareSelection
-from cooppeek.ui.theme import apply_theme, build_qss
+from cooppeek.ui.theme import CoopPeekStyle, apply_theme, build_qss
 from cooppeek.ui.viewer_app import ViewerApp
 from cooppeek.ui.viewer_panel import ViewerPanelWindow
-from cooppeek.ui.widgets import MemberRow, SourceRow
+from cooppeek.ui.widgets import MemberRow, SourceRow, ToggleSwitch
 from cooppeek.viewer.channel import ChannelSnapshot
 
 
@@ -717,6 +731,240 @@ class TestKeyboardAccessibility(unittest.TestCase):
         assert focused_after_pending is not None
         self.assertTrue(focused_after_pending.isEnabled())
         self.assertIsNot(focused_after_pending, panel._share_btn)
+
+    def test_apply_theme_sets_dark_palette_and_cooppeek_proxy_style(self) -> None:
+        app = QApplication.instance()
+        self.assertIsInstance(app, QApplication)
+        assert isinstance(app, QApplication)
+
+        apply_theme(app)
+        self.assertEqual(
+            app.palette().color(QPalette.ColorRole.PlaceholderText).name().upper(),
+            T.FG_TERTIARY.upper(),
+        )
+        self.assertEqual(
+            app.palette().color(QPalette.ColorRole.Base).name().upper(),
+            T.BG_INPUT.upper(),
+        )
+        self.assertEqual(app.property("_cooppeek_style_name"), "CoopPeekStyle")
+
+        proxy = CoopPeekStyle()
+        self.assertIsInstance(proxy, QProxyStyle)
+        self.assertEqual(proxy.objectName(), "CoopPeekStyle")
+
+    def test_checked_checkbox_renders_checkmark_and_preserves_toggle_switch(self) -> None:
+        chk = QCheckBox("启用选项")
+        chk.setChecked(True)
+        chk.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        self.addCleanup(chk.close)
+        chk.resize(140, 28)
+        chk.show()
+        QApplication.processEvents()
+
+        opt = QStyleOptionButton()
+        chk.initStyleOption(opt)
+        ind_rect = chk.style().subElementRect(QStyle.SubElement.SE_CheckBoxIndicator, opt, chk)
+        self.assertGreaterEqual(ind_rect.width(), 18)
+        self.assertGreaterEqual(ind_rect.height(), 18)
+
+        img = chk.grab().toImage()
+        target_white = QColor(T.FG_ON_ACCENT)
+        colors: set[tuple[int, int, int]] = set()
+        has_white_glyph = False
+        for y in range(ind_rect.top() + 2, ind_rect.bottom() - 1):
+            for x in range(ind_rect.left() + 2, ind_rect.right() - 1):
+                c = img.pixelColor(x, y)
+                colors.add((c.red(), c.green(), c.blue()))
+                if (
+                    abs(c.red() - target_white.red()) <= 35
+                    and abs(c.green() - target_white.green()) <= 35
+                    and abs(c.blue() - target_white.blue()) <= 35
+                ):
+                    has_white_glyph = True
+        self.assertGreater(len(colors), 2, "已勾选复选框指示器内部像素应非均匀以包含对勾图形")
+        self.assertTrue(has_white_glyph, "已勾选复选框应绘制 FG_ON_ACCENT 白色矢量对勾")
+
+        ts = ToggleSwitch("胶囊开关")
+        ts.setChecked(True)
+        ts.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        self.addCleanup(ts.close)
+        ts.show()
+        QApplication.processEvents()
+        ts_img = ts.grab().toImage()
+        accent = QColor(T.ACCENT)
+        found_accent = any(
+            abs(ts_img.pixelColor(x, ts_img.height() // 2).red() - accent.red()) <= 20
+            and abs(ts_img.pixelColor(x, ts_img.height() // 2).blue() - accent.blue()) <= 20
+            for x in range(ts_img.width())
+        )
+        self.assertTrue(found_accent, "ToggleSwitch 自定义胶囊绘制应保持完整")
+
+    def test_spinbox_and_double_spinbox_subcontrol_rects_meet_24px_without_overlap(self) -> None:
+        proxy = CoopPeekStyle()
+        for cls in (QSpinBox, QDoubleSpinBox):
+            with self.subTest(widget=cls.__name__):
+                sp = cls()
+                sp.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+                self.addCleanup(sp.close)
+                sp.resize(180, 32)
+                sp.show()
+                QApplication.processEvents()
+
+                opt = QStyleOptionSpinBox()
+                sp.initStyleOption(opt)
+
+                # 1. 通过当前激活样式（QStyleSheetStyle + CoopPeekStyle）查询
+                st = sp.style()
+                up = st.subControlRect(
+                    QStyle.ComplexControl.CC_SpinBox, opt, QStyle.SubControl.SC_SpinBoxUp, sp
+                )
+                dn = st.subControlRect(
+                    QStyle.ComplexControl.CC_SpinBox, opt, QStyle.SubControl.SC_SpinBoxDown, sp
+                )
+                ed = st.subControlRect(
+                    QStyle.ComplexControl.CC_SpinBox,
+                    opt,
+                    QStyle.SubControl.SC_SpinBoxEditField,
+                    sp,
+                )
+                self.assertGreaterEqual(up.width(), T.MIN_TARGET_SIZE)
+                self.assertGreaterEqual(up.height(), T.MIN_TARGET_SIZE)
+                self.assertGreaterEqual(dn.width(), T.MIN_TARGET_SIZE)
+                self.assertGreaterEqual(dn.height(), T.MIN_TARGET_SIZE)
+                self.assertFalse(up.intersects(dn), "SpinBox 上下步进按钮不得重叠")
+                self.assertFalse(ed.intersects(up), "SpinBox 编辑区不得与上按钮重叠")
+                self.assertLessEqual(ed.right(), dn.left(), "SpinBox 编辑区不得侵入下按钮区域")
+
+                # 2. 直接校验 CoopPeekStyle.subControlRect 严格互不重叠
+                p_up = proxy.subControlRect(
+                    QStyle.ComplexControl.CC_SpinBox, opt, QStyle.SubControl.SC_SpinBoxUp, sp
+                )
+                p_dn = proxy.subControlRect(
+                    QStyle.ComplexControl.CC_SpinBox, opt, QStyle.SubControl.SC_SpinBoxDown, sp
+                )
+                p_ed = proxy.subControlRect(
+                    QStyle.ComplexControl.CC_SpinBox,
+                    opt,
+                    QStyle.SubControl.SC_SpinBoxEditField,
+                    sp,
+                )
+                self.assertGreaterEqual(p_up.width(), T.MIN_TARGET_SIZE)
+                self.assertGreaterEqual(p_up.height(), T.MIN_TARGET_SIZE)
+                self.assertGreaterEqual(p_dn.width(), T.MIN_TARGET_SIZE)
+                self.assertGreaterEqual(p_dn.height(), T.MIN_TARGET_SIZE)
+                self.assertFalse(p_up.intersects(p_dn))
+                self.assertFalse(p_ed.intersects(p_dn))
+                self.assertFalse(p_ed.intersects(p_up))
+
+    def test_combobox_and_spinbox_arrows_visible_in_enabled_and_disabled_states(self) -> None:
+        def _has_near_color(img_obj: object, rect: QRect, target_hex: str, tol: int = 45) -> bool:
+            target = QColor(target_hex)
+            for y in range(rect.top() + 2, rect.bottom() - 1):
+                for x in range(rect.left() + 2, rect.right() - 1):
+                    c = img_obj.pixelColor(x, y)  # type: ignore[attr-defined]
+                    if (
+                        abs(c.red() - target.red()) <= tol
+                        and abs(c.green() - target.green()) <= tol
+                        and abs(c.blue() - target.blue()) <= tol
+                    ):
+                        return True
+            return False
+
+        for enabled, expected_hex in ((True, T.FG_SECONDARY), (False, T.FG_DISABLED)):
+            with self.subTest(enabled=enabled):
+                cb = QComboBox()
+                cb.addItems(["选项一", "选项二"])
+                cb.setEnabled(enabled)
+                cb.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+                self.addCleanup(cb.close)
+                cb.resize(160, 32)
+                cb.show()
+                QApplication.processEvents()
+                cb_opt = QStyleOptionComboBox()
+                cb.initStyleOption(cb_opt)
+                arrow_rect = cb.style().subControlRect(
+                    QStyle.ComplexControl.CC_ComboBox,
+                    cb_opt,
+                    QStyle.SubControl.SC_ComboBoxArrow,
+                    cb,
+                )
+                self.assertTrue(
+                    _has_near_color(cb.grab().toImage(), arrow_rect, expected_hex),
+                    "QComboBox (enabled=%s) 未渲染预期箭头色 %s" % (enabled, expected_hex),
+                )
+
+                for cls in (QSpinBox, QDoubleSpinBox):
+                    sp = cls()
+                    sp.setRange(0, 100)
+                    sp.setValue(50)
+                    sp.setEnabled(enabled)
+                    sp.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+                    self.addCleanup(sp.close)
+                    sp.resize(180, 32)
+                    sp.show()
+                    QApplication.processEvents()
+                    sp_opt = QStyleOptionSpinBox()
+                    sp.initStyleOption(sp_opt)
+                    sp_img = sp.grab().toImage()
+                    for sc in (QStyle.SubControl.SC_SpinBoxUp, QStyle.SubControl.SC_SpinBoxDown):
+                        r = sp.style().subControlRect(
+                            QStyle.ComplexControl.CC_SpinBox, sp_opt, sc, sp
+                        )
+                        self.assertTrue(
+                            _has_near_color(sp_img, r, expected_hex),
+                            "%s (enabled=%s) 步进箭头未渲染预期色 %s"
+                            % (cls.__name__, enabled, expected_hex),
+                        )
+
+    def test_scrollbar_exposes_24px_hit_target_with_centered_slim_thumb(self) -> None:
+        sb_v = QScrollBar(Qt.Orientation.Vertical)
+        sb_v.setRange(0, 200)
+        sb_v.setValue(50)
+        sb_v.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        self.addCleanup(sb_v.close)
+        sb_v.resize(T.MIN_TARGET_SIZE, 120)
+        sb_v.show()
+        QApplication.processEvents()
+
+        v_opt = QStyleOptionSlider()
+        sb_v.initStyleOption(v_opt)
+        v_slider = sb_v.style().subControlRect(
+            QStyle.ComplexControl.CC_ScrollBar, v_opt, QStyle.SubControl.SC_ScrollBarSlider, sb_v
+        )
+        self.assertGreaterEqual(v_slider.width(), T.MIN_TARGET_SIZE)
+        self.assertGreaterEqual(v_slider.height(), T.MIN_TARGET_SIZE)
+
+        v_img = sb_v.grab().toImage()
+        mid_y = v_slider.center().y()
+        thumb_color = QColor(T.BORDER_INPUT)
+        thumb_xs = [
+            x
+            for x in range(v_slider.left(), v_slider.right() + 1)
+            if abs(v_img.pixelColor(x, mid_y).red() - thumb_color.red()) <= 30
+            and abs(v_img.pixelColor(x, mid_y).green() - thumb_color.green()) <= 30
+            and abs(v_img.pixelColor(x, mid_y).blue() - thumb_color.blue()) <= 30
+        ]
+        self.assertGreaterEqual(len(thumb_xs), 6)
+        self.assertLessEqual(len(thumb_xs), 10)
+        self.assertGreater(thumb_xs[0], v_slider.left() + 4)
+        self.assertLess(thumb_xs[-1], v_slider.right() - 4)
+
+        sb_h = QScrollBar(Qt.Orientation.Horizontal)
+        sb_h.setRange(0, 200)
+        sb_h.setValue(50)
+        sb_h.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        self.addCleanup(sb_h.close)
+        sb_h.resize(160, T.MIN_TARGET_SIZE)
+        sb_h.show()
+        QApplication.processEvents()
+
+        h_opt = QStyleOptionSlider()
+        sb_h.initStyleOption(h_opt)
+        h_slider = sb_h.style().subControlRect(
+            QStyle.ComplexControl.CC_ScrollBar, h_opt, QStyle.SubControl.SC_ScrollBarSlider, sb_h
+        )
+        self.assertGreaterEqual(h_slider.width(), T.MIN_TARGET_SIZE)
+        self.assertGreaterEqual(h_slider.height(), T.MIN_TARGET_SIZE)
 
 
 if __name__ == "__main__":
