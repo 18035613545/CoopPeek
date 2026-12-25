@@ -6,7 +6,9 @@ from __future__ import annotations
 import json
 import math
 import secrets
+import select
 import socket
+import ssl
 import struct
 import threading
 import time
@@ -74,6 +76,9 @@ _MAX_INVITE_FROM_LEN = MAX_USERNAME_LEN
 #: 单连接控制消息 FIFO 队列上限与发送线程固定写超时（秒）。
 _CTRL_QUEUE_MAX = 64
 _SENDER_TIMEOUT_S = 5.0
+#: 单次接收循环在 TLS 1.3 突发下最多排空的字节数与额外读取次数，防止小帧洪泛耗尽内存或阻塞 on_tick。
+_MAX_DRAIN_BYTES = 256 * 1024
+_MAX_DRAIN_READS = 32
 
 
 def _clamp_ui_text(raw: object, max_len: int, default: str = "") -> str:
@@ -832,6 +837,47 @@ class Channel:
             self._send_cond.notify()
             return True
 
+    def _send_all_blocking(self, sock: socket.socket, data: bytes, timeout: float) -> None:
+        """在共享 TLS 套接字可能短暂切为非阻塞排空时，按时限安全写完完整报文。"""
+        send_fn = getattr(sock, "send", None)
+        if not callable(send_fn):
+            sock.sendall(data)
+            return
+        view = memoryview(data)
+        total = len(view)
+        sent = 0
+        deadline = time.monotonic() + timeout
+        while sent < total:
+            try:
+                written = send_fn(view[sent:])
+                if written <= 0:
+                    raise ConnectionError("发送连接已关闭")
+                sent += written
+            except (ssl.SSLWantWriteError, BlockingIOError):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("发送超时") from None
+                try:
+                    _, writable, _ = select.select([], [sock], [], min(remaining, 0.2))
+                except ValueError as exc:
+                    raise ConnectionError("发送套接字已关闭") from exc
+                if not writable and (
+                    not self._running or self._stop_evt.is_set() or self._sender_stop.is_set()
+                ):
+                    raise ConnectionError("发送已停止") from None
+            except ssl.SSLWantReadError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("发送超时") from None
+                try:
+                    readable, _, _ = select.select([sock], [], [], min(remaining, 0.2))
+                except ValueError as exc:
+                    raise ConnectionError("发送套接字已关闭") from exc
+                if not readable and (
+                    not self._running or self._stop_evt.is_set() or self._sender_stop.is_set()
+                ):
+                    raise ConnectionError("发送已停止") from None
+
     def _sender_loop(self, sock: socket.socket, send_timeout: float = _SENDER_TIMEOUT_S) -> None:
         """单写者发送循环：启动时配置一次超时，优先排空控制帧，再写出最新视频帧。"""
         try:
@@ -858,7 +904,7 @@ class Channel:
                         # 在实际出队写入网卡前记录发送时刻，避免视频上传拥塞扭曲 RTT 估算。
                         self._record_ping_sent(ping_ts_ns)
                     try:
-                        sock.sendall(raw)
+                        self._send_all_blocking(sock, raw, send_timeout)
                     except OSError as exc:
                         get_logger().debug("频道[%s] 异步发送控制消息失败: %s", self.name, exc)
                         self._close_sock(sock)
@@ -866,7 +912,7 @@ class Channel:
                     continue
                 if video_frame is not None:
                     try:
-                        sock.sendall(video_frame)
+                        self._send_all_blocking(sock, video_frame, send_timeout)
                     except OSError as exc:
                         get_logger().debug("频道[%s] 异步发送视频帧失败: %s", self.name, exc)
                         self._close_sock(sock)
@@ -1468,7 +1514,7 @@ class Channel:
                     raise ConnectionError("认证未通过")
                 sock = authed_sock
 
-                sock.settimeout(None)
+                sock.settimeout(_SENDER_TIMEOUT_S)
                 self._active_sock = sock
                 self._start_sender(sock)
                 threading.Thread(
@@ -1600,6 +1646,8 @@ class Channel:
                     on_chunk=_on_chunk,
                     on_message=_on_message,
                     on_batch=_on_batch,
+                    max_drain_bytes=_MAX_DRAIN_BYTES,
+                    max_drain_reads=_MAX_DRAIN_READS,
                 )
             except CertificatePinError as exc:
                 self._active_sock = None

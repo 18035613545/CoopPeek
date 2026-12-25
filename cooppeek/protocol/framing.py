@@ -4,6 +4,7 @@
 import json
 import select
 import socket
+import ssl
 import struct
 import sys
 import threading
@@ -290,10 +291,17 @@ def message_pump(
     on_buf: Callable[[str, RecvBuffer, float, int], None] | None = None,
     on_tick: Callable[[float, RecvBuffer], str | None] | None = None,
     raw_kinds: Iterable[int] = (),
+    max_drain_bytes: int = 0,
+    max_drain_reads: int = 0,
 ) -> str | None:
-    """将空转副作用与有数据时的时限检查分开，半包不会被算成已消费消息。"""
+    """将空转副作用与有数据时的时限检查分开，半包不会被算成已消费消息。
+
+    启用 ``max_drain_bytes`` 与 ``max_drain_reads`` 时，在首包读回后非阻塞排空
+    已就绪的后续 TLS 记录，使突发帧合并进入同一批处理而不阻塞稳态单帧。
+    """
     buf = RecvBuffer()
     raw_set = frozenset(raw_kinds)
+    can_drain = max_drain_bytes > 0 and max_drain_reads > 0
     while not should_stop():
         pending_fn = getattr(sock, "pending", None)
         has_pending = bool(callable(pending_fn) and pending_fn() > 0)
@@ -306,6 +314,8 @@ def message_pump(
                 continue
         try:
             data = sock.recv(65536)
+        except (ssl.SSLWantReadError, BlockingIOError):
+            continue
         except OSError as exc:
             recv_reason = on_recv_error(exc) if on_recv_error else None
             if recv_reason is None:
@@ -319,6 +329,58 @@ def message_pump(
         if on_buf and not buf:
             on_buf("pre_empty", buf, now, 0)
         buf.extend(data)
+        saw_eof = False
+        drain_recv_exc: OSError | None = None
+        if can_drain:
+            drained_bytes = len(data)
+            drained_reads = 0
+            gettimeout_fn = getattr(sock, "gettimeout", None)
+            settimeout_fn = getattr(sock, "settimeout", None)
+            prev_timeout: float | None = None
+            timeout_switched = False
+            try:
+                while (
+                    drained_reads < max_drain_reads
+                    and drained_bytes < max_drain_bytes
+                    and not should_stop()
+                ):
+                    has_more = bool(callable(pending_fn) and pending_fn() > 0)
+                    if not has_more:
+                        try:
+                            ready_more, _, _ = select.select([sock], [], [], 0.0)
+                        except OSError as exc:
+                            drain_recv_exc = exc
+                            break
+                        except ValueError:
+                            drain_recv_exc = OSError("套接字已关闭")
+                            break
+                        if not ready_more:
+                            break
+                    if not timeout_switched and callable(gettimeout_fn) and callable(settimeout_fn):
+                        prev_timeout = gettimeout_fn()
+                        if prev_timeout != 0.0:
+                            settimeout_fn(0.0)
+                            timeout_switched = True
+                    read_limit = min(65536, max_drain_bytes - drained_bytes)
+                    try:
+                        chunk = sock.recv(read_limit)
+                    except (ssl.SSLWantReadError, BlockingIOError):
+                        break
+                    except OSError as exc:
+                        drain_recv_exc = exc
+                        break
+                    if not chunk:
+                        saw_eof = True
+                        break
+                    buf.extend(chunk)
+                    drained_bytes += len(chunk)
+                    drained_reads += 1
+            finally:
+                if timeout_switched and callable(settimeout_fn):
+                    try:
+                        settimeout_fn(prev_timeout)
+                    except OSError:
+                        pass
         if on_chunk:
             on_chunk()
         n_msgs = 0
@@ -335,4 +397,11 @@ def message_pump(
             tick_reason = on_tick(time.monotonic(), buf)
             if tick_reason is not None:
                 return tick_reason
+        if saw_eof:
+            return on_eof() if on_eof else None
+        if drain_recv_exc is not None:
+            recv_reason = on_recv_error(drain_recv_exc) if on_recv_error else None
+            if recv_reason is None:
+                raise drain_recv_exc
+            return recv_reason
     return None

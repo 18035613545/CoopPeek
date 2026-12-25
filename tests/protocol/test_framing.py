@@ -2,8 +2,12 @@
 """保护 v3 帧布局、增量解包与本地收发契约。"""
 
 import json
+import select
 import socket
+import ssl
 import struct
+import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -17,6 +21,12 @@ from cooppeek.core.constants import (
     MSG_VIDEO,
 )
 from cooppeek.protocol import framing
+from cooppeek.protocol.tls import (
+    build_server_ssl_context,
+    ensure_host_certificate,
+    wrap_client_socket,
+    wrap_server_socket,
+)
 
 
 class TestFraming(unittest.TestCase):
@@ -199,3 +209,321 @@ class TestFraming(unittest.TestCase):
                     handshake(endpoint, time.monotonic() + 2)
                     self.assertEqual(framing.recv_exact(peer, 4), outgoing)
                     self.assertIsNone(endpoint.gettimeout())
+
+    def _make_tls_pair(self) -> tuple[ssl.SSLSocket, ssl.SSLSocket]:
+        """建立本地回环 TLS 1.3 客户端与服务端套接字对。"""
+        cert_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(cert_tmp.cleanup)
+        cert_path, key_path, cert_fp = ensure_host_certificate(cert_tmp.name)
+        srv_ctx = build_server_ssl_context(cert_path, key_path)
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+
+        cli_raw = socket.create_connection(("127.0.0.1", port), timeout=3.0)
+        acc_raw, _ = srv.accept()
+        srv.close()
+
+        srv_box: list[ssl.SSLSocket] = []
+        srv_err: list[BaseException] = []
+
+        def _accept() -> None:
+            try:
+                srv_box.append(wrap_server_socket(acc_raw, srv_ctx, timeout=3.0))
+            except BaseException as exc:
+                srv_err.append(exc)
+
+        th = threading.Thread(target=_accept, daemon=True)
+        th.start()
+        cli_ssl, _ = wrap_client_socket(cli_raw, expected_fp=cert_fp, timeout=3.0)
+        th.join(timeout=3.0)
+        if srv_err:
+            cli_ssl.close()
+            raise srv_err[0]
+        srv_ssl = srv_box[0]
+        self.addCleanup(cli_ssl.close)
+        self.addCleanup(srv_ssl.close)
+        return cli_ssl, srv_ssl
+
+    def test_message_pump_drains_20_tls13_video_records_in_single_batch(self) -> None:
+        cli_ssl, srv_ssl = self._make_tls_pair()
+        self.assertEqual(cli_ssl.version(), "TLSv1.3")
+
+        payload = b"V" * 4096
+        for seq in range(1, 21):
+            srv_ssl.sendall(framing.pack_video(payload, ts=seq, keyframe=(seq == 1), seq=seq))
+        # 等待全部 20 条 TLS 记录进入本机内核缓冲，再启动消息泵排空。
+        time.sleep(0.03)
+
+        events: list[str] = []
+        batches: list[int] = []
+        cur_batch = 0
+        total_msgs = 0
+
+        def on_rx(_now: float) -> None:
+            events.append("rx")
+
+        def on_buf(stage: str, _buf: framing.RecvBuffer, _now: float, _n: int) -> None:
+            events.append(f"buf:{stage}")
+
+        def on_chunk() -> None:
+            nonlocal cur_batch
+            cur_batch = 0
+            events.append("chunk")
+
+        def on_message(kind: int, _payload: bytes | memoryview, _raw: bytes | None) -> str | None:
+            nonlocal cur_batch, total_msgs
+            self.assertEqual(kind, MSG_VIDEO)
+            cur_batch += 1
+            total_msgs += 1
+            return None
+
+        def on_batch(_buf: framing.RecvBuffer) -> None:
+            batches.append(cur_batch)
+            events.append("batch")
+
+        def on_tick(_now: float, _buf: framing.RecvBuffer) -> str | None:
+            events.append("tick")
+            return "done" if total_msgs >= 20 else None
+
+        reason = framing.message_pump(
+            cli_ssl,
+            should_stop=lambda: False,
+            on_idle=lambda _now, _buf: "idle",
+            on_rx=on_rx,
+            on_buf=on_buf,
+            on_chunk=on_chunk,
+            on_message=on_message,
+            on_batch=on_batch,
+            on_tick=on_tick,
+            max_drain_bytes=256 * 1024,
+            max_drain_reads=32,
+        )
+        self.assertEqual(reason, "done")
+        # 回归保护：若退回单次 recv，20 条 TLS 1.3 记录会分裂成 20 个单帧批次。
+        self.assertEqual(batches, [20])
+        self.assertEqual(events, ["rx", "buf:pre_empty", "chunk", "batch", "buf:post", "tick"])
+
+    def test_message_pump_default_disabled_drain_and_caps(self) -> None:
+        cli_ssl, srv_ssl = self._make_tls_pair()
+        payload = b"B" * 4096
+        for seq in range(1, 11):
+            srv_ssl.sendall(framing.pack_video(payload, ts=seq, seq=seq))
+        time.sleep(0.03)
+
+        # 默认参数（max_drain_bytes=0, max_drain_reads=0）保持单次读取行为，保护 server 语义。
+        batches_default: list[int] = []
+        cur = 0
+        seen = 0
+
+        def _on_chunk() -> None:
+            nonlocal cur
+            cur = 0
+
+        def _on_msg(_k: int, _p: bytes | memoryview, _r: bytes | None) -> None:
+            nonlocal cur, seen
+            cur += 1
+            seen += 1
+
+        def _on_batch(_buf: framing.RecvBuffer) -> None:
+            batches_default.append(cur)
+
+        reason = framing.message_pump(
+            cli_ssl,
+            should_stop=lambda: False,
+            on_idle=lambda _now, _buf: "idle",
+            on_chunk=_on_chunk,
+            on_message=_on_msg,
+            on_batch=_on_batch,
+            on_tick=lambda _now, _buf: "stop" if seen >= 3 else None,
+        )
+        self.assertEqual(reason, "stop")
+        self.assertEqual(batches_default, [1, 1, 1])
+
+        # 启用有界排空且限制 max_drain_reads=2：每次最多读 1+2=3 条记录，不饿死 on_tick。
+        batches_capped: list[int] = []
+        ticks = 0
+
+        def _on_batch_cap(_buf: framing.RecvBuffer) -> None:
+            batches_capped.append(cur)
+
+        def _on_tick_cap(_now: float, _buf: framing.RecvBuffer) -> str | None:
+            nonlocal ticks
+            ticks += 1
+            return "done" if seen >= 10 else None
+
+        reason2 = framing.message_pump(
+            cli_ssl,
+            should_stop=lambda: False,
+            on_idle=lambda _now, _buf: "idle",
+            on_chunk=_on_chunk,
+            on_message=_on_msg,
+            on_batch=_on_batch_cap,
+            on_tick=_on_tick_cap,
+            max_drain_bytes=256 * 1024,
+            max_drain_reads=2,
+        )
+        self.assertEqual(reason2, "done")
+        self.assertTrue(all(size <= 3 for size in batches_capped))
+        self.assertEqual(sum(batches_capped), 7)
+        self.assertGreaterEqual(ticks, 3)
+
+    def test_message_pump_partial_tls_record_no_block_and_eof_after_buffered(self) -> None:
+        """半条 TLS 记录绝不阻塞排空循环；后续排空遇到 EOF 时先交付已缓冲消息再触发 on_eof。"""
+        cert_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(cert_tmp.cleanup)
+        cert_path, key_path, cert_fp = ensure_host_certificate(cert_tmp.name)
+        srv_ctx = build_server_ssl_context(cert_path, key_path)
+
+        # 建立本地字节级可控中继：srv_ssl <-> relay_a / relay_b <-> cli_ssl
+        srv_listen = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv_listen.bind(("127.0.0.1", 0))
+        srv_listen.listen(1)
+        cli_listen = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        cli_listen.bind(("127.0.0.1", 0))
+        cli_listen.listen(1)
+        self.addCleanup(srv_listen.close)
+        self.addCleanup(cli_listen.close)
+
+        relay_to_srv = socket.create_connection(("127.0.0.1", srv_listen.getsockname()[1]), 3.0)
+        srv_raw, _ = srv_listen.accept()
+        cli_raw = socket.create_connection(("127.0.0.1", cli_listen.getsockname()[1]), 3.0)
+        relay_to_cli, _ = cli_listen.accept()
+        for s in (relay_to_srv, srv_raw, cli_raw, relay_to_cli):
+            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            self.addCleanup(s.close)
+
+        handshake_done = threading.Event()
+        relay_stop = threading.Event()
+        self.addCleanup(relay_stop.set)
+
+        def _handshake_relay() -> None:
+            while not handshake_done.is_set() and not relay_stop.is_set():
+                r, _, _ = select.select([relay_to_srv, relay_to_cli], [], [], 0.01)
+                for src in r:
+                    dst = relay_to_cli if src is relay_to_srv else relay_to_srv
+                    chunk = src.recv(65536)
+                    if not chunk:
+                        return
+                    dst.sendall(chunk)
+
+        relay_th = threading.Thread(target=_handshake_relay, daemon=True)
+        relay_th.start()
+
+        srv_box: list[ssl.SSLSocket] = []
+
+        def _srv_wrap() -> None:
+            srv_box.append(wrap_server_socket(srv_raw, srv_ctx, timeout=3.0))
+
+        srv_th = threading.Thread(target=_srv_wrap, daemon=True)
+        srv_th.start()
+        cli_ssl, _ = wrap_client_socket(cli_raw, expected_fp=cert_fp, timeout=3.0)
+        srv_th.join(timeout=3.0)
+        handshake_done.set()
+        relay_th.join(timeout=1.0)
+        srv_ssl = srv_box[0]
+        self.addCleanup(cli_ssl.close)
+        self.addCleanup(srv_ssl.close)
+
+        # 服务端写入两条 4 KiB 帧，中继先截获密文，仅转发「完整第 1 条 + 第 2 条前 12 字节」
+        frame1 = framing.pack_video(b"1" * 4096, ts=1, keyframe=True, seq=1)
+        frame2 = framing.pack_video(b"2" * 4096, ts=2, seq=2)
+        srv_ssl.sendall(frame1)
+        time.sleep(0.02)
+        relay_to_srv.settimeout(1.0)
+        cipher1 = relay_to_srv.recv(65536)
+        srv_ssl.sendall(frame2)
+        time.sleep(0.02)
+        cipher2 = relay_to_srv.recv(65536)
+        self.assertGreater(len(cipher2), 20)
+
+        # 放行完整记录 1 + 半条记录 2，验证排空循环遇到半条 TLS 记录立即退出而非阻塞
+        relay_to_cli.sendall(cipher1 + cipher2[:12])
+
+        cli_ssl.settimeout(3.0)
+        batches: list[list[int]] = []
+        cur_seqs: list[int] = []
+        batch_times: list[float] = []
+        eof_seen: list[int] = []
+        t_start = time.monotonic()
+
+        def _on_chunk() -> None:
+            cur_seqs.clear()
+
+        def _on_msg(_kind: int, payload: bytes | memoryview, _raw: bytes | None) -> None:
+            pkt = framing.parse_video(payload)
+            cur_seqs.append(pkt.seq)
+
+        def _on_batch(_buf: framing.RecvBuffer) -> None:
+            batches.append(list(cur_seqs))
+            batch_times.append(time.monotonic() - t_start)
+            if len(batches) == 1:
+                # 收到第 1 批后，补齐记录 2 的剩余密文并立即关闭写入端制造排空期 EOF
+                relay_to_cli.sendall(cipher2[12:])
+                relay_to_cli.shutdown(socket.SHUT_WR)
+
+        def _on_eof() -> str:
+            eof_seen.append(sum(len(b) for b in batches))
+            return "eof_after_drain"
+
+        reason = framing.message_pump(
+            cli_ssl,
+            should_stop=lambda: False,
+            on_idle=lambda _now, _buf: "idle",
+            on_chunk=_on_chunk,
+            on_message=_on_msg,
+            on_batch=_on_batch,
+            on_eof=_on_eof,
+            max_drain_bytes=256 * 1024,
+            max_drain_reads=32,
+        )
+        self.assertEqual(reason, "eof_after_drain")
+        self.assertEqual(batches, [[1], [2]])
+        # 第 1 批必须在半条 TLS 记录下立即交付，不得阻塞到 3s 超时。
+        self.assertLess(batch_times[0], 0.3)
+        # on_eof 触发时，第 2 帧已完整交付。
+        self.assertEqual(eof_seen, [2])
+
+    def test_message_pump_steady_state_single_frame_zero_wait(self) -> None:
+        cli_ssl, srv_ssl = self._make_tls_pair()
+        srv_ssl.sendall(framing.pack_video(b"S" * 1024, ts=1, keyframe=True, seq=1))
+
+        rx_at = 0.0
+        batch_at = 0.0
+        batches: list[int] = []
+        cur = 0
+
+        def _on_rx(now: float) -> None:
+            nonlocal rx_at
+            rx_at = now
+
+        def _on_chunk() -> None:
+            nonlocal cur
+            cur = 0
+
+        def _on_msg(_k: int, _p: bytes | memoryview, _r: bytes | None) -> None:
+            nonlocal cur
+            cur += 1
+
+        def _on_batch(_buf: framing.RecvBuffer) -> None:
+            nonlocal batch_at
+            batch_at = time.monotonic()
+            batches.append(cur)
+
+        reason = framing.message_pump(
+            cli_ssl,
+            should_stop=lambda: False,
+            on_idle=lambda _now, _buf: "idle",
+            on_rx=_on_rx,
+            on_chunk=_on_chunk,
+            on_message=_on_msg,
+            on_batch=_on_batch,
+            on_tick=lambda _now, _buf: "done",
+            max_drain_bytes=256 * 1024,
+            max_drain_reads=32,
+        )
+        self.assertEqual(reason, "done")
+        self.assertEqual(batches, [1])
+        self.assertLess(batch_at - rx_at, 0.05)
