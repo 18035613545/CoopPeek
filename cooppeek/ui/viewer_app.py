@@ -13,7 +13,7 @@ from typing import Any
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QGuiApplication, QIcon
-from PySide6.QtWidgets import QApplication, QMenu, QStyle, QSystemTrayIcon
+from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QStyle, QSystemTrayIcon
 
 from cooppeek.core.constants import APP_NAME, APP_VERSION
 from cooppeek.core.diag import build_report_text
@@ -40,6 +40,7 @@ from cooppeek.ui.share_controller import AsyncShareController, ShareInviteManage
 from cooppeek.ui.splash import SplashWindow
 from cooppeek.ui.theme import apply_theme
 from cooppeek.ui.viewer_panel import ViewerPanelWindow
+from cooppeek.ui.widgets import channel_status_label
 from cooppeek.viewer.channel import Channel, ChannelSnapshot
 from cooppeek.viewer.controller import ViewerController, compute_panel_geometry
 from cooppeek.viewer.hotkeys import HOTKEY_ACTION_LABELS, HotkeyManager
@@ -825,8 +826,11 @@ class ViewerApp(QObject):
             return
         self._render_active_frame(active)
 
-    def _on_status_signal(self, _ch_obj: object) -> None:
+    def _on_status_signal(self, ch_obj: object) -> None:
         self._refresh_channels_and_overlay_text()
+        active = self.controller.active_channel
+        if active is not None and ch_obj is active:
+            self._refresh_room(active)
 
     def _on_room_signal(self, ch_obj: object) -> None:
         active = self.controller.active_channel
@@ -928,14 +932,22 @@ class ViewerApp(QObject):
                 warn=(snap.backlog_ms >= 200.0),
             )
         else:
+            status_text = snap.auth_msg or channel_status_label(
+                snap.status, auth_required=snap.auth_pending
+            )
             self.overlay.update_status(
-                "%s · %s" % (snap.name, snap.auth_msg or snap.status),
+                "%s · %s" % (snap.name, status_text),
                 "—",
-                warn=bool(snap.auth_msg),
+                warn=bool(snap.auth_msg) or snap.auth_pending or snap.status == "auth",
             )
 
     def _refresh_room(self, ch: Channel) -> None:
-        self.panel.set_room(ch.room_name or ch.name, ch.room_members, ch.watch_source)
+        self.panel.set_room(
+            ch.room_name or ch.name,
+            ch.room_members,
+            ch.watch_source,
+            connected=(ch.status == "receiving"),
+        )
 
     def _refresh_all_views(self) -> None:
         self._refresh_channels_and_overlay_text()
@@ -1068,7 +1080,8 @@ class ViewerApp(QObject):
             self.panel.set_status("已切换到频道「%s」" % ch.name)
 
     def _on_add_channel(self) -> None:
-        dlg = QuickJoinDialog(parent=self.panel)
+        existing_addrs = [ch.addr for ch in self.controller.channels]
+        dlg = QuickJoinDialog(parent=self.panel, existing_addrs=existing_addrs)
         if dlg.exec() != QuickJoinDialog.DialogCode.Accepted or dlg.result_channel is None:
             return
         name, addr = dlg.result_channel
@@ -1085,7 +1098,25 @@ class ViewerApp(QObject):
         self._persist_channels_async("保存频道「%s」配置失败" % name)
 
     def _on_remove_channel(self, index: int) -> None:
-        removed = self.controller.detach_channel(index)
+        channels = list(self.controller.channels)
+        if not channels:
+            return
+        idx = max(0, min(int(index), len(channels) - 1))
+        target = channels[idx]
+        reply = QMessageBox.question(
+            self.panel,
+            "确认移除频道",
+            "确定要移除频道「%s」（%s）吗？\n该频道已保存的登录凭据也会一并清除。"
+            % (target.name, target.addr),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        current_channels = list(self.controller.channels)
+        if target not in current_channels:
+            return
+        removed = self.controller.detach_channel(current_channels.index(target))
         if removed is None:
             return
         ch_id = id(removed)

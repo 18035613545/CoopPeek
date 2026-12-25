@@ -1671,8 +1671,15 @@ class Channel:
                 if self.status != "auth":
                     self.status = "disconnected"
                 self._active_sock = None
+                self.multiview = False
+                with self.lock:
+                    had_room = self.room_state is not None or self.watch_source != "local"
+                    self.room_state = None
+                    self.watch_source = "local"
                 self._stop_sender(sock, join=False)
                 self._invalidate_media()
+                if had_room:
+                    self._notify_room()
                 self._stop_share()
                 if sock is not None:
                     try:

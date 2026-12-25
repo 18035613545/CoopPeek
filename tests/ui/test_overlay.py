@@ -11,7 +11,7 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, Qt
 from PySide6.QtGui import QGuiApplication, QMouseEvent
-from PySide6.QtWidgets import QApplication, QPushButton, QSystemTrayIcon
+from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton, QSystemTrayIcon
 
 from cooppeek.core.config import load_config
 from cooppeek.core.constants import DEFAULT_CONFIG
@@ -401,7 +401,11 @@ class TestViewerAppOverlayVisibility(unittest.TestCase):
                 self.assertEqual(vapp.panel._stage_stack.currentIndex(), 1)
 
             # 移除最后一个频道后悬浮窗自动隐藏，控制台回到空态引导页
-            vapp._on_remove_channel(0)
+            with patch(
+                "cooppeek.ui.viewer_app.QMessageBox.question",
+                return_value=QMessageBox.StandardButton.Yes,
+            ):
+                vapp._on_remove_channel(0)
             QApplication.processEvents()
             self.assertFalse(vapp.overlay.isVisible())
             self.assertEqual(vapp.panel._stage_stack.currentIndex(), 0)

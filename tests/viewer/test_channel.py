@@ -172,6 +172,41 @@ class TestChannelUnit(unittest.TestCase):
         )
         self.assertEqual([m.id for m in ch.sharer_members], ["peer:2"])
 
+    def test_disconnect_clears_room_state_resets_watch_source_and_notifies_room(self) -> None:
+        owner = _FakeOwner()
+        ch = Channel("断线清理", "127.0.0.1:5700", owner=owner, auto_start=False)
+        ch.room_state = RoomState(
+            room_name="开黑房",
+            self_id="peer:self",
+            members=[
+                RoomMember(
+                    id="peer:2",
+                    name="队友A",
+                    addr="10.0.0.2",
+                    sharing=True,
+                    watching="local",
+                    stale=False,
+                ),
+            ],
+        )
+        ch.watch_source = "peer:2"
+        ch.multiview = True
+        ch._running = True
+
+        def _fail_connect(_host: str, _port: int) -> socket.socket:
+            ch._running = False
+            raise OSError("simulated disconnect")
+
+        with patch.object(ch, "_open_and_handshake", side_effect=_fail_connect):
+            ch._receiver_loop()
+
+        self.assertEqual(ch.status, "disconnected")
+        self.assertIsNone(ch.room_state)
+        self.assertEqual(ch.room_members, [])
+        self.assertEqual(ch.watch_source, "local")
+        self.assertFalse(ch.multiview)
+        self.assertIn(ch, owner.rooms)
+
     def test_interactive_auth_closes_probe_socket_before_prompt_and_reconnects(self) -> None:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

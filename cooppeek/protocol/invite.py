@@ -168,7 +168,7 @@ def make_invite(
 
 def parse_invite(text: str) -> InviteInfo:
     clean = _clean(text)
-    if not clean.startswith(INVITE_PREFIX):
+    if not clean.upper().startswith(INVITE_PREFIX):
         raise InviteError("这不是 %s 邀请码（应以 %s 开头）" % (APP_NAME_EN, INVITE_PREFIX))
     body = clean[len(INVITE_PREFIX) :]
     if len(body) > _MAX_INVITE_BODY or not _B64URL.fullmatch(body):
