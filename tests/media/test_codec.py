@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import threading
 import unittest
+import weakref
 from unittest.mock import patch
 
 import numpy as np
@@ -66,6 +67,44 @@ class CodecTests(unittest.TestCase):
         )
         opts = enc._build_options("h264_nvenc", 1_000_000)
         self.assertEqual(opts["preset"], codec._NVENC_PRESET)
+        # 废弃的旧版 FFmpeg NVENC 预设应回退至 p5 并记录一次告警
+        legacy_nvenc_presets = (
+            "llhq",
+            "fast",
+            "default",
+            "lossless",
+            "slow",
+            "medium",
+            "hq",
+            "ll",
+            "llhp",
+            "hp",
+            "bd",
+        )
+        for legacy in legacy_nvenc_presets:
+            enc_legacy = codec.VideoEncoder(
+                160, 96, fps=30, bitrate=600_000, encoder_sel="jpeg", preset=legacy
+            )
+            for nvenc_name in ("h264_nvenc", "hevc_nvenc"):
+                with patch.object(codec, "_warn_once") as warn_mock:
+                    nvenc_opts = enc_legacy._build_options(nvenc_name, 1_000_000)
+                self.assertEqual(nvenc_opts["preset"], codec._NVENC_PRESET)
+                warn_mock.assert_called_once_with(
+                    "preset-mismatch-nvenc-%s" % legacy,
+                    "codec.preset=%r 不是 NVENC 预设，已改用默认 %s 以避免退回软件编码",
+                    legacy,
+                    codec._NVENC_PRESET,
+                )
+        # 现代 p1~p7 NVENC 预设应原样透传且不告警
+        for modern in ("p1", "p2", "p3", "p4", "p5", "p6", "p7"):
+            enc_modern = codec.VideoEncoder(
+                160, 96, fps=30, bitrate=600_000, encoder_sel="jpeg", preset=modern
+            )
+            for nvenc_name in ("h264_nvenc", "hevc_nvenc"):
+                with patch.object(codec, "_warn_once") as warn_mock:
+                    nvenc_opts = enc_modern._build_options(nvenc_name, 1_000_000)
+                self.assertEqual(nvenc_opts["preset"], modern)
+                warn_mock.assert_not_called()
         enc2 = codec.VideoEncoder(160, 96, fps=30, bitrate=600_000, encoder_sel="jpeg", preset="p5")
         opts2 = enc2._build_options("libx264", 1_000_000)
         self.assertEqual(opts2["preset"], codec._X264_PRESET)
@@ -82,6 +121,7 @@ class CodecTests(unittest.TestCase):
         enc_valid = codec.VideoEncoder(
             160, 96, fps=30, bitrate=600_000, encoder_sel="jpeg", preset="fast"
         )
+        self.assertEqual(enc_valid._build_options("libx264", 1_000_000)["preset"], "fast")
         self.assertEqual(enc_valid._build_options("libx265", 1_000_000)["preset"], "fast")
         enc_empty = codec.VideoEncoder(
             160, 96, fps=30, bitrate=600_000, encoder_sel="jpeg", preset=""
@@ -128,33 +168,58 @@ class CodecTests(unittest.TestCase):
         if not enc.available:
             self.skipTest("libx264 不可用")
 
-        closed_flag = False
-
-        class _SpyCtx:
+        class _NoCloseCtx:
             width = 160
             height = 96
 
-            def close(self) -> None:
-                nonlocal closed_flag
-                closed_flag = True
-
-        new_ctx = _SpyCtx()
+        ctx_ref: list[weakref.ref[_NoCloseCtx]] = []
 
         def _create_then_close(_names: list[str], _bitrate: int) -> tuple[object, str]:
             enc.close()
+            new_ctx = _NoCloseCtx()
+            ctx_ref.append(weakref.ref(new_ctx))
             return new_ctx, "libx264"
 
-        with (
-            patch.object(enc, "_create_ctx_with", side_effect=_create_then_close),
-            patch.object(enc, "_retire_ctx", wraps=enc._retire_ctx) as retire_spy,
-        ):
+        with patch.object(enc, "_create_ctx_with", side_effect=_create_then_close):
             self.assertFalse(enc.set_bitrate(1_200_000))
 
         self.assertFalse(enc.available)
         self.assertIsNone(enc._ctx)
         self.assertFalse(enc._reconfiguring)
-        self.assertTrue(closed_flag)
-        retire_spy.assert_any_call(new_ctx)
+        self.assertEqual(len(ctx_ref), 1)
+        self.assertIsNone(ctx_ref[0]())
+
+    def test_close_clears_ctx_without_close_method(self) -> None:
+        self.assertFalse(hasattr(codec.VideoEncoder, "_retire_ctx"))
+
+        class _EncoderCtx:
+            width = 160
+            height = 96
+
+        enc = codec.VideoEncoder(160, 96, fps=30, bitrate=600_000, encoder_sel="jpeg")
+        enc_ctx = _EncoderCtx()
+        enc._ctx = enc_ctx
+        enc.name = "libx264"
+        self.assertTrue(enc.available)
+        enc.close()
+        self.assertIsNone(enc._ctx)
+        self.assertFalse(enc.available)
+        self.assertEqual(enc.name, "")
+
+        flushed = False
+
+        class _DecoderCtx:
+            def flush_buffers(self) -> None:
+                nonlocal flushed
+                flushed = True
+
+        dec = codec.VideoDecoder(CODEC_H264)
+        dec._ctx = _DecoderCtx()
+        self.assertTrue(dec.available)
+        dec.close()
+        self.assertTrue(flushed)
+        self.assertIsNone(dec._ctx)
+        self.assertFalse(dec.available)
 
     def test_set_bitrate_hysteresis(self) -> None:
         enc = codec.VideoEncoder(160, 96, fps=30, bitrate=1_000_000, encoder_sel="x264")
@@ -250,9 +315,6 @@ class CodecTests(unittest.TestCase):
 
             def flush_buffers(self) -> None:
                 real_ctx.flush_buffers()
-
-            def close(self) -> None:
-                real_ctx.close()
 
         dec_batch._ctx = _CtxProxy()
         batch_last = dec_batch.decode_batch(nals)
