@@ -368,6 +368,7 @@ class ViewerController:
         *,
         cert_fp: str = "",
         auto_start: bool = True,
+        persist: bool = True,
     ) -> int:
         cleaned_addr = (addr or "").strip()
         if not cleaned_addr:
@@ -396,7 +397,8 @@ class ViewerController:
             self.active_idx = idx
             self.cfg["viewer"]["wizard_done"] = True
         self._sync_active_channels()
-        self.save_channels()
+        if persist:
+            self.save_channels()
         get_logger().info("新增频道[%s] %s", label, cleaned_addr)
         return idx
 

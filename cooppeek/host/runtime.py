@@ -610,8 +610,10 @@ class HostRuntime:
         monitor: Any = UNSET,
         region: Any = UNSET,
         backend: Any = UNSET,
+        *,
+        persist: bool = True,
     ) -> bool:
-        """在线热更新采集源参数并持久化；返回配置是否成功落盘。"""
+        """在线热更新采集源参数并按需持久化；返回配置是否成功落盘（persist=False 时返回 True）。"""
         host = cfg_section(self.cfg, "host")
         if self.cfg.get("host") is not host:
             self.cfg["host"] = host
@@ -627,9 +629,11 @@ class HostRuntime:
         if backend is not UNSET:
             backend = "dxgi" if backend == "dxgi" else "mss"
             capture["backend"] = backend
-        saved = save_config(self.cfg, "host")
-        if not saved:
-            get_logger().warning("采集源配置未能落盘：本次运行内已生效，重启后可能恢复旧值")
+        saved = True
+        if persist:
+            saved = save_config(self.cfg, "host")
+            if not saved:
+                get_logger().warning("采集源配置未能落盘：本次运行内已生效，重启后可能恢复旧值")
         with self.slot_lock:
             if monitor is not UNSET:
                 self.slot["monitor"] = monitor

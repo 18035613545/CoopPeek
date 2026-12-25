@@ -4,7 +4,9 @@
 import copy
 import os
 import tempfile
+import time
 import unittest
+from collections.abc import Callable
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -69,6 +71,17 @@ def setUpModule() -> None:
         QApplication([])
 
 
+def _pump_until(pred: Callable[[], bool], timeout: float = 2.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        QApplication.processEvents()
+        if pred():
+            return True
+        time.sleep(0.005)
+    QApplication.processEvents()
+    return bool(pred())
+
+
 class TestDialogsAndPanels(unittest.TestCase):
     def test_quick_join_parses_cp3_invite_and_fills_room_name(self) -> None:
         dlg = QuickJoinDialog()
@@ -99,9 +112,11 @@ class TestDialogsAndPanels(unittest.TestCase):
         dlg._user_in.setText("bob")
         dlg._pwd_in.setText("secret123")
         dlg._on_add()
+        self.assertTrue(_pump_until(lambda: not dlg._busy and store.count() == 1))
         self.assertEqual(store.count(), 1)
         dlg._list.setCurrentRow(0)
         dlg._on_delete()
+        self.assertTrue(_pump_until(lambda: not dlg._busy and store.count() == 0))
         self.assertEqual(store.count(), 0)
 
     def test_share_invite_toast_does_not_steal_focus(self) -> None:
@@ -468,6 +483,7 @@ class TestAccessibilityWidgetsAndDialogs(unittest.TestCase):
         events, ctx = self._capture_events()
         with ctx:  # type: ignore[attr-defined]
             dlg._on_add()
+            self.assertTrue(_pump_until(lambda: not dlg._busy and dlg._msg.text().startswith("[成功]")))
         self.assertTrue(dlg._msg.text().startswith("[成功]"))
         self.assertIn((dlg._msg, QAccessible.Event.DescriptionChanged), events)
 
@@ -485,6 +501,7 @@ class TestAccessibilityWidgetsAndDialogs(unittest.TestCase):
         events, ctx = self._capture_events()
         with ctx:  # type: ignore[attr-defined]
             dlg._on_delete()
+            self.assertTrue(_pump_until(lambda: not dlg._busy and dlg._msg.text().startswith("[成功]")))
         self.assertTrue(dlg._msg.text().startswith("[成功]"))
         self.assertIn((dlg._msg, QAccessible.Event.DescriptionChanged), events)
 

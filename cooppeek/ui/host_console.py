@@ -4,8 +4,11 @@
 from __future__ import annotations
 
 import concurrent.futures
+import copy
 import logging
 import os
+import threading
+from collections.abc import Callable
 from typing import Any
 
 from PySide6.QtCore import Qt, QTimer, Signal
@@ -103,6 +106,9 @@ class HostConsoleWindow(QWidget):
     """KOOK/Discord 风格共享端控制台（五页导航 + 顶部遥测栏 + 底部有界日志）。"""
 
     sig_frp_toggle_done = Signal(bool, str, bool)
+    sig_config_save_done = Signal(bool, str, str)
+    sig_lan_ip_detected = Signal(object)
+    sig_rebind_done = Signal(str, int, bool, str, object)
 
     def __init__(
         self,
@@ -130,12 +136,32 @@ class HostConsoleWindow(QWidget):
         self._pending_frp_local_port: int | None = None
         self._shutting_down = False
         self._frp_toggle_in_flight = False
+        self._lan_probe_in_flight = False
+        self._pending_fill_lan = False
+        self._pending_fill_lan_and_save = False
+        self._rebind_in_flight = False
+        self._rebind_followup: Callable[[], None] | None = None
+        self._pending_config_saves = 0
+        self._config_io_lock = threading.Lock()
+        self._config_executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix="cooppeek-host-cfg",
+        )
         self._worker_pool = concurrent.futures.ThreadPoolExecutor(
             max_workers=2,
             thread_name_prefix="cooppeek-host-ui",
         )
         self.sig_frp_toggle_done.connect(
             self._on_frp_toggle_done, Qt.ConnectionType.QueuedConnection
+        )
+        self.sig_config_save_done.connect(
+            self._on_config_save_done, Qt.ConnectionType.QueuedConnection
+        )
+        self.sig_lan_ip_detected.connect(
+            self._on_lan_ip_detected, Qt.ConnectionType.QueuedConnection
+        )
+        self.sig_rebind_done.connect(
+            self._on_rebind_done, Qt.ConnectionType.QueuedConnection
         )
 
         root = QVBoxLayout(self)
@@ -951,15 +977,117 @@ class HostConsoleWindow(QWidget):
 
     # ------------------------- 表单交互动作 -------------------------
 
+    def _set_listen_controls_enabled(self, enabled: bool) -> None:
+        self._lan_mode_chk.setEnabled(enabled)
+        self._port_spin.setEnabled(enabled)
+        self._apply_listen_btn.setEnabled(enabled)
+        self._warn_enable_lan_btn.setEnabled(enabled)
+        self._frp_align_port_btn.setEnabled(enabled)
+
+    def _submit_config_save(
+        self,
+        ok_msg: str,
+        err_msg: str,
+        *,
+        after_save: Callable[[], None] | None = None,
+    ) -> concurrent.futures.Future[bool] | None:
+        """在主线程深拷贝配置快照并投递至单线程串行写盘执行器，避免竞态丢更新。"""
+        if self.runtime is None or self._shutting_down:
+            return None
+        cfg_snapshot = copy.deepcopy(self.runtime.cfg)
+        with self._config_io_lock:
+            self._pending_config_saves += 1
+
+        def _work() -> bool:
+            ok = False
+            try:
+                ok = bool(save_config(cfg_snapshot, "host"))
+                if after_save is not None:
+                    after_save()
+            except Exception as exc:
+                get_logger().warning("后台保存共享端配置失败: %s", exc)
+                ok = False
+            finally:
+                with self._config_io_lock:
+                    if self._pending_config_saves > 0:
+                        self._pending_config_saves -= 1
+            if not self._shutting_down and (ok_msg or err_msg):
+                try:
+                    self.sig_config_save_done.emit(ok, ok_msg, err_msg)
+                except RuntimeError:
+                    pass
+            return ok
+
+        try:
+            return self._config_executor.submit(_work)
+        except RuntimeError:
+            with self._config_io_lock:
+                if self._pending_config_saves > 0:
+                    self._pending_config_saves -= 1
+            return None
+
+    def _on_config_save_done(self, ok: bool, ok_msg: str, err_msg: str) -> None:
+        if self._shutting_down:
+            return
+        if ok:
+            if ok_msg:
+                self.set_status(ok_msg, error=False)
+        elif err_msg:
+            self.set_status(err_msg, error=True)
+
     def _refresh_detected_lan_ip(self) -> str | None:
-        self._detected_lan_ip = detect_lan_ipv4()
+        if self._lan_probe_in_flight or self._shutting_down:
+            return self._detected_lan_ip
+        self._lan_probe_in_flight = True
+        if not self._detected_lan_ip:
+            self._lan_ip_lbl.setText("正在检测本机局域网 IP…")
+
+        def _work() -> None:
+            lan_ip: str | None = None
+            try:
+                lan_ip = detect_lan_ipv4()
+            except Exception:
+                lan_ip = None
+            if not self._shutting_down:
+                try:
+                    self.sig_lan_ip_detected.emit(lan_ip)
+                except RuntimeError:
+                    pass
+
+        try:
+            self._worker_pool.submit(_work)
+        except RuntimeError:
+            self._lan_probe_in_flight = False
+        return self._detected_lan_ip
+
+    def _on_lan_ip_detected(self, lan_ip_obj: object) -> None:
+        self._lan_probe_in_flight = False
+        if self._shutting_down:
+            return
+        self._detected_lan_ip = lan_ip_obj if isinstance(lan_ip_obj, str) and lan_ip_obj else None
         if self._detected_lan_ip:
             self._lan_ip_lbl.setText("检测到本机局域网 IP：%s" % self._detected_lan_ip)
             self._fill_lan_btn.setEnabled(True)
         else:
             self._lan_ip_lbl.setText("未检测到局域网 IPv4（可手动填写）")
             self._fill_lan_btn.setEnabled(True)
-        return self._detected_lan_ip
+
+        want_fill = self._pending_fill_lan
+        want_fill_save = self._pending_fill_lan_and_save
+        self._pending_fill_lan = False
+        self._pending_fill_lan_and_save = False
+        if want_fill or want_fill_save:
+            if not self._detected_lan_ip:
+                if want_fill:
+                    self.set_status("未检测到可用的局域网 IPv4 地址，请手动填写", error=True)
+                return
+            addr = "%s:%d" % (self._detected_lan_ip, int(self._port_spin.value()))
+            self._public_addr_in.setText(addr)
+            self._invite_warn_frame.setVisible(False)
+            if want_fill_save and self.runtime is not None:
+                self._save_room_info(update_status_on_ok=False)
+            if want_fill:
+                self.set_status("已填入局域网地址：%s" % addr)
 
     def _sync_listen_controls(self) -> None:
         if self.runtime is None:
@@ -972,14 +1100,72 @@ class HostConsoleWindow(QWidget):
         finally:
             self._loading_forms = False
 
-    def _apply_listen_target(self, target_host: str, target_port: int) -> bool:
+    def _apply_listen_target(
+        self,
+        target_host: str,
+        target_port: int,
+        *,
+        on_success: Callable[[], None] | None = None,
+    ) -> bool:
         if self.runtime is None:
             self.set_server_status("预览模式 · %s:%d" % (target_host, target_port), "ok")
             self.set_status("已切换监听目标为 %s:%d" % (target_host, target_port))
+            if on_success is not None:
+                on_success()
             return True
-        ok, msg = self.runtime.rebind_listener(target_host, target_port)
+        if self._rebind_in_flight or self._shutting_down:
+            return False
+        runtime = self.runtime
+        self._rebind_in_flight = True
+        self._rebind_followup = on_success
+        self._set_listen_controls_enabled(False)
+        self.set_status("正在切换监听目标至 %s:%d…" % (target_host, target_port))
+
+        def _work() -> None:
+            ok = False
+            msg = ""
+            snap: dict[str, Any] = {}
+            try:
+                ok, msg = runtime.rebind_listener(target_host, target_port)
+                snap = runtime.get_snapshot()
+            except Exception as exc:
+                ok = False
+                msg = "切换监听失败：%s" % exc
+                try:
+                    snap = runtime.get_snapshot()
+                except Exception:
+                    snap = {}
+            if not self._shutting_down:
+                try:
+                    self.sig_rebind_done.emit(target_host, target_port, ok, msg, snap)
+                except RuntimeError:
+                    pass
+
+        try:
+            self._config_executor.submit(_work)
+            return True
+        except RuntimeError:
+            self._rebind_in_flight = False
+            self._rebind_followup = None
+            self._set_listen_controls_enabled(True)
+            return False
+
+    def _on_rebind_done(
+        self,
+        target_host: str,
+        target_port: int,
+        ok: bool,
+        msg: str,
+        snap_obj: object,
+    ) -> None:
+        self._rebind_in_flight = False
+        self._set_listen_controls_enabled(True)
+        followup = self._rebind_followup
+        self._rebind_followup = None
+        if self._shutting_down:
+            return
         self._sync_listen_controls()
-        snap = self.runtime.get_snapshot()
+        snap = snap_obj if isinstance(snap_obj, dict) else {}
         err = snap.get("startup_error")
         if err:
             self.set_server_status("启动失败 · %s" % err, "error")
@@ -994,7 +1180,8 @@ class HostConsoleWindow(QWidget):
                 self._frp_port_warn_frame.setVisible(False)
             if target_host in ("0.0.0.0", "::"):
                 self._invite_warn_frame.setVisible(False)
-        return ok
+            if followup is not None:
+                followup()
 
     def _on_lan_mode_toggled(self, _checked: bool) -> None:
         if self._loading_forms:
@@ -1007,9 +1194,11 @@ class HostConsoleWindow(QWidget):
         self._apply_listen_target(target_host, target_port)
 
     def _on_fill_lan_addr(self) -> None:
-        lan_ip = self._detected_lan_ip or self._refresh_detected_lan_ip()
+        lan_ip = self._detected_lan_ip
         if not lan_ip:
-            self.set_status("未检测到可用的局域网 IPv4 地址，请手动填写", error=True)
+            self._pending_fill_lan = True
+            self._refresh_detected_lan_ip()
+            self.set_status("正在检测本机局域网 IP…")
             return
         addr = "%s:%d" % (lan_ip, int(self._port_spin.value()))
         self._public_addr_in.setText(addr)
@@ -1024,22 +1213,25 @@ class HostConsoleWindow(QWidget):
 
     def _on_quick_enable_lan(self) -> None:
         port = int(self._port_spin.value())
-        ok = self._apply_listen_target("0.0.0.0", port)
-        if not ok:
-            return
-        cur_addr = self._public_addr_in.text().strip()
-        if not cur_addr or is_loopback_addr(cur_addr):
-            lan_ip = self._detected_lan_ip or self._refresh_detected_lan_ip()
-            if lan_ip:
-                self._public_addr_in.setText("%s:%d" % (lan_ip, port))
-        if self.runtime is not None:
-            self._on_save_room_info()
-        self._invite_warn_frame.setVisible(False)
-        self.set_status("已开启局域网监听（0.0.0.0:%d），现在可以复制 CP3 邀请码" % port)
+
+        def _after_rebind() -> None:
+            cur_addr = self._public_addr_in.text().strip()
+            if not cur_addr or is_loopback_addr(cur_addr):
+                if self._detected_lan_ip:
+                    self._public_addr_in.setText("%s:%d" % (self._detected_lan_ip, port))
+                else:
+                    self._pending_fill_lan_and_save = True
+                    self._refresh_detected_lan_ip()
+            if self.runtime is not None:
+                self._save_room_info(update_status_on_ok=False)
+            self._invite_warn_frame.setVisible(False)
+            self.set_status("已开启局域网监听（0.0.0.0:%d），现在可以复制 CP3 邀请码" % port)
+
+        self._apply_listen_target("0.0.0.0", port, on_success=_after_rebind)
 
     def _on_copy_invite(self) -> None:
         if self.runtime is not None:
-            self._on_save_room_info()
+            self._save_room_info(update_status_on_ok=False)
         addr = self._public_addr_in.text().strip()
         room = self._room_name_in.text().strip()
         cert_fp = self.runtime.get_cert_fingerprint() if self.runtime is not None else ""
@@ -1089,23 +1281,35 @@ class HostConsoleWindow(QWidget):
         self._invite_warn_frame.setVisible(False)
         self.set_status("已复制 CP3 邀请码（目标 %s）" % addr)
 
-    def _on_save_room_info(self) -> None:
+    def _save_room_info(self, *, update_status_on_ok: bool = True) -> None:
         if self.runtime is None:
             return
-        host = cfg_section(self.runtime.cfg, "host")
+        runtime = self.runtime
+        host = cfg_section(runtime.cfg, "host")
         frp = cfg_section(host, "frp")
         host["room_name"] = self._room_name_in.text().strip()
         frp["public_addr"] = self._public_addr_in.text().strip()
         host["frp"] = frp
-        self.runtime.cfg["host"] = host
-        ok = save_config(self.runtime.cfg, "host")
-        self.runtime.broadcast_room_state()
-        self.set_status("房间信息已保存" if ok else "保存配置失败（请查看日志）", error=not ok)
+        runtime.cfg["host"] = host
+
+        def _after_save() -> None:
+            broadcast = getattr(runtime, "broadcast_room_state", None)
+            if callable(broadcast):
+                broadcast()
+
+        self._submit_config_save(
+            "房间信息已保存" if update_status_on_ok else "",
+            "保存配置失败（请查看日志）",
+            after_save=_after_save,
+        )
+
+    def _on_save_room_info(self) -> None:
+        self._save_room_info(update_status_on_ok=True)
 
     def _on_probe_tunnel(self) -> None:
         if self.runtime is None:
             return
-        self._on_save_room_info()
+        self._save_room_info(update_status_on_ok=False)
         self.runtime.ensure_tunnel_selfcheck()
         self.set_status("已发起外网连通性自检…")
 
@@ -1123,11 +1327,10 @@ class HostConsoleWindow(QWidget):
         host["codec"] = codec
         host["perf"] = perf
         self.runtime.cfg["host"] = host
-        ok = save_config(self.runtime.cfg, "host")
         with self.runtime.slot_lock:
             self.runtime.slot["fps"] = host["fps"]
             self.runtime.slot["scale"] = host["scale"]
-        self.set_status("画质与编码配置已保存" if ok else "画质配置写盘失败", error=not ok)
+        self._submit_config_save("画质与编码配置已保存", "画质配置写盘失败")
 
     def _on_apply_capture(self) -> None:
         if self.runtime is None:
@@ -1140,8 +1343,8 @@ class HostConsoleWindow(QWidget):
             if w > 0 and h > 0
             else None
         )
-        ok = self.runtime.update_capture(monitor=mon, region=region, backend=backend)
-        self.set_status("采集源已热切换" if ok else "采集源已生效但配置未能写盘", error=not ok)
+        self.runtime.update_capture(monitor=mon, region=region, backend=backend, persist=False)
+        self._submit_config_save("采集源已热切换", "采集源已生效但配置未能写盘")
 
     def _on_reset_region(self) -> None:
         self._reg_x.setValue(0)
@@ -1188,7 +1391,7 @@ class HostConsoleWindow(QWidget):
             frp["public_addr"] = self._public_addr_in.text().strip()
             host["frp"] = frp
             self.runtime.cfg["host"] = host
-            save_config(self.runtime.cfg, "host")
+            self._submit_config_save("", "隧道配置写盘失败")
 
         # 导入成功后清空明文粘贴框，避免 token 长时间停留在可见输入框中。
         self._frp_paste_in.clear()
@@ -1233,9 +1436,12 @@ class HostConsoleWindow(QWidget):
             else ("0.0.0.0" if self._lan_mode_chk.isChecked() else "127.0.0.1")
         )
         self._port_spin.setValue(target_port)
-        if self._apply_listen_target(cur_host, target_port):
+
+        def _after_align() -> None:
             self._pending_frp_local_port = None
             self._frp_port_warn_frame.setVisible(False)
+
+        self._apply_listen_target(cur_host, target_port, on_success=_after_align)
 
     def _on_save_frp(self) -> None:
         if self.runtime is None:
@@ -1249,13 +1455,12 @@ class HostConsoleWindow(QWidget):
         frp["auto_start"] = bool(self._frp_auto_chk.isChecked())
         host["frp"] = frp
         self.runtime.cfg["host"] = host
-        ok = save_config(self.runtime.cfg, "host")
-        if not ok:
-            self.set_status("隧道配置写盘失败", error=True)
-        elif raw_token and not token_persisted:
-            self.set_status("隧道配置已保存（当前环境不支持 DPAPI，访问密钥仅本次运行有效，未明文落盘）")
-        else:
-            self.set_status("隧道配置已保存")
+        ok_msg = (
+            "隧道配置已保存（当前环境不支持 DPAPI，访问密钥仅本次运行有效，未明文落盘）"
+            if raw_token and not token_persisted
+            else "隧道配置已保存"
+        )
+        self._submit_config_save(ok_msg, "隧道配置写盘失败")
 
     def _on_toggle_frp(self) -> None:
         if self.runtime is None or self._frp_toggle_in_flight or self._shutting_down:
@@ -1266,6 +1471,16 @@ class HostConsoleWindow(QWidget):
         frpc_path = self._frp_path_in.text().strip() or "frpc.exe"
         auto_start = bool(self._frp_auto_chk.isChecked())
 
+        host = cfg_section(runtime.cfg, "host")
+        frp = cfg_section(host, "frp")
+        store_frp_token(frp, token)
+        frp["tunnel_ids"] = tunnel_ids
+        frp["frpc_path"] = frpc_path
+        frp["auto_start"] = auto_start
+        host["frp"] = frp
+        runtime.cfg["host"] = host
+        save_future = self._submit_config_save("", "")
+
         self._frp_toggle_in_flight = True
         self._frp_toggle_btn.setEnabled(False)
         self.set_status("正在停止内网穿透隧道…" if self._last_frp_running else "正在启动内网穿透隧道…")
@@ -1275,15 +1490,8 @@ class HostConsoleWindow(QWidget):
             msg = ""
             is_error = False
             try:
-                host = cfg_section(runtime.cfg, "host")
-                frp = cfg_section(host, "frp")
-                store_frp_token(frp, token)
-                frp["tunnel_ids"] = tunnel_ids
-                frp["frpc_path"] = frpc_path
-                frp["auto_start"] = auto_start
-                host["frp"] = frp
-                runtime.cfg["host"] = host
-                save_config(runtime.cfg, "host")
+                if save_future is not None:
+                    save_future.result()
 
                 if runtime.frp.is_running():
                     msg = runtime.frp.stop()
@@ -1329,8 +1537,7 @@ class HostConsoleWindow(QWidget):
         auth["allow_register"] = str(self._reg_policy_combo.currentData() or "closed")
         host["auth"] = auth
         self.runtime.cfg["host"] = host
-        ok = save_config(self.runtime.cfg, "host")
-        self.set_status("账户准入策略已保存" if ok else "策略写盘失败", error=not ok)
+        self._submit_config_save("账户准入策略已保存", "策略写盘失败")
 
     def _on_manage_accounts(self) -> None:
         if self.runtime is None:
@@ -1390,6 +1597,7 @@ class HostConsoleWindow(QWidget):
         if self._log_handler is not None:
             get_logger().removeHandler(self._log_handler)
             self._log_handler = None
+        self._config_executor.shutdown(wait=True, cancel_futures=False)
         self._worker_pool.shutdown(wait=False, cancel_futures=True)
         super().closeEvent(event)
 

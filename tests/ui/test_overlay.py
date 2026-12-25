@@ -258,8 +258,8 @@ class TestViewerAppOverlayVisibility(unittest.TestCase):
                 patch.object(
                     vapp.controller,
                     "add_channel",
-                    side_effect=lambda name, addr, cert_fp="": orig_add(
-                        name, addr, cert_fp=cert_fp, auto_start=False
+                    side_effect=lambda name, addr, cert_fp="", persist=True: orig_add(
+                        name, addr, cert_fp=cert_fp, auto_start=False, persist=persist
                     ),
                 ),
                 patch.object(

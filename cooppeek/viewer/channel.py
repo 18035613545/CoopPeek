@@ -354,7 +354,7 @@ class Channel:
         self.wake_reconnect()
         self._notify_status()
 
-    def switch_account(self) -> None:
+    def switch_account(self, *, persist: bool = True) -> None:
         """清除已保存凭据与会话认证状态，断开当前连接并立即重新发起认证。"""
         had_saved = bool(self.auth)
         self.username = ""
@@ -367,7 +367,7 @@ class Channel:
         self._anon_ok = False
         self._prompt_blocked_until = 0.0
         self.auth = {}
-        if had_saved and self.owner is not None:
+        if persist and had_saved and self.owner is not None:
             try:
                 self.owner.save_channels()
             except Exception as exc:
