@@ -141,6 +141,11 @@ class ViewerController:
             hotkeys_cfg.get("bindings")
         )
         hotkeys_cfg["bindings"] = dict(self.hotkey_bindings)
+        share_cfg = cfg_section(viewer_cfg, "share")
+        if viewer_cfg.get("share") is not share_cfg:
+            viewer_cfg["share"] = share_cfg
+        self.share_settings: dict[str, Any] = self._normalize_share_settings(share_cfg)
+        viewer_cfg["share"] = dict(self.share_settings)
 
         self.running = True
         self.mainloop_ready = threading.Event()
@@ -593,6 +598,34 @@ class ViewerController:
         hotkeys_cfg["bindings"] = {}
         self._saver.schedule(self.cfg, "viewer")
         return {action: label for _hk_id, _mods, _vk, label, action in HOTKEY_SPECS}
+
+    @staticmethod
+    def _normalize_share_settings(raw: object) -> dict[str, Any]:
+        src = raw if isinstance(raw, dict) else {}
+        source_type = str(src.get("source_type", "monitor") or "monitor").strip().lower()
+        if source_type not in ("monitor", "window"):
+            source_type = "monitor"
+        backend = "dxgi" if str(src.get("backend", "mss") or "mss") == "dxgi" else "mss"
+        return {
+            "source_type": source_type,
+            "monitor": safe_int(src.get("monitor", 1), 1, 0, warn=False),
+            "window_hwnd": safe_int(src.get("window_hwnd", 0), 0, 0, warn=False),
+            "window_title": str(src.get("window_title", "") or ""),
+            "backend": backend,
+            "fps": safe_int(src.get("fps", 30), 30, 1, 240, warn=False),
+            "target_width": safe_int(src.get("target_width", 1280) or 0, 1280, 0, warn=False),
+            "bitrate_kbps": safe_int(src.get("bitrate_kbps", 2500), 2500, 64, warn=False),
+        }
+
+    def set_share_settings(self, settings: dict[str, Any]) -> dict[str, Any]:
+        """更新并持久化观看端独立共享配置（仅写 viewer 节，不覆盖 host 默认采集设置）。"""
+        merged = dict(self.share_settings)
+        merged.update(settings)
+        norm = self._normalize_share_settings(merged)
+        self.share_settings = norm
+        self.cfg["viewer"]["share"] = dict(norm)
+        self._saver.schedule(self.cfg, "viewer")
+        return dict(norm)
 
     def build_diag_summary(self) -> str:
         lines = ["频道状态:"]

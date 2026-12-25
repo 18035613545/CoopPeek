@@ -28,6 +28,12 @@ from cooppeek.core.win32 import canonical_addr
 from cooppeek.protocol.auth import AccountStore
 from cooppeek.protocol.invite import INVITE_PREFIX, InviteError, _clean, parse_invite
 from cooppeek.protocol.tls import format_fingerprint
+from cooppeek.ui.share_picker import (
+    SharePickerDialog as SharePickerDialog,
+)
+from cooppeek.ui.share_picker import (
+    ShareSelection as ShareSelection,
+)
 from cooppeek.ui.widgets import (
     LabeledField,
     PillBadge,

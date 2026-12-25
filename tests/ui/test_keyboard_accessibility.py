@@ -15,6 +15,7 @@ from cooppeek.core.constants import DEFAULT_CONFIG
 from cooppeek.protocol.messages import RoomMember, RoomState
 from cooppeek.ui import tokens as T
 from cooppeek.ui.overlay import NUDGE_STEP, OverlayWindow
+from cooppeek.ui.share_picker import ShareSelection
 from cooppeek.ui.theme import apply_theme, build_qss
 from cooppeek.ui.viewer_app import ViewerApp
 from cooppeek.ui.viewer_panel import ViewerPanelWindow
@@ -172,7 +173,12 @@ class TestKeyboardAccessibility(unittest.TestCase):
 
         vapp.panel.invite_banner.accept_btn.setFocus()
         QApplication.processEvents()
-        QTest.keyClick(vapp.panel.invite_banner.accept_btn, Qt.Key.Key_Return)
+        with patch.object(
+            vapp,
+            "_open_share_picker",
+            return_value=ShareSelection(source_type="monitor", monitor=1),
+        ):
+            QTest.keyClick(vapp.panel.invite_banner.accept_btn, Qt.Key.Key_Return)
         deadline = time.monotonic() + 1.0
         while time.monotonic() < deadline:
             QApplication.processEvents()

@@ -305,6 +305,7 @@ class CaptureSource:
         monitor: int = 1,
         region: MonitorRect | None = None,
         *,
+        window_hwnd: int | None = None,
         capture: Any = None,
         owned: bool = True,
         name: str = "",
@@ -319,6 +320,9 @@ class CaptureSource:
         self._backend = backend
         self._monitor = int(monitor)
         self._region = region
+        self._window_hwnd = (
+            window_hwnd if (window_hwnd is not None and int(window_hwnd) > 0) else None
+        )
         self._owned = owned
         self._name = name
         self._rebuild_on_errors = max(1, int(rebuild_on_errors))
@@ -357,9 +361,30 @@ class CaptureSource:
             return False
         return int(getattr(cap, "consecutive_errors", 0)) < self._rebuild_on_errors
 
+    @property
+    def window_state(self) -> str:
+        cap = self.cap
+        if cap is None:
+            return "ok"
+        raw = getattr(cap, "window_state", "ok")
+        return raw if isinstance(raw, str) else "ok"
+
+    @property
+    def window_status_message(self) -> str:
+        cap = self.cap
+        if cap is None:
+            return ""
+        raw = getattr(cap, "window_status_message", "")
+        return raw if isinstance(raw, str) else ""
+
     def _open(self) -> None:
         try:
-            self.cap = CaptureManager(self._backend, self._monitor, self._region)
+            self.cap = CaptureManager(
+                self._backend,
+                self._monitor,
+                self._region,
+                window_hwnd=self._window_hwnd,
+            )
         except Exception as exc:
             get_logger().error("%s采集器初始化失败: %s", self._tag(), exc)
             self.cap = None
@@ -386,8 +411,15 @@ class CaptureSource:
         backend: str,
         monitor: int,
         region: MonitorRect | None,
+        window_hwnd: int | None = None,
     ) -> bool:
-        self._backend, self._monitor, self._region = backend, int(monitor), region
+        norm_hwnd = window_hwnd if (window_hwnd is not None and int(window_hwnd) > 0) else None
+        self._backend, self._monitor, self._region, self._window_hwnd = (
+            backend,
+            int(monitor),
+            region,
+            norm_hwnd,
+        )
         if self.cap is None:
             self._errors += 1
             self._warn_throttled(
@@ -400,7 +432,14 @@ class CaptureSource:
             time.sleep(self._sleep_on_error)
             return self.working()
         try:
-            self.cap.set_params(backend, self._monitor, region)
+            if norm_hwnd is not None:
+                self.cap.set_params(backend, self._monitor, region, window_hwnd=norm_hwnd)
+            else:
+                try:
+                    self.cap.set_params(backend, self._monitor, region, window_hwnd=None)
+                except TypeError:
+                    # 兼容单测中仅接收 3 个参数的自定义采集替身
+                    self.cap.set_params(backend, self._monitor, region)
             return True
         except Exception as exc:
             self._errors += 1
@@ -448,6 +487,13 @@ class CaptureSource:
             return None
         if bgr is None:
             self._errors = 0
+            if self.window_state in ("minimized", "offscreen", "closed", "invalid"):
+                # 窗口最小化、离屏或关闭属于预期暂停/终止态，不应误触发死后端重建
+                self._nones = 0
+                self._none_since = None
+                self._none_warned = False
+                time.sleep(self._sleep_on_none)
+                return None
             self._nones += 1
             now = time.monotonic()
             if self._none_since is None:

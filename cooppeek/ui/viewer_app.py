@@ -32,6 +32,8 @@ from cooppeek.ui.dialogs import (
     LoginDialog,
     QuickJoinDialog,
     ShareInviteToast,
+    SharePickerDialog,
+    ShareSelection,
 )
 from cooppeek.ui.overlay import OverlayWindow
 from cooppeek.ui.share_controller import AsyncShareController, ShareInviteManager
@@ -118,6 +120,7 @@ class ViewerApp(QObject):
         self._shutting_down = False
         self._quitting = False
         self._tray_notice_shown = False
+        self._last_share_window_status = ""
         self._tray: QSystemTrayIcon | None = None
         self._tray_menu: QMenu | None = None
         self._act_toggle_panel: QAction | None = None
@@ -493,6 +496,8 @@ class ViewerApp(QObject):
 
         def _work() -> None:
             crashes: list[tuple[Channel, str]] = []
+            active_status = ""
+            active_ch = self.controller.active_channel
             for ch in channels:
                 err: str | None = None
                 try:
@@ -501,18 +506,34 @@ class ViewerApp(QObject):
                     err = str(exc)
                 if isinstance(err, str) and err:
                     crashes.append((ch, err))
-            self._safe_emit(self.sig_share_health_result, crashes)
+                elif ch is active_ch and hasattr(ch, "share_status_message"):
+                    try:
+                        msg = ch.share_status_message()
+                        if isinstance(msg, str) and msg:
+                            active_status = msg
+                    except Exception:
+                        pass
+            self._safe_emit(self.sig_share_health_result, (crashes, active_status))
 
         if not self._submit_io(_work):
             with self._io_lock:
                 self._in_flight_actions.discard("share_health")
 
-    def _on_share_health_result(self, crashes_obj: object) -> None:
+    def _on_share_health_result(self, payload: object) -> None:
         with self._io_lock:
             self._in_flight_actions.discard("share_health")
-        if self._shutting_down or not isinstance(crashes_obj, list):
+        if self._shutting_down:
+            return
+        active_status = ""
+        crashes_obj: object = payload
+        if isinstance(payload, tuple) and len(payload) == 2:
+            crashes_obj, raw_status = payload
+            if isinstance(raw_status, str):
+                active_status = raw_status
+        if not isinstance(crashes_obj, list):
             return
         active = self.controller.active_channel
+        had_active_crash = False
         for item in crashes_obj:
             if not isinstance(item, tuple) or len(item) != 2:
                 continue
@@ -520,13 +541,28 @@ class ViewerApp(QObject):
             if not isinstance(err_obj, str) or not err_obj:
                 continue
             if active is ch_obj:
+                had_active_crash = True
+                self._last_share_window_status = ""
                 self.panel.set_share_state(False, pending=False)
-                self.panel.set_status("本机屏幕共享已停止：%s" % err_obj, error=True)
+                if "窗口已关闭" in err_obj or "窗口句柄无效" in err_obj:
+                    self.panel.set_status(
+                        "本机屏幕共享已停止：%s（可点击「共享我的屏幕」重新选择源）" % err_obj,
+                        error=True,
+                    )
+                else:
+                    self.panel.set_status("本机屏幕共享已停止：%s" % err_obj, error=True)
             else:
                 ch_name = str(getattr(ch_obj, "name", "") or "后台频道")
                 self.panel.set_status(
                     "频道「%s」屏幕共享已停止：%s" % (ch_name, err_obj), error=True
                 )
+        if not had_active_crash and active_status != self._last_share_window_status:
+            prev_status = self._last_share_window_status
+            self._last_share_window_status = active_status
+            if active_status:
+                self.panel.set_status(active_status)
+            elif prev_status and active is not None and active.share_enabled and active.share_alive:
+                self.panel.set_status("共享窗口已恢复，画面继续上传")
 
     def _enqueue_source_request(
         self,
@@ -646,14 +682,31 @@ class ViewerApp(QObject):
         else:
             self.panel.set_share_state(active.snapshot().sharing, pending=False)
 
+    def _open_share_picker(self, *, title_suffix: str = "") -> ShareSelection | None:
+        """弹出统一共享源选择器；用户取消时返回 None，绝不提前上传任何画面。"""
+        dlg = SharePickerDialog(
+            initial_settings=self.controller.share_settings,
+            title_suffix=title_suffix,
+            parent=self.panel if self.panel.isVisible() else None,
+        )
+        if dlg.exec() == SharePickerDialog.DialogCode.Accepted and dlg.result_selection is not None:
+            return dlg.result_selection
+        return None
+
     def _dispatch_set_share(
         self,
         ch: Channel,
         enabled: bool,
         *,
         requester: str = "",
+        share_config: dict[str, Any] | None = None,
     ) -> None:
-        req_id = self._share_controller.request_share(ch, enabled, requester=requester)
+        req_id = self._share_controller.request_share(
+            ch,
+            enabled,
+            requester=requester,
+            share_config=share_config,
+        )
         if req_id is None:
             return
         with self._io_lock:
@@ -979,7 +1032,12 @@ class ViewerApp(QObject):
         self._invite_manager.push_invite(ch, requester)
 
     def _on_invite_accepted(self, ch: Channel, requester: str) -> None:
-        self._dispatch_set_share(ch, True, requester=requester)
+        selection = self._open_share_picker(title_suffix="应 %s 邀请" % requester)
+        if selection is None:
+            self.panel.set_status("已取消响应 %s 的共享邀请" % requester)
+            return
+        cfg_dict = self.controller.set_share_settings(selection.to_config_dict())
+        self._dispatch_set_share(ch, True, requester=requester, share_config=cfg_dict)
 
     def _on_invite_declined(self, _ch: Channel, requester: str) -> None:
         self.panel.set_status("已婉拒 %s 的共享请求" % requester)
@@ -1119,7 +1177,19 @@ class ViewerApp(QObject):
         active = self.controller.active_channel
         if active is None:
             return
-        self._dispatch_set_share(active, enabled)
+        if not enabled:
+            self._last_share_window_status = ""
+            self._dispatch_set_share(active, False)
+            return
+        if self._share_controller.is_in_flight(active):
+            return
+        selection = self._open_share_picker(title_suffix=active.name)
+        if selection is None:
+            self._sync_active_share_state()
+            self.panel.set_status("已取消屏幕共享")
+            return
+        cfg_dict = self.controller.set_share_settings(selection.to_config_dict())
+        self._dispatch_set_share(active, True, share_config=cfg_dict)
 
     def _on_width_changed(self, width: int) -> None:
         screen = QGuiApplication.primaryScreen()

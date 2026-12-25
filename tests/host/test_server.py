@@ -2,6 +2,7 @@
 """共享端 TCP 服务、v3.0 挑战-应答认证、多源路由与 ABR 测试。"""
 
 import copy
+import json
 import os
 import socket
 import struct
@@ -20,6 +21,7 @@ from cooppeek.core.constants import (
     MSG_CTRL,
     MSG_VIDEO,
     PROTOCOL_VERSION,
+    ROOM_MEMBER_NAME_MAX,
     VIDEO_FLAG_KEY,
 )
 from cooppeek.host.client import FEEDBACK_MIN_INTERVAL_S, ClientInfo, client_sender_loop
@@ -966,6 +968,205 @@ class TestServerAuthAndRouting(unittest.TestCase):
             invites = [m for m in sent2 if m.get("action") == Act.SHARE_INVITE.value]
             self.assertEqual(len(invites), 1)
             self.assertEqual(invites[0]["from"], "alice")
+
+    def test_ping_sanitizes_invalid_timestamps_and_throttles_flood(self) -> None:
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["host"]["auth"]["enabled"] = False
+        rt = HostRuntime(cfg, accounts=None)
+        self.addCleanup(rt.shutdown)
+
+        s1, c1 = socket.socketpair()
+        self.addCleanup(s1.close)
+        self.addCleanup(c1.close)
+        info = ClientInfo(("127.0.0.1", 5111), username="alice")
+        sent: list[dict] = []
+        clock = [5000.0]
+
+        with (
+            patch.object(info, "send_ctrl", side_effect=lambda _s, o, **_kw: sent.append(o)),
+            patch("cooppeek.host.client.time.monotonic", side_effect=lambda: clock[0]),
+        ):
+            # 1) 合法正整数时间戳原样回显
+            valid_ts = time.time_ns()
+            _dispatch_ctrl(s1, info, rt, {"action": Act.PING.value, "t": valid_ts}, info.addr, {})
+            self.assertEqual(sent[-1], {"action": Act.PONG.value, "t": valid_ts})
+
+            # 2) 非法类型（bool/超长 str/大 list/dict/越界负数或超 64 位整数）统一回退为 0
+            bad_values: list[object] = [
+                True,
+                False,
+                "A" * 65536,
+                [0] * 20000,
+                {"k": "v" * 1024},
+                -1,
+                1 << 63,
+                1.5,
+            ]
+            for idx, bad in enumerate(bad_values):
+                clock[0] += 1.0
+                _dispatch_ctrl(s1, info, rt, {"action": Act.PING.value, "t": bad}, info.addr, {})
+                with self.subTest(idx=idx, bad_type=type(bad).__name__):
+                    self.assertEqual(sent[-1], {"action": Act.PONG.value, "t": 0})
+                    self.assertIs(type(sent[-1]["t"]), int)
+
+            # 3) 同一时刻连续洪泛 30 条 PING，仅突发上限（5 条）获得 PONG，其余静默丢弃
+            sent.clear()
+            clock[0] += 10.0
+            for idx in range(30):
+                _dispatch_ctrl(
+                    s1, info, rt, {"action": Act.PING.value, "t": idx + 1}, info.addr, {}
+                )
+            self.assertEqual(len(sent), 5)
+            self.assertEqual([m["t"] for m in sent], [1, 2, 3, 4, 5])
+
+            # 经过 0.5 秒补回 1 个令牌后恢复响应
+            clock[0] += 0.5
+            _dispatch_ctrl(s1, info, rt, {"action": Act.PING.value, "t": 999}, info.addr, {})
+            self.assertEqual(len(sent), 6)
+            self.assertEqual(sent[-1], {"action": Act.PONG.value, "t": 999})
+
+    def test_watch_reject_bounds_source_and_rate_limits_throttled_flood(self) -> None:
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["host"]["auth"]["enabled"] = False
+        rt = HostRuntime(cfg, accounts=None)
+        self.addCleanup(rt.shutdown)
+
+        s1, c1 = socket.socketpair()
+        self.addCleanup(s1.close)
+        self.addCleanup(c1.close)
+        info = ClientInfo(("127.0.0.1", 5112), username="alice")
+        info.share_id = "peer:1"
+        sent: list[dict] = []
+        clock = [6000.0]
+
+        with (
+            patch.object(info, "send_ctrl", side_effect=lambda _s, o, **_kw: sent.append(o)),
+            patch("cooppeek.host.client.time.monotonic", side_effect=lambda: clock[0]),
+        ):
+            # 1) 正常短 source 在 invalid / self / throttled 路径保留原字符串以支持客户端回滚
+            _dispatch_ctrl(
+                s1, info, rt, {"action": Act.WATCH.value, "source": "peer:999"}, info.addr, {}
+            )
+            self.assertEqual(
+                sent[-1],
+                {"action": Act.WATCH_REJECT.value, "source": "peer:999", "reason": "invalid"},
+            )
+            _dispatch_ctrl(
+                s1, info, rt, {"action": Act.WATCH.value, "source": "peer:1"}, info.addr, {}
+            )
+            self.assertEqual(
+                sent[-1],
+                {"action": Act.WATCH_REJECT.value, "source": "peer:1", "reason": "self"},
+            )
+            # 超长字符串（> ROOM_MEMBER_NAME_MAX）在 invalid 路径置为 None，绝不原样回显
+            _dispatch_ctrl(
+                s1,
+                info,
+                rt,
+                {"action": Act.WATCH.value, "source": "B" * (ROOM_MEMBER_NAME_MAX + 1)},
+                info.addr,
+                {},
+            )
+            self.assertEqual(
+                sent[-1],
+                {"action": Act.WATCH_REJECT.value, "source": None, "reason": "invalid"},
+            )
+
+            # 2) 第 4 次起进入 throttled 路径：dict 与超长字符串均置为 None，且被限流回包本身受令牌桶约束
+            sent.clear()
+            _dispatch_ctrl(
+                s1,
+                info,
+                rt,
+                {"action": Act.WATCH.value, "source": {"k": "C" * 65536}},
+                info.addr,
+                {},
+            )
+            _dispatch_ctrl(
+                s1,
+                info,
+                rt,
+                {"action": Act.WATCH.value, "source": "D" * 65536},
+                info.addr,
+                {},
+            )
+            # 继续连续洪泛 20 条 throttled WATCH，不应再产生额外 WATCH_REJECT 回包
+            for _ in range(20):
+                _dispatch_ctrl(
+                    s1,
+                    info,
+                    rt,
+                    {"action": Act.WATCH.value, "source": "peer:999"},
+                    info.addr,
+                    {},
+                )
+            self.assertEqual(len(sent), 2)
+            self.assertEqual(
+                sent,
+                [
+                    {"action": Act.WATCH_REJECT.value, "source": None, "reason": "throttled"},
+                    {"action": Act.WATCH_REJECT.value, "source": None, "reason": "throttled"},
+                ],
+            )
+
+            # 经过 2.0 秒补回 1 个回包令牌后，合法短 source 的 throttled 回包恢复并保留短 source
+            clock[0] += 2.0
+            _dispatch_ctrl(
+                s1, info, rt, {"action": Act.WATCH.value, "source": "peer:42"}, info.addr, {}
+            )
+            self.assertEqual(len(sent), 3)
+            self.assertEqual(
+                sent[-1],
+                {"action": Act.WATCH_REJECT.value, "source": "peer:42", "reason": "throttled"},
+            )
+
+    def test_authenticated_tcp_ping_and_watch_oversized_payloads_not_reflected(self) -> None:
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["host"]["auth"]["enabled"] = False
+        rt = HostRuntime(cfg, accounts=None)
+        self.addCleanup(rt.shutdown)
+
+        cli, th = self._start_single_handler(rt, ("127.0.0.1", 46001))
+        client_handshake(cli)
+        send_msg(cli, {"action": Act.PROBE.value, "proto": list(PROTOCOL_VERSION)})
+        auth_res = recv_msg(cli, deadline=time.monotonic() + 3.0)
+        self.assertTrue(auth_res.get("ok"), auth_res)
+        # 消费认证后推送的首条 ROOM_STATE
+        rs = recv_msg(cli, deadline=time.monotonic() + 3.0)
+        self.assertEqual(rs.get("action"), Act.ROOM_STATE.value)
+
+        def _send_compact_ctrl(sock: socket.socket, obj: dict[str, object]) -> None:
+            raw = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+            sock.sendall(struct.pack(">BI", MSG_CTRL, len(raw)) + raw)
+
+        # 1) PING 带 60000 字节字符串和 20000 元素列表（均在 MAX_CTRL_PAYLOAD 内）不得回显
+        _send_compact_ctrl(cli, {"action": Act.PING.value, "t": "A" * 60000})
+        pong1 = recv_msg(cli, deadline=time.monotonic() + 3.0)
+        self.assertEqual(pong1, {"action": Act.PONG.value, "t": 0})
+
+        _send_compact_ctrl(cli, {"action": Act.PING.value, "t": [0] * 20000})
+        pong2 = recv_msg(cli, deadline=time.monotonic() + 3.0)
+        self.assertEqual(pong2, {"action": Act.PONG.value, "t": 0})
+
+        # 2) 连续 3 次 WATCH 带 60000 字节字符串 -> invalid 且 source 为 None
+        for _ in range(3):
+            _send_compact_ctrl(cli, {"action": Act.WATCH.value, "source": "B" * 60000})
+            rej = recv_msg(cli, deadline=time.monotonic() + 3.0)
+            self.assertEqual(
+                rej,
+                {"action": Act.WATCH_REJECT.value, "source": None, "reason": "invalid"},
+            )
+
+        # 3) 第 4 次 WATCH 进入 throttled 且带大 dict -> throttled 且 source 为 None
+        _send_compact_ctrl(cli, {"action": Act.WATCH.value, "source": {"k": "C" * 60000}})
+        rej_throttled = recv_msg(cli, deadline=time.monotonic() + 3.0)
+        self.assertEqual(
+            rej_throttled,
+            {"action": Act.WATCH_REJECT.value, "source": None, "reason": "throttled"},
+        )
+
+        cli.close()
+        th.join(timeout=2.0)
 
     def test_zero_copy_route_frame_only_delivers_to_matching_subscribers(self) -> None:
         cfg = copy.deepcopy(DEFAULT_CONFIG)

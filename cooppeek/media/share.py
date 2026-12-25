@@ -34,6 +34,7 @@ class ScreenShareSession:
         capture: Any = None,
         *,
         send_fn: Callable[[bytes], bool] | None = None,
+        share_config: dict[str, Any] | None = None,
     ) -> None:
         self._sock = sock
         self._tx = tx_lock
@@ -50,15 +51,54 @@ class ScreenShareSession:
         codec_cfg = cfg_section(host_cfg, "codec")
         perf_cfg = cfg_section(host_cfg, "perf")
         still_cfg = cfg_section(perf_cfg, "still")
+        viewer_cfg = cfg_section(cfg, "viewer")
+        viewer_share_cfg = cfg_section(viewer_cfg, "share") if "share" in viewer_cfg else {}
+        eff_share: dict[str, Any] = dict(viewer_share_cfg)
+        if isinstance(share_config, dict):
+            eff_share.update(share_config)
 
-        self._backend = str(capture_cfg.get("backend", "mss") or "mss")
-        self._monitor = safe_int(capture_cfg.get("monitor", 1), 1, 1)
-        self._region = normalize_region(capture_cfg.get("region"))
-        self._fps = safe_int(host_cfg.get("fps", 30), 30, 1, 240)
+        source_type = str(eff_share.get("source_type", "") or "").strip().lower()
+        raw_hwnd = eff_share.get("window_hwnd")
+        parsed_hwnd = safe_int(raw_hwnd, 0, 0, warn=False) if raw_hwnd is not None else 0
+        self._window_hwnd: int | None = (
+            parsed_hwnd
+            if (source_type == "window" or (not source_type and parsed_hwnd > 0))
+            and parsed_hwnd > 0
+            else None
+        )
+        self._window_title = str(eff_share.get("window_title", "") or "")
+
+        if "backend" in eff_share:
+            self._backend = str(eff_share.get("backend", "mss") or "mss")
+        else:
+            self._backend = str(capture_cfg.get("backend", "mss") or "mss")
+        if "monitor" in eff_share:
+            self._monitor = safe_int(eff_share.get("monitor", 1), 1, 0)
+        else:
+            self._monitor = safe_int(capture_cfg.get("monitor", 1), 1, 1)
+        self._region = (
+            None
+            if self._window_hwnd is not None
+            else (
+                normalize_region(eff_share.get("region"))
+                if "region" in eff_share
+                else normalize_region(capture_cfg.get("region"))
+            )
+        )
+        if "fps" in eff_share:
+            self._fps = safe_int(eff_share.get("fps", 30), 30, 1, 240)
+        else:
+            self._fps = safe_int(host_cfg.get("fps", 30), 30, 1, 240)
         self._quality = safe_int(host_cfg.get("jpeg_quality", 80), 80, 1, 100)
-        self._target_width = safe_int(codec_cfg.get("target_width", 854) or 0, 854, 0)
+        if "target_width" in eff_share:
+            self._target_width = safe_int(eff_share.get("target_width", 1280) or 0, 1280, 0)
+        else:
+            self._target_width = safe_int(codec_cfg.get("target_width", 854) or 0, 854, 0)
         self._encoder_sel = str(codec_cfg.get("encoder", "auto") or "auto")
-        self._bitrate = safe_int(codec_cfg.get("bitrate_kbps", 2500), 2500, 64) * 1000
+        if "bitrate_kbps" in eff_share:
+            self._bitrate = safe_int(eff_share.get("bitrate_kbps", 2500), 2500, 64) * 1000
+        else:
+            self._bitrate = safe_int(codec_cfg.get("bitrate_kbps", 2500), 2500, 64) * 1000
         self._cfg_bitrate = self._bitrate
         self._min_bitrate = min(
             self._cfg_bitrate,
@@ -93,6 +133,8 @@ class ScreenShareSession:
         self._thread: threading.Thread | None = None
         self._seq = SeqCounter()
         self.exit_reason: str | None = None
+        self.window_state: str = "ok"
+        self.status_message: str = ""
 
     def start(self) -> ScreenShareSession:
         if self._thread is not None and self._thread.is_alive():
@@ -167,17 +209,22 @@ class ScreenShareSession:
 
     def _run(self) -> None:
         log = get_logger()
+        src_kwargs: dict[str, Any] = {
+            "capture": self._cap,
+            "owned": self._cap_owned,
+            "name": self._name,
+            "none_rebuild_s": 5.0,
+            "none_rebuild_requires_dead": True,
+            "none_warn_s": 30.0,
+            "sleep_on_none": min(0.01, 1.0 / self._fps),
+        }
+        if self._window_hwnd is not None:
+            src_kwargs["window_hwnd"] = self._window_hwnd
         src = CaptureSource(
             self._backend,
             self._monitor,
             self._region,
-            capture=self._cap,
-            owned=self._cap_owned,
-            name=self._name,
-            none_rebuild_s=5.0,
-            none_rebuild_requires_dead=True,
-            none_warn_s=30.0,
-            sleep_on_none=min(0.01, 1.0 / self._fps),
+            **src_kwargs,
         )
         self._src = src
         if not src.working():
@@ -209,6 +256,18 @@ class ScreenShareSession:
                 ts_us = time.time_ns() // 1000
                 key_wanted = self._key_evt.is_set()
                 bgr = src.grab()
+                win_state = src.window_state
+                self.window_state = win_state
+                if win_state in ("closed", "invalid"):
+                    reason = src.window_status_message or "共享的窗口已关闭，请重新选择共享源"
+                    self.status_message = reason
+                    self.exit_reason = reason
+                    log.info("频道[%s] %s", self._name, reason)
+                    break
+                if win_state in ("minimized", "offscreen"):
+                    self.status_message = src.window_status_message
+                else:
+                    self.status_message = ""
                 if bgr is None:
                     if key_wanted and last_packed is not None:
                         if self._send_key_response(last_frame, last_packed, last_is_video):

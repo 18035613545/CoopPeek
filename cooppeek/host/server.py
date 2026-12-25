@@ -29,6 +29,7 @@ from cooppeek.core.constants import (
     MSG_FRAME,
     MSG_VIDEO,
     PROTOCOL_VERSION,
+    ROOM_MEMBER_NAME_MAX,
     VIDEO_FLAG_KEY,
 )
 from cooppeek.core.logging import get_logger
@@ -82,6 +83,23 @@ _PEER_KEY_COOLDOWN_S = 1.0
 _LOCAL_KEY_COOLDOWN_S = 0.5
 _SHARE_REQ_COOLDOWN_S = 10.0
 _ABR_EGRESS_WINDOW_S = 3.0
+_PING_TS_MAX = (1 << 63) - 1
+
+
+def _sanitize_ping_ts(raw: Any) -> int:
+    """校验 PING 时间戳为有界正整数（排除 bool/str/容器等），非法值统一回退为 0。"""
+    if type(raw) is int and 0 <= raw <= _PING_TS_MAX:
+        return raw
+    return 0
+
+
+def _sanitize_watch_source(raw: Any) -> str | None:
+    """校验并限制 WATCH source 字段，避免在 WATCH_REJECT 中回显超长或非字符串负载。"""
+    if raw is None or raw == "":
+        return "local"
+    if isinstance(raw, str) and len(raw) <= ROOM_MEMBER_NAME_MAX:
+        return raw
+    return None
 
 
 def _sanitize_username(raw: str | None) -> str | None:
@@ -753,7 +771,10 @@ def _dispatch_ctrl(
         return None
     action = msg.get("action")
     if action == Act.PING:
-        if not _reply_ctrl(sock, info, {"action": Act.PONG.value, "t": msg.get("t", 0)}, addr):
+        if not info.allow_ping():
+            return None
+        pong_ts = _sanitize_ping_ts(msg.get("t", 0))
+        if not _reply_ctrl(sock, info, {"action": Act.PONG.value, "t": pong_ts}, addr):
             return "控制消息写入失败"
         return None
     if action == Act.CAP_PROBE:
@@ -766,21 +787,23 @@ def _dispatch_ctrl(
             return "控制消息写入失败"
         return None
     if action == Act.WATCH:
+        src = _sanitize_watch_source(msg.get("source"))
         if not info.allow_ctrl_broadcast():
+            if not info.allow_watch_reject():
+                return None
             if not _reply_ctrl(
                 sock,
                 info,
                 {
                     "action": Act.WATCH_REJECT.value,
-                    "source": msg.get("source"),
+                    "source": src,
                     "reason": "throttled",
                 },
                 addr,
             ):
                 return "控制消息写入失败"
             return None
-        src = msg.get("source") or "local"
-        if not isinstance(src, str):
+        if src is None:
             if not _reply_ctrl(
                 sock,
                 info,
@@ -1668,6 +1691,7 @@ def _capture_loop(runtime: HostRuntime, params: PipelineParams) -> None:
         backend = runtime.slot["backend"]
         monitor = runtime.slot["monitor"]
         region = runtime.slot["region"]
+        window_hwnd = runtime.slot.get("window_hwnd")
     src: CaptureSource = (
         runtime.capture_factory(backend, monitor, region)
         if runtime.capture_factory is not None
@@ -1675,6 +1699,7 @@ def _capture_loop(runtime: HostRuntime, params: PipelineParams) -> None:
             backend,
             monitor,
             region,
+            window_hwnd=window_hwnd,
             none_rebuild_s=5.0,
             none_rebuild_requires_dead=True,
             none_warn_s=30.0,
@@ -1719,13 +1744,27 @@ def _capture_loop(runtime: HostRuntime, params: PipelineParams) -> None:
                 backend = runtime.slot["backend"]
                 monitor = runtime.slot["monitor"]
                 region = runtime.slot["region"]
+                window_hwnd = runtime.slot.get("window_hwnd")
                 fps_now = safe_int(runtime.slot["fps"], params.base_fps, 1, 240, warn=False)
-            if not src.set_params(backend, monitor, region):
-                continue
+            if window_hwnd is not None:
+                if not src.set_params(backend, monitor, region, window_hwnd=window_hwnd):
+                    continue
+            else:
+                try:
+                    ok_params = src.set_params(backend, monitor, region, window_hwnd=None)
+                except TypeError:
+                    ok_params = src.set_params(backend, monitor, region)
+                if not ok_params:
+                    continue
             frame_interval = 1.0 / fps_now
             frame_start = time.perf_counter()
             ts_us = time.time_ns() // 1000
             bgr = src.grab()
+            win_state = getattr(src, "window_state", "ok")
+            win_msg = getattr(src, "window_status_message", "")
+            with runtime.stats_lock:
+                runtime.stats["capture_window_state"] = win_state
+                runtime.stats["capture_status"] = win_msg
             if bgr is None:
                 continue
             if params.still_enabled and not gate.check(bgr):
