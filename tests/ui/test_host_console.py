@@ -5,9 +5,12 @@ from __future__ import annotations
 
 import copy
 import socket
+import tempfile
+import threading
 import time
 import unittest
 from collections.abc import Callable
+from pathlib import Path
 from unittest.mock import patch
 
 from PySide6.QtCore import Qt
@@ -231,6 +234,102 @@ class TestHostConsoleLanAndFrp(unittest.TestCase):
             self.assertTrue(_pump_until(lambda: win._pending_config_saves == 0))
         self.assertEqual(rt.cfg["host"]["frp"]["token"], "")
         self.assertEqual(rt.cfg["host"]["frp"]["token_enc"], "")
+
+    def test_diag_export_disables_button_deduplicates_clicks_and_updates_status(self) -> None:
+        _, win = self._make_console()
+        started = threading.Event()
+        release = threading.Event()
+        worker_threads: list[int] = []
+
+        def _fake_zip(dest: str, **_kwargs: object) -> Path:
+            worker_threads.append(threading.get_ident())
+            started.set()
+            release.wait(timeout=2.0)
+            return Path(dest) / "cooppeek-diag-test.zip"
+
+        with tempfile.TemporaryDirectory() as td:
+            with (
+                patch(
+                    "cooppeek.ui.host_console.QFileDialog.getExistingDirectory",
+                    return_value=td,
+                ) as mock_dlg,
+                patch("cooppeek.ui.host_console.build_report_zip", side_effect=_fake_zip) as mock_z,
+            ):
+                win._on_export_diag()
+                self.assertTrue(started.wait(timeout=2.0))
+                self.assertTrue(win._diag_export_in_flight)
+                self.assertFalse(win._diag_btn.isEnabled())
+                self.assertIn("正在导出", win._status_lbl.text())
+
+                # 导出进行中再次触发应被忽略，不重复弹窗或提交任务
+                win._on_export_diag()
+                mock_dlg.assert_called_once()
+                mock_z.assert_called_once()
+
+                release.set()
+                self.assertTrue(_pump_until(lambda: not win._diag_export_in_flight))
+
+        self.assertTrue(win._diag_btn.isEnabled())
+        self.assertIn("cooppeek-diag-test.zip", win._status_lbl.text())
+        self.assertFalse(win._status_lbl.is_error())
+        self.assertEqual(len(worker_threads), 1)
+        self.assertNotEqual(worker_threads[0], threading.get_ident())
+
+    def test_diag_export_failure_copies_redacted_fallback_to_clipboard(self) -> None:
+        rt, win = self._make_console()
+        rt.cfg["host"]["frp"]["token"] = "SUPER_SECRET_UI_TOKEN_888"
+        cb = QGuiApplication.clipboard()
+        assert cb is not None
+        cb.setText("BEFORE")
+
+        with tempfile.TemporaryDirectory() as td:
+            with (
+                patch(
+                    "cooppeek.ui.host_console.QFileDialog.getExistingDirectory",
+                    return_value=td,
+                ),
+                patch(
+                    "cooppeek.ui.host_console.build_report_zip",
+                    side_effect=OSError("disk full"),
+                ),
+            ):
+                win._on_export_diag()
+                self.assertTrue(_pump_until(lambda: not win._diag_export_in_flight))
+
+        self.assertTrue(win._diag_btn.isEnabled())
+        self.assertTrue(win._status_lbl.is_error())
+        self.assertIn("disk full", win._status_lbl.text())
+        self.assertNotEqual(cb.text(), "BEFORE")
+        self.assertNotIn("SUPER_SECRET_UI_TOKEN_888", cb.text())
+        self.assertIn("在线客户端数: 0", cb.text())
+
+    def test_diag_export_closing_window_mid_export_is_safe(self) -> None:
+        _, win = self._make_console()
+        started = threading.Event()
+        release = threading.Event()
+        finished = threading.Event()
+
+        def _slow_zip(dest: str, **_kwargs: object) -> Path:
+            started.set()
+            release.wait(timeout=2.0)
+            finished.set()
+            return Path(dest) / "late.zip"
+
+        with tempfile.TemporaryDirectory() as td:
+            with (
+                patch(
+                    "cooppeek.ui.host_console.QFileDialog.getExistingDirectory",
+                    return_value=td,
+                ),
+                patch("cooppeek.ui.host_console.build_report_zip", side_effect=_slow_zip),
+            ):
+                win._on_export_diag()
+                self.assertTrue(started.wait(timeout=2.0))
+                win.close()
+                release.set()
+                self.assertTrue(finished.wait(timeout=2.0))
+                QApplication.processEvents()
+        self.assertTrue(win._shutting_down)
 
 
 if __name__ == "__main__":
