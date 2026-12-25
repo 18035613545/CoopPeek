@@ -37,6 +37,11 @@ AUTH_BASE_COOLDOWN_S = 15.0
 AUTH_MAX_COOLDOWN_S = 60.0
 AUTH_RATE_MAX_KEYS = 1024
 
+#: 单 IP 自助注册滑动窗口默认参数（允许 SakuraFrp 共享回环下小队成员集中注册，同时阻断洪泛建号）。
+REG_RATE_WINDOW_S = 60.0
+REG_RATE_MAX_ATTEMPTS = 10
+REG_RATE_MAX_KEYS = AUTH_RATE_MAX_KEYS
+
 
 def format_client_addr(addr: tuple[str, int] | str) -> str:
     """将 socket 地址格式化为易读文本，剥离 IPv4-mapped IPv6 前缀。"""
@@ -229,6 +234,88 @@ class AuthRateLimiter:
                             self._ip_buckets.pop(ip, None)
 
 
+class RegistrationRateLimiter:
+    """线程安全的单 IP 注册滑动窗口限流器。
+
+    同时计入成功与失败的 REG_PROOF 完成次数，防止 open 注册模式下单个来源快速灌满账户表；
+    默认阈值兼顾 SakuraFrp 共享回环地址下多队友同时建号的场景，并设 IP 键数上限防内存膨胀。
+    """
+
+    def __init__(
+        self,
+        *,
+        window_s: float = REG_RATE_WINDOW_S,
+        max_attempts: int = REG_RATE_MAX_ATTEMPTS,
+        max_keys: int = REG_RATE_MAX_KEYS,
+    ) -> None:
+        self.window_s = max(1.0, float(window_s))
+        self.max_attempts = max(1, int(max_attempts))
+        self.max_keys = max(1, int(max_keys))
+        self._lock = threading.Lock()
+        self._ip_attempts: dict[str, deque[float]] = {}
+
+    def _now(self, now: float | None) -> float:
+        return time.monotonic() if now is None else float(now)
+
+    def _prune_deque(self, attempts: deque[float], now: float) -> bool:
+        cutoff = now - self.window_s
+        while attempts and attempts[0] <= cutoff:
+            attempts.popleft()
+        return not attempts
+
+    def _prune_map(self, now: float) -> None:
+        stale = [
+            key for key, attempts in self._ip_attempts.items() if self._prune_deque(attempts, now)
+        ]
+        for key in stale:
+            self._ip_attempts.pop(key, None)
+
+    def retry_after(self, addr: Any, *, now: float | None = None) -> float:
+        """返回该 IP 下次允许注册前的剩余等待秒数（0.0 表示当前允许）。"""
+        cur = self._now(now)
+        ip = _client_ip(addr)
+        if ip is None:
+            return 0.0
+        with self._lock:
+            attempts = self._ip_attempts.get(ip)
+            if attempts is None:
+                return 0.0
+            if self._prune_deque(attempts, cur):
+                self._ip_attempts.pop(ip, None)
+                return 0.0
+            if len(attempts) >= self.max_attempts:
+                return max(0.0, (attempts[0] + self.window_s) - cur)
+            return 0.0
+
+    def is_blocked(self, addr: Any, *, now: float | None = None) -> bool:
+        """只读检查该 IP 在当前窗口内是否已达到注册上限。"""
+        return self.retry_after(addr, now=now) > 0.0
+
+    def try_acquire(self, addr: Any, *, now: float | None = None) -> bool:
+        """原子检查并记入一次注册尝试；超限时返回 False 且不继续追加计数。"""
+        cur = self._now(now)
+        ip = _client_ip(addr)
+        if ip is None:
+            return True
+        with self._lock:
+            attempts = self._ip_attempts.pop(ip, None)
+            if attempts is None:
+                if len(self._ip_attempts) >= self.max_keys:
+                    self._prune_map(cur)
+                    while len(self._ip_attempts) >= self.max_keys:
+                        oldest_key = next(iter(self._ip_attempts))
+                        self._ip_attempts.pop(oldest_key, None)
+                attempts = deque()
+            elif self._prune_deque(attempts, cur):
+                attempts = deque()
+            if len(attempts) >= self.max_attempts:
+                self._ip_attempts[ip] = attempts
+                return False
+            attempts.append(cur)
+            self._ip_attempts[ip] = attempts
+            return True
+
+
 class HostRuntime:
     """共享端核心状态容器，供无头服务与 PySide6 控制台共同操作。"""
 
@@ -336,6 +423,7 @@ class HostRuntime:
 
         self.accounts = accounts if accounts is not None else AccountStore()
         self.auth_limiter = AuthRateLimiter()
+        self.reg_limiter = RegistrationRateLimiter()
         self.frp = FrpManager(cfg)
         self._next_share_id = 0
         self._next_viewer_id = 0

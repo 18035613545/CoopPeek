@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from cooppeek.core.constants import DEFAULT_CONFIG, MSG_CTRL
 from cooppeek.host.client import ClientInfo, client_sender_loop
-from cooppeek.host.runtime import AuthRateLimiter, HostRuntime
+from cooppeek.host.runtime import AuthRateLimiter, HostRuntime, RegistrationRateLimiter
 from cooppeek.protocol import messages as protocol_messages
 from cooppeek.protocol.framing import RecvBuffer, recv_msg
 from cooppeek.protocol.messages import Act, parse_room_state
@@ -443,6 +443,35 @@ class TestAuthRateLimiter(unittest.TestCase):
             limiter.record_failure((f"198.51.100.{idx}", 50000), f"user_{idx}", now=400.0 + idx)
         self.assertLessEqual(len(limiter._user_buckets), 4)
         self.assertLessEqual(len(limiter._ip_buckets), 4)
+
+
+class TestRegistrationRateLimiter(unittest.TestCase):
+    def test_sliding_window_throttle_and_recovery(self) -> None:
+        limiter = RegistrationRateLimiter(window_s=60.0, max_attempts=3)
+        addr_v4 = ("127.0.0.1", 51000)
+        addr_v6 = ("::ffff:127.0.0.1", 51001)
+
+        self.assertTrue(limiter.try_acquire(addr_v4, now=100.0))
+        self.assertTrue(limiter.try_acquire(addr_v6, now=110.0))
+        self.assertFalse(limiter.is_blocked(addr_v4, now=115.0))
+        self.assertTrue(limiter.try_acquire(addr_v4, now=120.0))
+
+        # 达到窗口上限后，IPv4 与 IPv4-mapped IPv6 均被限流
+        self.assertTrue(limiter.is_blocked(addr_v4, now=120.5))
+        self.assertTrue(limiter.is_blocked(addr_v6, now=120.5))
+        self.assertFalse(limiter.try_acquire(addr_v6, now=121.0))
+        self.assertAlmostEqual(limiter.retry_after(addr_v4, now=121.0), 39.0)
+
+        # 最早一次记录（100.0）滑出 60s 窗口后恢复允许
+        self.assertFalse(limiter.is_blocked(addr_v4, now=160.1))
+        self.assertTrue(limiter.try_acquire(addr_v4, now=160.1))
+        self.assertTrue(limiter.is_blocked(addr_v4, now=160.2))
+
+    def test_memory_is_bounded_under_ip_flood(self) -> None:
+        limiter = RegistrationRateLimiter(window_s=60.0, max_attempts=3, max_keys=4)
+        for idx in range(20):
+            self.assertTrue(limiter.try_acquire((f"198.51.100.{idx}", 50000), now=200.0 + idx))
+        self.assertLessEqual(len(limiter._ip_attempts), 4)
 
 
 if __name__ == "__main__":

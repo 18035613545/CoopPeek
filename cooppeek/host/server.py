@@ -77,6 +77,7 @@ from cooppeek.protocol.tls import (
 _LOOPBACK_ALIASES = frozenset({"127.0.0.1", "localhost", "::1"})
 _AUTH_MSG_TIMEOUT_S = 15.0
 _AUTH_RATE_LIMIT_MSG = "登录尝试过于频繁，请稍后再试"
+_REG_RATE_LIMIT_MSG = "注册尝试过于频繁，请稍后再试"
 _PEER_KEY_COOLDOWN_S = 1.0
 _LOCAL_KEY_COOLDOWN_S = 0.5
 _SHARE_REQ_COOLDOWN_S = 10.0
@@ -275,10 +276,23 @@ def _auth_required_phase(
                     except OSError:
                         pass
                     continue
-            elif runtime.auth_limiter.is_blocked(addr, user):
-                log.warning("客户端 %s 登录用户 %s 触发频率限制，拒绝下发挑战", addr, user)
+            if runtime.auth_limiter.is_blocked(addr, user):
+                rate_msg = _REG_RATE_LIMIT_MSG if mode == "register" else _AUTH_RATE_LIMIT_MSG
+                log.warning(
+                    "客户端 %s %s用户 %s 触发频率限制，拒绝下发挑战",
+                    addr,
+                    "注册" if mode == "register" else "登录",
+                    user,
+                )
                 try:
-                    send_msg(sock, auth_result_body(False, _AUTH_RATE_LIMIT_MSG))
+                    send_msg(sock, auth_result_body(False, rate_msg))
+                except OSError:
+                    pass
+                return False, None
+            if mode == "register" and runtime.reg_limiter.is_blocked(addr):
+                log.warning("客户端 %s 注册频率超限，拒绝下发注册挑战", addr)
+                try:
+                    send_msg(sock, auth_result_body(False, _REG_RATE_LIMIT_MSG))
                 except OSError:
                     pass
                 return False, None
@@ -366,12 +380,28 @@ def _auth_required_phase(
             dk_hex = msg.get("dk")
             raw_proof = msg.get("proof")
             nonce, pending_nonce = pending_nonce, None
+            target_user = user or pending_user
+            if runtime.auth_limiter.is_blocked(addr, target_user):
+                log.warning("客户端 %s 注册用户 %s 触发频率限制，拒绝提交注册", addr, target_user)
+                try:
+                    send_msg(sock, auth_result_body(False, _REG_RATE_LIMIT_MSG))
+                except OSError:
+                    pass
+                return False, None
+            if not runtime.reg_limiter.try_acquire(addr):
+                log.warning("客户端 %s 单 IP 注册频率超限，拒绝提交注册", addr)
+                try:
+                    send_msg(sock, auth_result_body(False, _REG_RATE_LIMIT_MSG))
+                except OSError:
+                    pass
+                return False, None
             if (
                 user != pending_user
                 or not isinstance(salt_hex, str)
                 or not isinstance(dk_hex, str)
                 or not isinstance(raw_proof, str)
             ):
+                runtime.auth_limiter.record_failure(addr, pending_user)
                 try:
                     send_msg(sock, auth_result_body(False, "注册凭据格式非法"))
                 except OSError:
@@ -386,12 +416,18 @@ def _auth_required_phase(
                 expected = challenge_mac(bytes.fromhex(dk_hex), nonce, user)
                 import hmac
 
-                if not hmac.compare_digest(expected, proof):
-                    send_msg(sock, auth_result_body(False, "注册挑战校验失败"))
-                    continue
+                matched = hmac.compare_digest(expected, proof)
             except Exception:
+                runtime.auth_limiter.record_failure(addr, user)
                 try:
                     send_msg(sock, auth_result_body(False, "注册凭据校验异常"))
+                except OSError:
+                    return False, None
+                continue
+            if not matched:
+                runtime.auth_limiter.record_failure(addr, user)
+                try:
+                    send_msg(sock, auth_result_body(False, "注册挑战校验失败"))
                 except OSError:
                     return False, None
                 continue
@@ -402,6 +438,8 @@ def _auth_required_phase(
                 dk_hex,
                 bootstrap=(policy == "bootstrap"),
             )
+            if not ok:
+                runtime.auth_limiter.record_failure(addr, user)
             try:
                 send_msg(sock, auth_result_body(ok, text))
             except OSError:
