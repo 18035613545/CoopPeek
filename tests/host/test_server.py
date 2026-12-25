@@ -28,6 +28,7 @@ from cooppeek.core.constants import (
 from cooppeek.host.client import FEEDBACK_MIN_INTERVAL_S, ClientInfo, client_sender_loop
 from cooppeek.host.runtime import HostRuntime
 from cooppeek.host.server import (
+    _LOCAL_KEY_COOLDOWN_S,
     _accept_loop,
     _auth_required_phase,
     _capture_loop,
@@ -39,6 +40,7 @@ from cooppeek.host.server import (
     _forward_feedback_to_peer,
     _fps_from_window,
     _perf_tick,
+    _request_local_keyframe,
     _send_auth_result,
     _send_loop,
     _worst_local_feedback,
@@ -58,6 +60,7 @@ from cooppeek.media.pipeline import EncodedFrame, FrameEncoder, PipelineParams
 from cooppeek.protocol.auth import AccountStore, b64d, b64e, challenge_mac, derive_dk
 from cooppeek.protocol.framing import (
     client_handshake,
+    pack_frame,
     pack_video,
     peek_video_header,
     recv_msg,
@@ -1330,6 +1333,176 @@ class TestServerAuthAndRouting(unittest.TestCase):
         for hi in healthy_infos:
             self.assertEqual(hi.watch_source, "local")
 
+    def test_route_frame_coalesces_local_drops_through_request_local_keyframe(self) -> None:
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["host"]["auth"]["required"] = False
+        rt = HostRuntime(cfg, accounts=None)
+        self.addCleanup(rt.shutdown)
+
+        slow_pairs = [socket.socketpair() for _ in range(3)]
+        healthy_pairs = [socket.socketpair() for _ in range(2)]
+        for s, c in slow_pairs + healthy_pairs:
+            self.addCleanup(s.close)
+            self.addCleanup(c.close)
+
+        slow_infos: list[ClientInfo] = []
+        healthy_infos: list[ClientInfo] = []
+        with rt.clients_lock:
+            for idx, (ss, _sc) in enumerate(slow_pairs):
+                si = ClientInfo(("127.0.0.1", 5300 + idx), username=f"slow-{idx}")
+                si.watch_source = "local"
+                si.sender_active = True
+                si.need_key = False
+                si.enqueue_frame(pack_video(b"stale", keyframe=False, seq=1))
+                rt.clients[ss] = si
+                slow_infos.append(si)
+            for idx, (hs, _hc) in enumerate(healthy_pairs):
+                hi = ClientInfo(("127.0.0.1", 5310 + idx), username=f"healthy-{idx}")
+                hi.watch_source = "local"
+                hi.sender_active = True
+                hi.need_key = False
+                rt.clients[hs] = hi
+                healthy_infos.append(hi)
+
+        rt.force_key = False
+        rt.raw_evt.clear()
+        clock = [100.0]
+
+        clients_lock_held_in_req: list[bool] = []
+        clients_lock_held_in_enqueue: list[bool] = []
+
+        def _spy_request_local_keyframe(runtime: HostRuntime) -> bool:
+            acquired = runtime.clients_lock.acquire(blocking=False)
+            if acquired:
+                runtime.clients_lock.release()
+            clients_lock_held_in_req.append(not acquired)
+            return _request_local_keyframe(runtime)
+
+        orig_enqueue = slow_infos[0].enqueue_frame
+
+        def _spy_enqueue(frame: bytes) -> bool:
+            acquired = rt.clients_lock.acquire(blocking=False)
+            if acquired:
+                rt.clients_lock.release()
+            clients_lock_held_in_enqueue.append(not acquired)
+            return orig_enqueue(frame)
+
+        with (
+            patch("cooppeek.host.server.time.monotonic", side_effect=lambda: clock[0]),
+            patch(
+                "cooppeek.host.server._request_local_keyframe",
+                side_effect=_spy_request_local_keyframe,
+            ) as mock_req_key,
+            patch.object(rt.raw_evt, "set", wraps=rt.raw_evt.set) as spy_raw_set,
+            patch.object(slow_infos[0], "enqueue_frame", side_effect=_spy_enqueue),
+        ):
+            # 1) 三个慢观众在同一广播轮次同时丢帧：须合并为单次 _request_local_keyframe 调用
+            delta1 = pack_video(b"delta-1", keyframe=False, seq=2)
+            delivered = route_frame(rt, "local", delta1, is_key=False)
+            self.assertEqual(delivered, 5)
+            self.assertEqual(mock_req_key.call_count, 1)
+            self.assertEqual(spy_raw_set.call_count, 1)
+            self.assertTrue(rt.force_key)
+            self.assertTrue(rt.raw_evt.is_set())
+            self.assertEqual(clients_lock_held_in_req, [False])
+            self.assertEqual(clients_lock_held_in_enqueue, [False])
+            for si in slow_infos:
+                self.assertTrue(si.need_key)
+            for hi in healthy_infos:
+                self.assertFalse(hi.need_key)
+                self.assertEqual(hi.send_queue.get_nowait(), delta1)
+
+            # 模拟编码线程消费掉本次 force_key
+            with rt.slot_lock:
+                rt.force_key = False
+            rt.raw_evt.clear()
+
+            # 2) 冷却期内后续非关键帧：已置 need_key 的慢观众应跳过投递
+            clock[0] += 0.2
+            delta2 = pack_video(b"delta-2", keyframe=False, seq=3)
+            delivered2 = route_frame(rt, "local", delta2, is_key=False)
+            self.assertEqual(delivered2, 2)
+            self.assertEqual(mock_req_key.call_count, 1)
+            self.assertEqual(spy_raw_set.call_count, 1)
+            self.assertFalse(rt.force_key)
+            for hi in healthy_infos:
+                self.assertEqual(hi.send_queue.get_nowait(), delta2)
+
+            # 3) 冷却期内又有新观众丢帧：走 _request_local_keyframe 但被 0.5s 冷却拦截，不唤醒编码器
+            clock[0] += 0.1
+            healthy_infos[0].enqueue_frame(pack_video(b"stale-h0", keyframe=False, seq=4))
+            delta3 = pack_video(b"delta-3", keyframe=False, seq=5)
+            delivered3 = route_frame(rt, "local", delta3, is_key=False)
+            self.assertEqual(delivered3, 2)
+            self.assertEqual(mock_req_key.call_count, 2)
+            self.assertEqual(spy_raw_set.call_count, 1)
+            self.assertFalse(rt.force_key)
+            self.assertFalse(rt.raw_evt.is_set())
+            self.assertTrue(healthy_infos[0].need_key)
+            self.assertFalse(healthy_infos[1].need_key)
+            self.assertEqual(healthy_infos[1].send_queue.get_nowait(), delta3)
+
+            # 4) 超过 _LOCAL_KEY_COOLDOWN_S 后再发生丢帧：允许再次请求关键帧
+            clock[0] += _LOCAL_KEY_COOLDOWN_S
+            healthy_infos[1].enqueue_frame(pack_video(b"stale-h1", keyframe=False, seq=6))
+            delta4 = pack_video(b"delta-4", keyframe=False, seq=7)
+            delivered4 = route_frame(rt, "local", delta4, is_key=False)
+            self.assertEqual(delivered4, 1)
+            self.assertEqual(mock_req_key.call_count, 3)
+            self.assertEqual(spy_raw_set.call_count, 2)
+            self.assertTrue(rt.force_key)
+            self.assertTrue(rt.raw_evt.is_set())
+            self.assertTrue(healthy_infos[1].need_key)
+
+            # 5) 关键帧到达后清除全部观众的 need_key，后续增量帧恢复投递
+            for info in slow_infos + healthy_infos:
+                while not info.send_queue.empty():
+                    info.send_queue.get_nowait()
+            key_pkt = pack_video(b"idr", keyframe=True, seq=8)
+            self.assertEqual(route_frame(rt, "local", key_pkt, is_key=True), 5)
+            for info in slow_infos + healthy_infos:
+                self.assertFalse(info.need_key)
+                self.assertEqual(info.send_queue.get_nowait(), key_pkt)
+            delta5 = pack_video(b"delta-5", keyframe=False, seq=9)
+            self.assertEqual(route_frame(rt, "local", delta5, is_key=False), 5)
+
+    def test_route_frame_local_drop_semantics_unchanged_for_jpeg_and_keyframe(self) -> None:
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["host"]["auth"]["required"] = False
+        rt = HostRuntime(cfg, accounts=None)
+        self.addCleanup(rt.shutdown)
+
+        s, c = socket.socketpair()
+        self.addCleanup(s.close)
+        self.addCleanup(c.close)
+
+        slow_info = ClientInfo(("127.0.0.1", 5320), username="slow-local")
+        slow_info.watch_source = "local"
+        slow_info.sender_active = True
+        slow_info.need_key = False
+        with rt.clients_lock:
+            rt.clients[s] = slow_info
+
+        rt.force_key = False
+        rt.raw_evt.clear()
+        with patch(
+            "cooppeek.host.server._request_local_keyframe", wraps=_request_local_keyframe
+        ) as mock_req_key:
+            slow_info.enqueue_frame(pack_frame(b"old-jpeg", 1))
+            jpeg_pkt = pack_frame(b"new-jpeg", 2)
+            self.assertEqual(route_frame(rt, "local", jpeg_pkt, is_jpeg=True), 1)
+            self.assertFalse(slow_info.need_key)
+            self.assertEqual(mock_req_key.call_count, 0)
+            self.assertFalse(rt.force_key)
+            self.assertFalse(rt.raw_evt.is_set())
+
+            key_pkt = pack_video(b"new-idr", keyframe=True, seq=3)
+            self.assertEqual(route_frame(rt, "local", key_pkt, is_key=True), 1)
+            self.assertFalse(slow_info.need_key)
+            self.assertEqual(mock_req_key.call_count, 0)
+            self.assertFalse(rt.force_key)
+            self.assertFalse(rt.raw_evt.is_set())
+
     def test_perf_tick_prefers_scale_down_when_decode_bound(self) -> None:
         cfg = copy.deepcopy(DEFAULT_CONFIG)
         cfg["host"]["auth"]["required"] = False
@@ -2599,7 +2772,8 @@ class TestServerInternalHelpers(unittest.TestCase):
             )
             self.assertEqual(info_viewer.latest_feedback(), (None, 0.0))
 
-            # 3) 观看队友流 -> 待机 -> 恢复：_demand_tick 应按需下发 SHARE_DEMAND(True/False)
+            # 3) 观看队友流 -> 待机：_dispatch_ctrl 即时同步按需共享状态（SHARE_DEMAND True/False），且 _demand_tick 幂等
+            sharer_sent.clear()
             _dispatch_ctrl(
                 s_viewer,
                 info_viewer,
@@ -2609,10 +2783,12 @@ class TestServerInternalHelpers(unittest.TestCase):
                 {},
             )
             self.assertEqual(info_viewer.watch_source, share_id)
+            self.assertIn({"action": Act.SHARE_DEMAND.value, "active": True}, sharer_sent)
             sharer_sent.clear()
             _demand_tick(rt)
-            self.assertIn({"action": Act.SHARE_DEMAND.value, "active": True}, sharer_sent)
+            self.assertEqual(sharer_sent, [])
 
+            sharer_sent.clear()
             _dispatch_ctrl(
                 s_viewer,
                 info_viewer,
@@ -2621,9 +2797,10 @@ class TestServerInternalHelpers(unittest.TestCase):
                 info_viewer.addr,
                 {},
             )
+            self.assertIn({"action": Act.SHARE_DEMAND.value, "active": False}, sharer_sent)
             sharer_sent.clear()
             _demand_tick(rt)
-            self.assertIn({"action": Act.SHARE_DEMAND.value, "active": False}, sharer_sent)
+            self.assertEqual(sharer_sent, [])
 
             # 4) 快速来回切频道（none <-> local）连续 8 轮（16 次 WATCH）不应触发节流 WATCH_REJECT
             viewer_sent.clear()
@@ -2649,6 +2826,324 @@ class TestServerInternalHelpers(unittest.TestCase):
                 self.assertEqual(info_viewer.watch_source, "none")
                 self.assertFalse(rt.local_demand_evt.is_set())
             self.assertEqual(viewer_sent, [])
+
+
+class TestPeerDemandSync(unittest.TestCase):
+    """验证队友按需共享状态在切源、断开与取消共享时的即时同步、顺序、并发安全与低延迟。"""
+
+    def _make_runtime(self) -> HostRuntime:
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["host"]["auth"]["enabled"] = False
+        rt = HostRuntime(cfg, accounts=None)
+        self.addCleanup(rt.shutdown)
+        return rt
+
+    def _add_client(
+        self,
+        rt: HostRuntime,
+        port: int,
+        username: str,
+        *,
+        watch_source: str = "local",
+        start_sender: bool = False,
+    ) -> tuple[socket.socket, socket.socket, ClientInfo]:
+        s_srv, s_cli = socket.socketpair()
+        self.addCleanup(s_srv.close)
+        self.addCleanup(s_cli.close)
+        s_cli.settimeout(2.0)
+        info = ClientInfo(("127.0.0.1", port), username=username)
+        info.viewer_id = f"viewer:{port}"
+        info.watch_source = watch_source
+        with rt.clients_lock:
+            rt.clients[s_srv] = info
+        if start_sender:
+            th = threading.Thread(
+                target=client_sender_loop,
+                args=(s_srv, info, rt),
+                name=f"test-sender-{username}",
+                daemon=True,
+            )
+            info.attach_sender_thread(th)
+            th.start()
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and not info.sender_active:
+                time.sleep(0.002)
+            self.assertTrue(info.sender_active)
+        return s_srv, s_cli, info
+
+    def _recv_until_actions(
+        self,
+        sock: socket.socket,
+        expected_actions: list[str],
+        *,
+        timeout: float = 1.0,
+    ) -> list[dict[str, object]]:
+        """持续读取控制消息直到按序收集完期望的 action（自动忽略夹杂的 ROOM_STATE）。"""
+        matched: list[dict[str, object]] = []
+        deadline = time.monotonic() + timeout
+        while len(matched) < len(expected_actions) and time.monotonic() < deadline:
+            msg = recv_msg(sock, deadline=deadline)
+            if msg.get("action") == Act.ROOM_STATE.value:
+                continue
+            matched.append(msg)
+        return matched
+
+    def test_watch_dispatches_share_demand_before_req_keyframe_and_tick_is_idempotent(
+        self,
+    ) -> None:
+        rt = self._make_runtime()
+        _sharer_srv, sharer_cli, sharer_info = self._add_client(rt, 6201, "sharer")
+        viewer_srv, _viewer_cli, viewer_info = self._add_client(rt, 6202, "viewer")
+
+        share_id = rt.register_sharer(sharer_info)
+        self.assertEqual(share_id, "peer:1")
+
+        # 初始无观众订阅：首次同步下发 SHARE_DEMAND(active=False)
+        self.assertEqual(rt.sync_peer_demand(), 1)
+        init_msgs = self._recv_until_actions(sharer_cli, [Act.SHARE_DEMAND.value])
+        self.assertEqual(init_msgs[0], {"action": Act.SHARE_DEMAND.value, "active": False})
+        self.assertEqual(rt.sync_peer_demand(), 0)
+
+        # 观众切到 peer:1：SHARE_DEMAND(active=True) 必须在 REQ_KEYFRAME 之前到达
+        err = _dispatch_ctrl(
+            viewer_srv,
+            viewer_info,
+            rt,
+            {"action": Act.WATCH.value, "source": share_id},
+            viewer_info.addr,
+            {},
+        )
+        self.assertIsNone(err)
+        wake_msgs = self._recv_until_actions(
+            sharer_cli, [Act.SHARE_DEMAND.value, Act.REQ_KEYFRAME.value]
+        )
+        self.assertEqual(len(wake_msgs), 2)
+        self.assertEqual(wake_msgs[0], {"action": Act.SHARE_DEMAND.value, "active": True})
+        self.assertEqual(wake_msgs[1]["action"], Act.REQ_KEYFRAME.value)
+
+        # _demand_tick 周期兜底保持幂等，不重复发送 SHARE_DEMAND
+        _demand_tick(rt)
+        sharer_cli.settimeout(0.05)
+        with self.assertRaises(TimeoutError):
+            recv_msg(sharer_cli, deadline=time.monotonic() + 0.05)
+        sharer_cli.settimeout(2.0)
+
+        # 最后一个观众切回 local：立即下发 SHARE_DEMAND(active=False)
+        err = _dispatch_ctrl(
+            viewer_srv,
+            viewer_info,
+            rt,
+            {"action": Act.WATCH.value, "source": "local"},
+            viewer_info.addr,
+            {},
+        )
+        self.assertIsNone(err)
+        pause_msgs = self._recv_until_actions(sharer_cli, [Act.SHARE_DEMAND.value])
+        self.assertEqual(pause_msgs[0], {"action": Act.SHARE_DEMAND.value, "active": False})
+
+        # 再次执行 _demand_tick 仍不重复发送
+        _demand_tick(rt)
+        sharer_cli.settimeout(0.05)
+        with self.assertRaises(TimeoutError):
+            recv_msg(sharer_cli, deadline=time.monotonic() + 0.05)
+
+    def test_drop_client_and_unregister_sharer_sync_peer_demand_immediately(self) -> None:
+        rt = self._make_runtime()
+        sharer1_srv, sharer1_cli, sharer1_info = self._add_client(rt, 6211, "sharer1")
+        _sharer2_srv, sharer2_cli, sharer2_info = self._add_client(rt, 6212, "sharer2")
+        viewer_srv, _viewer_cli, viewer_info = self._add_client(rt, 6213, "viewer")
+
+        sid1 = rt.register_sharer(sharer1_info)
+        sid2 = rt.register_sharer(sharer2_info)
+
+        # 1) 普通观众观看 peer:1，随后断开 -> peer:1 立即收到 SHARE_DEMAND(active=False)
+        _dispatch_ctrl(
+            viewer_srv,
+            viewer_info,
+            rt,
+            {"action": Act.WATCH.value, "source": sid1},
+            viewer_info.addr,
+            {},
+        )
+        msgs1 = self._recv_until_actions(
+            sharer1_cli, [Act.SHARE_DEMAND.value, Act.REQ_KEYFRAME.value]
+        )
+        self.assertEqual(msgs1[0], {"action": Act.SHARE_DEMAND.value, "active": True})
+        self.assertEqual(
+            self._recv_until_actions(sharer2_cli, [Act.SHARE_DEMAND.value])[0],
+            {"action": Act.SHARE_DEMAND.value, "active": False},
+        )
+
+        self.assertTrue(rt.drop_client(viewer_srv, "测试断开"))
+        self.assertEqual(
+            self._recv_until_actions(sharer1_cli, [Act.SHARE_DEMAND.value])[0],
+            {"action": Act.SHARE_DEMAND.value, "active": False},
+        )
+
+        # 2) sharer1 观看 peer:2，随后 sharer1 断开 -> peer:1 状态被清理且 peer:2 立即收到 active=False
+        _dispatch_ctrl(
+            sharer1_srv,
+            sharer1_info,
+            rt,
+            {"action": Act.WATCH.value, "source": sid2},
+            sharer1_info.addr,
+            {},
+        )
+        msgs2 = self._recv_until_actions(
+            sharer2_cli, [Act.SHARE_DEMAND.value, Act.REQ_KEYFRAME.value]
+        )
+        self.assertEqual(msgs2[0], {"action": Act.SHARE_DEMAND.value, "active": True})
+
+        self.assertTrue(rt.drop_client(sharer1_srv, "共享者断开"))
+        with rt._demand_lock:
+            self.assertNotIn(sid1, rt._demand_state)
+            self.assertIs(rt._demand_state.get(sid2), False)
+        self.assertEqual(
+            self._recv_until_actions(sharer2_cli, [Act.SHARE_DEMAND.value])[0],
+            {"action": Act.SHARE_DEMAND.value, "active": False},
+        )
+
+        # 3) sharer2 主动取消共享（Act.UNSHARE）-> _demand_state 清理且不再残留
+        self.assertTrue(rt.unregister_sharer(sharer2_info))
+        with rt._demand_lock:
+            self.assertNotIn(sid2, rt._demand_state)
+
+    def test_sync_peer_demand_drops_broken_sharer_on_oserror_without_blocking_others(self) -> None:
+        rt = self._make_runtime()
+        broken_srv, _broken_cli, broken_info = self._add_client(rt, 6221, "broken")
+        healthy_srv, healthy_cli, healthy_info = self._add_client(rt, 6222, "healthy")
+        _v1_srv, _v1_cli, _v1_info = self._add_client(rt, 6223, "v1", watch_source="peer:1")
+        _v2_srv, _v2_cli, _v2_info = self._add_client(rt, 6224, "v2", watch_source="peer:2")
+
+        sid1 = rt.register_sharer(broken_info)
+        sid2 = rt.register_sharer(healthy_info)
+        self.assertEqual((sid1, sid2), ("peer:1", "peer:2"))
+
+        with patch.object(broken_info, "send_ctrl", side_effect=OSError("broken pipe")):
+            sent = rt.sync_peer_demand()
+
+        self.assertEqual(sent, 1)
+        with rt.clients_lock:
+            self.assertNotIn(broken_srv, rt.clients)
+            self.assertIn(healthy_srv, rt.clients)
+        with rt._demand_lock:
+            self.assertNotIn(sid1, rt._demand_state)
+            self.assertIs(rt._demand_state.get(sid2), True)
+        self.assertEqual(
+            self._recv_until_actions(healthy_cli, [Act.SHARE_DEMAND.value])[0],
+            {"action": Act.SHARE_DEMAND.value, "active": True},
+        )
+
+    def test_sync_peer_demand_concurrent_thread_safety(self) -> None:
+        rt = self._make_runtime()
+        sharer_pairs = [self._add_client(rt, 6230 + i, f"sharer{i}") for i in range(3)]
+        viewer_pairs = [self._add_client(rt, 6240 + i, f"viewer{i}") for i in range(4)]
+
+        share_ids = [rt.register_sharer(info) for _srv, _cli, info in sharer_pairs]
+        for _srv, _cli, info in sharer_pairs + viewer_pairs:
+            info.send_ctrl = lambda _s, _obj, _t=2.0: None  # type: ignore[method-assign]
+            info.send_raw_sync = lambda _s, _f, _t=2.0: None  # type: ignore[method-assign]
+
+        errors: list[BaseException] = []
+        barrier = threading.Barrier(4)
+
+        def _watch_worker(idx: int) -> None:
+            try:
+                barrier.wait(timeout=2.0)
+                v_srv, _v_cli, v_info = viewer_pairs[idx]
+                sources = ["local", *share_ids]
+                for step in range(40):
+                    target = sources[(step + idx) % len(sources)]
+                    with rt.clients_lock:
+                        v_info.watch_source = target
+                    rt.sync_peer_demand()
+                    if step % 10 == 0:
+                        _demand_tick(rt)
+                _ = v_srv
+            except BaseException as exc:
+                errors.append(exc)
+
+        def _unshare_worker() -> None:
+            try:
+                barrier.wait(timeout=2.0)
+                _srv, _cli, target_info = sharer_pairs[0]
+                for _ in range(20):
+                    rt.unregister_sharer(target_info)
+                    rt.register_sharer(target_info)
+                    rt.sync_peer_demand()
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [
+            threading.Thread(target=_watch_worker, args=(0,), daemon=True),
+            threading.Thread(target=_watch_worker, args=(1,), daemon=True),
+            threading.Thread(target=_watch_worker, args=(2,), daemon=True),
+            threading.Thread(target=_unshare_worker, daemon=True),
+        ]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(timeout=5.0)
+            self.assertFalse(th.is_alive(), "并发压测线程未按时结束，疑似死锁")
+
+        self.assertEqual(errors, [])
+
+        # 最终再收敛一次，核对 _demand_state 与当前在线观看者计数完全一致
+        rt.sync_peer_demand()
+        with rt.clients_lock:
+            expected: dict[str, bool] = {}
+            counts: dict[str, int] = {}
+            for info in rt.clients.values():
+                if info.watch_source:
+                    counts[info.watch_source] = counts.get(info.watch_source, 0) + 1
+            for info in rt.clients.values():
+                if info.share_id:
+                    expected[info.share_id] = counts.get(info.share_id, 0) > 0
+        with rt._demand_lock:
+            for sid, active in expected.items():
+                self.assertEqual(rt._demand_state.get(sid), active)
+
+    def test_peer_demand_switch_latency_under_50ms_with_async_sender(self) -> None:
+        rt = self._make_runtime()
+        _sharer_srv, sharer_cli, sharer_info = self._add_client(
+            rt, 6251, "async-sharer", start_sender=True
+        )
+        viewer_srv, _viewer_cli, viewer_info = self._add_client(rt, 6252, "async-viewer")
+
+        share_id = rt.register_sharer(sharer_info)
+        rt.sync_peer_demand()
+        self.assertEqual(
+            self._recv_until_actions(sharer_cli, [Act.SHARE_DEMAND.value])[0],
+            {"action": Act.SHARE_DEMAND.value, "active": False},
+        )
+
+        # 不启动 _room_state_loop，仅靠即时同步：0→1 唤醒延迟必须远小于 50 ms 且先于 REQ_KEYFRAME
+        t0 = time.perf_counter()
+        err = _dispatch_ctrl(
+            viewer_srv,
+            viewer_info,
+            rt,
+            {"action": Act.WATCH.value, "source": share_id},
+            viewer_info.addr,
+            {},
+        )
+        self.assertIsNone(err)
+        wake_msgs = self._recv_until_actions(
+            sharer_cli, [Act.SHARE_DEMAND.value, Act.REQ_KEYFRAME.value]
+        )
+        wake_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertEqual(len(wake_msgs), 2)
+        self.assertEqual(wake_msgs[0], {"action": Act.SHARE_DEMAND.value, "active": True})
+        self.assertEqual(wake_msgs[1]["action"], Act.REQ_KEYFRAME.value)
+        self.assertLess(wake_ms, 50.0, f"SHARE_DEMAND 唤醒延迟过高: {wake_ms:.2f} ms")
+
+        # 1→0 断开暂停延迟同样必须小于 50 ms
+        t1 = time.perf_counter()
+        self.assertTrue(rt.drop_client(viewer_srv, "延迟测试断开"))
+        pause_msgs = self._recv_until_actions(sharer_cli, [Act.SHARE_DEMAND.value])
+        pause_ms = (time.perf_counter() - t1) * 1000.0
+        self.assertEqual(pause_msgs[0], {"action": Act.SHARE_DEMAND.value, "active": False})
+        self.assertLess(pause_ms, 50.0, f"SHARE_DEMAND 暂停延迟过高: {pause_ms:.2f} ms")
 
 
 if __name__ == "__main__":

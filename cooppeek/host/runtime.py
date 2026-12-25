@@ -20,7 +20,7 @@ from cooppeek.host.frp import FrpManager
 from cooppeek.media.capture import MonitorRect
 from cooppeek.media.codec import VideoEncoder, normalize_encoder_sel
 from cooppeek.protocol.auth import AccountStore
-from cooppeek.protocol.messages import RoomMember, RoomStateBroadcaster
+from cooppeek.protocol.messages import Act, RoomMember, RoomStateBroadcaster
 from cooppeek.protocol.tls import build_server_ssl_context, ensure_host_certificate
 
 #: 区分"参数未传"与"显式传 None（清空局部区域回全屏）"的哨兵。
@@ -370,6 +370,7 @@ class HostRuntime:
         self._room_state_key: tuple[Any, ...] | None = None
         self._room_state_lock = threading.Lock()
         self._demand_state: dict[str, bool] = {}
+        self._demand_lock = threading.Lock()
 
         self._roster_lock = threading.Lock()
         self._roster_sending = False
@@ -633,6 +634,43 @@ class HostRuntime:
             self.enc_evt.set()
         return True
 
+    def sync_peer_demand(self) -> int:
+        """同步全部活跃共享成员的按需共享状态：仅在订阅需求变化时下发 SHARE_DEMAND，且不持锁发送。"""
+        to_notify: list[tuple[socket.socket, ClientInfo, str, bool]] = []
+        with self.clients_lock:
+            sharers: list[tuple[socket.socket, ClientInfo, str]] = [
+                (sock, info, info.share_id)
+                for sock, info in self.clients.items()
+                if info.share_id and not info.send_stop.is_set()
+            ]
+            counts: dict[str, int] = {}
+            for info in self.clients.values():
+                if info.watch_source and info.watch_source != "none":
+                    counts[info.watch_source] = counts.get(info.watch_source, 0) + 1
+            with self._demand_lock:
+                for sock, info, share_id in sharers:
+                    active = counts.get(share_id, 0) > 0
+                    if self._demand_state.get(share_id) == active:
+                        continue
+                    self._demand_state[share_id] = active
+                    to_notify.append((sock, info, share_id, active))
+
+        sent = 0
+        failed: list[socket.socket] = []
+        log = get_logger()
+        for sock, info, share_id, active in to_notify:
+            try:
+                info.send_ctrl(sock, {"action": Act.SHARE_DEMAND.value, "active": active})
+            except OSError as exc:
+                log.debug("向共享成员 %s 下发按需共享状态失败: %s", share_id, exc)
+                failed.append(sock)
+                continue
+            sent += 1
+            log.info("成员 %s 当前%s订阅者，已下发按需共享状态", share_id, "有" if active else "无")
+        for sock in failed:
+            self.drop_client(sock, "控制消息写入失败")
+        return sent
+
     def unregister_sharer(self, info: ClientInfo) -> bool:
         with self.clients_lock:
             if info.share_id is None:
@@ -650,8 +688,10 @@ class HostRuntime:
             self._peer_key_at.pop(share_id, None)
         with self._peer_fb_lock:
             self._peer_fb_at.pop(share_id, None)
-        self._demand_state.pop(share_id, None)
+        with self._demand_lock:
+            self._demand_state.pop(share_id, None)
         self.sync_local_demand()
+        self.sync_peer_demand()
         self.broadcast_room_state()
         return True
 
@@ -667,9 +707,11 @@ class HostRuntime:
         if removed.share_id is not None:
             if not self.unregister_sharer(removed):
                 self.sync_local_demand()
+                self.sync_peer_demand()
                 self.broadcast_room_state()
         else:
             self.sync_local_demand()
+            self.sync_peer_demand()
             self.broadcast_room_state()
         removed.signal_stop_sender()
         try:

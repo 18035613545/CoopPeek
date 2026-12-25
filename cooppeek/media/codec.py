@@ -80,6 +80,10 @@ _CODEC_BY_NAME: dict[str, int] = {
 }
 
 _ENCODE_FAIL_LIMIT = 10
+_BITRATE_HYSTERESIS = 0.15
+_HW_ENCODERS: frozenset[str] = frozenset({"hevc_nvenc", "h264_nvenc"})
+_FAILED_HW_ENCODERS: set[str] = set()
+_FAILED_HW_LOCK = threading.Lock()
 _WARNED_ONCE: set[str] = set()
 _UNAVAILABLE_LOGGED: set[str] = set()
 
@@ -149,12 +153,22 @@ class VideoEncoder:
         if self._encoder_sel == "jpeg":
             return []
         order = _ENCODER_CHAIN.get(self._encoder_sel, _ENCODER_CHAIN["auto"])
+        if self.name and self.name in order:
+            # 优先复用当前已正常工作的编码器，避免重建时重复探测其他候选
+            order = [self.name, *(n for n in order if n != self.name)]
+        with _FAILED_HW_LOCK:
+            failed_hw = frozenset(_FAILED_HW_ENCODERS)
         usable: list[str] = []
         for name in order:
+            if name in failed_hw:
+                continue
             try:
                 av.Codec(name, "w")
                 usable.append(name)
             except Exception as exc:
+                if name in _HW_ENCODERS:
+                    with _FAILED_HW_LOCK:
+                        _FAILED_HW_ENCODERS.add(name)
                 _log_unavailable_once(name, exc)
         return usable
 
@@ -248,27 +262,44 @@ class VideoEncoder:
             try:
                 return self._create_ctx(name, bitrate), name
             except Exception as exc:
+                # 仅缓存硬件编码器打开失败，避免无 GPU 主机重复探测 NVENC；软件编码器不永久缓存
+                if name in _HW_ENCODERS:
+                    with _FAILED_HW_LOCK:
+                        _FAILED_HW_ENCODERS.add(name)
                 log_note("视频编码器 %s 初始化失败: %s" % (name, exc))
         return None, ""
 
-    def _install_ctx(self, ctx: Any, name: str, bitrate: int) -> None:
-        self._ctx = ctx
+    def _install_ctx(self, ctx: Any, name: str, bitrate: int) -> Any:
+        """原子替换上下文并返回被顶替的旧上下文，交由调用方在锁外释放。"""
+        old, self._ctx = self._ctx, ctx
         self.name = name
         self._last_bitrate = int(bitrate)
+        return old
 
-    def _close_ctx(self) -> None:
-        self._ctx = None
+    def _close_ctx(self) -> Any:
+        """清空当前上下文并返回旧引用，交由调用方在锁外释放。"""
+        old, self._ctx = self._ctx, None
+        return old
 
-    def _recreate(self, bitrate: int, keep_old_on_failure: bool = False) -> bool:
+    def _recreate(
+        self,
+        bitrate: int,
+        keep_old_on_failure: bool = False,
+        retired: list[Any] | None = None,
+    ) -> bool:
         if self._permafailed or self._closed:
             return False
         ctx, name = self._create_ctx_with(self._pick_encoder(), bitrate)
         if ctx is None:
             if not keep_old_on_failure:
-                self._close_ctx()
+                old = self._close_ctx()
+                if retired is not None and old is not None:
+                    retired.append(old)
                 self.name = ""
             return False
-        self._install_ctx(ctx, name, bitrate)
+        old = self._install_ctx(ctx, name, bitrate)
+        if retired is not None and old is not None:
+            retired.append(old)
         return True
 
     @property
@@ -310,11 +341,18 @@ class VideoEncoder:
                 with self._lock:
                     rollback()
             return False
+        old: Any = None
+        installed = False
         with self._lock:
-            if self._closed or self._permafailed:
-                return False
-            self._install_ctx(ctx, name, result)
-            return True
+            if not self._closed and not self._permafailed:
+                old = self._install_ctx(ctx, name, result)
+                installed = True
+        # 严格在释放 self._lock 后丢弃旧/废弃上下文，避免 avcodec_free_context 阻塞编码线程
+        if not installed:
+            del ctx
+            return False
+        del old
+        return True
 
     def set_fps(self, fps: int) -> bool:
         """锁外按新帧率重建上下文；失败自动回滚 _fps 以便后续重试。"""
@@ -349,7 +387,7 @@ class VideoEncoder:
 
         return self._reconfigure(_prepare, _rollback)
 
-    def set_bitrate(self, bps: int, hysteresis: float = 0.15) -> bool:
+    def set_bitrate(self, bps: int, hysteresis: float = _BITRATE_HYSTERESIS) -> bool:
         """码率变化超迟滞阈值时锁外重建上下文；已关闭/永久失效后禁止复活。"""
         bps = max(64, int(bps))
 
@@ -370,14 +408,19 @@ class VideoEncoder:
         force_key: bool = False,
     ) -> tuple[bytes, bool, float, int] | None:
         """编码单帧 BGR，返回 (annexb_bytes, is_keyframe, encode_ms, out_ts) 或 None。"""
-        with self._lock:
-            return self._encode_locked(bgr, raw_ts, force_key)
+        retired: list[Any] = []
+        try:
+            with self._lock:
+                return self._encode_locked(bgr, raw_ts, force_key, retired)
+        finally:
+            retired.clear()
 
     def _encode_locked(
         self,
         bgr: FrameBGR | None,
         raw_ts: int | None = None,
         force_key: bool = False,
+        retired: list[Any] | None = None,
     ) -> tuple[bytes, bool, float, int] | None:
         if self._closed or self._permafailed or self._ctx is None:
             return None
@@ -386,7 +429,7 @@ class VideoEncoder:
         h, w = bgr.shape[:2]
         if (w, h) != (self._ctx.width, self._ctx.height):
             self._w, self._h = w, h
-            self._recreate(self._last_bitrate)
+            self._recreate(self._last_bitrate, retired=retired)
             if self._ctx is None:
                 return None
         start = time.perf_counter()
@@ -400,14 +443,16 @@ class VideoEncoder:
             self._encode_failures += 1
             if self._encode_failures >= _ENCODE_FAIL_LIMIT:
                 self._permafailed = True
-                self._close_ctx()
+                old = self._close_ctx()
+                if retired is not None and old is not None:
+                    retired.append(old)
                 self.name = ""
                 log_note(
                     "视频编码器连续 %d 次编码失败，永久禁用并回退 JPEG: %s"
                     % (self._encode_failures, exc)
                 )
                 return None
-            self._recreate(self._last_bitrate)
+            self._recreate(self._last_bitrate, retired=retired)
             return None
         if not pkts:
             return None
@@ -428,8 +473,9 @@ class VideoEncoder:
     def close(self) -> None:
         with self._lock:
             self._closed = True
-            self._close_ctx()
+            old = self._close_ctx()
             self.name = ""
+        del old
 
 
 class VideoDecoder:
