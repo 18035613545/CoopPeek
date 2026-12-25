@@ -18,7 +18,7 @@ from cooppeek.ui.overlay import NUDGE_STEP, OverlayWindow
 from cooppeek.ui.theme import apply_theme, build_qss
 from cooppeek.ui.viewer_app import ViewerApp
 from cooppeek.ui.viewer_panel import ViewerPanelWindow
-from cooppeek.ui.widgets import SourceRow
+from cooppeek.ui.widgets import MemberRow, SourceRow
 from cooppeek.viewer.channel import ChannelSnapshot
 
 
@@ -341,6 +341,382 @@ class TestKeyboardAccessibility(unittest.TestCase):
             self.assertFalse(vapp.panel.isVisible())
         else:
             self.assertTrue(vapp.panel.isMinimized())
+
+    def test_set_room_reconciles_source_and_member_rows_preserving_focus(self) -> None:
+        panel = ViewerPanelWindow()
+        self.addCleanup(panel.close)
+
+        panel.set_channels([_sample_snapshot()], 0)
+        initial_members = [
+            RoomMember(
+                id="peer:2",
+                name="小明",
+                addr="10.0.0.2",
+                sharing=True,
+                watching="local",
+                stale=False,
+            ),
+            RoomMember(
+                id="peer:3",
+                name="小红",
+                addr="10.0.0.3",
+                sharing=False,
+                watching="local",
+                stale=False,
+            ),
+        ]
+        panel.set_room("小队", initial_members, "local")
+        panel.show()
+        panel.activateWindow()
+        QApplication.processEvents()
+
+        # 1. 聚焦队友 SourceRow，在 watch_source 与成员状态刷新后保持同一控件实例与焦点
+        src_p2 = panel._source_rows["peer:2"]
+        src_p2.setFocus()
+        QApplication.processEvents()
+        self.assertIs(panel.focusWidget(), src_p2)
+
+        updated_members = [
+            RoomMember(
+                id="peer:2",
+                name="小明（更新）",
+                addr="10.0.0.2",
+                sharing=True,
+                watching="local",
+                stale=True,
+            ),
+            RoomMember(
+                id="peer:3",
+                name="小红",
+                addr="10.0.0.3",
+                sharing=True,
+                watching="peer:2",
+                stale=False,
+            ),
+        ]
+        panel.set_room("小队", updated_members, "peer:2")
+        QApplication.processEvents()
+
+        self.assertIs(panel._source_rows["peer:2"], src_p2)
+        self.assertIs(panel.focusWidget(), src_p2)
+        self.assertTrue(src_p2.isChecked())
+        self.assertEqual(src_p2.accessibleName(), "小明（更新）")
+        self.assertEqual(src_p2.accessibleDescription(), "画面静默")
+
+        # 2. 聚焦 MemberRow 操作按钮，当队友在「请他共享」与「观看」间切换时原地复用并保留焦点
+        mrow_p3 = panel._member_rows["peer:3"]
+        self.assertIsInstance(mrow_p3, MemberRow)
+        btn_p3 = mrow_p3.action_btn
+        self.assertIsNotNone(btn_p3)
+        assert btn_p3 is not None
+        self.assertEqual(btn_p3.text(), "观看")
+        btn_p3.setFocus()
+        QApplication.processEvents()
+        self.assertIs(panel.focusWidget(), btn_p3)
+
+        toggled_members = [
+            updated_members[0],
+            RoomMember(
+                id="peer:3",
+                name="小红",
+                addr="10.0.0.3",
+                sharing=False,
+                watching="peer:2",
+                stale=False,
+            ),
+        ]
+        panel.set_room("小队", toggled_members, "peer:2")
+        QApplication.processEvents()
+
+        self.assertIs(panel._member_rows["peer:3"], mrow_p3)
+        self.assertIs(panel._member_rows["peer:3"].action_btn, btn_p3)
+        self.assertIs(panel.focusWidget(), btn_p3)
+        self.assertEqual(btn_p3.text(), "请他共享")
+        self.assertIn("请他共享", btn_p3.accessibleName())
+
+    def test_set_channels_add_and_reorder_preserves_rail_button_focus_and_click_index(self) -> None:
+        panel = ViewerPanelWindow()
+        self.addCleanup(panel.close)
+
+        s1 = ChannelSnapshot(
+            name="主房",
+            addr="127.0.0.1:5701",
+            status="receiving",
+            auth_msg="",
+            fps=60.0,
+            latency_ms=12.0,
+            latency_p50=11.0,
+            latency_p95=18.0,
+            video_mode=True,
+            codec_name="H.264",
+            watch_source="local",
+            sharing=False,
+            backlog_ms=0.0,
+            drop_pct=0.0,
+            room_name="小队1",
+            member_count=1,
+        )
+        s2 = ChannelSnapshot(
+            name="二房",
+            addr="127.0.0.1:5702",
+            status="connecting",
+            auth_msg="",
+            fps=0.0,
+            latency_ms=0.0,
+            latency_p50=0.0,
+            latency_p95=0.0,
+            video_mode=True,
+            codec_name="H.264",
+            watch_source="local",
+            sharing=False,
+            backlog_ms=0.0,
+            drop_pct=0.0,
+            room_name="小队2",
+            member_count=1,
+        )
+        s3 = ChannelSnapshot(
+            name="三房",
+            addr="127.0.0.1:5703",
+            status="disconnected",
+            auth_msg="",
+            fps=0.0,
+            latency_ms=0.0,
+            latency_p50=0.0,
+            latency_p95=0.0,
+            video_mode=True,
+            codec_name="H.264",
+            watch_source="local",
+            sharing=False,
+            backlog_ms=0.0,
+            drop_pct=0.0,
+            room_name="小队3",
+            member_count=1,
+        )
+
+        panel.set_channels([s1, s2], 0)
+        panel.show()
+        panel.activateWindow()
+        QApplication.processEvents()
+
+        btn1 = panel._rail_buttons[0]
+        btn2 = panel._rail_buttons[1]
+        btn2._btn.setFocus()
+        QApplication.processEvents()
+        self.assertIs(panel.focusWidget(), btn2._btn)
+
+        # 添加频道后，聚焦的 ChannelRailButton 保持同一实例与焦点
+        panel.set_channels([s1, s2, s3], 0)
+        QApplication.processEvents()
+        self.assertIs(panel._rail_buttons[1], btn2)
+        self.assertIs(panel.focusWidget(), btn2._btn)
+
+        # 重排频道后，聚焦按钮仍保持焦点，且点击发射最新索引
+        panel.set_channels([s3, s2, s1], 2)
+        QApplication.processEvents()
+        self.assertIs(panel._rail_buttons[1], btn2)
+        self.assertIs(panel._rail_buttons[2], btn1)
+        self.assertIs(panel.focusWidget(), btn2._btn)
+
+        selected: list[int] = []
+        panel.sig_select_channel.connect(selected.append)
+        btn1._btn.click()
+        btn2._btn.click()
+        self.assertEqual(selected, [2, 1])
+
+        # 验证重排后顺序 Tab 与视觉顺序一致（s3 -> s2 -> s1）
+        panel._rail_buttons[0]._btn.setFocus()
+        QApplication.processEvents()
+        QTest.keyClick(panel._rail_buttons[0]._btn, Qt.Key.Key_Tab)
+        QApplication.processEvents()
+        self.assertIs(panel.focusWidget(), btn2._btn)
+        QTest.keyClick(btn2._btn, Qt.Key.Key_Tab)
+        QApplication.processEvents()
+        self.assertIs(panel.focusWidget(), btn1._btn)
+
+    def test_removing_focused_source_member_or_channel_moves_focus_to_adjacent_sibling(
+        self,
+    ) -> None:
+        panel = ViewerPanelWindow()
+        self.addCleanup(panel.close)
+
+        s1 = _sample_snapshot()
+        s2 = ChannelSnapshot(
+            name="二房",
+            addr="127.0.0.1:5702",
+            status="receiving",
+            auth_msg="",
+            fps=60.0,
+            latency_ms=14.0,
+            latency_p50=13.0,
+            latency_p95=20.0,
+            video_mode=True,
+            codec_name="H.264",
+            watch_source="local",
+            sharing=False,
+            backlog_ms=0.0,
+            drop_pct=0.0,
+            room_name="小队",
+            member_count=3,
+        )
+        s3 = ChannelSnapshot(
+            name="三房",
+            addr="127.0.0.1:5703",
+            status="receiving",
+            auth_msg="",
+            fps=60.0,
+            latency_ms=14.0,
+            latency_p50=13.0,
+            latency_p95=20.0,
+            video_mode=True,
+            codec_name="H.264",
+            watch_source="local",
+            sharing=False,
+            backlog_ms=0.0,
+            drop_pct=0.0,
+            room_name="小队",
+            member_count=3,
+        )
+        m2 = RoomMember(id="peer:2", name="小明", addr="10.0.0.2", sharing=True, watching="local")
+        m3 = RoomMember(id="peer:3", name="小红", addr="10.0.0.3", sharing=True, watching="local")
+        m4 = RoomMember(id="peer:4", name="小刚", addr="10.0.0.4", sharing=False, watching="local")
+
+        panel.set_channels([s1, s2, s3], 0)
+        panel.set_room("小队", [m2, m3, m4], "local")
+        panel.show()
+        panel.activateWindow()
+        QApplication.processEvents()
+
+        # 1. 移除聚焦的中间 SourceRow -> 焦点移到下一个兄弟 SourceRow
+        panel._source_rows["peer:2"].setFocus()
+        QApplication.processEvents()
+        self.assertIs(panel.focusWidget(), panel._source_rows["peer:2"])
+        panel.set_room("小队", [m3, m4], "local")
+        QApplication.processEvents()
+        self.assertIs(panel.focusWidget(), panel._source_rows["peer:3"])
+
+        # 2. 移除聚焦的最后一个 SourceRow -> 焦点移到上一个兄弟 SourceRow（local）
+        panel.set_room("小队", [m4], "local")
+        QApplication.processEvents()
+        self.assertIs(panel.focusWidget(), panel._source_rows["local"])
+
+        # 3. 移除聚焦的 MemberRow -> 焦点移到下一个兄弟或前一个兄弟，永不为 None
+        panel.set_room("小队", [m2, m3, m4], "local")
+        QApplication.processEvents()
+        btn_m3 = panel._member_rows["peer:3"].action_btn
+        assert btn_m3 is not None
+        btn_m3.setFocus()
+        QApplication.processEvents()
+        self.assertIs(panel.focusWidget(), btn_m3)
+
+        panel.set_room("小队", [m2, m4], "local")
+        QApplication.processEvents()
+        self.assertIs(panel.focusWidget(), panel._member_rows["peer:4"].action_btn)
+
+        # 移除最后一个聚焦的 MemberRow -> 焦点移到前一个兄弟 m2
+        panel.set_room("小队", [m2], "local")
+        QApplication.processEvents()
+        self.assertIs(panel.focusWidget(), panel._member_rows["peer:2"].action_btn)
+
+        # 4. 移除聚焦的中间 ChannelRailButton -> 焦点移到下一个兄弟 s3，再移除 s3 -> 移到 s1
+        panel._rail_buttons[1]._btn.setFocus()
+        QApplication.processEvents()
+        self.assertIs(panel.focusWidget(), panel._rail_buttons[1]._btn)
+
+        panel.set_channels([s1, s3], 0)
+        QApplication.processEvents()
+        self.assertIs(panel.focusWidget(), panel._rail_buttons[1]._btn)
+
+        panel.set_channels([s1], 0)
+        QApplication.processEvents()
+        self.assertIs(panel.focusWidget(), panel._rail_buttons[0]._btn)
+        self.assertIsNotNone(panel.focusWidget())
+
+    def test_removing_last_channel_moves_focus_from_remove_or_share_btn_to_empty_cta_or_add(
+        self,
+    ) -> None:
+        for focused_attr in ("_remove_btn", "_share_btn"):
+            with self.subTest(focused_attr=focused_attr):
+                panel = ViewerPanelWindow()
+                self.addCleanup(panel.close)
+
+                panel.set_channels([_sample_snapshot()], 0)
+                panel.show()
+                panel.activateWindow()
+                QApplication.processEvents()
+
+                btn = getattr(panel, focused_attr)
+                btn.setFocus()
+                QApplication.processEvents()
+                self.assertIs(panel.focusWidget(), btn)
+
+                panel.set_channels([], 0)
+                QApplication.processEvents()
+
+                self.assertFalse(panel._remove_btn.isEnabled())
+                self.assertFalse(panel._share_btn.isEnabled())
+                focused = panel.focusWidget()
+                self.assertIsNotNone(focused)
+                self.assertIn(focused, (panel._empty_cta_btn, panel._add_btn))
+                assert focused is not None
+                self.assertTrue(focused.isEnabled())
+
+    def test_member_share_request_cooldown_and_share_busy_move_focus_before_disabling(self) -> None:
+        panel = ViewerPanelWindow()
+        self.addCleanup(panel.close)
+
+        panel.set_channels([_sample_snapshot()], 0)
+        members = [
+            RoomMember(id="peer:2", name="小明", addr="10.0.0.2", sharing=False, watching="local"),
+            RoomMember(id="peer:3", name="小红", addr="10.0.0.3", sharing=False, watching="local"),
+        ]
+        panel.set_room("小队", members, "local")
+        panel.show()
+        panel.activateWindow()
+        QApplication.processEvents()
+
+        btn_p2 = panel._member_request_buttons["peer:2"]
+        btn_p3 = panel._member_request_buttons["peer:3"]
+        btn_p2.setFocus()
+        QApplication.processEvents()
+        self.assertIs(panel.focusWidget(), btn_p2)
+
+        # 键盘 Enter 激活「请他共享」：在按钮禁用前将焦点移到下一个可用兄弟控件
+        QTest.keyClick(btn_p2, Qt.Key.Key_Return)
+        QApplication.processEvents()
+        self.assertFalse(btn_p2.isEnabled())
+        self.assertIs(panel.focusWidget(), btn_p3)
+
+        # 再次激活最后一个成员按钮：在禁用前焦点移到侧栏下一个可用控件（_share_btn）
+        QTest.keyClick(btn_p3, Qt.Key.Key_Return)
+        QApplication.processEvents()
+        self.assertFalse(btn_p3.isEnabled())
+        self.assertIs(panel.focusWidget(), panel._share_btn)
+        self.assertTrue(panel._share_btn.isEnabled())
+
+        # set_share_busy(True) 禁用 _share_btn 前应迁移焦点到有效可用控件
+        panel.set_share_busy(True)
+        QApplication.processEvents()
+        self.assertFalse(panel._share_btn.isEnabled())
+        focused_after_busy = panel.focusWidget()
+        self.assertIsNotNone(focused_after_busy)
+        assert focused_after_busy is not None
+        self.assertTrue(focused_after_busy.isEnabled())
+        self.assertIsNot(focused_after_busy, panel._share_btn)
+
+        # set_share_state(..., pending=True) 禁用 _share_btn 前同样应迁移焦点
+        panel.set_share_busy(False)
+        panel._share_btn.setFocus()
+        QApplication.processEvents()
+        self.assertIs(panel.focusWidget(), panel._share_btn)
+
+        panel.set_share_state(True, pending=True)
+        QApplication.processEvents()
+        self.assertFalse(panel._share_btn.isEnabled())
+        focused_after_pending = panel.focusWidget()
+        self.assertIsNotNone(focused_after_pending)
+        assert focused_after_pending is not None
+        self.assertTrue(focused_after_pending.isEnabled())
+        self.assertIsNot(focused_after_pending, panel._share_btn)
 
 
 if __name__ == "__main__":

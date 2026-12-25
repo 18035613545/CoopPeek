@@ -146,10 +146,10 @@ class TestTelemetryTickPerf(unittest.TestCase):
         first_btn = panel._rail_buttons[0]
         self.assertEqual(len(panel._rail_buttons), 1)
 
-        # 添加频道应重建轨道并正确绑定新索引
+        # 添加频道应原地复用既有轨道按钮并正确绑定新索引
         panel.set_channels([s1, s2], 1)
         self.assertEqual(len(panel._rail_buttons), 2)
-        self.assertIsNot(panel._rail_buttons[0], first_btn)
+        self.assertIs(panel._rail_buttons[0], first_btn)
         clicked: list[int] = []
         panel.sig_select_channel.connect(clicked.append)
         panel._rail_buttons[1]._btn.click()

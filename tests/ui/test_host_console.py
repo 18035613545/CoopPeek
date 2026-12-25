@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QGuiApplication
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from cooppeek.core.constants import DEFAULT_CONFIG
@@ -260,6 +261,42 @@ class TestHostConsoleLanAndFrp(unittest.TestCase):
             win._on_browse_frpc()
         mock_dlg.assert_called_once()
         self.assertEqual(win._frp_path_in.text(), "C:/SakuraFrp/frpc.exe")
+
+    def test_frp_paste_editor_tab_changes_focus_without_inserting_tab(self) -> None:
+        _, win = self._make_console()
+        self.assertTrue(win._frp_paste_in.tabChangesFocus())
+        self.assertTrue(win._log_view.tabChangesFocus())
+
+        # 切换到「内网穿透」页并离屏显示以激活焦点链（WCAG 2.2 SC 2.1.2 / G21）
+        win._select_page(3)
+        win.show()
+        QApplication.processEvents()
+
+        win._frp_paste_in.setPlainText("serverAddr = 'frp.example.test'")
+        win._frp_paste_in.setFocus(Qt.FocusReason.TabFocusReason)
+        QApplication.processEvents()
+        self.assertIs(win.focusWidget(), win._frp_paste_in)
+
+        # 按 Tab 应将焦点前移到导入按钮，且不插入制表符
+        QTest.keyClick(win._frp_paste_in, Qt.Key.Key_Tab)
+        QApplication.processEvents()
+        self.assertIs(win.focusWidget(), win._frp_import_btn)
+        self.assertNotIn("\t", win._frp_paste_in.toPlainText())
+
+        # 按 Shift+Tab 应将焦点后移离开粘贴编辑器，且不插入制表符
+        win._frp_paste_in.setFocus(Qt.FocusReason.TabFocusReason)
+        QApplication.processEvents()
+        self.assertIs(win.focusWidget(), win._frp_paste_in)
+        QTest.keyClick(
+            win._frp_paste_in,
+            Qt.Key.Key_Tab,
+            Qt.KeyboardModifier.ShiftModifier,
+        )
+        QApplication.processEvents()
+        self.assertIsNotNone(win.focusWidget())
+        self.assertIsNot(win.focusWidget(), win._frp_paste_in)
+        self.assertIsNot(win.focusWidget(), win._frp_import_btn)
+        self.assertNotIn("\t", win._frp_paste_in.toPlainText())
 
     def test_frp_token_loads_decrypted_and_saves_with_dpapi(self) -> None:
         cfg = copy.deepcopy(DEFAULT_CONFIG)

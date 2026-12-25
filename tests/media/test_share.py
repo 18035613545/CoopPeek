@@ -5,11 +5,12 @@ from __future__ import annotations
 
 import threading
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 
 from cooppeek.core.constants import MSG_VIDEO
+from cooppeek.media import pipeline, share
 from cooppeek.media.share import ScreenShareSession
 from cooppeek.protocol.framing import RecvBuffer, parse_video
 from cooppeek.protocol.messages import QualityFeedback
@@ -107,3 +108,92 @@ class ShareSessionTests(unittest.TestCase):
         self.assertFalse(closed_sess._send_msg(b"frame-2"))
         self.assertTrue(closed_sess._stop.is_set())
         self.assertIsNotNone(closed_sess.exit_reason)
+
+    def test_run_passes_dead_handle_guard_and_idle_warn_to_capture_source(self) -> None:
+        sock = _FakeSock()
+        cfg = {"host": {"fps": 30, "capture": {"backend": "dxgi", "monitor": 1}}}
+        sess = ScreenShareSession(sock, threading.Lock(), cfg, "peer-dxgi")
+        fake_src = MagicMock()
+        fake_src.working.return_value = False
+        with patch.object(share, "CaptureSource", return_value=fake_src) as ctor:
+            sess._run()
+        ctor.assert_called_once()
+        _, kwargs = ctor.call_args
+        self.assertEqual(kwargs["none_rebuild_s"], 5.0)
+        self.assertTrue(kwargs["none_rebuild_requires_dead"])
+        self.assertEqual(kwargs["none_warn_s"], 30.0)
+        self.assertIsNone(kwargs["capture"])
+        self.assertTrue(kwargs["owned"])
+
+    def test_static_dxgi_healthy_skips_rebuild_and_dead_rebuilds_after_5s(self) -> None:
+        sock = _FakeSock()
+        cfg = {"host": {"fps": 30, "capture": {"backend": "dxgi", "monitor": 1}}}
+
+        # 健康静止画面：working=True 且连续返回 None 超过 30 秒，不触发重建与 0.5s 错误休眠
+        healthy_cap = MagicMock()
+        healthy_cap.working = True
+        healthy_cap.consecutive_errors = 0
+        healthy_steps = [0.0, 2.5, 5.5, 10.0, 31.0]
+        healthy_clock = [0.0]
+        healthy_grabs = 0
+        healthy_sleeps: list[float] = []
+
+        sess_healthy = ScreenShareSession(sock, threading.Lock(), cfg, "peer-healthy")
+
+        def _healthy_grab() -> None:
+            nonlocal healthy_grabs
+            healthy_clock[0] = healthy_steps[healthy_grabs]
+            healthy_grabs += 1
+            if healthy_grabs >= len(healthy_steps):
+                sess_healthy.signal_stop()
+            return None
+
+        healthy_cap.grab.side_effect = _healthy_grab
+        with (
+            patch.object(pipeline, "CaptureManager", return_value=healthy_cap) as cm_healthy,
+            patch.object(pipeline.time, "monotonic", side_effect=lambda: healthy_clock[0]),
+            patch.object(pipeline.time, "sleep", side_effect=healthy_sleeps.append),
+        ):
+            sess_healthy._run()
+
+        self.assertEqual(cm_healthy.call_count, 1)
+        self.assertEqual(healthy_grabs, len(healthy_steps))
+        self.assertNotIn(0.5, healthy_sleeps)
+
+        # 后端失效：working=False 且连续返回 None 满 5.0 秒，触发一次重建与 0.5s 错误休眠
+        dead_cap = MagicMock()
+        dead_cap.working = True
+        dead_cap.consecutive_errors = 0
+        rebuilt_cap = MagicMock()
+        rebuilt_cap.working = True
+        rebuilt_cap.consecutive_errors = 0
+        dead_steps = [100.0, 104.9, 105.0]
+        dead_clock = [100.0]
+        dead_grabs = 0
+        dead_sleeps: list[float] = []
+
+        sess_dead = ScreenShareSession(sock, threading.Lock(), cfg, "peer-dead")
+
+        def _dead_grab() -> None:
+            nonlocal dead_grabs
+            dead_clock[0] = dead_steps[dead_grabs]
+            dead_grabs += 1
+            dead_cap.working = False
+            if dead_grabs >= len(dead_steps):
+                sess_dead.signal_stop()
+            return None
+
+        dead_cap.grab.side_effect = _dead_grab
+        with (
+            patch.object(
+                pipeline, "CaptureManager", side_effect=[dead_cap, rebuilt_cap]
+            ) as cm_dead,
+            patch.object(pipeline.time, "monotonic", side_effect=lambda: dead_clock[0]),
+            patch.object(pipeline.time, "sleep", side_effect=dead_sleeps.append),
+        ):
+            sess_dead._run()
+
+        self.assertEqual(cm_dead.call_count, 2)
+        dead_cap.close.assert_called_once()
+        rebuilt_cap.close.assert_called_once()
+        self.assertIn(0.5, dead_sleeps)
