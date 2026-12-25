@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterable
+from contextlib import AbstractContextManager, nullcontext
 from typing import Any, NamedTuple
 
 from cooppeek.core.constants import (
@@ -129,6 +130,32 @@ def pack_msg(obj: dict[str, Any]) -> bytes:
 
 def send_msg(sock: socket.socket, obj: dict[str, Any]) -> None:
     sock.sendall(pack_msg(obj))
+
+
+def send_with_timeout(
+    sock: Any,
+    lock: AbstractContextManager[Any] | None,
+    data: BytesLike,
+    timeout: float | None,
+) -> None:
+    """在写锁保护下临时切换发送超时并写出数据，退出时安全恢复原超时。"""
+    with lock if lock is not None else nullcontext():
+        prev: float | None = None
+        saved = False
+        try:
+            prev = sock.gettimeout()
+            sock.settimeout(timeout)
+            saved = True
+        except Exception:
+            saved = False
+        try:
+            sock.sendall(data)
+        finally:
+            if saved:
+                try:
+                    sock.settimeout(prev)
+                except Exception:
+                    pass
 
 
 def _bounded_timeout(sock: socket.socket, deadline: float, original: float | None) -> None:

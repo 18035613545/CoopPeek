@@ -13,7 +13,7 @@ from cooppeek.core.logging import get_logger
 from cooppeek.media.capture import FrameBGR, encode_bgr
 from cooppeek.media.codec import VideoEncoder
 from cooppeek.media.pipeline import CaptureSource, FrameEncoder, StillGate
-from cooppeek.protocol.framing import SeqCounter, pack_frame, pack_video
+from cooppeek.protocol.framing import SeqCounter, pack_frame, pack_video, send_with_timeout
 from cooppeek.protocol.messages import QualityFeedback, feedback_is_stuck, parse_feedback
 
 _FB_DROP_COOLDOWN_S = 10.0
@@ -349,21 +349,7 @@ class ScreenShareSession:
                 self._stop.set()
                 return False
         try:
-            if self._tx is not None:
-                with self._tx:
-                    prev = self._sock.gettimeout()
-                    try:
-                        self._sock.settimeout(5.0)
-                        self._sock.sendall(msg)
-                    finally:
-                        self._sock.settimeout(prev)
-            else:
-                prev = self._sock.gettimeout()
-                try:
-                    self._sock.settimeout(5.0)
-                    self._sock.sendall(msg)
-                finally:
-                    self._sock.settimeout(prev)
+            send_with_timeout(self._sock, self._tx, msg, 5.0)
             return True
         except OSError as exc:
             get_logger().warning("频道[%s] 共享发送失败，已停止: %s", self._name, exc)
