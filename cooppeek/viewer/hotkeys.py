@@ -199,8 +199,6 @@ class HotkeyManager:
         self._thread: threading.Thread | None = None
         self._tid: int | None = None
         self._stop = threading.Event()
-        self.registered: set[str] = set()
-        self.failed: list[str] = []
 
     @property
     def specs(self) -> tuple[tuple[int, int, int, str, str], ...]:
@@ -268,8 +266,6 @@ class HotkeyManager:
             else:
                 failed_names.append(label)
 
-        self.registered = reg_names
-        self.failed = failed_names
         if failed_names:
             log.warning("部分全局热键注册失败（可能与其他软件冲突）: %s", ", ".join(failed_names))
         if self._on_ready is not None:

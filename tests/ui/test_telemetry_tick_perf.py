@@ -48,7 +48,6 @@ def _make_snap(
         backlog_ms=0.0,
         drop_pct=0.0,
         room_name="小队",
-        member_count=2,
     )
 
 

@@ -396,7 +396,6 @@ class TestAuthSessionRecovery(unittest.TestCase):
             backlog_ms=0.0,
             drop_pct=0.0,
             room_name="小队",
-            member_count=2,
             username="Alice",
             has_saved_auth=True,
         )
@@ -416,7 +415,6 @@ class TestAuthSessionRecovery(unittest.TestCase):
             backlog_ms=0.0,
             drop_pct=0.0,
             room_name="",
-            member_count=0,
             auth_pending=True,
             auth_error="用户名或密码错误（用户名区分大小写）",
         )

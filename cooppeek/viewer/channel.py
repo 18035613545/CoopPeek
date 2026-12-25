@@ -112,7 +112,6 @@ class ChannelSnapshot:
     backlog_ms: float
     drop_pct: float
     room_name: str
-    member_count: int
     auth_pending: bool = False
     auth_error: str = ""
     username: str = ""
@@ -436,7 +435,6 @@ class Channel:
             auth_msg = self.auth_msg
             watch_src = self.watch_source
             rname = self.room_state.room_name if self.room_state else ""
-            mcount = len(self.room_state.members) if self.room_state else 0
         return ChannelSnapshot(
             name=self.name,
             addr=self.addr,
@@ -453,7 +451,6 @@ class Channel:
             backlog_ms=self._fb_backlog_ms,
             drop_pct=self._fb_drop_pct,
             room_name=rname,
-            member_count=mcount,
             auth_pending=self._auth_pending or status == "auth",
             auth_error=self._auth_error_text,
             username=self.username,

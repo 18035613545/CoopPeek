@@ -47,7 +47,6 @@ def _sample_snapshot(watch_source: str = "local") -> ChannelSnapshot:
         backlog_ms=0.0,
         drop_pct=0.0,
         room_name="小队",
-        member_count=2,
     )
 
 
@@ -460,7 +459,6 @@ class TestKeyboardAccessibility(unittest.TestCase):
             backlog_ms=0.0,
             drop_pct=0.0,
             room_name="小队1",
-            member_count=1,
         )
         s2 = ChannelSnapshot(
             name="二房",
@@ -478,7 +476,6 @@ class TestKeyboardAccessibility(unittest.TestCase):
             backlog_ms=0.0,
             drop_pct=0.0,
             room_name="小队2",
-            member_count=1,
         )
         s3 = ChannelSnapshot(
             name="三房",
@@ -496,7 +493,6 @@ class TestKeyboardAccessibility(unittest.TestCase):
             backlog_ms=0.0,
             drop_pct=0.0,
             room_name="小队3",
-            member_count=1,
         )
 
         panel.set_channels([s1, s2], 0)
@@ -562,7 +558,6 @@ class TestKeyboardAccessibility(unittest.TestCase):
             backlog_ms=0.0,
             drop_pct=0.0,
             room_name="小队",
-            member_count=3,
         )
         s3 = ChannelSnapshot(
             name="三房",
@@ -580,7 +575,6 @@ class TestKeyboardAccessibility(unittest.TestCase):
             backlog_ms=0.0,
             drop_pct=0.0,
             room_name="小队",
-            member_count=3,
         )
         m2 = RoomMember(id="peer:2", name="小明", addr="10.0.0.2", sharing=True, watching="local")
         m3 = RoomMember(id="peer:3", name="小红", addr="10.0.0.3", sharing=True, watching="local")
