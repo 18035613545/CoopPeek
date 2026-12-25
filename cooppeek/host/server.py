@@ -795,6 +795,8 @@ def _dispatch_ctrl(
             if switched:
                 info.clear_feedback()
             runtime.sync_local_demand()
+            # 先同步队友按需共享状态再请求关键帧，避免处于暂停态的共享端先收到 REQ_KEYFRAME 仅重发旧帧。
+            runtime.sync_peer_demand()
             if src == "local":
                 _request_local_keyframe(runtime)
             else:
@@ -2248,24 +2250,7 @@ def _perf_loop(runtime: HostRuntime, params: PipelineParams) -> None:
 
 def _demand_tick(runtime: HostRuntime) -> None:
     runtime.sync_local_demand()
-    with runtime.clients_lock:
-        sharers = [(s, c) for s, c in runtime.clients.items() if c.share_id]
-        counts: dict[str, int] = {}
-        for c in runtime.clients.values():
-            if c.watch_source:
-                counts[c.watch_source] = counts.get(c.watch_source, 0) + 1
-    for sock, info in sharers:
-        share_id = info.share_id
-        if not share_id:
-            continue
-        active = counts.get(share_id, 0) > 0
-        if runtime._demand_state.get(share_id) == active:
-            continue
-        runtime._demand_state[share_id] = active
-        _send_ctrl_safe(runtime, sock, {"action": Act.SHARE_DEMAND.value, "active": active})
-        get_logger().info(
-            "成员 %s 当前%s订阅者，已下发按需共享状态", share_id, "有" if active else "无"
-        )
+    runtime.sync_peer_demand()
 
 
 def _room_state_tick(runtime: HostRuntime) -> None:

@@ -2512,5 +2512,323 @@ class TestServerInternalHelpers(unittest.TestCase):
             self.assertEqual(int(rt.slot["bitrate"]), expected_bps)
 
 
+class TestPeerDemandSync(unittest.TestCase):
+    """验证队友按需共享状态在切源、断开与取消共享时的即时同步、顺序、并发安全与低延迟。"""
+
+    def _make_runtime(self) -> HostRuntime:
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["host"]["auth"]["enabled"] = False
+        rt = HostRuntime(cfg, accounts=None)
+        self.addCleanup(rt.shutdown)
+        return rt
+
+    def _add_client(
+        self,
+        rt: HostRuntime,
+        port: int,
+        username: str,
+        *,
+        watch_source: str = "local",
+        start_sender: bool = False,
+    ) -> tuple[socket.socket, socket.socket, ClientInfo]:
+        s_srv, s_cli = socket.socketpair()
+        self.addCleanup(s_srv.close)
+        self.addCleanup(s_cli.close)
+        s_cli.settimeout(2.0)
+        info = ClientInfo(("127.0.0.1", port), username=username)
+        info.viewer_id = f"viewer:{port}"
+        info.watch_source = watch_source
+        with rt.clients_lock:
+            rt.clients[s_srv] = info
+        if start_sender:
+            th = threading.Thread(
+                target=client_sender_loop,
+                args=(s_srv, info, rt),
+                name=f"test-sender-{username}",
+                daemon=True,
+            )
+            info.attach_sender_thread(th)
+            th.start()
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and not info.sender_active:
+                time.sleep(0.002)
+            self.assertTrue(info.sender_active)
+        return s_srv, s_cli, info
+
+    def _recv_until_actions(
+        self,
+        sock: socket.socket,
+        expected_actions: list[str],
+        *,
+        timeout: float = 1.0,
+    ) -> list[dict[str, object]]:
+        """持续读取控制消息直到按序收集完期望的 action（自动忽略夹杂的 ROOM_STATE）。"""
+        matched: list[dict[str, object]] = []
+        deadline = time.monotonic() + timeout
+        while len(matched) < len(expected_actions) and time.monotonic() < deadline:
+            msg = recv_msg(sock, deadline=deadline)
+            if msg.get("action") == Act.ROOM_STATE.value:
+                continue
+            matched.append(msg)
+        return matched
+
+    def test_watch_dispatches_share_demand_before_req_keyframe_and_tick_is_idempotent(
+        self,
+    ) -> None:
+        rt = self._make_runtime()
+        _sharer_srv, sharer_cli, sharer_info = self._add_client(rt, 6201, "sharer")
+        viewer_srv, _viewer_cli, viewer_info = self._add_client(rt, 6202, "viewer")
+
+        share_id = rt.register_sharer(sharer_info)
+        self.assertEqual(share_id, "peer:1")
+
+        # 初始无观众订阅：首次同步下发 SHARE_DEMAND(active=False)
+        self.assertEqual(rt.sync_peer_demand(), 1)
+        init_msgs = self._recv_until_actions(sharer_cli, [Act.SHARE_DEMAND.value])
+        self.assertEqual(init_msgs[0], {"action": Act.SHARE_DEMAND.value, "active": False})
+        self.assertEqual(rt.sync_peer_demand(), 0)
+
+        # 观众切到 peer:1：SHARE_DEMAND(active=True) 必须在 REQ_KEYFRAME 之前到达
+        err = _dispatch_ctrl(
+            viewer_srv,
+            viewer_info,
+            rt,
+            {"action": Act.WATCH.value, "source": share_id},
+            viewer_info.addr,
+            {},
+        )
+        self.assertIsNone(err)
+        wake_msgs = self._recv_until_actions(
+            sharer_cli, [Act.SHARE_DEMAND.value, Act.REQ_KEYFRAME.value]
+        )
+        self.assertEqual(len(wake_msgs), 2)
+        self.assertEqual(wake_msgs[0], {"action": Act.SHARE_DEMAND.value, "active": True})
+        self.assertEqual(wake_msgs[1]["action"], Act.REQ_KEYFRAME.value)
+
+        # _demand_tick 周期兜底保持幂等，不重复发送 SHARE_DEMAND
+        _demand_tick(rt)
+        sharer_cli.settimeout(0.05)
+        with self.assertRaises(TimeoutError):
+            recv_msg(sharer_cli, deadline=time.monotonic() + 0.05)
+        sharer_cli.settimeout(2.0)
+
+        # 最后一个观众切回 local：立即下发 SHARE_DEMAND(active=False)
+        err = _dispatch_ctrl(
+            viewer_srv,
+            viewer_info,
+            rt,
+            {"action": Act.WATCH.value, "source": "local"},
+            viewer_info.addr,
+            {},
+        )
+        self.assertIsNone(err)
+        pause_msgs = self._recv_until_actions(sharer_cli, [Act.SHARE_DEMAND.value])
+        self.assertEqual(pause_msgs[0], {"action": Act.SHARE_DEMAND.value, "active": False})
+
+        # 再次执行 _demand_tick 仍不重复发送
+        _demand_tick(rt)
+        sharer_cli.settimeout(0.05)
+        with self.assertRaises(TimeoutError):
+            recv_msg(sharer_cli, deadline=time.monotonic() + 0.05)
+
+    def test_drop_client_and_unregister_sharer_sync_peer_demand_immediately(self) -> None:
+        rt = self._make_runtime()
+        sharer1_srv, sharer1_cli, sharer1_info = self._add_client(rt, 6211, "sharer1")
+        _sharer2_srv, sharer2_cli, sharer2_info = self._add_client(rt, 6212, "sharer2")
+        viewer_srv, _viewer_cli, viewer_info = self._add_client(rt, 6213, "viewer")
+
+        sid1 = rt.register_sharer(sharer1_info)
+        sid2 = rt.register_sharer(sharer2_info)
+
+        # 1) 普通观众观看 peer:1，随后断开 -> peer:1 立即收到 SHARE_DEMAND(active=False)
+        _dispatch_ctrl(
+            viewer_srv,
+            viewer_info,
+            rt,
+            {"action": Act.WATCH.value, "source": sid1},
+            viewer_info.addr,
+            {},
+        )
+        msgs1 = self._recv_until_actions(
+            sharer1_cli, [Act.SHARE_DEMAND.value, Act.REQ_KEYFRAME.value]
+        )
+        self.assertEqual(msgs1[0], {"action": Act.SHARE_DEMAND.value, "active": True})
+        self.assertEqual(
+            self._recv_until_actions(sharer2_cli, [Act.SHARE_DEMAND.value])[0],
+            {"action": Act.SHARE_DEMAND.value, "active": False},
+        )
+
+        self.assertTrue(rt.drop_client(viewer_srv, "测试断开"))
+        self.assertEqual(
+            self._recv_until_actions(sharer1_cli, [Act.SHARE_DEMAND.value])[0],
+            {"action": Act.SHARE_DEMAND.value, "active": False},
+        )
+
+        # 2) sharer1 观看 peer:2，随后 sharer1 断开 -> peer:1 状态被清理且 peer:2 立即收到 active=False
+        _dispatch_ctrl(
+            sharer1_srv,
+            sharer1_info,
+            rt,
+            {"action": Act.WATCH.value, "source": sid2},
+            sharer1_info.addr,
+            {},
+        )
+        msgs2 = self._recv_until_actions(
+            sharer2_cli, [Act.SHARE_DEMAND.value, Act.REQ_KEYFRAME.value]
+        )
+        self.assertEqual(msgs2[0], {"action": Act.SHARE_DEMAND.value, "active": True})
+
+        self.assertTrue(rt.drop_client(sharer1_srv, "共享者断开"))
+        with rt._demand_lock:
+            self.assertNotIn(sid1, rt._demand_state)
+            self.assertIs(rt._demand_state.get(sid2), False)
+        self.assertEqual(
+            self._recv_until_actions(sharer2_cli, [Act.SHARE_DEMAND.value])[0],
+            {"action": Act.SHARE_DEMAND.value, "active": False},
+        )
+
+        # 3) sharer2 主动取消共享（Act.UNSHARE）-> _demand_state 清理且不再残留
+        self.assertTrue(rt.unregister_sharer(sharer2_info))
+        with rt._demand_lock:
+            self.assertNotIn(sid2, rt._demand_state)
+
+    def test_sync_peer_demand_drops_broken_sharer_on_oserror_without_blocking_others(self) -> None:
+        rt = self._make_runtime()
+        broken_srv, _broken_cli, broken_info = self._add_client(rt, 6221, "broken")
+        healthy_srv, healthy_cli, healthy_info = self._add_client(rt, 6222, "healthy")
+        _v1_srv, _v1_cli, _v1_info = self._add_client(rt, 6223, "v1", watch_source="peer:1")
+        _v2_srv, _v2_cli, _v2_info = self._add_client(rt, 6224, "v2", watch_source="peer:2")
+
+        sid1 = rt.register_sharer(broken_info)
+        sid2 = rt.register_sharer(healthy_info)
+        self.assertEqual((sid1, sid2), ("peer:1", "peer:2"))
+
+        with patch.object(broken_info, "send_ctrl", side_effect=OSError("broken pipe")):
+            sent = rt.sync_peer_demand()
+
+        self.assertEqual(sent, 1)
+        with rt.clients_lock:
+            self.assertNotIn(broken_srv, rt.clients)
+            self.assertIn(healthy_srv, rt.clients)
+        with rt._demand_lock:
+            self.assertNotIn(sid1, rt._demand_state)
+            self.assertIs(rt._demand_state.get(sid2), True)
+        self.assertEqual(
+            self._recv_until_actions(healthy_cli, [Act.SHARE_DEMAND.value])[0],
+            {"action": Act.SHARE_DEMAND.value, "active": True},
+        )
+
+    def test_sync_peer_demand_concurrent_thread_safety(self) -> None:
+        rt = self._make_runtime()
+        sharer_pairs = [self._add_client(rt, 6230 + i, f"sharer{i}") for i in range(3)]
+        viewer_pairs = [self._add_client(rt, 6240 + i, f"viewer{i}") for i in range(4)]
+
+        share_ids = [rt.register_sharer(info) for _srv, _cli, info in sharer_pairs]
+        for _srv, _cli, info in sharer_pairs + viewer_pairs:
+            info.send_ctrl = lambda _s, _obj, _t=2.0: None  # type: ignore[method-assign]
+            info.send_raw_sync = lambda _s, _f, _t=2.0: None  # type: ignore[method-assign]
+
+        errors: list[BaseException] = []
+        barrier = threading.Barrier(4)
+
+        def _watch_worker(idx: int) -> None:
+            try:
+                barrier.wait(timeout=2.0)
+                v_srv, _v_cli, v_info = viewer_pairs[idx]
+                sources = ["local", *share_ids]
+                for step in range(40):
+                    target = sources[(step + idx) % len(sources)]
+                    with rt.clients_lock:
+                        v_info.watch_source = target
+                    rt.sync_peer_demand()
+                    if step % 10 == 0:
+                        _demand_tick(rt)
+                _ = v_srv
+            except BaseException as exc:
+                errors.append(exc)
+
+        def _unshare_worker() -> None:
+            try:
+                barrier.wait(timeout=2.0)
+                _srv, _cli, target_info = sharer_pairs[0]
+                for _ in range(20):
+                    rt.unregister_sharer(target_info)
+                    rt.register_sharer(target_info)
+                    rt.sync_peer_demand()
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [
+            threading.Thread(target=_watch_worker, args=(0,), daemon=True),
+            threading.Thread(target=_watch_worker, args=(1,), daemon=True),
+            threading.Thread(target=_watch_worker, args=(2,), daemon=True),
+            threading.Thread(target=_unshare_worker, daemon=True),
+        ]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(timeout=5.0)
+            self.assertFalse(th.is_alive(), "并发压测线程未按时结束，疑似死锁")
+
+        self.assertEqual(errors, [])
+
+        # 最终再收敛一次，核对 _demand_state 与当前在线观看者计数完全一致
+        rt.sync_peer_demand()
+        with rt.clients_lock:
+            expected: dict[str, bool] = {}
+            counts: dict[str, int] = {}
+            for info in rt.clients.values():
+                if info.watch_source:
+                    counts[info.watch_source] = counts.get(info.watch_source, 0) + 1
+            for info in rt.clients.values():
+                if info.share_id:
+                    expected[info.share_id] = counts.get(info.share_id, 0) > 0
+        with rt._demand_lock:
+            for sid, active in expected.items():
+                self.assertEqual(rt._demand_state.get(sid), active)
+
+    def test_peer_demand_switch_latency_under_50ms_with_async_sender(self) -> None:
+        rt = self._make_runtime()
+        _sharer_srv, sharer_cli, sharer_info = self._add_client(
+            rt, 6251, "async-sharer", start_sender=True
+        )
+        viewer_srv, _viewer_cli, viewer_info = self._add_client(rt, 6252, "async-viewer")
+
+        share_id = rt.register_sharer(sharer_info)
+        rt.sync_peer_demand()
+        self.assertEqual(
+            self._recv_until_actions(sharer_cli, [Act.SHARE_DEMAND.value])[0],
+            {"action": Act.SHARE_DEMAND.value, "active": False},
+        )
+
+        # 不启动 _room_state_loop，仅靠即时同步：0→1 唤醒延迟必须远小于 50 ms 且先于 REQ_KEYFRAME
+        t0 = time.perf_counter()
+        err = _dispatch_ctrl(
+            viewer_srv,
+            viewer_info,
+            rt,
+            {"action": Act.WATCH.value, "source": share_id},
+            viewer_info.addr,
+            {},
+        )
+        self.assertIsNone(err)
+        wake_msgs = self._recv_until_actions(
+            sharer_cli, [Act.SHARE_DEMAND.value, Act.REQ_KEYFRAME.value]
+        )
+        wake_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertEqual(len(wake_msgs), 2)
+        self.assertEqual(wake_msgs[0], {"action": Act.SHARE_DEMAND.value, "active": True})
+        self.assertEqual(wake_msgs[1]["action"], Act.REQ_KEYFRAME.value)
+        self.assertLess(wake_ms, 50.0, f"SHARE_DEMAND 唤醒延迟过高: {wake_ms:.2f} ms")
+
+        # 1→0 断开暂停延迟同样必须小于 50 ms
+        t1 = time.perf_counter()
+        self.assertTrue(rt.drop_client(viewer_srv, "延迟测试断开"))
+        pause_msgs = self._recv_until_actions(sharer_cli, [Act.SHARE_DEMAND.value])
+        pause_ms = (time.perf_counter() - t1) * 1000.0
+        self.assertEqual(pause_msgs[0], {"action": Act.SHARE_DEMAND.value, "active": False})
+        self.assertLess(pause_ms, 50.0, f"SHARE_DEMAND 暂停延迟过高: {pause_ms:.2f} ms")
+
+
 if __name__ == "__main__":
     unittest.main()
