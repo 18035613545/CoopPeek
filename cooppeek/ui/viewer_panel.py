@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QCloseEvent, QImage, QResizeEvent
@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QBoxLayout,
     QFrame,
     QHBoxLayout,
+    QLabel,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -49,14 +50,10 @@ from cooppeek.viewer.channel import ChannelSnapshot
 from cooppeek.viewer.controller import ALPHA_MAX, ALPHA_MIN, LAYOUT_PRESETS, WIDTH_MAX, WIDTH_MIN
 
 
-def _clear_layout(lay: QVBoxLayout) -> None:
-    while lay.count():
-        item = lay.takeAt(0)
-        if item is None:
-            continue
-        w = item.widget()
-        if w is not None:
-            w.deleteLater()
+def _remove_and_delete(lay: QVBoxLayout, widget: QWidget) -> None:
+    lay.removeWidget(widget)
+    widget.hide()
+    widget.deleteLater()
 
 
 class ViewerPanelWindow(QWidget):
@@ -109,6 +106,11 @@ class ViewerPanelWindow(QWidget):
         self._preset_buttons: dict[str, QPushButton] = {}
         self._rail_buttons: list[ChannelRailButton] = []
         self._rail_keys: list[tuple[str, str]] = []
+        self._source_rows: dict[str, SourceRow] = {}
+        self._source_order: list[str] = []
+        self._member_rows: dict[str, MemberRow] = {}
+        self._member_order: list[str] = []
+        self._members_empty_label: QLabel | None = None
         self._last_announced_status_key: tuple[str, str] | None = None
 
         root = QVBoxLayout(self)
@@ -155,25 +157,25 @@ class ViewerPanelWindow(QWidget):
         rail_scroll.setWidget(rail_container)
         rail_lay.addWidget(rail_scroll, 1)
 
-        add_btn = IconButton(
+        self._add_btn = IconButton(
             "+",
             "加入房间 / 添加频道",
             variant="rail-icon",
             fixed_size=(38, 38),
             parent=rail,
         )
-        add_btn.clicked.connect(self.sig_add_channel.emit)
-        rail_lay.addWidget(add_btn, alignment=Qt.AlignmentFlag.AlignHCenter)
+        self._add_btn.clicked.connect(self.sig_add_channel.emit)
+        rail_lay.addWidget(self._add_btn, alignment=Qt.AlignmentFlag.AlignHCenter)
 
-        about_btn = IconButton(
+        self._about_btn = IconButton(
             "?",
             "关于 CoopPeek",
             variant="ghost",
             fixed_size=(34, 30),
             parent=rail,
         )
-        about_btn.clicked.connect(self.sig_open_about.emit)
-        rail_lay.addWidget(about_btn, alignment=Qt.AlignmentFlag.AlignHCenter)
+        self._about_btn.clicked.connect(self.sig_open_about.emit)
+        rail_lay.addWidget(self._about_btn, alignment=Qt.AlignmentFlag.AlignHCenter)
 
         body.addWidget(rail)
 
@@ -269,23 +271,23 @@ class ViewerPanelWindow(QWidget):
         el = QVBoxLayout(empty_page)
         el.setContentsMargins(36, 36, 36, 36)
         el.addStretch(1)
-        el.addWidget(
-            EmptyStateCard(
-                "还没有加入任何开黑频道",
-                "让房主点击「复制 CP3 邀请码」，粘贴邀请码或输入地址即可在游戏里同屏看到队友视角。",
-                "粘贴邀请码 / 加入房间",
-                self.sig_add_channel.emit,
-                secondary_text="查看关于与快捷键",
-                on_secondary=self.sig_open_about.emit,
-                parent=empty_page,
-            ),
-            alignment=Qt.AlignmentFlag.AlignHCenter,
+        self._empty_card = EmptyStateCard(
+            "还没有加入任何开黑频道",
+            "让房主点击「复制 CP3 邀请码」，粘贴邀请码或输入地址即可在游戏里同屏看到队友视角。",
+            "粘贴邀请码 / 加入房间",
+            self.sig_add_channel.emit,
+            secondary_text="查看关于与快捷键",
+            on_secondary=self.sig_open_about.emit,
+            parent=empty_page,
         )
+        self._empty_cta_btn = self._empty_card.cta_btn
+        el.addWidget(self._empty_card, alignment=Qt.AlignmentFlag.AlignHCenter)
         el.addStretch(1)
         self._stage_stack.addWidget(empty_page)
 
         # 3B: 活跃频道主舞台
         stage_page = QWidget(self)
+        self._stage_page = stage_page
         st_lay = QVBoxLayout(stage_page)
         st_lay.setContentsMargins(0, 0, 0, 0)
         st_lay.setSpacing(0)
@@ -577,6 +579,113 @@ class ViewerPanelWindow(QWidget):
         self.sig_closing.emit()
         super().closeEvent(event)
 
+    # ------------------------- 焦点保持与 Tab 顺序同步 -------------------------
+
+    def _is_focus_within(self, widget: QWidget | None) -> bool:
+        if widget is None:
+            return False
+        focused = self.focusWidget()
+        if focused is None:
+            return False
+        return focused is widget or widget.isAncestorOf(focused)
+
+    @staticmethod
+    def _focus_target_for(widget: QWidget | None) -> QWidget | None:
+        if widget is None:
+            return None
+        if isinstance(widget, ChannelRailButton):
+            return widget._btn
+        if isinstance(widget, MemberRow):
+            return widget.action_btn
+        return widget
+
+    @staticmethod
+    def _is_excluded(widget: QWidget, exclude: set[QWidget]) -> bool:
+        for ex in exclude:
+            if widget is ex or ex.isAncestorOf(widget):
+                return True
+        return False
+
+    def _is_focusable_target(self, widget: QWidget | None, *, exclude: set[QWidget]) -> bool:
+        if widget is None:
+            return False
+        if self._is_excluded(widget, exclude):
+            return False
+        if not widget.isEnabled() or widget.isHidden() or not widget.isVisibleTo(self):
+            return False
+        return widget.focusPolicy() != Qt.FocusPolicy.NoFocus
+
+    def _default_focus_fallbacks(self) -> list[QWidget | None]:
+        if self._stage_stack.currentIndex() == 0:
+            return [self._empty_cta_btn, self._add_btn, self._about_btn]
+        return [self._share_btn, self._remove_btn, self._add_btn, self._about_btn]
+
+    def _pick_focus_target(
+        self,
+        candidates: Sequence[QWidget | None],
+        *,
+        exclude: set[QWidget],
+    ) -> QWidget | None:
+        for cand in (*candidates, *self._default_focus_fallbacks()):
+            target = self._focus_target_for(cand)
+            if self._is_focusable_target(target, exclude=exclude):
+                return target
+        return None
+
+    def _relocate_focus_if_within(
+        self,
+        losing: QWidget | Sequence[QWidget],
+        candidates: Sequence[QWidget | None] = (),
+    ) -> bool:
+        """焦点位于即将移除、隐藏或禁用的控件内时，将焦点迁移至逻辑相邻或兜底控件。"""
+        losing_list = [losing] if isinstance(losing, QWidget) else list(losing)
+        if not any(self._is_focus_within(w) for w in losing_list):
+            return False
+        target = self._pick_focus_target(candidates, exclude=set(losing_list))
+        if target is not None:
+            target.setFocus(Qt.FocusReason.OtherFocusReason)
+            return True
+        return False
+
+    def _sidebar_fallback_candidates(self, *, exclude_share: bool = False) -> list[QWidget | None]:
+        cands: list[QWidget | None] = []
+        if not exclude_share:
+            cands.append(self._share_btn)
+        cands.extend(self._source_rows[k] for k in self._source_order if k in self._source_rows)
+        cands.extend(self._member_rows[k] for k in self._member_order if k in self._member_rows)
+        cands.extend((self._remove_btn, self._add_btn, self._about_btn))
+        return cands
+
+    @staticmethod
+    def _chain_tab_order(widgets: Sequence[QWidget | None]) -> None:
+        ordered = [w for w in widgets if w is not None]
+        for prev, curr in zip(ordered, ordered[1:], strict=False):
+            if prev is not curr:
+                QWidget.setTabOrder(prev, curr)
+
+    def _sync_rail_tab_order(self) -> None:
+        self._chain_tab_order(
+            [*(btn._btn for btn in self._rail_buttons), self._add_btn, self._about_btn]
+        )
+
+    def _sync_sidebar_tab_order(self) -> None:
+        widgets: list[QWidget | None] = [self._remove_btn]
+        widgets.extend(self._source_rows[k] for k in self._source_order if k in self._source_rows)
+        widgets.extend(
+            self._member_rows[k].action_btn
+            for k in self._member_order
+            if k in self._member_rows and self._member_rows[k].action_btn is not None
+        )
+        widgets.append(self._share_btn)
+        self._chain_tab_order(widgets)
+
+    def _on_rail_button_clicked(self, btn: ChannelRailButton) -> None:
+        try:
+            idx = self._rail_buttons.index(btn)
+        except ValueError:
+            return
+        self.sig_select_channel.emit(idx)
+
     # ------------------------- 内部控件事件 -------------------------
 
     def _on_share_clicked(self) -> None:
@@ -594,8 +703,27 @@ class ViewerPanelWindow(QWidget):
         self._member_request_cooldowns[key] = now + max(0.0, float(self._member_request_cooldown_s))
         btn = self._member_request_buttons.get(member_id)
         if btn is not None:
-            btn.setText("已邀请…")
-            btn.setEnabled(False)
+            candidates: list[QWidget | None] = []
+            if member_id in self._member_order:
+                idx = self._member_order.index(member_id)
+                candidates.extend(
+                    self._member_rows[k]
+                    for k in self._member_order[idx + 1 :]
+                    if k in self._member_rows
+                )
+                candidates.extend(
+                    self._member_rows[k]
+                    for k in reversed(self._member_order[:idx])
+                    if k in self._member_rows
+                )
+            candidates.extend(self._sidebar_fallback_candidates())
+            self._relocate_focus_if_within(btn, candidates)
+            mrow = self._member_rows.get(member_id)
+            if mrow is not None and mrow.action_btn is btn:
+                mrow.set_action_state("已邀请…", enabled=False)
+            else:
+                btn.setText("已邀请…")
+                btn.setEnabled(False)
         self._schedule_member_cooldown_timer()
         self.sig_request_member_share.emit(member_id)
 
@@ -617,8 +745,12 @@ class ViewerPanelWindow(QWidget):
             if ch_idx == self._active_idx:
                 btn = self._member_request_buttons.get(member_id)
                 if btn is not None:
-                    btn.setText("请他共享")
-                    btn.setEnabled(True)
+                    mrow = self._member_rows.get(member_id)
+                    if mrow is not None and mrow.action_btn is btn:
+                        mrow.set_action_state("请他共享", enabled=True)
+                    else:
+                        btn.setText("请他共享")
+                        btn.setEnabled(True)
         self._schedule_member_cooldown_timer()
 
     def _on_width_slider(self, value: int) -> None:
@@ -640,32 +772,71 @@ class ViewerPanelWindow(QWidget):
 
     # ------------------------- 外部数据绑定 -------------------------
 
+    def _ensure_rail_stretch(self) -> None:
+        count = self._rail_box.count()
+        if count > 0:
+            last_item = self._rail_box.itemAt(count - 1)
+            if last_item is not None and last_item.spacerItem() is not None:
+                return
+        self._rail_box.addStretch(1)
+
+    def _clear_sidebar_rows(self) -> None:
+        for row in self._source_rows.values():
+            _remove_and_delete(self._sources_box, row)
+        self._source_rows.clear()
+        self._source_order.clear()
+        for mrow in self._member_rows.values():
+            _remove_and_delete(self._members_box, mrow)
+        self._member_rows.clear()
+        self._member_order.clear()
+        self._member_request_buttons.clear()
+        if self._members_empty_label is not None:
+            _remove_and_delete(self._members_box, self._members_empty_label)
+            self._members_empty_label = None
+
     def set_channels(self, snapshots: list[ChannelSnapshot], active_idx: int) -> None:
         self._channel_count = len(snapshots)
         self._active_idx = max(0, min(active_idx, max(0, len(snapshots) - 1)))
 
-        keys = [(snap.name, snap.addr) for snap in snapshots]
-        if keys != self._rail_keys or len(self._rail_buttons) != len(snapshots):
-            _clear_layout(self._rail_box)
-            self._rail_buttons.clear()
-            for i, snap in enumerate(snapshots):
-                auth_req = snap.auth_pending or snap.status == "auth"
-                tip_status = "需要登录" if auth_req else snap.status
-                tip = "%s\n%s · %s" % (snap.name, snap.addr, tip_status)
-                btn = ChannelRailButton(
-                    snap.name,
-                    tooltip=tip,
-                    status=snap.status,
-                    active=(i == self._active_idx),
-                    auth_required=auth_req,
-                    parent=self,
+        has_any = bool(snapshots)
+        if not has_any:
+            losing: list[QWidget] = [
+                *self._rail_buttons,
+                *self._source_rows.values(),
+                *self._member_rows.values(),
+                self._remove_btn,
+                self._share_btn,
+                self._switch_account_btn,
+                self.auth_banner,
+                self._stage_page,
+            ]
+            had_losing_focus = any(self._is_focus_within(w) for w in losing)
+            self._stage_stack.setCurrentIndex(0)
+            if had_losing_focus:
+                target = self._pick_focus_target(
+                    [self._empty_cta_btn, self._add_btn],
+                    exclude=set(losing),
                 )
-                btn.clicked.connect(lambda idx=i: self.sig_select_channel.emit(idx))
-                self._rail_box.addWidget(btn, alignment=Qt.AlignmentFlag.AlignHCenter)
-                self._rail_buttons.append(btn)
-            self._rail_box.addStretch(1)
-            self._rail_keys = keys
-        else:
+                if target is not None:
+                    target.setFocus(Qt.FocusReason.OtherFocusReason)
+            for stale_btn in self._rail_buttons:
+                _remove_and_delete(self._rail_box, stale_btn)
+            self._rail_buttons.clear()
+            self._rail_keys.clear()
+            self._ensure_rail_stretch()
+            self._sync_rail_tab_order()
+            self._remove_btn.setEnabled(False)
+            self._share_btn.setEnabled(False)
+            self._room_title.setText("未加入房间")
+            self._last_announced_status_key = None
+            self.auth_banner.hide_banner()
+            if not self._switch_account_btn.isHidden():
+                self._switch_account_btn.setVisible(False)
+            self._clear_sidebar_rows()
+            return
+
+        keys = [(snap.name, snap.addr) for snap in snapshots]
+        if keys == self._rail_keys and len(self._rail_buttons) == len(snapshots):
             for i, (btn, snap) in enumerate(zip(self._rail_buttons, snapshots, strict=True)):
                 auth_req = snap.auth_pending or snap.status == "auth"
                 tip_status = "需要登录" if auth_req else snap.status
@@ -676,20 +847,76 @@ class ViewerPanelWindow(QWidget):
                     tooltip=tip,
                     auth_required=auth_req,
                 )
+        else:
+            existing_by_key: dict[tuple[str, str], list[ChannelRailButton]] = {}
+            for old_key, old_btn in zip(self._rail_keys, self._rail_buttons, strict=True):
+                existing_by_key.setdefault(old_key, []).append(old_btn)
 
-        has_any = bool(snapshots)
-        self._stage_stack.setCurrentIndex(1 if has_any else 0)
-        self._remove_btn.setEnabled(has_any)
-        self._share_btn.setEnabled(has_any and not self._share_pending)
-        if not has_any:
-            self._room_title.setText("未加入房间")
-            self._last_announced_status_key = None
-            self.auth_banner.hide_banner()
-            if not self._switch_account_btn.isHidden():
-                self._switch_account_btn.setVisible(False)
-            _clear_layout(self._sources_box)
-            _clear_layout(self._members_box)
-            return
+            new_buttons: list[ChannelRailButton] = []
+            for i, snap in enumerate(snapshots):
+                key = (snap.name, snap.addr)
+                auth_req = snap.auth_pending or snap.status == "auth"
+                tip_status = "需要登录" if auth_req else snap.status
+                tip = "%s\n%s · %s" % (snap.name, snap.addr, tip_status)
+                pool = existing_by_key.get(key)
+                if pool:
+                    btn = pool.pop(0)
+                    btn.set_state(
+                        snap.status,
+                        active=(i == self._active_idx),
+                        tooltip=tip,
+                        auth_required=auth_req,
+                    )
+                else:
+                    btn = ChannelRailButton(
+                        snap.name,
+                        tooltip=tip,
+                        status=snap.status,
+                        active=(i == self._active_idx),
+                        auth_required=auth_req,
+                        parent=self,
+                    )
+                    btn.clicked.connect(lambda b=btn: self._on_rail_button_clicked(b))
+                new_buttons.append(btn)
+
+            stale_buttons: list[ChannelRailButton] = []
+            for leftover in existing_by_key.values():
+                stale_buttons.extend(leftover)
+
+            for idx, btn in enumerate(new_buttons):
+                cur_idx = self._rail_box.indexOf(btn)
+                if cur_idx != idx:
+                    if cur_idx != -1:
+                        self._rail_box.removeWidget(btn)
+                    self._rail_box.insertWidget(idx, btn, alignment=Qt.AlignmentFlag.AlignHCenter)
+
+            if stale_buttons:
+                focused_old_idx: int | None = None
+                for stale_btn in stale_buttons:
+                    if self._is_focus_within(stale_btn):
+                        try:
+                            focused_old_idx = self._rail_buttons.index(stale_btn)
+                        except ValueError:
+                            focused_old_idx = 0
+                        break
+                if focused_old_idx is not None:
+                    candidates: list[QWidget | None] = [
+                        *new_buttons[focused_old_idx:],
+                        *reversed(new_buttons[:focused_old_idx]),
+                        self._add_btn,
+                    ]
+                    self._relocate_focus_if_within(stale_buttons, candidates)
+                for stale_btn in stale_buttons:
+                    _remove_and_delete(self._rail_box, stale_btn)
+
+            self._ensure_rail_stretch()
+            self._rail_buttons = new_buttons
+            self._rail_keys = keys
+            self._sync_rail_tab_order()
+
+        self._stage_stack.setCurrentIndex(1)
+        self._remove_btn.setEnabled(True)
+        self._share_btn.setEnabled(not self._share_pending)
 
         cur = snapshots[self._active_idx]
         self._chan_title.setText(cur.name)
@@ -712,11 +939,25 @@ class ViewerPanelWindow(QWidget):
             banner_msg = cur.auth_error or cur.auth_msg or "该频道需要登录后观看"
             self.auth_banner.show_auth(cur.name, banner_msg)
             if not self._switch_account_btn.isHidden():
+                self._relocate_focus_if_within(
+                    self._switch_account_btn,
+                    [self.auth_banner.retry_btn, *self._sidebar_fallback_candidates()],
+                )
                 self._switch_account_btn.setVisible(False)
         else:
+            if not self.auth_banner.isHidden():
+                self._relocate_focus_if_within(
+                    self.auth_banner,
+                    self._sidebar_fallback_candidates(),
+                )
             self.auth_banner.hide_banner()
             can_switch = bool(cur.username) or cur.has_saved_auth or cur.status == "receiving"
             if self._switch_account_btn.isHidden() == can_switch:
+                if not can_switch:
+                    self._relocate_focus_if_within(
+                        self._switch_account_btn,
+                        self._sidebar_fallback_candidates(),
+                    )
                 self._switch_account_btn.setVisible(can_switch)
             if can_switch:
                 tip = (
@@ -769,43 +1010,126 @@ class ViewerPanelWindow(QWidget):
     ) -> None:
         self._room_title.setText(room_name or "小队房间")
 
-        _clear_layout(self._sources_box)
-        local_row = SourceRow(
-            "local",
-            host_label,
-            "默认主视角",
-            active=(watch_source == "local"),
-            live=True,
-            parent=self,
-        )
-        local_row.selected.connect(self.sig_select_source.emit)
-        self._sources_box.addWidget(local_row)
-
+        # 1. 按 source_id 原地协调画面源行，避免非破坏性刷新丢焦点
+        source_specs: list[tuple[str, str, str, bool, bool]] = [
+            ("local", host_label, "默认主视角", watch_source == "local", True)
+        ]
+        seen_source_ids: set[str] = {"local"}
         for m in members:
-            if m.sharing and not m.is_self:
+            if m.sharing and not m.is_self and m.id not in seen_source_ids:
+                seen_source_ids.add(m.id)
                 detail = "画面静默" if m.stale else "实时共享中"
+                source_specs.append(
+                    (m.id, m.name or m.id, detail, watch_source == m.id, not m.stale)
+                )
+
+        new_source_keys = [spec[0] for spec in source_specs]
+        new_source_set = set(new_source_keys)
+        stale_source_keys = [k for k in self._source_order if k not in new_source_set]
+        stale_source_rows = [
+            self._source_rows[k] for k in stale_source_keys if k in self._source_rows
+        ]
+
+        new_source_rows: list[SourceRow] = []
+        for source_id, title, detail, active, live in source_specs:
+            existing_row = self._source_rows.get(source_id)
+            if existing_row is not None:
+                existing_row.set_state(title, detail, active=active, live=live)
+                row = existing_row
+            else:
                 row = SourceRow(
-                    m.id,
-                    m.name or m.id,
+                    source_id,
+                    title,
                     detail,
-                    active=(watch_source == m.id),
-                    live=not m.stale,
+                    active=active,
+                    live=live,
                     parent=self,
                 )
                 row.selected.connect(self.sig_select_source.emit)
-                self._sources_box.addWidget(row)
+                self._source_rows[source_id] = row
+            new_source_rows.append(row)
 
-        _clear_layout(self._members_box)
-        self._member_request_buttons.clear()
+        sources_order_changed = new_source_keys != self._source_order
+        if sources_order_changed:
+            for idx, row in enumerate(new_source_rows):
+                cur_idx = self._sources_box.indexOf(row)
+                if cur_idx != idx:
+                    if cur_idx != -1:
+                        self._sources_box.removeWidget(row)
+                    self._sources_box.insertWidget(idx, row)
+
+        if stale_source_rows:
+            focused_src_idx: int | None = None
+            for stale_row in stale_source_rows:
+                if self._is_focus_within(stale_row):
+                    try:
+                        focused_src_idx = self._source_order.index(stale_row.source_id)
+                    except ValueError:
+                        focused_src_idx = 0
+                    break
+            if focused_src_idx is not None:
+                src_candidates: list[QWidget | None] = [
+                    *new_source_rows[focused_src_idx:],
+                    *reversed(new_source_rows[:focused_src_idx]),
+                    *(self._member_rows[k] for k in self._member_order if k in self._member_rows),
+                    self._share_btn,
+                    self._remove_btn,
+                    self._add_btn,
+                ]
+                self._relocate_focus_if_within(stale_source_rows, src_candidates)
+            for key in stale_source_keys:
+                stale_removed = self._source_rows.pop(key, None)
+                if stale_removed is not None:
+                    _remove_and_delete(self._sources_box, stale_removed)
+
+        self._source_order = new_source_keys
+
+        # 2. 按 member_id 原地协调成员行与操作按钮
         if not members:
-            empty_m = plain_label("房间暂无其他在线队友", self, role="hint")
-            empty_m.setContentsMargins(8, 4, 8, 4)
-            self._members_box.addWidget(empty_m)
+            stale_member_rows = [
+                self._member_rows[k] for k in self._member_order if k in self._member_rows
+            ]
+            if stale_member_rows:
+                self._relocate_focus_if_within(
+                    stale_member_rows,
+                    [
+                        *reversed(new_source_rows),
+                        self._share_btn,
+                        self._remove_btn,
+                        self._add_btn,
+                    ],
+                )
+                for mrow in stale_member_rows:
+                    _remove_and_delete(self._members_box, mrow)
+            self._member_rows.clear()
+            self._member_order.clear()
+            self._member_request_buttons.clear()
+            if self._members_empty_label is None:
+                empty_m = plain_label("房间暂无其他在线队友", self, role="hint")
+                empty_m.setContentsMargins(8, 4, 8, 4)
+                self._members_box.addWidget(empty_m)
+                self._members_empty_label = empty_m
+            if sources_order_changed or stale_member_rows:
+                self._sync_sidebar_tab_order()
             return
 
+        if self._members_empty_label is not None:
+            _remove_and_delete(self._members_box, self._members_empty_label)
+            self._members_empty_label = None
+
         now = time.monotonic()
-        name_map = {m.id: (m.name or m.addr or m.id) for m in members}
+        dedup_members: list[RoomMember] = []
+        seen_member_ids: set[str] = set()
         for m in members:
+            if m.id not in seen_member_ids:
+                seen_member_ids.add(m.id)
+                dedup_members.append(m)
+
+        name_map = {m.id: (m.name or m.addr or m.id) for m in dedup_members}
+        member_specs: list[
+            tuple[str, str, str, str, str, Callable[[str], None] | None, bool, bool]
+        ] = []
+        for m in dedup_members:
             raw_name = m.name or m.addr or m.id
             tag = "（我）" if (m.is_self and raw_name != "我") else ""
             if m.sharing:
@@ -818,14 +1142,16 @@ class ViewerPanelWindow(QWidget):
                 )
                 sub = "观看 %s" % watch_label
             action_text = ""
-            on_action = None
+            on_action: Callable[[str], None] | None = None
             action_enabled = True
+            is_request_btn = False
             if not m.is_self:
                 if m.sharing:
                     self._member_request_cooldowns.pop((self._active_idx, m.id), None)
                     action_text = "观看"
                     on_action = self.sig_select_source.emit
                 else:
+                    is_request_btn = True
                     cooldown_exp = self._member_request_cooldowns.get((self._active_idx, m.id), 0.0)
                     if now < cooldown_exp:
                         action_text = "已邀请…"
@@ -834,23 +1160,157 @@ class ViewerPanelWindow(QWidget):
                         self._member_request_cooldowns.pop((self._active_idx, m.id), None)
                         action_text = "请他共享"
                     on_action = self._on_member_share_requested
-            mrow = MemberRow(
-                m.id,
-                "%s%s" % (raw_name, tag),
+            member_specs.append(
+                (
+                    m.id,
+                    "%s%s" % (raw_name, tag),
+                    state,
+                    sub,
+                    action_text,
+                    on_action,
+                    action_enabled,
+                    is_request_btn,
+                )
+            )
+
+        new_member_keys = [spec[0] for spec in member_specs]
+        new_member_set = set(new_member_keys)
+        stale_member_keys = [k for k in self._member_order if k not in new_member_set]
+        stale_member_rows = [
+            self._member_rows[k] for k in stale_member_keys if k in self._member_rows
+        ]
+
+        # 先创建新增成员行并按目标顺序排布，确保迁移焦点时新兄弟控件已可见
+        new_member_rows: list[MemberRow] = []
+        created_member_ids: set[str] = set()
+        for (
+            member_id,
+            display_name,
+            state,
+            sub,
+            action_text,
+            on_action,
+            action_enabled,
+            _is_req,
+        ) in member_specs:
+            existing_mrow = self._member_rows.get(member_id)
+            if existing_mrow is None:
+                mrow = MemberRow(
+                    member_id,
+                    display_name,
+                    state,
+                    sub,
+                    action_text=action_text,
+                    on_action=on_action,
+                    action_enabled=action_enabled,
+                    parent=self,
+                )
+                self._member_rows[member_id] = mrow
+                created_member_ids.add(member_id)
+            else:
+                mrow = existing_mrow
+            new_member_rows.append(mrow)
+
+        members_order_changed = new_member_keys != self._member_order
+        if members_order_changed:
+            for idx, mrow in enumerate(new_member_rows):
+                cur_idx = self._members_box.indexOf(mrow)
+                if cur_idx != idx:
+                    if cur_idx != -1:
+                        self._members_box.removeWidget(mrow)
+                    self._members_box.insertWidget(idx, mrow)
+
+        # 再原地更新已有成员行；若当前聚焦的操作按钮即将禁用或隐藏，先迁移焦点
+        action_btn_structure_changed = bool(created_member_ids)
+        for idx, (
+            member_id,
+            display_name,
+            state,
+            sub,
+            action_text,
+            on_action,
+            action_enabled,
+            _is_req,
+        ) in enumerate(member_specs):
+            if member_id in created_member_ids:
+                continue
+            mrow = self._member_rows[member_id]
+            had_btn = mrow.action_btn is not None
+            will_have_enabled_action = (
+                bool(action_text) and on_action is not None and action_enabled
+            )
+            if not will_have_enabled_action and self._is_focus_within(mrow):
+                sib_candidates: list[QWidget | None] = [
+                    *new_member_rows[idx + 1 :],
+                    *reversed(new_member_rows[:idx]),
+                    self._share_btn,
+                    *reversed(new_source_rows),
+                    self._remove_btn,
+                    self._add_btn,
+                ]
+                self._relocate_focus_if_within(mrow, sib_candidates)
+            mrow.set_state(
+                display_name,
                 state,
                 sub,
                 action_text=action_text,
                 on_action=on_action,
                 action_enabled=action_enabled,
-                parent=self,
             )
-            if not m.is_self and not m.sharing and mrow.action_btn is not None:
-                self._member_request_buttons[m.id] = mrow.action_btn
-            self._members_box.addWidget(mrow)
+            if not had_btn and mrow.action_btn is not None:
+                action_btn_structure_changed = True
+
+        if stale_member_rows:
+            focused_mem_idx: int | None = None
+            for stale_mrow in stale_member_rows:
+                if self._is_focus_within(stale_mrow):
+                    try:
+                        focused_mem_idx = self._member_order.index(stale_mrow.member_id)
+                    except ValueError:
+                        focused_mem_idx = 0
+                    break
+            if focused_mem_idx is not None:
+                mem_candidates: list[QWidget | None] = [
+                    *new_member_rows[focused_mem_idx:],
+                    *reversed(new_member_rows[:focused_mem_idx]),
+                    self._share_btn,
+                    *reversed(new_source_rows),
+                    self._remove_btn,
+                    self._add_btn,
+                ]
+                self._relocate_focus_if_within(stale_member_rows, mem_candidates)
+            for key in stale_member_keys:
+                stale_removed_m = self._member_rows.pop(key, None)
+                if stale_removed_m is not None:
+                    _remove_and_delete(self._members_box, stale_removed_m)
+
+        self._member_request_buttons.clear()
+        for (
+            member_id,
+            _display_name,
+            _state,
+            _sub,
+            _action_text,
+            _on_action,
+            _action_enabled,
+            is_req,
+        ) in member_specs:
+            mrow = self._member_rows[member_id]
+            if is_req and mrow.action_btn is not None:
+                self._member_request_buttons[member_id] = mrow.action_btn
+
+        self._member_order = new_member_keys
+        if sources_order_changed or members_order_changed or action_btn_structure_changed:
+            self._sync_sidebar_tab_order()
 
     def set_share_busy(self, busy: bool) -> None:
         """在共享启停后台执行期间禁用按钮，防止重复点击。"""
         self._share_pending = bool(busy)
+        if self._share_pending:
+            self._relocate_focus_if_within(
+                self._share_btn,
+                self._sidebar_fallback_candidates(exclude_share=True),
+            )
         self._share_btn.setEnabled(not self._share_pending)
 
     def set_share_state(self, enabled: bool, *, pending: bool = False) -> None:
@@ -862,6 +1322,10 @@ class ViewerPanelWindow(QWidget):
         self._last_share_state = state_key
         self._share_pending = pending_flag
         if pending_flag:
+            self._relocate_focus_if_within(
+                self._share_btn,
+                self._sidebar_fallback_candidates(exclude_share=True),
+            )
             self._share_btn.setEnabled(False)
             if enabled_flag:
                 self._share_btn.setText("正在开启共享…")
