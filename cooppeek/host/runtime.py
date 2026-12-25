@@ -456,7 +456,6 @@ class HostRuntime:
         self._selfcheck_port = safe_int(host.get("port", 5700), 5700, 1, 65535)
         self.startup_error: str | None = None
         self.bound_addr = ""
-        self.listen_dual_loopback = False
         self._cert_dir = cert_dir
         self._tls_lock = threading.Lock()
         self._ssl_ctx: ssl.SSLContext | None = None
@@ -656,7 +655,7 @@ class HostRuntime:
         self.broadcast_room_state()
         return True
 
-    def drop_client(self, sock: socket.socket, info: ClientInfo, reason: str = "断开") -> bool:
+    def drop_client(self, sock: socket.socket, reason: str = "断开") -> bool:
         """幂等移除客户端并释放连接资源。"""
         with self.clients_lock:
             removed = self.clients.pop(sock, None)
@@ -697,7 +696,7 @@ class HostRuntime:
             self._roster_dirty = False
         try:
             while True:
-                failed: list[tuple[socket.socket, ClientInfo]] = []
+                failed: list[socket.socket] = []
                 with self.clients_lock:
                     snapshot = list(self.clients.items())
                     members = self.build_members_locked() if snapshot else []
@@ -714,9 +713,9 @@ class HostRuntime:
                             info.send_raw_sync(sock, frame)
                         except OSError as exc:
                             get_logger().debug("向 %s 推送房间状态失败: %s", info.addr, exc)
-                            failed.append((sock, info))
-                for sock, info in failed:
-                    self.drop_client(sock, info, "控制消息写入失败")
+                            failed.append(sock)
+                for sock in failed:
+                    self.drop_client(sock, "控制消息写入失败")
                 with self._roster_lock:
                     if not self._roster_dirty:
                         self._roster_sending = False

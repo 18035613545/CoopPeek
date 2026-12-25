@@ -490,12 +490,12 @@ def client_sender_loop(
             if info.send_stop.is_set() or runtime.stop_event.is_set():
                 break
             if info.has_ctrl_overflow():
-                runtime.drop_client(sock, info, "控制消息写入失败")
+                runtime.drop_client(sock, "控制消息写入失败")
                 return
             # 1) 先排空所有待发控制帧，确保心跳/关键帧/房间状态优先于视频帧发出
             while not info.send_stop.is_set() and not runtime.stop_event.is_set():
                 if info.has_ctrl_overflow():
-                    runtime.drop_client(sock, info, "控制消息写入失败")
+                    runtime.drop_client(sock, "控制消息写入失败")
                     return
                 ctrl_raw = info.consume_ctrl()
                 if ctrl_raw is not None:
@@ -503,7 +503,7 @@ def client_sender_loop(
                         sock.sendall(ctrl_raw)
                     except OSError as exc:
                         get_logger().debug("异步发送控制消息失败: %s", exc)
-                        runtime.drop_client(sock, info, "控制消息写入失败")
+                        runtime.drop_client(sock, "控制消息写入失败")
                         return
                     continue
                 room_state = info.consume_room_state()
@@ -515,7 +515,7 @@ def client_sender_loop(
                             info.send_ctrl(sock, room_state, send_timeout=send_timeout)
                     except OSError as exc:
                         get_logger().debug("异步推送房间状态失败: %s", exc)
-                        runtime.drop_client(sock, info, "控制消息写入失败")
+                        runtime.drop_client(sock, "控制消息写入失败")
                         return
                     continue
                 if info.consume_keyframe_request():
@@ -527,7 +527,7 @@ def client_sender_loop(
                         )
                     except OSError as exc:
                         get_logger().debug("异步发送关键帧请求失败: %s", exc)
-                        runtime.drop_client(sock, info, "控制消息写入失败")
+                        runtime.drop_client(sock, "控制消息写入失败")
                         return
                     continue
                 break
@@ -542,7 +542,7 @@ def client_sender_loop(
                 sock.sendall(frame)
                 info.record_sent(len(frame), send_ms=(time.perf_counter() - start) * 1000.0)
             except OSError:
-                runtime.drop_client(sock, info, "发送失败")
+                runtime.drop_client(sock, "发送失败")
                 return
     finally:
         info._unbind_sender_thread(cur_thread)
