@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Callable, Sequence
 
@@ -38,6 +39,7 @@ from cooppeek.ui.widgets import (
     IconButton,
     MemberRow,
     PillBadge,
+    ReconnectBanner,
     SectionCard,
     ShareInviteBanner,
     SourceRow,
@@ -96,6 +98,7 @@ class ViewerPanelWindow(QWidget):
     sig_open_update = Signal()
     sig_retry_auth = Signal()
     sig_switch_account = Signal()
+    sig_reconnect = Signal()
     sig_hidden_to_tray = Signal()
     sig_closing = Signal()
 
@@ -387,6 +390,10 @@ class ViewerPanelWindow(QWidget):
         self.auth_banner.retry_clicked.connect(self.sig_retry_auth.emit)
         self.auth_banner.switch_account_clicked.connect(self.sig_switch_account.emit)
         st_lay.addWidget(self.auth_banner)
+
+        self.reconnect_banner = ReconnectBanner(stage_page)
+        self.reconnect_banner.reconnect_clicked.connect(self.sig_reconnect.emit)
+        st_lay.addWidget(self.reconnect_banner)
 
         content_scroll = QScrollArea(stage_page)
         content_scroll.setWidgetResizable(True)
@@ -990,6 +997,7 @@ class ViewerPanelWindow(QWidget):
                 self._switch_share_btn,
                 self._switch_account_btn,
                 self.auth_banner,
+                self.reconnect_banner,
                 self._stage_page,
             ]
             had_losing_focus = any(self._is_focus_within(w) for w in losing)
@@ -1014,6 +1022,7 @@ class ViewerPanelWindow(QWidget):
             self._room_title.setText("未加入房间")
             self._last_announced_status_key = None
             self.auth_banner.hide_banner()
+            self.reconnect_banner.hide_banner()
             if not self._switch_account_btn.isHidden():
                 self._switch_account_btn.setVisible(False)
             self._clear_sidebar_rows()
@@ -1124,6 +1133,12 @@ class ViewerPanelWindow(QWidget):
         if needs_auth:
             banner_msg = cur.auth_error or cur.auth_msg or "该频道需要登录后观看"
             self.auth_banner.show_auth(cur.name, banner_msg)
+            if not self.reconnect_banner.isHidden():
+                self._relocate_focus_if_within(
+                    self.reconnect_banner,
+                    [self.auth_banner.retry_btn, *self._sidebar_fallback_candidates()],
+                )
+            self.reconnect_banner.hide_banner()
             if not self._switch_account_btn.isHidden():
                 self._relocate_focus_if_within(
                     self._switch_account_btn,
@@ -1137,6 +1152,24 @@ class ViewerPanelWindow(QWidget):
                     self._sidebar_fallback_candidates(),
                 )
             self.auth_banner.hide_banner()
+            if cur.status == "disconnected":
+                remaining_s = (
+                    max(0, math.ceil(cur.reconnect_at - time.monotonic()))
+                    if cur.reconnect_at > 0.0
+                    else 0
+                )
+                self.reconnect_banner.show_disconnect(
+                    cur.name,
+                    cur.disconnect_reason,
+                    remaining_s,
+                )
+            else:
+                if not self.reconnect_banner.isHidden():
+                    self._relocate_focus_if_within(
+                        self.reconnect_banner,
+                        self._sidebar_fallback_candidates(),
+                    )
+                self.reconnect_banner.hide_banner()
             can_switch = bool(cur.username) or cur.has_saved_auth or cur.status == "receiving"
             if self._switch_account_btn.isHidden() == can_switch:
                 if not can_switch:

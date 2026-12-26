@@ -74,8 +74,9 @@ _BACKLOG_BATCH_THRESHOLD = 12
 _BACKLOG_RESYNC_GIVEUP_S = 5.0
 _KEY_REQUEST_COOLDOWN_S = 0.5
 _SHARE_INVITE_COOLDOWN_S = 10.0
-#: 服务端认证错误与共享邀请来源名长度上限，防止超长报文撑爆对话框/通知条布局
+#: 服务端认证错误、断线原因与共享邀请来源名长度上限，防止超长报文撑爆对话框/通知条布局
 _MAX_AUTH_MSG_LEN = 200
+_MAX_DISCONNECT_REASON_LEN = 200
 _MAX_INVITE_FROM_LEN = MAX_USERNAME_LEN
 #: 单连接控制消息 FIFO 队列上限与发送线程固定写超时（秒）。
 _CTRL_QUEUE_MAX = 64
@@ -94,6 +95,50 @@ def _clamp_ui_text(raw: object, max_len: int, default: str = "") -> str:
     if len(text) > max_len:
         return text[: max_len - 1] + "…"
     return text
+
+
+def classify_disconnect_error(exc: BaseException) -> tuple[str, str]:
+    """将非认证连接异常归类为稳定的错误码与用户可读单行说明。"""
+    if isinstance(exc, ConnectionRefusedError):
+        return "refused", "连接被拒绝，请确认共享端已启动且端口正确"
+    if isinstance(exc, socket.gaierror):
+        return "dns", "无法解析主机地址，请检查域名或网络连接"
+    if isinstance(exc, TimeoutError):
+        return "timeout", "连接超时，请检查网络或防火墙设置"
+    if isinstance(exc, ssl.SSLError):
+        detail = _clamp_ui_text(exc, _MAX_DISCONNECT_REASON_LEN)
+        if "timed out" in detail.lower():
+            return "timeout", "TLS 握手超时，请检查网络连接"
+        return (
+            "tls",
+            _clamp_ui_text(
+                "TLS 安全连接失败：%s" % detail if detail else "TLS 安全连接失败",
+                _MAX_DISCONNECT_REASON_LEN,
+                default="TLS 安全连接失败",
+            ),
+        )
+    if isinstance(exc, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, EOFError)):
+        return "eof", "连接已被远端关闭"
+    if isinstance(exc, ValueError):
+        detail = _clamp_ui_text(exc, _MAX_DISCONNECT_REASON_LEN)
+        return (
+            "invalid_addr",
+            _clamp_ui_text(
+                "服务器地址无效：%s" % detail if detail else "服务器地址格式无效",
+                _MAX_DISCONNECT_REASON_LEN,
+                default="服务器地址格式无效",
+            ),
+        )
+
+    msg = _clamp_ui_text(exc, _MAX_DISCONNECT_REASON_LEN)
+    if isinstance(exc, ConnectionError):
+        if "CP03" in msg or "握手" in msg:
+            return "handshake", "协议握手失败，请确认共享端已启动且端口正确"
+        if "连接停滞" in msg or "追新超时" in msg:
+            return "idle", msg or "连接停滞，未收到画面数据"
+        if "连接关闭" in msg or "EOF" in msg.upper():
+            return "eof", "连接已被远端关闭"
+    return "network", msg or "网络连接中断"
 
 
 @dataclass(slots=True)
@@ -119,6 +164,9 @@ class ChannelSnapshot:
     auth_error: str = ""
     username: str = ""
     has_saved_auth: bool = False
+    disconnect_code: str = ""
+    disconnect_reason: str = ""
+    reconnect_at: float = 0.0
     share_source_label: str = ""
     share_quality_label: str = ""
     share_demand_active: bool = True
@@ -157,6 +205,11 @@ class Channel:
         self._auth_error_text = ""
         self._last_auth_user = ""
         self._last_auth_mode = "login"
+        self.allow_register = True
+        self.register_reason = ""
+        self.disconnect_code = ""
+        self.disconnect_reason = ""
+        self.reconnect_at = 0.0
         self._password: str | None = None
         self._prompt_blocked_until = 0.0
         self._auth_pending = False
@@ -385,9 +438,18 @@ class Channel:
             self._wake_requested = False
             return False
 
+    def _clear_disconnect_state(self) -> None:
+        """清除非认证断线原因与下次重连时间，供进入 receiving 或认证失败接管时调用。"""
+        with self.lock:
+            self.disconnect_code = ""
+            self.disconnect_reason = ""
+            self.reconnect_at = 0.0
+
     def wake_reconnect(self) -> None:
         """归零重连退避并立即唤醒接收线程，不阻塞调用方。"""
         self._retry_delay = 0.0
+        with self.lock:
+            self.reconnect_at = 0.0
         with self._sleep_cond:
             self._wake_requested = True
             self._sleep_cond.notify_all()
@@ -396,6 +458,7 @@ class Channel:
         """标记频道处于待认证状态（供后台门控或队列延迟时调用）。"""
         self._auth_pending = True
         self.status = "auth"
+        self._clear_disconnect_state()
         if msg:
             self.auth_msg = msg
         elif not self.auth_msg:
@@ -422,6 +485,7 @@ class Channel:
         self._auth_pending = True
         self._anon_ok = False
         self._prompt_blocked_until = 0.0
+        self._clear_disconnect_state()
         self.auth = {}
         if persist and had_saved and self.owner is not None:
             try:
@@ -479,6 +543,9 @@ class Channel:
             auth_msg = self.auth_msg
             watch_src = self.watch_source
             rname = self.room_state.room_name if self.room_state else ""
+            disconnect_code = self.disconnect_code
+            disconnect_reason = self.disconnect_reason
+            reconnect_at = self.reconnect_at
         with self._share_lock:
             sess = self._share
             sharing = self.share_enabled and sess is not None and sess.alive
@@ -513,6 +580,9 @@ class Channel:
             auth_error=self._auth_error_text,
             username=self.username,
             has_saved_auth=bool(self.auth),
+            disconnect_code=disconnect_code,
+            disconnect_reason=disconnect_reason,
+            reconnect_at=reconnect_at,
             share_source_label=share_source_label,
             share_quality_label=share_quality_label,
             share_demand_active=share_demand_active,
@@ -1268,10 +1338,24 @@ class Channel:
                 self.auth_msg = ""
                 self._auth_error_text = ""
                 self._last_auth_mode = "login"
+                self.allow_register = True
+                self.register_reason = ""
                 self._auth_pending = False
                 self._prompt_blocked_until = 0.0
                 log.info("频道[%s] 匿名接入成功（准入关闭）", self.name)
                 return sock
+            # 旧版 v3.0 共享端不返回 allow_register 字段，缺省视为允许注册以保持向后兼容。
+            raw_allow_reg = reply.get("allow_register")
+            self.allow_register = raw_allow_reg if isinstance(raw_allow_reg, bool) else True
+            self.register_reason = (
+                ""
+                if self.allow_register
+                else _clamp_ui_text(
+                    reply.get("register_reason"),
+                    _MAX_AUTH_MSG_LEN,
+                    default="服务端已关闭自助注册，请联系共享端添加账户",
+                )
+            )
             msg_text = _clamp_ui_text(reply.get("msg"), _MAX_AUTH_MSG_LEN)
             if msg_text != "需要登录":
                 self.auth_msg = msg_text or "服务端拒绝连接"
@@ -1630,8 +1714,11 @@ class Channel:
         from cooppeek.protocol.framing import parse_video
 
         while self._running:
-            self.status = "connecting"
+            with self.lock:
+                self.status = "connecting"
+                self.reconnect_at = 0.0
             self._invalidate_media()
+            self._notify_status()
             sock: socket.socket | None = None
             try:
                 host, port = parse_addr(self.addr)
@@ -1654,6 +1741,7 @@ class Channel:
                     self.status = "auth"
                     self._auth_pending = True
                     self.auth_msg = self.auth_msg or self._auth_error_text or "需要登录后观看"
+                    self._clear_disconnect_state()
                     self._invalidate_media()
                     raise ConnectionError("认证未通过")
                 sock = authed_sock
@@ -1669,6 +1757,7 @@ class Channel:
                 ).start()
 
                 self.status = "receiving"
+                self._clear_disconnect_state()
                 self.video_mode = False
                 self._got_key = False
                 self._resync = False
@@ -1808,9 +1897,17 @@ class Channel:
                 self.status = "auth"
                 self.auth_msg = str(exc)
                 self._auth_error_text = str(exc)
+                self._clear_disconnect_state()
                 log.warning("频道[%s] TLS 证书校验失败（已阻止连接）: %s", self.name, exc)
             except Exception as exc:
                 self._active_sock = None
+                if self.status == "auth":
+                    self._clear_disconnect_state()
+                else:
+                    code, reason = classify_disconnect_error(exc)
+                    with self.lock:
+                        self.disconnect_code = code
+                        self.disconnect_reason = reason
                 log.warning("频道[%s] 连接断开: %s", self.name, exc)
             finally:
                 if self.status != "auth":
@@ -1838,6 +1935,13 @@ class Channel:
                 break
             if self._retry_delay <= 0.0:
                 self._retry_delay = self._backoff_base
-            if self._wait_reconnect(self._retry_delay):
+            delay = self._retry_delay
+            if self.status != "auth":
+                with self.lock:
+                    self.reconnect_at = time.monotonic() + delay
+                self._notify_status()
+            if self._wait_reconnect(delay):
                 break
+            with self.lock:
+                self.reconnect_at = 0.0
             self._retry_delay = min(self._retry_delay * self._backoff_factor, self._backoff_max)
