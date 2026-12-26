@@ -247,9 +247,23 @@ class TestPackagingContracts(unittest.TestCase):
         self.assertIn("branches: [main]", wf)
         self.assertIn("pull_request:", wf)
         self.assertIn("workflow_dispatch:", wf)
-        self.assertIn("ruff check host.py viewer.py gen_assets.py cooppeek scripts tests", wf)
+        self.assertIn("requirements-dev.txt", wf)
+        self.assertIn("PRE_COMMIT_HOME", wf)
+        self.assertIn(".mypy_cache", wf)
+        self.assertIn("actions/cache@", wf)
+        self.assertIn("pre-commit run --all-files", wf)
+        self.assertNotIn("ruff check host.py viewer.py gen_assets.py cooppeek scripts tests", wf)
+        self.assertIn("ruff format --check host.py viewer.py gen_assets.py cooppeek scripts tests", wf)
         self.assertIn("python -m mypy", wf)
         self.assertIn("cmd /c run_tests.bat", wf)
+
+        precommit_cfg = (ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8")
+        self.assertIn("ruff-check", precommit_cfg)
+
+        req_dev = (ROOT / "requirements-dev.txt").read_text(encoding="utf-8")
+        self.assertIn("pre-commit==4.6.2", req_dev)
+        self.assertIn("ruff==0.16.8", req_dev)
+        self.assertIn("mypy==1.17.1", req_dev)
 
     @staticmethod
     def _parse_workflow_job_timeouts(wf_text: str) -> dict[str, str | None]:
@@ -377,19 +391,62 @@ class TestPackagingContracts(unittest.TestCase):
             self.assertNotIn(write_perm, pkg_section)
             self.assertIn(write_perm, pub_section)
 
-        # package 阶段：tag 对齐校验、SHA256SUMS.txt、带 ref_name/run_id 的上传产物、无签名密钥
+        # package 阶段：tag 对齐校验、单测门禁、产物/体积守卫、精确版本文件名、SHA256SUMS.txt、无签名密钥
         self.assertIn("APP_VERSION", pkg_section)
+        self.assertRegex(
+            pkg_section,
+            r"(?m)^\s+app_version:\s*\$\{\{\s*steps\.[^}]+\.outputs\.app_version\s*\}\}\s*$",
+        )
+        self.assertIn("cmd /c run_tests.bat", pkg_section)
+        self.assertIn("TV_CI_NO_CONDA", pkg_section)
+        self.assertLess(
+            pkg_section.index("Install deps"),
+            pkg_section.index("cmd /c run_tests.bat"),
+        )
+        self.assertLess(
+            pkg_section.index("cmd /c run_tests.bat"),
+            pkg_section.index("Build exes"),
+        )
+        self.assertIn("cooppeek-host", pkg_section)
+        self.assertIn("cooppeek-viewer", pkg_section)
+        self.assertIn("_internal", pkg_section)
+        self.assertIn("python*.dll", pkg_section)
+        self.assertIn("av*.dll", pkg_section)
+        self.assertIn("av.libs", pkg_section)
+        self.assertIn("1048576", pkg_section)
+        self.assertIn("94371840", pkg_section)
+        self.assertIn("CoopPeek-Setup-$($env:APP_VERSION).exe", pkg_section)
+        self.assertIn(
+            "dist/CoopPeek-Setup-${{ steps.version-meta.outputs.app_version }}.exe",
+            pkg_section,
+        )
+        self.assertNotIn("CoopPeek-Setup-*.exe", wf)
         self.assertIn("SHA256SUMS.txt", pkg_section)
         self.assertIn("actions/upload-artifact@", pkg_section)
         self.assertIn("github.ref_name", pkg_section)
         self.assertIn("github.run_id", pkg_section)
         self.assertNotIn("TEAMVIEW_PFX", pkg_section)
 
-        # publish 阶段：依赖 package、仅 v* tag 运行、下载产物、溯源证明、草稿发布
+        # publish 阶段：依赖 package、仅 v* tag 运行、下载产物、SHA256 校验、溯源证明、草稿发布
         self.assertIn("needs: [package]", pub_section)
         self.assertIn("if: startsWith(github.ref, 'refs/tags/v')", pub_section)
         self.assertIn("actions/download-artifact@", pub_section)
+        self.assertIn("sha256sum -c SHA256SUMS.txt", pub_section)
         self.assertIn("actions/attest-build-provenance@", pub_section)
+        self.assertIn("needs.package.outputs.app_version", pub_section)
+        self.assertIn("CoopPeek-Setup-${APP_VERSION}.exe", pub_section)
+        self.assertIn(
+            "release-assets/CoopPeek-Setup-${{ needs.package.outputs.app_version }}.exe",
+            pub_section,
+        )
+        self.assertLess(
+            pub_section.index("actions/download-artifact@"),
+            pub_section.index("sha256sum -c SHA256SUMS.txt"),
+        )
+        self.assertLess(
+            pub_section.index("sha256sum -c SHA256SUMS.txt"),
+            pub_section.index("actions/attest-build-provenance@"),
+        )
         self.assertIn("--draft", pub_section)
         self.assertIn("SHA256SUMS.txt", pub_section)
 
