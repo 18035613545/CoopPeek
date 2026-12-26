@@ -12,11 +12,17 @@ repos:
       - id: check-merge-conflict
       - id: check-added-large-files
         args: ["--maxkb=500"]
+      - id: check-yaml
+      - id: check-toml
 
   - repo: https://github.com/astral-sh/ruff-pre-commit
     rev: 2eeb5678de71a00c0902cbda7105d328432f72cb  # v0.16.8（与 CI 一致）
     hooks:
       - id: ruff-check
+      - id: ruff-format
+        args: ["--check", "--diff"]
+        # 仅校验 Python 源码（与 CI 口径一致），避免 ruff-pre-commit v0.16.8 默认扫描 docs/ 下历史 Markdown 代码块
+        types_or: [python, pyi]
 
   - repo: local
     hooks:

@@ -247,9 +247,80 @@ class TestPackagingContracts(unittest.TestCase):
         self.assertIn("branches: [main]", wf)
         self.assertIn("pull_request:", wf)
         self.assertIn("workflow_dispatch:", wf)
-        self.assertIn("ruff check host.py viewer.py gen_assets.py cooppeek scripts tests", wf)
+        self.assertIn("requirements-dev.txt", wf)
+        self.assertIn("PRE_COMMIT_HOME", wf)
+        self.assertIn(".mypy_cache", wf)
+        self.assertIn("actions/cache@", wf)
+        self.assertIn("pre-commit run --all-files", wf)
+        self.assertNotIn("ruff check host.py viewer.py gen_assets.py cooppeek scripts tests", wf)
+        self.assertIn("ruff format --check host.py viewer.py gen_assets.py cooppeek scripts tests", wf)
         self.assertIn("python -m mypy", wf)
         self.assertIn("cmd /c run_tests.bat", wf)
+
+        precommit_cfg = (ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8")
+        self.assertIn("ruff-check", precommit_cfg)
+
+        req_dev = (ROOT / "requirements-dev.txt").read_text(encoding="utf-8")
+        self.assertIn("pre-commit==4.6.2", req_dev)
+        self.assertIn("ruff==0.16.8", req_dev)
+        self.assertIn("mypy==1.17.1", req_dev)
+
+    @staticmethod
+    def _parse_workflow_job_timeouts(wf_text: str) -> dict[str, str | None]:
+        """用标准库解析工作流 jobs: 下每个 job 的顶层 timeout-minutes 原始值。"""
+        jobs: dict[str, str | None] = {}
+        in_jobs = False
+        job_indent: int | None = None
+        current_job: str | None = None
+        prop_indent: int | None = None
+        block_indent: int | None = None
+
+        block_scalar_re = re.compile(r":\s*[|>][+-]?\d*\s*(?:#.*)?$")
+        job_key_re = re.compile(r"^([A-Za-z0-9_-]+):\s*(?:#.*)?$")
+        timeout_re = re.compile(r"^timeout-minutes:\s*(.+?)\s*(?:#.*)?$")
+
+        for line in wf_text.splitlines():
+            stripped = line.lstrip(" ")
+            indent = len(line) - len(stripped)
+
+            if block_indent is not None:
+                if not stripped or indent > block_indent:
+                    continue
+                block_indent = None
+
+            if not stripped or stripped.startswith("#"):
+                continue
+
+            if indent == 0:
+                in_jobs = bool(re.match(r"^jobs:\s*(?:#.*)?$", stripped))
+                job_indent = None
+                current_job = None
+                prop_indent = None
+                if block_scalar_re.search(stripped):
+                    block_indent = indent
+                continue
+
+            if in_jobs:
+                if job_indent is None:
+                    job_indent = indent
+                if indent == job_indent:
+                    match = job_key_re.match(stripped)
+                    if match:
+                        current_job = match.group(1)
+                        prop_indent = None
+                        jobs[current_job] = None
+                elif current_job is not None and indent > job_indent:
+                    if prop_indent is None:
+                        prop_indent = indent
+                    if indent == prop_indent:
+                        timeout_match = timeout_re.match(stripped)
+                        if timeout_match:
+                            jobs[current_job] = timeout_match.group(1)
+
+            if block_scalar_re.search(stripped):
+                block_indent = indent
+
+        return jobs
 
     def test_workflows_define_pr_concurrency_and_job_timeouts(self) -> None:
         test_wf = (ROOT / ".github" / "workflows" / "test.yml").read_text(encoding="utf-8")
@@ -263,10 +334,44 @@ class TestPackagingContracts(unittest.TestCase):
         self.assertRegex(unit_section, r"(?m)^    timeout-minutes:\s*15\s*$")
 
         release_wf = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        self.assertRegex(
+            release_wf,
+            r"(?m)^concurrency:\s*\n"
+            r"  group:\s*\$\{\{\s*github\.workflow\s*\}\}-\$\{\{\s*github\.ref\s*\}\}\s*\n"
+            r"  cancel-in-progress:\s*false\s*$",
+        )
         pkg_idx = release_wf.index("\n  package:\n")
         pub_idx = release_wf.index("\n  publish:\n")
         pkg_section = release_wf[pkg_idx:pub_idx]
+        pub_section = release_wf[pub_idx:]
         self.assertRegex(pkg_section, r"(?m)^    timeout-minutes:\s*30\s*$")
+        self.assertRegex(pub_section, r"(?m)^    timeout-minutes:\s*10\s*$")
+
+        # 所有工作流的每个 job 都必须显式声明正整数 timeout-minutes，避免落回 360 分钟默认值
+        wf_dir = ROOT / ".github" / "workflows"
+        wf_files = sorted(wf_dir.glob("*.yml"))
+        self.assertGreaterEqual(len(wf_files), 2)
+        for wf_path in wf_files:
+            job_timeouts = self._parse_workflow_job_timeouts(wf_path.read_text(encoding="utf-8"))
+            self.assertGreater(len(job_timeouts), 0, "%s 未定义任何 job" % wf_path.name)
+            for job_name, raw_timeout in job_timeouts.items():
+                self.assertIsNotNone(
+                    raw_timeout,
+                    "%s 的 job %r 缺少 timeout-minutes" % (wf_path.name, job_name),
+                )
+                assert raw_timeout is not None
+                self.assertRegex(
+                    raw_timeout,
+                    r"^\d+$",
+                    "%s 的 job %r 的 timeout-minutes 必须为正整数: %r"
+                    % (wf_path.name, job_name, raw_timeout),
+                )
+                self.assertGreater(
+                    int(raw_timeout),
+                    0,
+                    "%s 的 job %r 的 timeout-minutes 必须大于 0: %s"
+                    % (wf_path.name, job_name, raw_timeout),
+                )
 
     def test_release_workflow_permissions_attestation_and_draft_publish(self) -> None:
         wf = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
@@ -286,19 +391,62 @@ class TestPackagingContracts(unittest.TestCase):
             self.assertNotIn(write_perm, pkg_section)
             self.assertIn(write_perm, pub_section)
 
-        # package 阶段：tag 对齐校验、SHA256SUMS.txt、带 ref_name/run_id 的上传产物、无签名密钥
+        # package 阶段：tag 对齐校验、单测门禁、产物/体积守卫、精确版本文件名、SHA256SUMS.txt、无签名密钥
         self.assertIn("APP_VERSION", pkg_section)
+        self.assertRegex(
+            pkg_section,
+            r"(?m)^\s+app_version:\s*\$\{\{\s*steps\.[^}]+\.outputs\.app_version\s*\}\}\s*$",
+        )
+        self.assertIn("cmd /c run_tests.bat", pkg_section)
+        self.assertIn("TV_CI_NO_CONDA", pkg_section)
+        self.assertLess(
+            pkg_section.index("Install deps"),
+            pkg_section.index("cmd /c run_tests.bat"),
+        )
+        self.assertLess(
+            pkg_section.index("cmd /c run_tests.bat"),
+            pkg_section.index("Build exes"),
+        )
+        self.assertIn("cooppeek-host", pkg_section)
+        self.assertIn("cooppeek-viewer", pkg_section)
+        self.assertIn("_internal", pkg_section)
+        self.assertIn("python*.dll", pkg_section)
+        self.assertIn("av*.dll", pkg_section)
+        self.assertIn("av.libs", pkg_section)
+        self.assertIn("1048576", pkg_section)
+        self.assertIn("94371840", pkg_section)
+        self.assertIn("CoopPeek-Setup-$($env:APP_VERSION).exe", pkg_section)
+        self.assertIn(
+            "dist/CoopPeek-Setup-${{ steps.version-meta.outputs.app_version }}.exe",
+            pkg_section,
+        )
+        self.assertNotIn("CoopPeek-Setup-*.exe", wf)
         self.assertIn("SHA256SUMS.txt", pkg_section)
         self.assertIn("actions/upload-artifact@", pkg_section)
         self.assertIn("github.ref_name", pkg_section)
         self.assertIn("github.run_id", pkg_section)
         self.assertNotIn("TEAMVIEW_PFX", pkg_section)
 
-        # publish 阶段：依赖 package、仅 v* tag 运行、下载产物、溯源证明、草稿发布
+        # publish 阶段：依赖 package、仅 v* tag 运行、下载产物、SHA256 校验、溯源证明、草稿发布
         self.assertIn("needs: [package]", pub_section)
         self.assertIn("if: startsWith(github.ref, 'refs/tags/v')", pub_section)
         self.assertIn("actions/download-artifact@", pub_section)
+        self.assertIn("sha256sum -c SHA256SUMS.txt", pub_section)
         self.assertIn("actions/attest-build-provenance@", pub_section)
+        self.assertIn("needs.package.outputs.app_version", pub_section)
+        self.assertIn("CoopPeek-Setup-${APP_VERSION}.exe", pub_section)
+        self.assertIn(
+            "release-assets/CoopPeek-Setup-${{ needs.package.outputs.app_version }}.exe",
+            pub_section,
+        )
+        self.assertLess(
+            pub_section.index("actions/download-artifact@"),
+            pub_section.index("sha256sum -c SHA256SUMS.txt"),
+        )
+        self.assertLess(
+            pub_section.index("sha256sum -c SHA256SUMS.txt"),
+            pub_section.index("actions/attest-build-provenance@"),
+        )
         self.assertIn("--draft", pub_section)
         self.assertIn("SHA256SUMS.txt", pub_section)
 

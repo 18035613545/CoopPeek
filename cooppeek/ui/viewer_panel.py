@@ -1860,11 +1860,16 @@ class ViewerPanelWindow(QWidget):
                 edit.set_conflict(has_conflict)
 
     def set_update_available(self, version: str) -> None:
-        if version:
-            self._update_btn.setText("新版本 v%s" % version)
-            self._update_btn.setVisible(True)
-        else:
+        raw = version.strip()
+        if not raw:
             self._update_btn.setVisible(False)
+            return
+        if raw == "新版本":
+            self._update_btn.setText("新版本")
+        else:
+            norm = raw.lstrip("vV")
+            self._update_btn.setText(("新版本 v%s" % norm) if norm else "新版本")
+        self._update_btn.setVisible(True)
 
     def add_share_invite(
         self,
