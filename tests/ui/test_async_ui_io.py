@@ -13,7 +13,7 @@ import unittest
 from typing import Any
 from unittest.mock import MagicMock, patch
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QUrl
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from cooppeek.core.constants import DEFAULT_CONFIG
@@ -769,6 +769,156 @@ class TestAsyncUiIo(unittest.TestCase):
             self.addCleanup(timer.cancel)
             vapp2.shutdown()
         self.assertTrue(drained.is_set())
+
+    def test_viewer_copy_diag_uses_viewer_role_and_omits_host_fields(self) -> None:
+        vapp = self._make_viewer_app([{"name": "主房", "addr": "127.0.0.1:5701"}])
+        cb = QApplication.clipboard()
+        assert cb is not None
+        cb.setText("")
+        vapp._on_copy_diag()
+        text = cb.text()
+        self.assertIn("角色: 观看端", text)
+        self.assertIn("频道状态:", text)
+        for host_field in (
+            "监听形态",
+            "账户准入",
+            "注册策略",
+            "公网地址",
+            "延迟 P95: 由观看端统计",
+        ):
+            self.assertNotIn(host_field, text)
+
+    def test_viewer_export_diag_worker_dedup_fallback_and_shutdown_safe(self) -> None:
+        from pathlib import Path
+
+        vapp = self._make_viewer_app([{"name": "主房", "addr": "127.0.0.1:5701"}])
+        started = threading.Event()
+        release = threading.Event()
+        worker_threads: list[int] = []
+
+        def _fake_zip(dest: str, **kwargs: Any) -> Path:
+            worker_threads.append(threading.get_ident())
+            self.assertEqual(kwargs.get("role"), "viewer")
+            started.set()
+            release.wait(timeout=2.0)
+            return Path(dest) / "cooppeek-viewer-diag.zip"
+
+        with tempfile.TemporaryDirectory() as td:
+            with (
+                patch(
+                    "cooppeek.ui.viewer_app.QFileDialog.getExistingDirectory",
+                    return_value=td,
+                ) as mock_dlg,
+                patch("cooppeek.ui.viewer_app.build_report_zip", side_effect=_fake_zip) as mock_zip,
+            ):
+                vapp._on_export_diag()
+                self.assertTrue(started.wait(timeout=2.0))
+                self.assertTrue(vapp._diag_export_in_flight)
+                self.assertFalse(vapp.panel._act_export_diag.isEnabled())
+
+                # 导出中重复触发被忽略
+                vapp._on_export_diag()
+                mock_dlg.assert_called_once()
+                mock_zip.assert_called_once()
+
+                release.set()
+                self.assertTrue(_pump_until(lambda: not vapp._diag_export_in_flight))
+
+        self.assertTrue(vapp.panel._act_export_diag.isEnabled())
+        self.assertIn("cooppeek-viewer-diag.zip", vapp.panel._status_bar_label.text())
+        self.assertFalse(vapp.panel._status_bar_label.is_error())
+        self.assertEqual(len(worker_threads), 1)
+        self.assertNotEqual(worker_threads[0], threading.get_ident())
+
+        # 导出失败回退到剪贴板且不含 host-only 字段
+        cb = QApplication.clipboard()
+        assert cb is not None
+        cb.setText("BEFORE")
+        with tempfile.TemporaryDirectory() as td:
+            with (
+                patch("cooppeek.ui.viewer_app.QFileDialog.getExistingDirectory", return_value=td),
+                patch(
+                    "cooppeek.ui.viewer_app.build_report_zip",
+                    side_effect=OSError("disk full"),
+                ),
+            ):
+                vapp._on_export_diag()
+                self.assertTrue(_pump_until(lambda: not vapp._diag_export_in_flight))
+        self.assertTrue(vapp.panel._status_bar_label.is_error())
+        self.assertIn("disk full", vapp.panel._status_bar_label.text())
+        self.assertIn("角色: 观看端", cb.text())
+        self.assertNotIn("监听形态", cb.text())
+
+    def test_viewer_open_logs_dir_handles_success_missing_and_open_error(self) -> None:
+        vapp = self._make_viewer_app([{"name": "主房", "addr": "127.0.0.1:5701"}])
+
+        with patch("cooppeek.ui.viewer_app.logs_dir", return_value=None):
+            vapp._on_open_logs_dir()
+        self.assertTrue(vapp.panel._status_bar_label.is_error())
+        self.assertIn("不可用", vapp.panel._status_bar_label.text())
+
+        with tempfile.TemporaryDirectory() as td:
+            with (
+                patch("cooppeek.ui.viewer_app.logs_dir", return_value=td),
+                patch(
+                    "cooppeek.ui.viewer_app.QDesktopServices.openUrl", return_value=True
+                ) as m_open,
+            ):
+                vapp._on_open_logs_dir()
+                m_open.assert_called_once()
+                self.assertEqual(m_open.call_args.args[0], QUrl.fromLocalFile(td))
+                self.assertEqual(
+                    os.path.normpath(m_open.call_args.args[0].toLocalFile()),
+                    os.path.normpath(td),
+                )
+            self.assertFalse(vapp.panel._status_bar_label.is_error())
+            self.assertIn(td, vapp.panel._status_bar_label.text())
+
+            with (
+                patch("cooppeek.ui.viewer_app.logs_dir", return_value=td),
+                patch("cooppeek.ui.viewer_app.QDesktopServices.openUrl", return_value=False),
+            ):
+                vapp._on_open_logs_dir()
+            self.assertTrue(vapp.panel._status_bar_label.is_error())
+            self.assertIn("无法打开", vapp.panel._status_bar_label.text())
+
+    def test_viewer_update_toggle_persistence_and_manual_check(self) -> None:
+        vapp = self._make_viewer_app([{"name": "主房", "addr": "127.0.0.1:5701"}])
+        with patch.object(vapp.controller._saver, "schedule") as mock_sched:
+            vapp._on_toggle_auto_update(True)
+            mock_sched.assert_called_once_with(vapp.controller.cfg, "update_check")
+        self.assertTrue(vapp.controller.update_check_enabled)
+        self.assertTrue(vapp.controller.cfg["update_check"]["enabled"])
+
+        results: list[dict[str, Any]] = []
+        worker_threads: list[int] = []
+
+        def _fake_check(role: str, **kwargs: Any) -> dict[str, Any]:
+            worker_threads.append(threading.get_ident())
+            self.assertEqual(role, "viewer")
+            self.assertTrue(kwargs.get("force"))
+            return {
+                "update": True,
+                "source": "releases",
+                "current": "3.0.0",
+                "version": "3.2.0",
+                "tag": "v3.2.0",
+                "url": "https://github.com/18035613545/CoopPeek/releases/tag/v3.2.0",
+            }
+
+        with patch("cooppeek.ui.viewer_app.check_release", side_effect=_fake_check):
+            self.assertTrue(
+                vapp._start_manual_update_check(lambda info: results.append(dict(info)))
+            )
+            self.assertTrue(
+                _pump_until(lambda: len(results) == 1 and not vapp._update_check_in_flight)
+            )
+
+        self.assertEqual(len(worker_threads), 1)
+        self.assertNotEqual(worker_threads[0], threading.get_ident())
+        self.assertTrue(results[0]["update"])
+        self.assertFalse(vapp.panel._update_btn.isHidden())
+        self.assertIn("v3.2.0", vapp.panel._update_btn.text())
 
 
 if __name__ == "__main__":
