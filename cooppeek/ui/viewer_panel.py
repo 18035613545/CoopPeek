@@ -6,6 +6,8 @@ from __future__ import annotations
 import math
 import time
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from typing import TypeVar
 
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QCloseEvent, QImage, QResizeEvent
@@ -56,6 +58,22 @@ from cooppeek.ui.widgets import (
 from cooppeek.viewer.channel import ChannelSnapshot
 from cooppeek.viewer.controller import ALPHA_MAX, ALPHA_MIN, LAYOUT_PRESETS, WIDTH_MAX, WIDTH_MIN
 from cooppeek.viewer.hotkeys import DEFAULT_HOTKEY_BINDINGS, HOTKEY_ACTION_LABELS, HOTKEY_SPECS
+
+_WidgetT = TypeVar("_WidgetT", bound=QWidget)
+
+
+@dataclass(frozen=True, slots=True)
+class _MemberRowSpec:
+    """成员行渲染与操作按钮状态规格。"""
+
+    member_id: str
+    display_name: str
+    state: str
+    sub: str
+    action_text: str
+    on_action: Callable[[str], None] | None
+    action_enabled: bool
+    is_request_btn: bool
 
 
 def _remove_and_delete(lay: QVBoxLayout, widget: QWidget) -> None:
@@ -999,6 +1017,52 @@ class ViewerPanelWindow(QWidget):
 
     # ------------------------- 外部数据绑定 -------------------------
 
+    @staticmethod
+    def _reorder_layout_widgets(
+        layout: QVBoxLayout,
+        widgets: Sequence[QWidget],
+        alignment: Qt.AlignmentFlag | None = None,
+    ) -> None:
+        """按目标顺序原地重排垂直布局中的控件，避免无谓重建导致焦点丢失。"""
+        for idx, widget in enumerate(widgets):
+            cur_idx = layout.indexOf(widget)
+            if cur_idx != idx:
+                if cur_idx != -1:
+                    layout.removeWidget(widget)
+                if alignment is None:
+                    layout.insertWidget(idx, widget)
+                else:
+                    layout.insertWidget(idx, widget, alignment=alignment)
+
+    def _retire_stale_widgets(
+        self,
+        layout: QVBoxLayout,
+        stale_widgets: Sequence[_WidgetT],
+        new_widgets: Sequence[QWidget],
+        index_of_stale: Callable[[_WidgetT], int],
+        fallbacks: Sequence[QWidget | None],
+    ) -> None:
+        """将待淘汰控件内的焦点迁移至相邻兄弟或兜底控件，再从布局移除并销毁。"""
+        if not stale_widgets:
+            return
+        focused_old_idx: int | None = None
+        for stale_widget in stale_widgets:
+            if self._is_focus_within(stale_widget):
+                try:
+                    focused_old_idx = index_of_stale(stale_widget)
+                except ValueError:
+                    focused_old_idx = 0
+                break
+        if focused_old_idx is not None:
+            candidates: list[QWidget | None] = [
+                *new_widgets[focused_old_idx:],
+                *reversed(new_widgets[:focused_old_idx]),
+                *fallbacks,
+            ]
+            self._relocate_focus_if_within(stale_widgets, candidates)
+        for stale_widget in stale_widgets:
+            _remove_and_delete(layout, stale_widget)
+
     def _ensure_rail_stretch(self) -> None:
         count = self._rail_box.count()
         if count > 0:
@@ -1119,31 +1183,20 @@ class ViewerPanelWindow(QWidget):
             for leftover in existing_by_key.values():
                 stale_buttons.extend(leftover)
 
-            for idx, btn in enumerate(new_buttons):
-                cur_idx = self._rail_box.indexOf(btn)
-                if cur_idx != idx:
-                    if cur_idx != -1:
-                        self._rail_box.removeWidget(btn)
-                    self._rail_box.insertWidget(idx, btn, alignment=Qt.AlignmentFlag.AlignHCenter)
+            self._reorder_layout_widgets(
+                self._rail_box,
+                new_buttons,
+                alignment=Qt.AlignmentFlag.AlignHCenter,
+            )
 
             if stale_buttons:
-                focused_old_idx: int | None = None
-                for stale_btn in stale_buttons:
-                    if self._is_focus_within(stale_btn):
-                        try:
-                            focused_old_idx = self._rail_buttons.index(stale_btn)
-                        except ValueError:
-                            focused_old_idx = 0
-                        break
-                if focused_old_idx is not None:
-                    candidates: list[QWidget | None] = [
-                        *new_buttons[focused_old_idx:],
-                        *reversed(new_buttons[:focused_old_idx]),
-                        self._add_btn,
-                    ]
-                    self._relocate_focus_if_within(stale_buttons, candidates)
-                for stale_btn in stale_buttons:
-                    _remove_and_delete(self._rail_box, stale_btn)
+                self._retire_stale_widgets(
+                    self._rail_box,
+                    stale_buttons,
+                    new_buttons,
+                    self._rail_buttons.index,
+                    [self._add_btn],
+                )
 
             self._ensure_rail_stretch()
             self._rail_buttons = new_buttons
@@ -1417,36 +1470,23 @@ class ViewerPanelWindow(QWidget):
 
         sources_order_changed = new_source_keys != self._source_order
         if sources_order_changed:
-            for idx, row in enumerate(new_source_rows):
-                cur_idx = self._sources_box.indexOf(row)
-                if cur_idx != idx:
-                    if cur_idx != -1:
-                        self._sources_box.removeWidget(row)
-                    self._sources_box.insertWidget(idx, row)
+            self._reorder_layout_widgets(self._sources_box, new_source_rows)
 
         if stale_source_rows:
-            focused_src_idx: int | None = None
-            for stale_row in stale_source_rows:
-                if self._is_focus_within(stale_row):
-                    try:
-                        focused_src_idx = self._source_order.index(stale_row.source_id)
-                    except ValueError:
-                        focused_src_idx = 0
-                    break
-            if focused_src_idx is not None:
-                src_candidates: list[QWidget | None] = [
-                    *new_source_rows[focused_src_idx:],
-                    *reversed(new_source_rows[:focused_src_idx]),
+            self._retire_stale_widgets(
+                self._sources_box,
+                stale_source_rows,
+                new_source_rows,
+                lambda row: self._source_order.index(row.source_id),
+                [
                     *(self._member_rows[k] for k in self._member_order if k in self._member_rows),
                     self._share_btn,
                     self._remove_btn,
                     self._add_btn,
-                ]
-                self._relocate_focus_if_within(stale_source_rows, src_candidates)
+                ],
+            )
             for key in stale_source_keys:
-                stale_removed = self._source_rows.pop(key, None)
-                if stale_removed is not None:
-                    _remove_and_delete(self._sources_box, stale_removed)
+                self._source_rows.pop(key, None)
 
         self._source_order = new_source_keys
 
@@ -1492,9 +1532,7 @@ class ViewerPanelWindow(QWidget):
                 dedup_members.append(m)
 
         name_map = {m.id: (m.name or m.addr or m.id) for m in dedup_members}
-        member_specs: list[
-            tuple[str, str, str, str, str, Callable[[str], None] | None, bool, bool]
-        ] = []
+        member_specs: list[_MemberRowSpec] = []
         for m in dedup_members:
             raw_name = m.name or m.addr or m.id
             tag = "（我）" if (m.is_self and raw_name != "我") else ""
@@ -1527,19 +1565,19 @@ class ViewerPanelWindow(QWidget):
                         action_text = "请他共享"
                     on_action = self._on_member_share_requested
             member_specs.append(
-                (
-                    m.id,
-                    "%s%s" % (raw_name, tag),
-                    state,
-                    sub,
-                    action_text,
-                    on_action,
-                    action_enabled,
-                    is_request_btn,
+                _MemberRowSpec(
+                    member_id=m.id,
+                    display_name="%s%s" % (raw_name, tag),
+                    state=state,
+                    sub=sub,
+                    action_text=action_text,
+                    on_action=on_action,
+                    action_enabled=action_enabled,
+                    is_request_btn=is_request_btn,
                 )
             )
 
-        new_member_keys = [spec[0] for spec in member_specs]
+        new_member_keys = [spec.member_id for spec in member_specs]
         new_member_set = set(new_member_keys)
         stale_member_keys = [k for k in self._member_order if k not in new_member_set]
         stale_member_rows = [
@@ -1549,61 +1587,38 @@ class ViewerPanelWindow(QWidget):
         # 先创建新增成员行并按目标顺序排布，确保迁移焦点时新兄弟控件已可见
         new_member_rows: list[MemberRow] = []
         created_member_ids: set[str] = set()
-        for (
-            member_id,
-            display_name,
-            state,
-            sub,
-            action_text,
-            on_action,
-            action_enabled,
-            _is_req,
-        ) in member_specs:
-            existing_mrow = self._member_rows.get(member_id)
+        for spec in member_specs:
+            existing_mrow = self._member_rows.get(spec.member_id)
             if existing_mrow is None:
                 mrow = MemberRow(
-                    member_id,
-                    display_name,
-                    state,
-                    sub,
-                    action_text=action_text,
-                    on_action=on_action,
-                    action_enabled=action_enabled,
+                    spec.member_id,
+                    spec.display_name,
+                    spec.state,
+                    spec.sub,
+                    action_text=spec.action_text,
+                    on_action=spec.on_action,
+                    action_enabled=spec.action_enabled,
                     parent=self,
                 )
-                self._member_rows[member_id] = mrow
-                created_member_ids.add(member_id)
+                self._member_rows[spec.member_id] = mrow
+                created_member_ids.add(spec.member_id)
             else:
                 mrow = existing_mrow
             new_member_rows.append(mrow)
 
         members_order_changed = new_member_keys != self._member_order
         if members_order_changed:
-            for idx, mrow in enumerate(new_member_rows):
-                cur_idx = self._members_box.indexOf(mrow)
-                if cur_idx != idx:
-                    if cur_idx != -1:
-                        self._members_box.removeWidget(mrow)
-                    self._members_box.insertWidget(idx, mrow)
+            self._reorder_layout_widgets(self._members_box, new_member_rows)
 
         # 再原地更新已有成员行；若当前聚焦的操作按钮即将禁用或隐藏，先迁移焦点
         action_btn_structure_changed = bool(created_member_ids)
-        for idx, (
-            member_id,
-            display_name,
-            state,
-            sub,
-            action_text,
-            on_action,
-            action_enabled,
-            _is_req,
-        ) in enumerate(member_specs):
-            if member_id in created_member_ids:
+        for idx, spec in enumerate(member_specs):
+            if spec.member_id in created_member_ids:
                 continue
-            mrow = self._member_rows[member_id]
+            mrow = self._member_rows[spec.member_id]
             had_btn = mrow.action_btn is not None
             will_have_enabled_action = (
-                bool(action_text) and on_action is not None and action_enabled
+                bool(spec.action_text) and spec.on_action is not None and spec.action_enabled
             )
             if not will_have_enabled_action and self._is_focus_within(mrow):
                 sib_candidates: list[QWidget | None] = [
@@ -1616,54 +1631,37 @@ class ViewerPanelWindow(QWidget):
                 ]
                 self._relocate_focus_if_within(mrow, sib_candidates)
             mrow.set_state(
-                display_name,
-                state,
-                sub,
-                action_text=action_text,
-                on_action=on_action,
-                action_enabled=action_enabled,
+                spec.display_name,
+                spec.state,
+                spec.sub,
+                action_text=spec.action_text,
+                on_action=spec.on_action,
+                action_enabled=spec.action_enabled,
             )
             if not had_btn and mrow.action_btn is not None:
                 action_btn_structure_changed = True
 
         if stale_member_rows:
-            focused_mem_idx: int | None = None
-            for stale_mrow in stale_member_rows:
-                if self._is_focus_within(stale_mrow):
-                    try:
-                        focused_mem_idx = self._member_order.index(stale_mrow.member_id)
-                    except ValueError:
-                        focused_mem_idx = 0
-                    break
-            if focused_mem_idx is not None:
-                mem_candidates: list[QWidget | None] = [
-                    *new_member_rows[focused_mem_idx:],
-                    *reversed(new_member_rows[:focused_mem_idx]),
+            self._retire_stale_widgets(
+                self._members_box,
+                stale_member_rows,
+                new_member_rows,
+                lambda row: self._member_order.index(row.member_id),
+                [
                     self._share_btn,
                     *reversed(new_source_rows),
                     self._remove_btn,
                     self._add_btn,
-                ]
-                self._relocate_focus_if_within(stale_member_rows, mem_candidates)
+                ],
+            )
             for key in stale_member_keys:
-                stale_removed_m = self._member_rows.pop(key, None)
-                if stale_removed_m is not None:
-                    _remove_and_delete(self._members_box, stale_removed_m)
+                self._member_rows.pop(key, None)
 
         self._member_request_buttons.clear()
-        for (
-            member_id,
-            _display_name,
-            _state,
-            _sub,
-            _action_text,
-            _on_action,
-            _action_enabled,
-            is_req,
-        ) in member_specs:
-            mrow = self._member_rows[member_id]
-            if is_req and mrow.action_btn is not None:
-                self._member_request_buttons[member_id] = mrow.action_btn
+        for spec in member_specs:
+            mrow = self._member_rows[spec.member_id]
+            if spec.is_request_btn and mrow.action_btn is not None:
+                self._member_request_buttons[spec.member_id] = mrow.action_btn
 
         self._member_order = new_member_keys
         if sources_order_changed or members_order_changed or action_btn_structure_changed:
