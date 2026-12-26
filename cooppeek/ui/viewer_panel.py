@@ -78,6 +78,8 @@ class ViewerPanelWindow(QWidget):
     sig_panel_topmost_toggled = Signal(bool)
     sig_toggle_panel = Signal()
     sig_overlay_visible_toggled = Signal(bool)
+    sig_open_stage = Signal()
+    sig_toggle_stage_fullscreen = Signal()
     sig_snap_overlay_corner = Signal(str)
     sig_nudge_overlay_pos = Signal(int, int)
     sig_reset_overlay_pos = Signal()
@@ -375,6 +377,27 @@ class ViewerPanelWindow(QWidget):
         preview_card = SectionCard(
             "当前视角预览", "与右上角悬浮窗保持实时同步", parent=content_inner
         )
+        preview_actions = QHBoxLayout()
+        preview_actions.setSpacing(6)
+        self._popout_stage_btn = QPushButton("弹出窗口", preview_card)
+        self._popout_stage_btn.setProperty("variant", "row-action")
+        self._popout_stage_btn.setMinimumSize(T.MIN_TARGET_SIZE, T.MIN_TARGET_SIZE)
+        self._popout_stage_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._popout_stage_btn.setToolTip("在独立可缩放窗口中观看当前画面")
+        self._popout_stage_btn.setAccessibleName("弹出独立舞台窗口")
+        self._popout_stage_btn.clicked.connect(self.sig_open_stage.emit)
+        preview_actions.addWidget(self._popout_stage_btn)
+
+        self._fullscreen_stage_btn = QPushButton("全屏", preview_card)
+        self._fullscreen_stage_btn.setProperty("variant", "row-action")
+        self._fullscreen_stage_btn.setMinimumSize(T.MIN_TARGET_SIZE, T.MIN_TARGET_SIZE)
+        self._fullscreen_stage_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._fullscreen_stage_btn.setToolTip("全屏观看当前画面（双击预览画面或按快捷键切换）")
+        self._fullscreen_stage_btn.setAccessibleName("全屏观看当前画面")
+        self._fullscreen_stage_btn.clicked.connect(self.sig_toggle_stage_fullscreen.emit)
+        preview_actions.addWidget(self._fullscreen_stage_btn)
+        preview_card.header_row.addLayout(preview_actions)
+
         self.preview_canvas = VideoCanvas(
             placeholder="连接成功后此处实时预览队友画面",
             keep_aspect=True,
@@ -383,6 +406,7 @@ class ViewerPanelWindow(QWidget):
         )
         self.preview_canvas.setMinimumHeight(210)
         self.preview_canvas.setMaximumHeight(280)
+        self.preview_canvas.double_clicked.connect(self.sig_toggle_stage_fullscreen.emit)
         preview_card.body.addWidget(self.preview_canvas)
         ci_lay.addWidget(preview_card)
 
@@ -534,7 +558,7 @@ class ViewerPanelWindow(QWidget):
         inter_card.body.addLayout(pos_row)
 
         self._hk_hint = plain_label(
-            "全局热键：Ctrl+Alt+←/→ 切频道 · ↑/↓ 切视角 · X 切换穿透 · P 显隐面板 · O 显隐悬浮窗",
+            "全局热键：Ctrl+Alt+←/→ 切频道 · ↑/↓ 切视角 · X 切换穿透 · P 显隐面板 · O 显隐悬浮窗 · F 独立舞台全屏",
             inter_card,
             role="hint",
             word_wrap=True,

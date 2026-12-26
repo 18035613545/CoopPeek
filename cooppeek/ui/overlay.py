@@ -110,6 +110,8 @@ class OverlayWindow(QWidget):
         on_position_changed: Callable[[int, int], None] | None = None,
         on_width_resized: Callable[[int], None] | None = None,
         on_toggle_visible: Callable[[], None] | None = None,
+        on_open_stage: Callable[[], None] | None = None,
+        on_toggle_stage_fullscreen: Callable[[], None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -128,6 +130,8 @@ class OverlayWindow(QWidget):
         self._on_position_changed = on_position_changed
         self._on_width_resized = on_width_resized
         self._on_toggle_visible = on_toggle_visible
+        self._on_open_stage = on_open_stage
+        self._on_toggle_stage_fullscreen = on_toggle_stage_fullscreen
 
         self._display_width = 480
         self._alpha = 0.9
@@ -164,6 +168,7 @@ class OverlayWindow(QWidget):
         self.canvas = VideoCanvas(placeholder=title, keep_aspect=False, rounded=False, parent=self)
         self.canvas.setMinimumSize(160, 90)
         self.canvas.setMouseTracking(True)
+        self.canvas.double_clicked.connect(self._handle_double_click_expand)
         root.addWidget(self.canvas, 1)
 
         # 底部紧凑 HUD 状态条（1px 顶边框 + 上下各 4px 边距 + 28px 快捷按钮 = 37px，防裁剪）
@@ -204,11 +209,14 @@ class OverlayWindow(QWidget):
         qb_lay = QHBoxLayout(self._quick_box)
         qb_lay.setContentsMargins(0, 0, 0, 0)
         qb_lay.setSpacing(6)
-        for text, cb in (
-            ("切源", on_next_source),
-            ("面板", on_toggle_panel),
-            ("穿透", on_toggle_click_through),
-            ("隐藏", on_toggle_visible),
+        self._stage_quick_buttons: list[QPushButton] = []
+        for text, cb, is_stage_btn in (
+            ("弹出", on_open_stage, True),
+            ("全屏", on_toggle_stage_fullscreen, True),
+            ("切源", on_next_source, False),
+            ("面板", on_toggle_panel, False),
+            ("穿透", on_toggle_click_through, False),
+            ("隐藏", on_toggle_visible, False),
         ):
             if cb is None:
                 continue
@@ -218,6 +226,8 @@ class OverlayWindow(QWidget):
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             b.clicked.connect(cb)
             qb_lay.addWidget(b)
+            if is_stage_btn:
+                self._stage_quick_buttons.append(b)
         self._quick_box.setVisible(False)
         hud_lay.addWidget(self._quick_box)
 
@@ -541,9 +551,33 @@ class OverlayWindow(QWidget):
     # ------------------------- 悬停与拖拽 -------------------------
 
     def _sync_hud_compact_visibility(self) -> None:
-        """窄悬浮窗悬停展示快捷按钮时隐藏编码徽章，避免三个 24px+ 按钮被挤压重叠。"""
+        """窄悬浮窗悬停展示快捷按钮时隐藏编码徽章与次级舞台按钮，避免按钮挤压重叠。"""
         narrow_hover = (not self._quick_box.isHidden()) and self.width() < 240
         self.codec_badge.setVisible(not narrow_hover)
+        hide_stage_btns = (not self._quick_box.isHidden()) and self.width() < 280
+        for btn in self._stage_quick_buttons:
+            btn.setVisible(not hide_stage_btns)
+
+    def _handle_double_click_expand(self) -> None:
+        if self._click_through:
+            return
+        self._drag_origin = None
+        self._drag_win_pos = None
+        self._drag_moved = False
+        cb = self._on_toggle_stage_fullscreen or self._on_open_stage
+        if cb is not None:
+            cb()
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
+        if not self._click_through and event.button() == Qt.MouseButton.LeftButton:
+            child = self.childAt(event.position().toPoint())
+            if child is None or (
+                child is not self._quick_box and not self._quick_box.isAncestorOf(child)
+            ):
+                self._handle_double_click_expand()
+                event.accept()
+                return
+        super().mouseDoubleClickEvent(event)
 
     def resizeEvent(self, event: object) -> None:
         super().resizeEvent(event)  # type: ignore[arg-type]
