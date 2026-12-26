@@ -769,7 +769,8 @@ class TestAccessibilityLabeling(unittest.TestCase):
         win = HostConsoleWindow(runtime=None, monitors=["0: 全部屏幕 (1920x1080)"])
         self.addCleanup(win.close)
         n_forms, _ = self._assert_container_accessible(win)
-        self.assertEqual(n_forms, 21)
+        self.assertEqual(n_forms, 22)
+        self.assertEqual(win._res_combo.accessibleName(), "输出分辨率")
         self.assertEqual(win._room_name_in.accessibleName(), "房间名")
         self.assertEqual(win._capture_mode_combo.accessibleName(), "采集模式")
         self.assertEqual(win._win_combo.accessibleName(), "目标窗口")
@@ -801,11 +802,15 @@ class TestAccessibilityLabeling(unittest.TestCase):
         )
         panel.set_channels([snap], 0)
         n_forms, n_icons = self._assert_container_accessible(panel)
-        self.assertEqual(n_forms, 9)
+        self.assertEqual(n_forms, 10)
         self.assertEqual(n_icons, 3)
         self.assertEqual(panel._width_slider.accessibleName(), "显示宽度")
         self.assertEqual(panel._alpha_slider.accessibleName(), "不透明度")
         self.assertEqual(panel._hotkey_inputs["toggle_overlay"].accessibleName(), "显隐悬浮窗")
+        self.assertEqual(
+            panel._hotkey_inputs["toggle_stage_fullscreen"].accessibleName(),
+            "独立舞台全屏",
+        )
 
         icon_names = {
             btn.text().strip(): btn.accessibleName()

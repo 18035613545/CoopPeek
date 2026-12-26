@@ -101,7 +101,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "keyint": 60,
             "min_bitrate_kbps": 400,
             "max_bitrate_kbps": 6000,
-            "target_width": 854,
+            "target_width": 1280,
             "preset": "",
         },
         "frp": {
@@ -125,6 +125,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "click_through": True,
         "overlay_pos": None,
         "overlay_visible": True,
+        "stage_geometry": None,
         "channels": [],
         "wizard_done": False,
         "panel_topmost": True,

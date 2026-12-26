@@ -60,17 +60,19 @@ class FrameEncoder:
         quality: int = 80,
         name: str = "",
         on_build: Callable[[codec_mod.VideoEncoder, int, int, int], None] | None = None,
+        on_drop: Callable[[], None] | None = None,
         on_error: Callable[[Exception], None] | None = None,
     ) -> None:
         self._fps = max(1, int(fps))
         self._bitrate = int(bitrate)
         self._keyint = max(1, int(keyint))
-        self._encoder_sel = encoder_sel or "auto"
+        self._encoder_sel = codec_mod.normalize_encoder_sel(encoder_sel)
         self._preset = preset or ""
-        self._target_width = int(target_width or 0)
+        self._target_width = max(0, int(target_width or 0))
         self._quality = int(quality)
         self._name = name
         self._on_build = on_build
+        self._on_drop = on_drop
         self._on_error = on_error
         self._encoder: codec_mod.VideoEncoder | None = None
         self._enc_fps = 0
@@ -108,16 +110,31 @@ class FrameEncoder:
     def bitrate_backoff(self) -> float:
         return self._bitrate_backoff
 
+    @property
+    def encoder_sel(self) -> str:
+        return self._encoder_sel
+
+    @property
+    def target_width(self) -> int:
+        return self._target_width
+
     def _tag(self) -> str:
         return ("频道[%s] 共享" % self._name) if self._name else ""
 
     def _drop_encoder(self) -> None:
         enc, self._encoder = self._encoder, None
+        self._enc_w, self._enc_h = 0, 0
+        self._enc_fps = 0
         if enc is not None:
             try:
                 enc.close()
             except Exception:
                 pass
+            if self._on_drop is not None:
+                try:
+                    self._on_drop()
+                except Exception:
+                    pass
 
     def _ensure_encoder(
         self,
@@ -245,6 +262,8 @@ class FrameEncoder:
         quality: int | None = None,
         fps: int | None = None,
         bitrate: int | None = None,
+        target_width: int | None = None,
+        encoder_sel: str | None = None,
     ) -> EncodedFrame | None:
         """缩放并编码一帧；异常由内部吞掉并经 on_error 通知。"""
         try:
@@ -252,6 +271,17 @@ class FrameEncoder:
                 self._bitrate = int(bitrate)
             if quality is not None:
                 self._quality = int(quality)
+            if target_width is not None:
+                self._target_width = max(0, int(target_width))
+            encoder_switched = False
+            if encoder_sel is not None:
+                norm_sel = codec_mod.normalize_encoder_sel(encoder_sel)
+                if norm_sel != self._encoder_sel:
+                    self._encoder_sel = norm_sel
+                    self._drop_encoder()
+                    self._retry_at = 0.0
+                    self._backoff = 1.0
+                    encoder_switched = True
             w, h = calc_output_size(bgr.shape[1], bgr.shape[0], scale, self._target_width)
             self._ensure_encoder(w, h, fps, self._bitrate)
             frame: FrameBGR = bgr
@@ -264,7 +294,9 @@ class FrameEncoder:
                         return None
                     frame = cv2.resize(frame, (ew, eh), interpolation=cv2.INTER_AREA)  # type: ignore[assignment]
                     w, h = ew, eh
-                res = self._encoder.encode(frame, raw_ts=ts_us, force_key=force_key)
+                res = self._encoder.encode(
+                    frame, raw_ts=ts_us, force_key=(force_key or encoder_switched)
+                )
                 if res is None:
                     return None
                 nal, is_key, ms, out_ts = res
@@ -661,5 +693,5 @@ class PipelineParams:
             max_bitrate=max_b,
             keyint=safe_int(codec_cfg.get("keyint", 60), 60, 1, 3600),
             codec_preset=str(codec_cfg.get("preset", "") or ""),
-            target_width=safe_int(codec_cfg.get("target_width", 854) or 0, 854, 0),
+            target_width=safe_int(codec_cfg.get("target_width", 1280) or 0, 1280, 0),
         )
