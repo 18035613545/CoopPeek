@@ -13,6 +13,7 @@ import json
 import os
 import pathlib
 import tempfile
+import time
 import unittest
 from typing import Any
 from unittest.mock import patch
@@ -588,6 +589,10 @@ class TestPlainTextTooltipsAndDialogs(unittest.TestCase):
             monitor_thumb_provider=lambda _r: None,
         )
         self.addCleanup(picker.close)
+        deadline = time.monotonic() + 2.0
+        while picker._win_list.count() == 0 and time.monotonic() < deadline:
+            QApplication.processEvents()
+            time.sleep(0.01)
         win_item = picker._win_list.item(0)
         assert win_item is not None
         win_tip = win_item.toolTip()

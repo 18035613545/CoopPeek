@@ -386,6 +386,7 @@ class ValidationBanner(QFrame):
         self._announcer = announcer if announcer is not None else get_announcer()
         self._severity = ""
         self._target: QWidget | None = None
+        self._on_action: Callable[[], None] | None = None
         self._desc_target: QWidget | None = None
         self._saved_target_desc: str | None = None
 
@@ -401,7 +402,20 @@ class ValidationBanner(QFrame):
         self._text_lbl = plain_label("", self, role="muted", word_wrap=True)
         lay.addWidget(self._text_lbl, 1)
 
+        self._action_btn = QPushButton("重试", self)
+        self._action_btn.setAccessibleName("重试")
+        self._action_btn.setProperty("variant", "row-action")
+        self._action_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._action_btn.setVisible(False)
+        self._action_btn.clicked.connect(self._handle_action)
+        lay.addWidget(self._action_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+
         self.setVisible(False)
+
+    def _handle_action(self) -> None:
+        cb = self._on_action
+        if cb is not None:
+            cb()
 
     def _apply_tone(self, severity: Literal["error", "success"]) -> None:
         if severity == "error":
@@ -439,6 +453,8 @@ class ValidationBanner(QFrame):
         target: QWidget | None = None,
         focus_target: bool = False,
         announce: bool = True,
+        action_text: str = "",
+        on_action: Callable[[], None] | None = None,
     ) -> None:
         raw = message.strip()
         if not raw:
@@ -453,9 +469,21 @@ class ValidationBanner(QFrame):
         formatted = raw if raw.startswith(prefix) else "%s %s" % (prefix, raw)
         self._severity = severity
         self._target = target
+        self._on_action = (
+            on_action if (is_error and action_text.strip() and on_action is not None) else None
+        )
         self._apply_tone(severity)
         self._text_lbl.setText(formatted)
         self.setAccessibleName(formatted)
+        if self._on_action is not None:
+            btn_txt = action_text.strip()
+            self._action_btn.setText(btn_txt)
+            self._action_btn.setAccessibleName(btn_txt)
+            self._action_btn.setVisible(True)
+        else:
+            self._action_btn.setText("重试")
+            self._action_btn.setAccessibleName("重试")
+            self._action_btn.setVisible(False)
         self.setVisible(True)
 
         if target is not None and is_error:
@@ -477,10 +505,18 @@ class ValidationBanner(QFrame):
         target: QWidget | None = None,
         focus_target: bool = True,
         announce: bool = True,
+        action_text: str = "",
+        on_action: Callable[[], None] | None = None,
     ) -> None:
-        """展示错误提示（带 [错误] 前缀与图标），可选聚焦失败控件并立即播报。"""
+        """展示错误提示（带 [错误] 前缀与图标），可选聚焦失败控件、提供重试动作并立即播报。"""
         self._show_message(
-            "error", message, target=target, focus_target=focus_target, announce=announce
+            "error",
+            message,
+            target=target,
+            focus_target=focus_target,
+            announce=announce,
+            action_text=action_text,
+            on_action=on_action,
         )
 
     def show_success(
@@ -498,6 +534,9 @@ class ValidationBanner(QFrame):
         self._restore_target_description()
         self._severity = ""
         self._target = None
+        self._on_action = None
+        self._action_btn.setText("重试")
+        self._action_btn.setVisible(False)
         self._icon_lbl.setText("")
         self._text_lbl.setText("")
         self.setAccessibleName("")
