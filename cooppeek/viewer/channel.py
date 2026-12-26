@@ -175,6 +175,10 @@ class ChannelSnapshot:
     share_source_label: str = ""
     share_quality_label: str = ""
     share_demand_active: bool = True
+    tls_reason: str = ""
+    tls_error: str = ""
+    pinned_fp: str = ""
+    observed_peer_fp: str = ""
 
 
 class Channel:
@@ -215,6 +219,10 @@ class Channel:
         self.disconnect_code = ""
         self.disconnect_reason = ""
         self.reconnect_at = 0.0
+        self._tls_blocked = False
+        self.tls_reason = ""
+        self.tls_error = ""
+        self.observed_peer_fp = ""
         self._password: str | None = None
         self._prompt_blocked_until = 0.0
         self._auth_pending = False
@@ -453,6 +461,29 @@ class Channel:
             self.disconnect_reason = ""
             self.reconnect_at = 0.0
 
+    def _clear_tls_blocked_state(self) -> None:
+        """清除 TLS 证书拦截暂停状态与已观测对端指纹。"""
+        with self.lock:
+            self._tls_blocked = False
+            self.tls_reason = ""
+            self.tls_error = ""
+            self.observed_peer_fp = ""
+
+    def _wait_tls_recovery(self) -> bool:
+        """在 tls_blocked 状态下无限期等待用户触发证书恢复或停止信号；若已停止返回 True。"""
+        with self._sleep_cond:
+            while self._running and not self._stop_evt.is_set() and self._tls_blocked:
+                if self._wake_requested:
+                    self._wake_requested = False
+                    if not self._tls_blocked:
+                        return False
+                    continue
+                self._sleep_cond.wait()
+            if not self._running or self._stop_evt.is_set():
+                return True
+            self._wake_requested = False
+            return False
+
     def wake_reconnect(self) -> None:
         """归零重连退避并立即唤醒接收线程，不阻塞调用方。"""
         self._retry_delay = 0.0
@@ -545,6 +576,67 @@ class Channel:
             self.start()
         self._notify_status()
 
+    def reverify_certificate(self, *, persist: bool = True) -> None:
+        """清除当前频道的固定 TLS 证书指纹（保留已保存账户凭据），退出 tls_blocked 并立即重连验证。"""
+        had_pin = bool(self.cert_fp)
+        self.cert_fp = ""
+        if persist and had_pin and self.owner is not None:
+            try:
+                self.owner.save_channels()
+            except Exception as exc:
+                get_logger().warning("频道[%s] 清除证书指纹持久化失败: %s", self.name, exc)
+        with self._sleep_cond:
+            with self.lock:
+                self._tls_blocked = False
+                self.tls_reason = ""
+                self.tls_error = ""
+                self.observed_peer_fp = ""
+                self.disconnect_code = ""
+                self.disconnect_reason = ""
+                self.reconnect_at = 0.0
+                self.status = "connecting"
+            self._retry_delay = 0.0
+            self._prompt_blocked_until = 0.0
+            need_start = self._recv_thread is None or not self._recv_thread.is_alive()
+            if not need_start:
+                self._wake_requested = True
+                self._sleep_cond.notify_all()
+        if need_start:
+            self.start()
+        self._notify_status()
+
+    def update_cert_pin(self, new_fp: str, *, persist: bool = True) -> str:
+        """校验并保存新的固定 TLS 证书指纹（保留已保存账户凭据），退出 tls_blocked 并立即重连。"""
+        norm_fp = normalize_fingerprint(new_fp)
+        if not norm_fp:
+            raise ValueError("新证书指纹不能为空")
+        self.cert_fp = norm_fp
+        if persist and self.owner is not None:
+            try:
+                self.owner.save_channels()
+            except Exception as exc:
+                get_logger().warning("频道[%s] 更新证书指纹持久化失败: %s", self.name, exc)
+        with self._sleep_cond:
+            with self.lock:
+                self._tls_blocked = False
+                self.tls_reason = ""
+                self.tls_error = ""
+                self.observed_peer_fp = ""
+                self.disconnect_code = ""
+                self.disconnect_reason = ""
+                self.reconnect_at = 0.0
+                self.status = "connecting"
+            self._retry_delay = 0.0
+            self._prompt_blocked_until = 0.0
+            need_start = self._recv_thread is None or not self._recv_thread.is_alive()
+            if not need_start:
+                self._wake_requested = True
+                self._sleep_cond.notify_all()
+        if need_start:
+            self.start()
+        self._notify_status()
+        return norm_fp
+
     @property
     def codec_label(self) -> str:
         if not self.video_mode:
@@ -589,6 +681,10 @@ class Channel:
             disconnect_code = self.disconnect_code
             disconnect_reason = self.disconnect_reason
             reconnect_at = self.reconnect_at
+            tls_reason = self.tls_reason
+            tls_error = self.tls_error
+            pinned_fp = self.cert_fp
+            observed_peer_fp = self.observed_peer_fp
         with self._share_lock:
             sess = self._share
             sharing = self.share_enabled and sess is not None and sess.alive
@@ -632,6 +728,10 @@ class Channel:
             share_source_label=share_source_label,
             share_quality_label=share_quality_label,
             share_demand_active=share_demand_active,
+            tls_reason=tls_reason,
+            tls_error=tls_error,
+            pinned_fp=pinned_fp,
+            observed_peer_fp=observed_peer_fp,
         )
 
     @property
@@ -1319,8 +1419,6 @@ class Channel:
                 return False
             waited += 0.5
         trusted = bool(box.get("trusted"))
-        if not trusted and not box.get("deferred"):
-            self._prompt_blocked_until = time.monotonic() + 30.0
         return trusted
 
     def _connect_tls(self, host: str, port: int, expected_fp: str) -> tuple[socket.socket, str]:
@@ -1345,7 +1443,12 @@ class Channel:
                     # 弹窗确认前先关闭首次探测 TLS 连接，避免用户确认期间占用服务端未认证槽位。
                     self._close_sock(sock)
                     if not self._ask_tofu_confirm(peer_fp):
-                        raise CertificatePinError("未信任主机证书，已拒绝连接")
+                        raise CertificatePinError(
+                            "未信任主机证书，已拒绝连接",
+                            reason="tofu_rejected",
+                            expected_fp="",
+                            peer_fp=peer_fp,
+                        )
                     self.cert_fp = peer_fp
                     if self.owner is not None:
                         try:
@@ -1861,6 +1964,7 @@ class Channel:
                 ).start()
 
                 self.status = "receiving"
+                self._clear_tls_blocked_state()
                 self._clear_disconnect_state()
                 self.video_mode = False
                 self._got_key = False
@@ -2000,14 +2104,23 @@ class Channel:
                 )
             except CertificatePinError as exc:
                 self._active_sock = None
-                self.status = "auth"
-                self.auth_msg = str(exc)
-                self._auth_error_text = str(exc)
+                reason = getattr(exc, "reason", "") or "pin_mismatch"
+                peer_fp = getattr(exc, "peer_fp", "") or ""
+                err_text = _clamp_ui_text(exc, _MAX_AUTH_MSG_LEN, default="主机 TLS 证书校验失败")
+                with self.lock:
+                    self._tls_blocked = True
+                    self.status = "tls_blocked"
+                    self.tls_reason = reason
+                    self.tls_error = err_text
+                    self.observed_peer_fp = peer_fp
+                self._auth_pending = False
+                self.auth_msg = ""
+                self._auth_error_text = ""
                 self._clear_disconnect_state()
-                log.warning("频道[%s] TLS 证书校验失败（已阻止连接）: %s", self.name, exc)
+                log.warning("频道[%s] TLS 证书校验失败（已暂停连接）: %s", self.name, exc)
             except Exception as exc:
                 self._active_sock = None
-                if self._kicked or self.status == "auth":
+                if self._kicked or self._tls_blocked or self.status in ("auth", "tls_blocked"):
                     self._clear_disconnect_state()
                 else:
                     code, reason = classify_disconnect_error(exc)
@@ -2018,6 +2131,8 @@ class Channel:
             finally:
                 if self._kicked:
                     self.status = "kicked"
+                elif self._tls_blocked:
+                    self.status = "tls_blocked"
                 elif self.status != "auth":
                     self.status = "disconnected"
                 self._active_sock = None
@@ -2063,6 +2178,12 @@ class Channel:
                     if self._kicked:
                         self._recv_thread = None
                         break
+            if self._tls_blocked:
+                self._notify_status()
+                if self._wait_tls_recovery():
+                    break
+                self._retry_delay = 0.0
+                continue
             if self._retry_delay <= 0.0:
                 self._retry_delay = self._backoff_base
             delay = self._retry_delay

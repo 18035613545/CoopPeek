@@ -45,6 +45,7 @@ from cooppeek.ui.widgets import (
     ShareInviteBanner,
     SourceRow,
     StatusBarMessage,
+    TlsTrustBanner,
     ToggleSwitch,
     VideoCanvas,
     bind_accessible_label,
@@ -102,6 +103,8 @@ class ViewerPanelWindow(QWidget):
     sig_reconnect_channel = Signal()
     sig_switch_account = Signal()
     sig_reconnect = Signal()
+    sig_reverify_tls = Signal()
+    sig_update_tls_pin = Signal()
     sig_hidden_to_tray = Signal()
     sig_closing = Signal()
 
@@ -400,6 +403,11 @@ class ViewerPanelWindow(QWidget):
         self.kick_banner.reconnect_clicked.connect(self.sig_reconnect_channel.emit)
         self.kick_banner.switch_account_clicked.connect(self.sig_switch_account.emit)
         st_lay.addWidget(self.kick_banner)
+
+        self.tls_banner = TlsTrustBanner(stage_page)
+        self.tls_banner.verify_clicked.connect(self.sig_reverify_tls.emit)
+        self.tls_banner.update_pin_clicked.connect(self.sig_update_tls_pin.emit)
+        st_lay.addWidget(self.tls_banner)
 
         self.reconnect_banner = ReconnectBanner(stage_page)
         self.reconnect_banner.reconnect_clicked.connect(self.sig_reconnect.emit)
@@ -1028,6 +1036,7 @@ class ViewerPanelWindow(QWidget):
                 self._switch_account_btn,
                 self.auth_banner,
                 self.kick_banner,
+                self.tls_banner,
                 self.reconnect_banner,
                 self._stage_page,
             ]
@@ -1055,6 +1064,7 @@ class ViewerPanelWindow(QWidget):
             self._last_announced_status_key = None
             self.auth_banner.hide_banner()
             self.kick_banner.hide_banner()
+            self.tls_banner.hide_banner()
             self.reconnect_banner.hide_banner()
             if not self._switch_account_btn.isHidden():
                 self._switch_account_btn.setVisible(False)
@@ -1151,22 +1161,39 @@ class ViewerPanelWindow(QWidget):
             "connecting": "busy",
             "auth": "error",
             "kicked": "error",
+            "tls_blocked": "busy",
             "disconnected": "offline",
         }
         is_kicked = cur.kicked or cur.status == "kicked"
+        is_tls_blocked = (not is_kicked) and cur.status == "tls_blocked"
         st_txt = channel_status_label(cur.status)
         st_tone = tone_map.get(cur.status, "neutral")
         if is_kicked:
             st_txt = "账号已撤销" if cur.kick_code == "account_revoked" else "已被移出"
             st_tone = "error"
+        elif is_tls_blocked:
+            if cur.tls_reason == "pin_mismatch":
+                st_txt = "证书已变更"
+                st_tone = "busy"
+            elif cur.tls_reason == "tofu_rejected":
+                st_txt = "证书未信任"
+                st_tone = "busy"
+            elif cur.tls_reason == "invalid_pin":
+                st_txt = "固定指纹无效"
+                st_tone = "error"
+            else:
+                st_txt = "证书校验失败"
+                st_tone = "error"
         elif cur.auth_msg:
             st_txt = cur.auth_msg
             st_tone = "error"
         self._badge_status.setText(st_txt)
         self._badge_status.set_tone(st_tone)
 
-        needs_auth = (not is_kicked) and (
-            cur.auth_pending or cur.status == "auth" or bool(cur.auth_msg)
+        needs_auth = (
+            (not is_kicked)
+            and (not is_tls_blocked)
+            and (cur.auth_pending or cur.status == "auth" or bool(cur.auth_msg))
         )
         if is_kicked:
             if not self.auth_banner.isHidden():
@@ -1175,6 +1202,12 @@ class ViewerPanelWindow(QWidget):
                     [self.kick_banner.reconnect_btn, *self._sidebar_fallback_candidates()],
                 )
             self.auth_banner.hide_banner()
+            if not self.tls_banner.isHidden():
+                self._relocate_focus_if_within(
+                    self.tls_banner,
+                    [self.kick_banner.reconnect_btn, *self._sidebar_fallback_candidates()],
+                )
+            self.tls_banner.hide_banner()
             if not self.reconnect_banner.isHidden():
                 self._relocate_focus_if_within(
                     self.reconnect_banner,
@@ -1188,6 +1221,26 @@ class ViewerPanelWindow(QWidget):
                     [self.kick_banner.reconnect_btn, *self._sidebar_fallback_candidates()],
                 )
                 self._switch_account_btn.setVisible(False)
+        elif is_tls_blocked:
+            tls_focus_targets = [self.tls_banner.action_btn, *self._sidebar_fallback_candidates()]
+            if not self.kick_banner.isHidden():
+                self._relocate_focus_if_within(self.kick_banner, tls_focus_targets)
+            self.kick_banner.hide_banner()
+            if not self.auth_banner.isHidden():
+                self._relocate_focus_if_within(self.auth_banner, tls_focus_targets)
+            self.auth_banner.hide_banner()
+            if not self.reconnect_banner.isHidden():
+                self._relocate_focus_if_within(self.reconnect_banner, tls_focus_targets)
+            self.reconnect_banner.hide_banner()
+            self.tls_banner.show_tls_blocked(
+                cur.name,
+                cur.tls_reason,
+                cur.tls_error,
+                has_peer_fp=bool(cur.observed_peer_fp),
+            )
+            if not self._switch_account_btn.isHidden():
+                self._relocate_focus_if_within(self._switch_account_btn, tls_focus_targets)
+                self._switch_account_btn.setVisible(False)
         elif needs_auth:
             if not self.kick_banner.isHidden():
                 self._relocate_focus_if_within(
@@ -1195,6 +1248,12 @@ class ViewerPanelWindow(QWidget):
                     [self.auth_banner.retry_btn, *self._sidebar_fallback_candidates()],
                 )
             self.kick_banner.hide_banner()
+            if not self.tls_banner.isHidden():
+                self._relocate_focus_if_within(
+                    self.tls_banner,
+                    [self.auth_banner.retry_btn, *self._sidebar_fallback_candidates()],
+                )
+            self.tls_banner.hide_banner()
             banner_msg = cur.auth_error or cur.auth_msg or "该频道需要登录后观看"
             self.auth_banner.show_auth(cur.name, banner_msg)
             if not self.reconnect_banner.isHidden():
@@ -1216,6 +1275,12 @@ class ViewerPanelWindow(QWidget):
                     self._sidebar_fallback_candidates(),
                 )
             self.kick_banner.hide_banner()
+            if not self.tls_banner.isHidden():
+                self._relocate_focus_if_within(
+                    self.tls_banner,
+                    self._sidebar_fallback_candidates(),
+                )
+            self.tls_banner.hide_banner()
             if not self.auth_banner.isHidden():
                 self._relocate_focus_if_within(
                     self.auth_banner,
