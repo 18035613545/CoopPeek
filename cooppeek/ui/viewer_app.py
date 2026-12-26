@@ -52,7 +52,7 @@ from cooppeek.ui.splash import SplashWindow
 from cooppeek.ui.stage_window import StageWindow
 from cooppeek.ui.theme import apply_theme
 from cooppeek.ui.viewer_panel import ViewerPanelWindow
-from cooppeek.ui.widgets import channel_status_label
+from cooppeek.ui.widgets import channel_status_label, confirm_plain_question
 from cooppeek.viewer.channel import Channel, ChannelSnapshot
 from cooppeek.viewer.controller import ViewerController, compute_panel_geometry
 from cooppeek.viewer.hotkeys import HOTKEY_ACTION_LABELS, HotkeyManager
@@ -1353,7 +1353,7 @@ class ViewerApp(QObject):
             return
         idx = max(0, min(int(index), len(channels) - 1))
         target = channels[idx]
-        reply = QMessageBox.question(
+        reply = confirm_plain_question(
             self.panel,
             "确认移除频道",
             "确定要移除频道「%s」（%s）吗？\n该频道已保存的登录凭据也会一并清除。"

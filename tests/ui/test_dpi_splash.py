@@ -53,17 +53,33 @@ class TestDpiAndSplash(unittest.TestCase):
         self.assertFalse(app.windowIcon().isNull())
 
     def test_notify_gui_crash_with_qapplication(self) -> None:
-        with patch("PySide6.QtWidgets.QMessageBox.critical") as mock_critical:
-            notify_gui_crash("崩溃标题", "崩溃详情")
-        mock_critical.assert_called_once_with(None, "崩溃标题", "崩溃详情")
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QMessageBox
+
+        captured: list[QMessageBox] = []
+
+        def _fake_exec(box: QMessageBox) -> int:
+            captured.append(box)
+            return int(QMessageBox.StandardButton.Ok)
+
+        with patch.object(QMessageBox, "exec", new=_fake_exec):
+            notify_gui_crash("崩溃标题", "崩溃详情 <b>raw</b>")
+        self.assertEqual(len(captured), 1)
+        box = captured[0]
+        self.assertEqual(box.icon(), QMessageBox.Icon.Critical)
+        self.assertEqual(box.windowTitle(), "崩溃标题")
+        self.assertEqual(box.textFormat(), Qt.TextFormat.PlainText)
+        self.assertEqual(box.text(), "崩溃详情 <b>raw</b>")
 
     def test_notify_gui_crash_without_qapplication(self) -> None:
+        from PySide6.QtWidgets import QMessageBox
+
         with (
             patch("PySide6.QtWidgets.QApplication.instance", return_value=None),
-            patch("PySide6.QtWidgets.QMessageBox.critical") as mock_critical,
+            patch.object(QMessageBox, "exec", autospec=True) as mock_exec,
         ):
             notify_gui_crash("崩溃标题", "崩溃详情")
-        mock_critical.assert_not_called()
+        mock_exec.assert_not_called()
 
     def test_splash_session_disabled_skips_qt_imports(self) -> None:
         # 将两个 Qt 模块置为 None，任何惰性导入都会立即触发 ModuleNotFoundError

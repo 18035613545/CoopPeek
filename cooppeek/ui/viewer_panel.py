@@ -56,6 +56,7 @@ from cooppeek.ui.widgets import (
     channel_status_label,
     get_announcer,
     plain_label,
+    plain_tooltip,
 )
 from cooppeek.viewer.channel import ChannelSnapshot
 from cooppeek.viewer.controller import ALPHA_MAX, ALPHA_MIN, LAYOUT_PRESETS, WIDTH_MAX, WIDTH_MIN
@@ -1503,8 +1504,9 @@ class ViewerPanelWindow(QWidget):
                     if cur.username
                     else "清除保存的频道凭据并切换账号"
                 )
-                if tip != self._switch_account_btn.toolTip():
-                    self._switch_account_btn.setToolTip(tip)
+                safe_tip = plain_tooltip(tip)
+                if safe_tip != self._switch_account_btn.toolTip():
+                    self._switch_account_btn.setToolTip(safe_tip)
 
         status_key = (st_tone, st_txt)
         if status_key != self._last_announced_status_key:
@@ -1673,10 +1675,13 @@ class ViewerPanelWindow(QWidget):
                 sub = "共享中 · 画面静默" if m.stale else "正在共享屏幕"
             else:
                 state = "online"
-                watch_label = (
-                    "房主" if m.watching == "local" else name_map.get(m.watching, m.watching)
-                )
-                sub = "观看 %s" % watch_label
+                if m.watching == "none":
+                    sub = "待机中"
+                else:
+                    watch_label = (
+                        "房主" if m.watching == "local" else name_map.get(m.watching, m.watching)
+                    )
+                    sub = "观看 %s" % watch_label
             action_text = ""
             on_action: Callable[[str], None] | None = None
             action_enabled = True
@@ -1927,7 +1932,7 @@ class ViewerPanelWindow(QWidget):
                     hint_text = "正在向当前房间推送你的桌面画面\n%s" % demand_text
                     tip_text = hint_text
                 self._share_hint.setText(hint_text)
-                self._share_hint.setToolTip(tip_text)
+                self._share_hint.setToolTip(plain_tooltip(tip_text))
             else:
                 if not connected_flag:
                     self._relocate_focus_if_within(
@@ -2046,7 +2051,9 @@ class ViewerPanelWindow(QWidget):
         share_key = _fmt("toggle_share")
         self._chk_ct.setText("悬浮窗鼠标穿透（%s）" % ct_key)
         self._chk_overlay_vis.setText("显示悬浮窗（%s）" % ov_key)
-        self._toggle_panel_btn.setToolTip("隐藏控制面板（对应悬浮窗「面板」按钮 / %s）" % panel_key)
+        self._toggle_panel_btn.setToolTip(
+            plain_tooltip("隐藏控制面板（对应悬浮窗「面板」按钮 / %s）" % panel_key)
+        )
         self._hk_hint.setText(
             "全局热键：%s / %s 切频道 · %s / %s 切视角 · %s 切换穿透 · %s 显隐面板 · %s 显隐悬浮窗 · %s 独立舞台全屏 · %s 启停共享"
             % (

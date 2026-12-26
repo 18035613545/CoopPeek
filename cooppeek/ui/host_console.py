@@ -97,8 +97,10 @@ from cooppeek.ui.widgets import (
     StatusDot,
     ToggleSwitch,
     bind_accessible_label,
+    confirm_plain_question,
     get_announcer,
     plain_label,
+    plain_tooltip,
 )
 
 _MAX_LOG_LINES = 400
@@ -1185,7 +1187,7 @@ class HostConsoleWindow(QWidget):
         self._frp_panel_btn.setAccessibleDescription(
             "在默认浏览器中打开 SakuraFrp 控制台以复制隧道配置"
         )
-        self._frp_panel_btn.setToolTip("在浏览器中打开 %s" % PANEL_URL)
+        self._frp_panel_btn.setToolTip(plain_tooltip("在浏览器中打开 %s" % PANEL_URL))
         self._frp_panel_btn.clicked.connect(self._on_open_frp_panel)
         irow.addWidget(self._frp_import_btn)
         irow.addWidget(self._frp_paste_clip_btn)
@@ -1615,7 +1617,7 @@ class HostConsoleWindow(QWidget):
             return
         self._last_net_status = key
         self._net_pill.setText(text)
-        self._net_pill.setToolTip(tooltip)
+        self._net_pill.setToolTip(plain_tooltip(tooltip))
         tone = {"ok": "online", "busy": "busy", "error": "error"}.get(norm_state, "neutral")
         self._net_pill.set_tone(tone)
         is_busy = norm_state == "busy"
@@ -2953,7 +2955,7 @@ class HostConsoleWindow(QWidget):
     def _on_kick_all(self) -> None:
         if self.runtime is None or self._shutting_down or self._kick_all_in_flight:
             return
-        reply = QMessageBox.question(
+        reply = confirm_plain_question(
             self,
             "确认全部踢出",
             "确定要断开当前所有在线观看者的连接吗？\n共享服务将继续运行，队友可稍后手动重新连接。",

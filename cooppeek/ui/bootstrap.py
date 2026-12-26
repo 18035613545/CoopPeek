@@ -14,12 +14,19 @@ if TYPE_CHECKING:
 
 
 def notify_gui_crash(title: str, body: str) -> None:
-    """在已存在 QApplication 实例时弹出崩溃错误对话框。"""
+    """在已存在 QApplication 实例时弹出强制纯文本模式的崩溃错误对话框。"""
     try:
+        from PySide6.QtCore import Qt
         from PySide6.QtWidgets import QApplication, QMessageBox
 
         if QApplication.instance() is not None:
-            QMessageBox.critical(None, title, body)
+            box = QMessageBox(None)
+            box.setIcon(QMessageBox.Icon.Critical)
+            box.setWindowTitle(title)
+            box.setTextFormat(Qt.TextFormat.PlainText)
+            box.setText(body)
+            box.setStandardButtons(QMessageBox.StandardButton.Ok)
+            box.exec()
     except Exception:
         pass
 

@@ -146,25 +146,41 @@ class TestViewerController(unittest.TestCase):
             patch.object(ch1._decoder, "reset", wraps=ch1._decoder.reset) as r1,
             patch.object(ch2._decoder, "reset", wraps=ch2._decoder.reset) as r2,
         ):
-            # 1) switch_channel(1): ch0 停用，ch1 激活并 reset + 发 REQ_KEYFRAME
+            # 1) switch_channel(1): ch0 停用下发 WATCH("none")，ch1 激活并 reset + WATCH("local") + REQ_KEYFRAME
             ctrl.switch_channel(1)
             self.assertEqual([ch.is_active for ch in ctrl.channels], [False, True, False])
             self.assertEqual(r0.call_count, 0)
             self.assertEqual(r1.call_count, 1)
             self.assertEqual(r2.call_count, 0)
+            self.assertEqual(
+                recv_msg(peers[0], deadline=time.monotonic() + 1.0),
+                {"action": Act.WATCH.value, "source": "none"},
+            )
+            self.assertEqual(
+                recv_msg(peers[1], deadline=time.monotonic() + 1.0),
+                {"action": Act.WATCH.value, "source": "local"},
+            )
             msg1 = recv_msg(peers[1], deadline=time.monotonic() + 1.0)
             self.assertEqual(msg1.get("action"), Act.REQ_KEYFRAME)
 
-            # 2) add_channel: 新频道激活，旧激活频道 ch1 停用
+            # 2) add_channel: 新频道激活，旧激活频道 ch1 停用并下发 WATCH("none")
             idx = ctrl.add_channel("四号房", "127.0.0.1:5703", auto_start=False)
             self.assertEqual(idx, 3)
             self.assertEqual([ch.is_active for ch in ctrl.channels], [False, False, False, True])
+            self.assertEqual(
+                recv_msg(peers[1], deadline=time.monotonic() + 1.0),
+                {"action": Act.WATCH.value, "source": "none"},
+            )
 
-            # 3) remove_channel(3) 删除当前激活频道：active_idx 回退到 2，ch2 激活并 reset + 发 REQ_KEYFRAME
+            # 3) remove_channel(3) 删除当前激活频道：active_idx 回退到 2，ch2 激活并 reset + WATCH("local") + REQ_KEYFRAME
             ctrl.remove_channel(3)
             self.assertEqual(ctrl.active_idx, 2)
             self.assertEqual([ch.is_active for ch in ctrl.channels], [False, False, True])
             self.assertEqual(r2.call_count, 1)
+            self.assertEqual(
+                recv_msg(peers[2], deadline=time.monotonic() + 1.0),
+                {"action": Act.WATCH.value, "source": "local"},
+            )
             msg2 = recv_msg(peers[2], deadline=time.monotonic() + 1.0)
             self.assertEqual(msg2.get("action"), Act.REQ_KEYFRAME)
 
