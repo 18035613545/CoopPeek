@@ -17,7 +17,14 @@ from collections import deque
 from collections.abc import Callable
 from typing import Any, TypeVar, overload
 
-from cooppeek.core.config import cfg_section, register_policy, safe_float, safe_int, save_config
+from cooppeek.core.config import (
+    cfg_section,
+    ensure_cfg_section,
+    register_policy,
+    safe_float,
+    safe_int,
+    save_config,
+)
 from cooppeek.core.constants import (
     AUTH_TIMEOUT_DEFAULT_S,
     AUTH_TIMEOUT_MIN_S,
@@ -1388,12 +1395,11 @@ def _persist_listener_config(
     runtime: HostRuntime, target_host: str, port: int, connection_mode: str | None
 ) -> bool:
     """将监听地址、端口与可选连接模式写回 runtime.cfg['host'] 并落盘。"""
-    host_cfg = cfg_section(runtime.cfg, "host")
+    host_cfg = ensure_cfg_section(runtime.cfg, "host")
     host_cfg["listen_host"] = target_host
     host_cfg["port"] = port
     if connection_mode is not None:
         host_cfg["connection_mode"] = connection_mode
-    runtime.cfg["host"] = host_cfg
     return bool(save_config(runtime.cfg, "host"))
 
 
