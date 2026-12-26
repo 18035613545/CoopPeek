@@ -625,7 +625,7 @@ class HostRuntime:
         return share_id
 
     def get_sharer(self, share_id: str) -> tuple[socket.socket | None, ClientInfo | None]:
-        """按 share_id 进行 O(1) 查找活跃共享者（兼容测试直接赋值 info.share_id 的回退扫描）。"""
+        """按 share_id 进行 O(1) 查找活跃共享者。"""
         with self.clients_lock:
             entry = self._sharers_by_id.get(share_id)
             if entry is not None:
@@ -633,10 +633,6 @@ class HostRuntime:
                 if self.clients.get(sock) is info and info.share_id == share_id:
                     return sock, info
                 self._sharers_by_id.pop(share_id, None)
-            for sock, info in self.clients.items():
-                if info.share_id == share_id:
-                    self._sharers_by_id[share_id] = (sock, info)
-                    return sock, info
         return None, None
 
     def is_local_paused(self) -> bool:
