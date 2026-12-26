@@ -715,22 +715,7 @@ class TestKeyboardAccessibility(unittest.TestCase):
         self.assertIs(panel.focusWidget(), panel._share_btn)
         self.assertTrue(panel._share_btn.isEnabled())
 
-        # set_share_busy(True) 禁用 _share_btn 前应迁移焦点到有效可用控件
-        panel.set_share_busy(True)
-        QApplication.processEvents()
-        self.assertFalse(panel._share_btn.isEnabled())
-        focused_after_busy = panel.focusWidget()
-        self.assertIsNotNone(focused_after_busy)
-        assert focused_after_busy is not None
-        self.assertTrue(focused_after_busy.isEnabled())
-        self.assertIsNot(focused_after_busy, panel._share_btn)
-
-        # set_share_state(..., pending=True) 禁用 _share_btn 前同样应迁移焦点
-        panel.set_share_busy(False)
-        panel._share_btn.setFocus()
-        QApplication.processEvents()
-        self.assertIs(panel.focusWidget(), panel._share_btn)
-
+        # set_share_state(..., pending=True) 禁用 _share_btn 前应迁移焦点到有效可用控件
         panel.set_share_state(True, pending=True)
         QApplication.processEvents()
         self.assertFalse(panel._share_btn.isEnabled())

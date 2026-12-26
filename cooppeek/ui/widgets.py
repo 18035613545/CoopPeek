@@ -1025,7 +1025,6 @@ class MemberRow(QFrame):
         self._name = name
         self._state = state
         self._subtitle = subtitle
-        self._action_text = ""
         self._action_enabled = bool(action_enabled)
         self._on_action: Callable[[str], None] | None = None
         self.setProperty("role", "row")
@@ -1069,7 +1068,6 @@ class MemberRow(QFrame):
     ) -> None:
         has_action = bool(action_text) and on_action is not None
         self._on_action = on_action if has_action else None
-        self._action_text = action_text if has_action else ""
         self._action_enabled = bool(action_enabled) if has_action else False
 
         if has_action:
