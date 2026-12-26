@@ -25,6 +25,7 @@ from cooppeek.core.constants import (
     CODEC_HEVC,
     KDF_SALT_HEX_LEN,
     MAX_USERNAME_LEN,
+    MSG_AUDIO,
     MSG_FRAME,
     MSG_VIDEO,
     PBKDF2_ITERATIONS,
@@ -33,6 +34,7 @@ from cooppeek.core.constants import (
 )
 from cooppeek.core.logging import get_logger
 from cooppeek.core.win32 import dpapi_decrypt, dpapi_encrypt, parse_addr
+from cooppeek.media.audio import AudioPlayer, OpusDecoder
 from cooppeek.media.capture import FrameBGR
 from cooppeek.media.codec import VideoDecoder
 from cooppeek.media.share import ScreenShareSession
@@ -43,6 +45,7 @@ from cooppeek.protocol.framing import (
     client_handshake,
     message_pump,
     pack_msg,
+    parse_audio,
     recv_msg,
     send_msg,
     send_with_timeout,
@@ -71,8 +74,9 @@ _BACKLOG_BATCH_THRESHOLD = 12
 _BACKLOG_RESYNC_GIVEUP_S = 5.0
 _KEY_REQUEST_COOLDOWN_S = 0.5
 _SHARE_INVITE_COOLDOWN_S = 10.0
-#: 服务端认证错误与共享邀请来源名长度上限，防止超长报文撑爆对话框/通知条布局
+#: 服务端认证错误、断线原因与共享邀请来源名长度上限，防止超长报文撑爆对话框/通知条布局
 _MAX_AUTH_MSG_LEN = 200
+_MAX_DISCONNECT_REASON_LEN = 200
 _MAX_INVITE_FROM_LEN = MAX_USERNAME_LEN
 #: 单连接控制消息 FIFO 队列上限与发送线程固定写超时（秒）。
 _CTRL_QUEUE_MAX = 64
@@ -91,6 +95,50 @@ def _clamp_ui_text(raw: object, max_len: int, default: str = "") -> str:
     if len(text) > max_len:
         return text[: max_len - 1] + "…"
     return text
+
+
+def classify_disconnect_error(exc: BaseException) -> tuple[str, str]:
+    """将非认证连接异常归类为稳定的错误码与用户可读单行说明。"""
+    if isinstance(exc, ConnectionRefusedError):
+        return "refused", "连接被拒绝，请确认共享端已启动且端口正确"
+    if isinstance(exc, socket.gaierror):
+        return "dns", "无法解析主机地址，请检查域名或网络连接"
+    if isinstance(exc, TimeoutError):
+        return "timeout", "连接超时，请检查网络或防火墙设置"
+    if isinstance(exc, ssl.SSLError):
+        detail = _clamp_ui_text(exc, _MAX_DISCONNECT_REASON_LEN)
+        if "timed out" in detail.lower():
+            return "timeout", "TLS 握手超时，请检查网络连接"
+        return (
+            "tls",
+            _clamp_ui_text(
+                "TLS 安全连接失败：%s" % detail if detail else "TLS 安全连接失败",
+                _MAX_DISCONNECT_REASON_LEN,
+                default="TLS 安全连接失败",
+            ),
+        )
+    if isinstance(exc, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, EOFError)):
+        return "eof", "连接已被远端关闭"
+    if isinstance(exc, ValueError):
+        detail = _clamp_ui_text(exc, _MAX_DISCONNECT_REASON_LEN)
+        return (
+            "invalid_addr",
+            _clamp_ui_text(
+                "服务器地址无效：%s" % detail if detail else "服务器地址格式无效",
+                _MAX_DISCONNECT_REASON_LEN,
+                default="服务器地址格式无效",
+            ),
+        )
+
+    msg = _clamp_ui_text(exc, _MAX_DISCONNECT_REASON_LEN)
+    if isinstance(exc, ConnectionError):
+        if "CP03" in msg or "握手" in msg:
+            return "handshake", "协议握手失败，请确认共享端已启动且端口正确"
+        if "连接停滞" in msg or "追新超时" in msg:
+            return "idle", msg or "连接停滞，未收到画面数据"
+        if "连接关闭" in msg or "EOF" in msg.upper():
+            return "eof", "连接已被远端关闭"
+    return "network", msg or "网络连接中断"
 
 
 @dataclass(slots=True)
@@ -116,6 +164,9 @@ class ChannelSnapshot:
     auth_error: str = ""
     username: str = ""
     has_saved_auth: bool = False
+    disconnect_code: str = ""
+    disconnect_reason: str = ""
+    reconnect_at: float = 0.0
     share_source_label: str = ""
     share_quality_label: str = ""
     share_demand_active: bool = True
@@ -154,6 +205,11 @@ class Channel:
         self._auth_error_text = ""
         self._last_auth_user = ""
         self._last_auth_mode = "login"
+        self.allow_register = True
+        self.register_reason = ""
+        self.disconnect_code = ""
+        self.disconnect_reason = ""
+        self.reconnect_at = 0.0
         self._password: str | None = None
         self._prompt_blocked_until = 0.0
         self._auth_pending = False
@@ -177,6 +233,12 @@ class Channel:
 
         self._decoder = VideoDecoder()
         self._dec_lock = threading.Lock()
+        self._audio_decoder = OpusDecoder()
+        self._audio_lock = threading.Lock()
+        audio_muted = bool(viewer_cfg.get("audio_muted", False))
+        audio_volume = safe_float(viewer_cfg.get("audio_volume", 1.0), 1.0, 0.0, 1.0)
+        self._audio_player = AudioPlayer(muted=audio_muted, volume=audio_volume)
+        self.audio_capable = False
         self._got_key = False
         self._resync = False
         self._resync_at = 0.0
@@ -199,6 +261,8 @@ class Channel:
         self._send_cond = threading.Condition(self._send_lock)
         self._ctrl_queue: deque[tuple[bytes, int | None]] = deque()
         self._ctrl_queue_max = _CTRL_QUEUE_MAX
+        self._audio_queue: deque[bytes] = deque()
+        self._audio_queue_max = 16
         self._pending_video: bytes | None = None
         self._sender_sock: socket.socket | None = None
         self._sender_stop = threading.Event()
@@ -286,6 +350,35 @@ class Channel:
             th.join(timeout=2.0)
         with self._dec_lock:
             self._decoder.close()
+        with self._audio_lock:
+            self._audio_player.close()
+            self._audio_decoder.close()
+
+    # ---------- 音频控制 ----------
+
+    def set_audio_muted(self, muted: bool) -> None:
+        self._audio_player.set_muted(bool(muted))
+
+    def set_audio_volume(self, volume: float) -> None:
+        self._audio_player.set_volume(float(volume))
+
+    def flush_audio(self) -> None:
+        """清空观看端音频抖动缓冲并复位 Opus 解码器，切源或停用时杜绝旧源残音。"""
+        with self._audio_lock:
+            self._audio_player.flush()
+            self._audio_decoder.reset()
+
+    def _handle_audio_packet(self, payload: bytes | memoryview) -> None:
+        if not self._active:
+            return
+        try:
+            pkt = parse_audio(payload)
+        except ValueError:
+            return
+        with self._audio_lock:
+            pcm = self._audio_decoder.decode(pkt.data)
+            if pcm:
+                self._audio_player.push_pcm(pcm)
 
     # ---------- 对外状态与控制 ----------
 
@@ -304,6 +397,7 @@ class Channel:
             # 退出追新状态，防止非激活期间 _on_idle 因未解码关键帧而误判超时重连。
             self._resync = False
             self._resync_at = 0.0
+            self.flush_audio()
             return
         self._gen += 1
         self._got_key = False
@@ -344,9 +438,18 @@ class Channel:
             self._wake_requested = False
             return False
 
+    def _clear_disconnect_state(self) -> None:
+        """清除非认证断线原因与下次重连时间，供进入 receiving 或认证失败接管时调用。"""
+        with self.lock:
+            self.disconnect_code = ""
+            self.disconnect_reason = ""
+            self.reconnect_at = 0.0
+
     def wake_reconnect(self) -> None:
         """归零重连退避并立即唤醒接收线程，不阻塞调用方。"""
         self._retry_delay = 0.0
+        with self.lock:
+            self.reconnect_at = 0.0
         with self._sleep_cond:
             self._wake_requested = True
             self._sleep_cond.notify_all()
@@ -355,6 +458,7 @@ class Channel:
         """标记频道处于待认证状态（供后台门控或队列延迟时调用）。"""
         self._auth_pending = True
         self.status = "auth"
+        self._clear_disconnect_state()
         if msg:
             self.auth_msg = msg
         elif not self.auth_msg:
@@ -381,6 +485,7 @@ class Channel:
         self._auth_pending = True
         self._anon_ok = False
         self._prompt_blocked_until = 0.0
+        self._clear_disconnect_state()
         self.auth = {}
         if persist and had_saved and self.owner is not None:
             try:
@@ -438,6 +543,9 @@ class Channel:
             auth_msg = self.auth_msg
             watch_src = self.watch_source
             rname = self.room_state.room_name if self.room_state else ""
+            disconnect_code = self.disconnect_code
+            disconnect_reason = self.disconnect_reason
+            reconnect_at = self.reconnect_at
         with self._share_lock:
             sess = self._share
             sharing = self.share_enabled and sess is not None and sess.alive
@@ -472,6 +580,9 @@ class Channel:
             auth_error=self._auth_error_text,
             username=self.username,
             has_saved_auth=bool(self.auth),
+            disconnect_code=disconnect_code,
+            disconnect_reason=disconnect_reason,
+            reconnect_at=reconnect_at,
             share_source_label=share_source_label,
             share_quality_label=share_quality_label,
             share_demand_active=share_demand_active,
@@ -533,6 +644,7 @@ class Channel:
         self._gen += 1
         with self._dec_lock:
             self._decoder.reset()
+        self.flush_audio()
         sock = self._active_sock
         if sock is not None:
             try:
@@ -638,6 +750,7 @@ class Channel:
                     cfg,
                     self.name,
                     send_fn=lambda data: self._enqueue_video(sock, data),
+                    audio_send_fn=lambda data: self._enqueue_audio(sock, data),
                     share_config=share_cfg,
                 )
             else:
@@ -874,6 +987,7 @@ class Channel:
         self._stop_sender(join=True)
         with self._send_cond:
             self._ctrl_queue.clear()
+            self._audio_queue.clear()
             self._pending_video = None
             self._sender_stop.clear()
             self._sender_sock = sock
@@ -895,6 +1009,7 @@ class Channel:
             self._sender_stop.set()
             self._sender_active = False
             self._ctrl_queue.clear()
+            self._audio_queue.clear()
             self._pending_video = None
             th = self._sender_thread
             self._send_cond.notify_all()
@@ -915,6 +1030,21 @@ class Channel:
             ):
                 return False
             self._pending_video = frame
+            self._send_cond.notify()
+            return True
+
+    def _enqueue_audio(self, sock: socket.socket, packet: bytes) -> bool:
+        """向独立有界音频上行队列入队 Opus 包，避免被单槽视频帧覆盖。"""
+        with self._send_cond:
+            if (
+                not self._sender_active
+                or self._sender_sock is not sock
+                or self._sender_stop.is_set()
+            ):
+                return False
+            while len(self._audio_queue) >= self._audio_queue_max:
+                self._audio_queue.popleft()
+            self._audio_queue.append(packet)
             self._send_cond.notify()
             return True
 
@@ -968,14 +1098,21 @@ class Channel:
                 pass
             while self._running and not self._stop_evt.is_set() and not self._sender_stop.is_set():
                 ctrl_item: tuple[bytes, int | None] | None = None
+                audio_pkt: bytes | None = None
                 video_frame: bytes | None = None
                 with self._send_cond:
-                    if not self._ctrl_queue and self._pending_video is None:
+                    if (
+                        not self._ctrl_queue
+                        and not self._audio_queue
+                        and self._pending_video is None
+                    ):
                         self._send_cond.wait(timeout=0.2)
                     if not self._running or self._stop_evt.is_set() or self._sender_stop.is_set():
                         break
                     if self._ctrl_queue:
                         ctrl_item = self._ctrl_queue.popleft()
+                    elif self._audio_queue:
+                        audio_pkt = self._audio_queue.popleft()
                     elif self._pending_video is not None:
                         video_frame = self._pending_video
                         self._pending_video = None
@@ -988,6 +1125,14 @@ class Channel:
                         self._send_all_blocking(sock, raw, send_timeout)
                     except OSError as exc:
                         get_logger().debug("频道[%s] 异步发送控制消息失败: %s", self.name, exc)
+                        self._close_sock(sock)
+                        return
+                    continue
+                if audio_pkt is not None:
+                    try:
+                        self._send_all_blocking(sock, audio_pkt, send_timeout)
+                    except OSError as exc:
+                        get_logger().debug("频道[%s] 异步发送音频包失败: %s", self.name, exc)
                         self._close_sock(sock)
                         return
                     continue
@@ -1004,6 +1149,7 @@ class Channel:
                     self._sender_active = False
                     self._sender_sock = None
                     self._ctrl_queue.clear()
+                    self._audio_queue.clear()
                     self._pending_video = None
                     self._send_cond.notify_all()
 
@@ -1192,10 +1338,24 @@ class Channel:
                 self.auth_msg = ""
                 self._auth_error_text = ""
                 self._last_auth_mode = "login"
+                self.allow_register = True
+                self.register_reason = ""
                 self._auth_pending = False
                 self._prompt_blocked_until = 0.0
                 log.info("频道[%s] 匿名接入成功（准入关闭）", self.name)
                 return sock
+            # 旧版 v3.0 共享端不返回 allow_register 字段，缺省视为允许注册以保持向后兼容。
+            raw_allow_reg = reply.get("allow_register")
+            self.allow_register = raw_allow_reg if isinstance(raw_allow_reg, bool) else True
+            self.register_reason = (
+                ""
+                if self.allow_register
+                else _clamp_ui_text(
+                    reply.get("register_reason"),
+                    _MAX_AUTH_MSG_LEN,
+                    default="服务端已关闭自助注册，请联系共享端添加账户",
+                )
+            )
             msg_text = _clamp_ui_text(reply.get("msg"), _MAX_AUTH_MSG_LEN)
             if msg_text != "需要登录":
                 self.auth_msg = msg_text or "服务端拒绝连接"
@@ -1478,6 +1638,7 @@ class Channel:
                 if 0.0 < rtt < 60_000.0:
                     self.round_trip_ms = rtt
         elif action == Act.CAP:
+            self.audio_capable = bool(msg.get("audio"))
             if msg.get("multiview"):
                 self.multiview = True
                 self._cap_event.set()
@@ -1553,8 +1714,11 @@ class Channel:
         from cooppeek.protocol.framing import parse_video
 
         while self._running:
-            self.status = "connecting"
+            with self.lock:
+                self.status = "connecting"
+                self.reconnect_at = 0.0
             self._invalidate_media()
+            self._notify_status()
             sock: socket.socket | None = None
             try:
                 host, port = parse_addr(self.addr)
@@ -1577,6 +1741,7 @@ class Channel:
                     self.status = "auth"
                     self._auth_pending = True
                     self.auth_msg = self.auth_msg or self._auth_error_text or "需要登录后观看"
+                    self._clear_disconnect_state()
                     self._invalidate_media()
                     raise ConnectionError("认证未通过")
                 sock = authed_sock
@@ -1592,6 +1757,7 @@ class Channel:
                 ).start()
 
                 self.status = "receiving"
+                self._clear_disconnect_state()
                 self.video_mode = False
                 self._got_key = False
                 self._resync = False
@@ -1601,13 +1767,21 @@ class Channel:
                     self._decoder.set_codec(self.cur_codec)
                     self._decoder.reset()
                 self.multiview = False
+                self.audio_capable = False
                 self._cap_event.clear()
                 try:
                     if self._active:
                         self._send_locked(
                             sock, {"action": Act.REQ_KEYFRAME.value, "t": time.time_ns()}
                         )
-                    self._send_locked(sock, {"action": Act.CAP_PROBE.value})
+                    self._send_locked(
+                        sock,
+                        {
+                            "action": Act.CAP_PROBE.value,
+                            "audio": True,
+                            "proto": list(PROTOCOL_VERSION),
+                        },
+                    )
                     if self.watch_source != "local":
                         self._send_locked(
                             sock, {"action": Act.WATCH.value, "source": self.watch_source}
@@ -1673,6 +1847,8 @@ class Channel:
                         self._note_video_seq(pkt.seq)
                         self._note_src_fps(pkt.ts)
                         video_batch.append(pkt)
+                    elif kind == MSG_AUDIO:
+                        self._handle_audio_packet(payload)
                     elif kind == MSG_FRAME:
                         if len(payload) >= 8:
                             if not self._active:
@@ -1721,15 +1897,25 @@ class Channel:
                 self.status = "auth"
                 self.auth_msg = str(exc)
                 self._auth_error_text = str(exc)
+                self._clear_disconnect_state()
                 log.warning("频道[%s] TLS 证书校验失败（已阻止连接）: %s", self.name, exc)
             except Exception as exc:
                 self._active_sock = None
+                if self.status == "auth":
+                    self._clear_disconnect_state()
+                else:
+                    code, reason = classify_disconnect_error(exc)
+                    with self.lock:
+                        self.disconnect_code = code
+                        self.disconnect_reason = reason
                 log.warning("频道[%s] 连接断开: %s", self.name, exc)
             finally:
                 if self.status != "auth":
                     self.status = "disconnected"
                 self._active_sock = None
                 self.multiview = False
+                self.audio_capable = False
+                self.flush_audio()
                 with self.lock:
                     had_room = self.room_state is not None or self.watch_source != "local"
                     self.room_state = None
@@ -1749,6 +1935,13 @@ class Channel:
                 break
             if self._retry_delay <= 0.0:
                 self._retry_delay = self._backoff_base
-            if self._wait_reconnect(self._retry_delay):
+            delay = self._retry_delay
+            if self.status != "auth":
+                with self.lock:
+                    self.reconnect_at = time.monotonic() + delay
+                self._notify_status()
+            if self._wait_reconnect(delay):
                 break
+            with self.lock:
+                self.reconnect_at = 0.0
             self._retry_delay = min(self._retry_delay * self._backoff_factor, self._backoff_max)

@@ -329,6 +329,38 @@ class TestViewerController(unittest.TestCase):
         self.assertIsNone(ctrl.overlay_pos)
         self.assertEqual(ctrl.hotkey_bindings, {"toggle_panel": "Ctrl+Shift+P"})
 
+    def test_hotkey_empty_string_unbinding_persists_and_resets(self) -> None:
+        ctrl, cfg_path = self._make_controller()
+        self.assertEqual(ctrl.effective_hotkey_bindings()["toggle_share"], "Ctrl+Alt+S")
+
+        # 显式空字符串清除绑定并落盘
+        self.assertEqual(ctrl.set_hotkey_binding("toggle_share", ""), "")
+        self.assertEqual(ctrl.hotkey_bindings["toggle_share"], "")
+        self.assertEqual(ctrl.effective_hotkey_bindings()["toggle_share"], "")
+
+        # 其他动作可复用已清除动作的默认组合键
+        self.assertEqual(ctrl.set_hotkey_binding("toggle_panel", "Ctrl+Alt+S"), "Ctrl+Alt+S")
+        ctrl.shutdown()
+
+        disk = load_config(cfg_path)
+        self.assertEqual(
+            disk["viewer"]["hotkeys"]["bindings"],
+            {"toggle_share": "", "toggle_panel": "Ctrl+Alt+S"},
+        )
+
+        # 重载配置后空绑定必须保留，不得回退默认
+        ctrl2 = ViewerController(disk, auto_start_channels=False, config_path=cfg_path)
+        self.addCleanup(ctrl2.shutdown)
+        self.assertEqual(ctrl2.hotkey_bindings["toggle_share"], "")
+        self.assertEqual(ctrl2.effective_hotkey_bindings()["toggle_share"], "")
+        self.assertEqual(ctrl2.effective_hotkey_bindings()["toggle_panel"], "Ctrl+Alt+S")
+
+        # 重置热键应恢复所有默认项（含 toggle_share）
+        reset_map = ctrl2.reset_hotkey_bindings()
+        self.assertEqual(reset_map["toggle_share"], "Ctrl+Alt+S")
+        self.assertEqual(ctrl2.effective_hotkey_bindings()["toggle_share"], "Ctrl+Alt+S")
+        self.assertEqual(ctrl2.hotkey_bindings, {})
+
 
 if __name__ == "__main__":
     unittest.main()

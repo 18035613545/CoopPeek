@@ -30,7 +30,7 @@ from PySide6.QtWidgets import (
 )
 
 from cooppeek.core.constants import DEFAULT_CONFIG
-from cooppeek.core.update import RELEASES_URL
+from cooppeek.core.update import FAQ_URL, RELEASES_URL, ReleaseInfo
 from cooppeek.host.runtime import HostRuntime
 from cooppeek.protocol.auth import AccountStore
 from cooppeek.protocol.invite import make_invite
@@ -136,14 +136,26 @@ class TestDialogsAndPanels(unittest.TestCase):
         self.assertIn("联机一眼", dlg.windowTitle())
 
     def test_about_dialog_callers_use_canonical_releases_url(self) -> None:
+        expected_links = [("GitHub 发布页", RELEASES_URL), ("常见问题 (FAQ)", FAQ_URL)]
         # 1. ViewerApp._on_open_about
         with patch("cooppeek.ui.viewer_app.AboutDialog") as mock_about:
-            dummy_viewer = SimpleNamespace(panel=None)
+            dummy_viewer = SimpleNamespace(
+                panel=None,
+                controller=SimpleNamespace(update_check_enabled=True),
+                _on_toggle_auto_update=lambda _v: None,
+                _start_manual_update_check=lambda _cb: True,
+            )
             ViewerApp._on_open_about(dummy_viewer)  # type: ignore[arg-type]
             mock_about.assert_called_once()
-            self.assertEqual(
-                mock_about.call_args.kwargs["links"],
-                [("GitHub 发布页", RELEASES_URL)],
+            self.assertEqual(mock_about.call_args.kwargs["links"], expected_links)
+            self.assertTrue(mock_about.call_args.kwargs["auto_update_enabled"])
+            self.assertIs(
+                mock_about.call_args.kwargs["on_auto_update_toggled"],
+                dummy_viewer._on_toggle_auto_update,
+            )
+            self.assertIs(
+                mock_about.call_args.kwargs["on_check_update"],
+                dummy_viewer._start_manual_update_check,
             )
             mock_about.return_value.exec.assert_called_once_with()
 
@@ -153,11 +165,9 @@ class TestDialogsAndPanels(unittest.TestCase):
         with patch("cooppeek.ui.host_console.AboutDialog") as mock_about:
             win._on_open_about()
             mock_about.assert_called_once()
-            self.assertEqual(
-                mock_about.call_args.kwargs["links"],
-                [("GitHub 发布页", RELEASES_URL)],
-            )
+            self.assertEqual(mock_about.call_args.kwargs["links"], expected_links)
             self.assertIs(mock_about.call_args.kwargs["parent"], win)
+            self.assertFalse(mock_about.call_args.kwargs["auto_update_enabled"])
             mock_about.return_value.exec.assert_called_once_with()
 
         # 3. scripts.ui_shots.shot_about_dialog
@@ -171,20 +181,94 @@ class TestDialogsAndPanels(unittest.TestCase):
         ):
             self.assertTrue(ui_shots.shot_about_dialog(tmp.name))
             mock_about.assert_called_once()
-            self.assertEqual(
-                mock_about.call_args.kwargs["links"],
-                [("GitHub 发布页", RELEASES_URL)],
-            )
+            self.assertEqual(mock_about.call_args.kwargs["links"], expected_links)
             mock_save.assert_called_once()
 
-        # 4. 点击关于对话框发布页按钮应打开 canonical RELEASES_URL
-        dlg = AboutDialog(version="3.0.0", links=[("GitHub 发布页", RELEASES_URL)])
+        # 4. 点击关于对话框发布页与 FAQ 按钮应打开对应 canonical URL
+        dlg = AboutDialog(version="3.0.0", links=expected_links)
         self.addCleanup(dlg.close)
         release_btns = [b for b in dlg.findChildren(QPushButton) if b.text() == "GitHub 发布页"]
+        faq_btns = [b for b in dlg.findChildren(QPushButton) if b.text() == "常见问题 (FAQ)"]
         self.assertEqual(len(release_btns), 1)
+        self.assertEqual(len(faq_btns), 1)
         with patch("cooppeek.ui.dialogs.open_url") as mock_open:
             release_btns[0].click()
-            mock_open.assert_called_once_with(RELEASES_URL)
+            faq_btns[0].click()
+            self.assertEqual(
+                [c.args[0] for c in mock_open.call_args_list],
+                [RELEASES_URL, FAQ_URL],
+            )
+
+    def test_about_dialog_update_toggle_and_manual_check_states(self) -> None:
+        toggled: list[bool] = []
+        pending_cb: list[Callable[[ReleaseInfo], None]] = []
+
+        def _trigger(cb: Callable[[ReleaseInfo], None]) -> bool:
+            pending_cb.append(cb)
+            return True
+
+        dlg = AboutDialog(
+            version="3.0.0",
+            links=[("GitHub 发布页", RELEASES_URL), ("常见问题 (FAQ)", FAQ_URL)],
+            auto_update_enabled=False,
+            on_auto_update_toggled=toggled.append,
+            on_check_update=_trigger,
+        )
+        self.addCleanup(dlg.close)
+        assert dlg._auto_update_switch is not None
+        assert dlg._check_update_btn is not None
+        self.assertFalse(dlg._auto_update_switch.isChecked())
+        dlg._auto_update_switch.setChecked(True)
+        self.assertEqual(toggled, [True])
+
+        # 点击立即检查：禁用按钮防重复点击，收到新版本回调后展示结果并恢复按钮
+        dlg._check_update_btn.click()
+        self.assertFalse(dlg._check_update_btn.isEnabled())
+        dlg._check_update_btn.click()
+        self.assertEqual(len(pending_cb), 1)
+        pending_cb.pop()(
+            {"update": True, "source": "releases", "current": "3.0.0", "tag": "v3.1.0"}
+        )
+        QApplication.processEvents()
+        self.assertTrue(dlg._check_update_btn.isEnabled())
+        self.assertIn("v3.1.0", dlg._update_status_lbl.text())
+
+        # 已是最新版本状态
+        dlg._check_update_btn.click()
+        pending_cb.pop()({"update": False, "source": "releases", "current": "3.0.0"})
+        QApplication.processEvents()
+        self.assertIn("已是最新版本", dlg._update_status_lbl.text())
+
+        # 离线状态
+        dlg._check_update_btn.click()
+        pending_cb.pop()({"update": False, "source": "none"})
+        QApplication.processEvents()
+        self.assertIn("无法连接", dlg._update_status_lbl.text())
+
+        # 关闭对话框后回调到达不应抛异常
+        dlg._check_update_btn.click()
+        late_cb = pending_cb.pop()
+        dlg.close()
+        late_cb({"update": False, "source": "none"})
+        QApplication.processEvents()
+
+    def test_viewer_panel_diag_menu_actions_emit_signals(self) -> None:
+        panel = ViewerPanelWindow()
+        self.addCleanup(panel.close)
+        fired: list[str] = []
+        panel.sig_copy_diag.connect(lambda: fired.append("copy"))
+        panel.sig_export_diag.connect(lambda: fired.append("export"))
+        panel.sig_open_logs_dir.connect(lambda: fired.append("logs"))
+
+        panel._act_copy_diag.trigger()
+        panel._act_export_diag.trigger()
+        panel._act_open_logs_dir.trigger()
+        self.assertEqual(fired, ["copy", "export", "logs"])
+
+        panel.set_diag_export_busy(True)
+        self.assertFalse(panel._act_export_diag.isEnabled())
+        panel.set_diag_export_busy(False)
+        self.assertTrue(panel._act_export_diag.isEnabled())
 
     def test_viewer_panel_empty_and_populated_and_signal_blocking(self) -> None:
         panel = ViewerPanelWindow()
@@ -803,15 +887,17 @@ class TestAccessibilityLabeling(unittest.TestCase):
         )
         panel.set_channels([snap], 0)
         n_forms, n_icons = self._assert_container_accessible(panel)
-        self.assertEqual(n_forms, 10)
+        self.assertEqual(n_forms, 12)
         self.assertEqual(n_icons, 3)
         self.assertEqual(panel._width_slider.accessibleName(), "显示宽度")
         self.assertEqual(panel._alpha_slider.accessibleName(), "不透明度")
+        self.assertEqual(panel._volume_slider.accessibleName(), "伴音音量")
         self.assertEqual(panel._hotkey_inputs["toggle_overlay"].accessibleName(), "显隐悬浮窗")
         self.assertEqual(
             panel._hotkey_inputs["toggle_stage_fullscreen"].accessibleName(),
             "独立舞台全屏",
         )
+        self.assertEqual(panel._hotkey_inputs["toggle_share"].accessibleName(), "启停屏幕共享")
 
         icon_names = {
             btn.text().strip(): btn.accessibleName()

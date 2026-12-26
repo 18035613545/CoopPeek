@@ -21,6 +21,7 @@ from cooppeek.core.paths import data_dir
 REPO = "18035613545/CoopPeek"
 RELEASES_LIST_URL = "https://api.github.com/repos/%s/releases?per_page=10" % REPO
 RELEASES_URL = "https://github.com/%s/releases" % REPO
+FAQ_URL = "https://github.com/%s/blob/main/docs/faq.md" % REPO
 PANEL_URL = "https://console.natfrp.com/"
 CACHE_NAME = "update_check.json"
 CACHE_TTL_S = 24 * 3600.0
@@ -195,11 +196,18 @@ def _write_cache(path: Path, now: float, releases: list[object]) -> None:
             pass
 
 
-def _release_list(opener: ReleaseOpener, path: Path, now: float) -> list[object]:
+def _release_list(
+    opener: ReleaseOpener, path: Path, now: float, *, force: bool = False
+) -> list[object]:
     cached = _read_cache(path)
     old = _cached_releases(cached)
     checked_at = cached.get("checked_at")
-    if old is not None and isinstance(checked_at, int | float) and not isinstance(checked_at, bool):
+    if (
+        not force
+        and old is not None
+        and isinstance(checked_at, int | float)
+        and not isinstance(checked_at, bool)
+    ):
         # 时间回拨会得到负年龄，仍需尝试刷新。用同一份原始列表给两端分别判定。
         try:
             if 0 <= now - checked_at < CACHE_TTL_S:
@@ -282,6 +290,8 @@ def check_release(
     now: float | None = None,
     opener: ReleaseOpener | None = None,
     cache_path: str | os.PathLike[str] | None = None,
+    *,
+    force: bool = False,
 ) -> ReleaseInfo:
     """执行一次检查，断网时继续从过期缓存给出该角色的判定。"""
     try:
@@ -294,6 +304,7 @@ def check_release(
             urllib.request.urlopen if opener is None else opener,
             Path(cache_path),
             time.time() if now is None else now,
+            force=force,
         )
         if releases:
             return _select_release(role, releases, current)

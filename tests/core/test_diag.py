@@ -51,6 +51,60 @@ class TestRedaction(unittest.TestCase):
         self.assertIn("注册策略: closed", report)
         self.assertIn("127.0.0.1（回环/指定地址，非法值兜底）", diag.build_report_text({}))
 
+    def test_viewer_report_omits_host_only_fields_and_preserves_redaction(self) -> None:
+        cfg = {
+            "host": {
+                "listen_host": "0.0.0.0",
+                "port": 5700,
+                "auth": {"enabled": True, "allow_register": "open"},
+                "frp": {"public_addr": "example.test:5700", "token": "VIEWER_SECRET_TOK"},
+            }
+        }
+        report = diag.build_report_text(
+            cfg,
+            extra_text="频道状态:\n *[0] 主房 (127.0.0.1:5700) token=VIEWER_SECRET_TOK",
+            role="viewer",
+        )
+        self.assertIn("版本:", report)
+        self.assertIn("Python:", report)
+        self.assertIn("角色: 观看端", report)
+        self.assertIn("频道状态:", report)
+        self.assertNotIn("VIEWER_SECRET_TOK", report)
+        for host_field in (
+            "监听形态",
+            "账户准入",
+            "注册策略",
+            "公网地址",
+            "延迟 P95: 由观看端统计",
+        ):
+            self.assertNotIn(host_field, report)
+
+    def test_viewer_report_zip_uses_viewer_mode_report(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            logs = root / "logs"
+            logs.mkdir()
+            dest = root / "out"
+            result = diag.build_report_zip(
+                dest,
+                config={"host": {"listen_host": "0.0.0.0", "port": 5700}},
+                logs_dir=logs,
+                extra_text="频道状态:\n *[0] 主房",
+                role="viewer",
+            )
+            with zipfile.ZipFile(result) as archive:
+                report = archive.read("report.txt").decode("utf-8")
+            self.assertIn("角色: 观看端", report)
+            self.assertIn("频道状态:", report)
+            for host_field in (
+                "监听形态",
+                "账户准入",
+                "注册策略",
+                "公网地址",
+                "延迟 P95: 由观看端统计",
+            ):
+                self.assertNotIn(host_field, report)
+
 
 class TestDiagnosticArchive(unittest.TestCase):
     def setUp(self) -> None:
