@@ -419,6 +419,7 @@ class ViewerSharePickerIntegrationTests(unittest.TestCase):
         vapp = self._make_viewer_app()
         ch = vapp.controller.active_channel
         assert ch is not None
+        ch.status = "receiving"
         ch.set_share = MagicMock(return_value=(True, "ok"))  # type: ignore[method-assign]
 
         # 1. 点击共享按钮 -> 取消选择器：不得启动共享
@@ -439,6 +440,7 @@ class ViewerSharePickerIntegrationTests(unittest.TestCase):
         vapp = self._make_viewer_app()
         ch = vapp.controller.active_channel
         assert ch is not None
+        ch.status = "receiving"
         ch.set_share = MagicMock(return_value=(True, "已开始共享"))  # type: ignore[method-assign]
 
         chosen = ShareSelection(
@@ -479,6 +481,7 @@ class ViewerSharePickerIntegrationTests(unittest.TestCase):
         vapp = self._make_viewer_app()
         ch = vapp.controller.active_channel
         assert ch is not None
+        ch.status = "receiving"
         ch.share_enabled = True
 
         # 1. 窗口最小化时状态栏显示冻结提示（非错误），且侧栏控制坞内联展示警告条与快速重选按钮

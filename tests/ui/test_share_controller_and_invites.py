@@ -168,6 +168,7 @@ class TestShareControllerAndInvites(unittest.TestCase):
         self.addCleanup(c_sock.close)
         self.addCleanup(s_sock.close)
         active._active_sock = c_sock
+        active.status = "receiving"
         active.multiview = False
         active._cap_event.clear()
 
@@ -206,6 +207,8 @@ class TestShareControllerAndInvites(unittest.TestCase):
             ]
         )
         ch0, ch1 = vapp.controller.channels
+        ch0.status = "receiving"
+        ch1.status = "receiving"
         started = threading.Event()
         gate = threading.Event()
         self.addCleanup(gate.set)

@@ -592,9 +592,27 @@ QFrame[role="invite-banner"] {{
     border-radius: {T.RADIUS_MD}px;
 }}
 
-QFrame[role="auth-banner"], QFrame[role="kick-banner"] {{
+QFrame[role="auth-banner"], QFrame[role="kick-banner"], QFrame[role="tls-banner"] {{
     background-color: {T.TONE_ERROR_BG};
     border: 1px solid {T.STATUS_ERROR};
+    border-radius: {T.RADIUS_MD}px;
+}}
+
+QFrame[role="tls-banner"][tone="busy"] {{
+    background-color: {T.TONE_BUSY_BG};
+    border: 1px solid {T.STATUS_BUSY};
+    border-radius: {T.RADIUS_MD}px;
+}}
+
+QFrame[role="fp-box"] {{
+    background-color: {T.BG_INPUT};
+    border: 1px solid {T.BORDER_SUBTLE};
+    border-radius: {T.RADIUS_MD}px;
+}}
+
+QFrame[role="fp-box-highlight"] {{
+    background-color: {T.BG_INPUT};
+    border: 1px solid {T.STATUS_BUSY};
     border-radius: {T.RADIUS_MD}px;
 }}
 
@@ -898,6 +916,21 @@ QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox, QPlainTextEdit {{
     selection-background-color: {T.ACCENT};
     selection-color: {T.FG_ON_ACCENT};
     placeholder-text-color: {T.FG_TERTIARY};
+}}
+
+QLineEdit[role="mono-readonly"] {{
+    font-family: "{mono}";
+    font-size: {T.FS_SMALL}px;
+    color: {T.FG_PRIMARY};
+    background-color: {T.BG_INPUT};
+    border: 1px solid {T.BORDER_SUBTLE};
+    border-radius: {T.RADIUS_SM}px;
+    padding: 6px 10px;
+}}
+
+QLineEdit[role="mono-readonly"]:focus {{
+    border: {T.FOCUS_RING_WIDTH}px solid {T.BORDER_FOCUS};
+    padding: 5px 9px;
 }}
 
 QSpinBox, QDoubleSpinBox {{

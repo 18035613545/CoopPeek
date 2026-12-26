@@ -210,6 +210,71 @@ class TestTlsCertAndPinning(unittest.TestCase):
             mock_restrict.assert_called_once_with(key1)
             logger.warning.assert_called_once()
 
+    def test_ensure_host_certificate_logs_full_formatted_fingerprint_on_generate_and_load(
+        self,
+    ) -> None:
+        """首次生成与复用加载主机证书时均须在日志输出完整格式化 SHA-256 指纹。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            logger = Mock()
+            with patch("cooppeek.protocol.tls.get_logger", return_value=logger):
+                _c1, _k1, fp1 = ensure_host_certificate(tmp)
+            formatted = format_fingerprint(fp1)
+            gen_logs = [call.args[0] % call.args[1:] for call in logger.info.call_args_list]
+            self.assertTrue(any(formatted in line for line in gen_logs), gen_logs)
+
+            logger.reset_mock()
+            with patch("cooppeek.protocol.tls.get_logger", return_value=logger):
+                _c2, _k2, fp2 = ensure_host_certificate(tmp)
+            self.assertEqual(fp2, fp1)
+            load_logs = [call.args[0] % call.args[1:] for call in logger.info.call_args_list]
+            self.assertTrue(any(formatted in line for line in load_logs), load_logs)
+
+    def test_certificate_pin_error_structured_metadata(self) -> None:
+        """CertificatePinError 应携带 reason/expected_fp/peer_fp 供上层区分故障类型。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            cert_path, key_path, host_fp = ensure_host_certificate(tmp)
+            ctx = build_server_ssl_context(cert_path, key_path)
+
+            # 1) pin_mismatch
+            s_srv, s_cli = socket.socketpair()
+            self.addCleanup(s_srv.close)
+            wrong_fp = ("0" if host_fp[0] != "0" else "1") + host_fp[1:]
+
+            def _srv_accept(sock: socket.socket) -> None:
+                try:
+                    tls_s = ctx.wrap_socket(sock, server_side=True)
+                    try:
+                        tls_s.recv(16)
+                    finally:
+                        tls_s.close()
+                except BaseException:
+                    pass
+
+            th = threading.Thread(target=_srv_accept, args=(s_srv,), daemon=True)
+            th.start()
+            with self.assertRaises(CertificatePinError) as cm_mismatch:
+                wrap_client_socket(s_cli, expected_fp=wrong_fp, timeout=3.0)
+            th.join(timeout=2.0)
+            self.assertEqual(cm_mismatch.exception.reason, "pin_mismatch")
+            self.assertEqual(cm_mismatch.exception.expected_fp, wrong_fp)
+            self.assertEqual(cm_mismatch.exception.peer_fp, host_fp)
+
+            # 2) invalid_pin
+            s_srv2, s_cli2 = socket.socketpair()
+            self.addCleanup(s_srv2.close)
+            with self.assertRaises(CertificatePinError) as cm_invalid:
+                wrap_client_socket(s_cli2, expected_fp="not-valid-hex", timeout=3.0)
+            self.assertEqual(cm_invalid.exception.reason, "invalid_pin")
+            self.assertEqual(cm_invalid.exception.expected_fp, "not-valid-hex")
+            self.assertEqual(cm_invalid.exception.peer_fp, "")
+
+            # 3) missing_cert
+            from cooppeek.protocol.tls import cert_fingerprint_from_der
+
+            with self.assertRaises(CertificatePinError) as cm_missing:
+                cert_fingerprint_from_der(b"")
+            self.assertEqual(cm_missing.exception.reason, "missing_cert")
+
     def test_tls13_handshake_pinning_and_mismatch_rejection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cert_path, key_path, host_fp = ensure_host_certificate(tmp)

@@ -78,6 +78,7 @@ from cooppeek.media.codec import normalize_encoder_sel
 from cooppeek.media.windows import WindowInfo, list_capturable_windows
 from cooppeek.protocol.invite import InviteError, make_invite, parse_frpc_config
 from cooppeek.protocol.messages import QualityFeedback, feedback_is_stuck
+from cooppeek.protocol.tls import format_fingerprint
 from cooppeek.ui import tokens as T
 from cooppeek.ui.dialogs import AboutDialog, AccountsDialog
 from cooppeek.ui.share_picker import SHARE_RESOLUTION_PRESETS
@@ -392,6 +393,7 @@ class HostConsoleWindow(QWidget):
         right_col.setSpacing(0)
         body.addLayout(right_col, 1)
 
+        self._cert_fp_formatted = ""
         self._stack = QStackedWidget(self)
         self._stack.addWidget(self._build_overview_page())
         self._stack.addWidget(self._build_video_page())
@@ -575,6 +577,30 @@ class HostConsoleWindow(QWidget):
         listen_row.addWidget(self._apply_listen_btn)
         listen_row.addStretch(1)
         room_card.body.addLayout(listen_row)
+
+        fp_row = QHBoxLayout()
+        fp_row.setSpacing(8)
+        self._overview_fp_in = QLineEdit(room_card)
+        self._overview_fp_in.setProperty("role", "mono-readonly")
+        self._overview_fp_in.setReadOnly(True)
+        self._overview_fp_in.setPlaceholderText("等待加载主机 TLS 证书 SHA-256 指纹…")
+        self._overview_fp_in.setToolTip("手工直连观看端核对主机证书时使用此 SHA-256 指纹")
+        self._overview_copy_fp_btn = QPushButton("复制指纹", room_card)
+        self._overview_copy_fp_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._overview_copy_fp_btn.setEnabled(False)
+        self._overview_copy_fp_btn.setAccessibleName("复制主机 TLS 证书 SHA-256 指纹")
+        self._overview_copy_fp_btn.clicked.connect(self._on_copy_cert_fingerprint)
+        fp_row.addWidget(
+            bind_accessible_label(
+                "证书指纹",
+                self._overview_fp_in,
+                description="当前主机 TLS 证书的 SHA-256 指纹（只读可选中）",
+                parent=room_card,
+            )
+        )
+        fp_row.addWidget(self._overview_fp_in, 1)
+        fp_row.addWidget(self._overview_copy_fp_btn)
+        room_card.body.addLayout(fp_row)
 
         self._lan_helper_frame = QWidget(room_card)
         self._lan_helper_frame.setProperty("role", "transparent")
@@ -1197,6 +1223,36 @@ class HostConsoleWindow(QWidget):
         card.body.addLayout(brow)
 
         lay.addWidget(card)
+
+        tls_card = SectionCard(
+            "主机 TLS 证书指纹",
+            "观看端手工输入地址直连时，请将此 SHA-256 指纹与确认弹窗逐段核对后再信任固定",
+            parent=page,
+        )
+        auth_fp_row = QHBoxLayout()
+        auth_fp_row.setSpacing(8)
+        self._auth_fp_in = QLineEdit(tls_card)
+        self._auth_fp_in.setProperty("role", "mono-readonly")
+        self._auth_fp_in.setReadOnly(True)
+        self._auth_fp_in.setPlaceholderText("等待加载主机 TLS 证书 SHA-256 指纹…")
+        self._auth_fp_in.setToolTip("当前主机本地自签名 TLS 1.3 证书的 SHA-256 指纹（只读可选中）")
+        self._auth_copy_fp_btn = QPushButton("复制指纹", tls_card)
+        self._auth_copy_fp_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._auth_copy_fp_btn.setEnabled(False)
+        self._auth_copy_fp_btn.setAccessibleName("复制主机 TLS 证书 SHA-256 指纹")
+        self._auth_copy_fp_btn.clicked.connect(self._on_copy_cert_fingerprint)
+        tls_card.body.addWidget(
+            bind_accessible_label(
+                "SHA-256 证书指纹",
+                self._auth_fp_in,
+                description="当前主机 TLS 证书的完整 SHA-256 十六进制指纹",
+                parent=tls_card,
+            )
+        )
+        auth_fp_row.addWidget(self._auth_fp_in, 1)
+        auth_fp_row.addWidget(self._auth_copy_fp_btn)
+        tls_card.body.addLayout(auth_fp_row)
+        lay.addWidget(tls_card)
         lay.addStretch(1)
         return self._wrap_scroll(page)
 
@@ -1377,6 +1433,7 @@ class HostConsoleWindow(QWidget):
 
             update_cfg = cfg_section(self.runtime.cfg, "update_check")
             self._update_en_chk.setChecked(bool(update_cfg.get("enabled", False)))
+            self.set_cert_fingerprint(self._read_runtime_cert_fp())
         finally:
             self._loading_forms = False
         self._refresh_lan_ip_options()
@@ -1610,6 +1667,7 @@ class HostConsoleWindow(QWidget):
 
         if not self._frp_toggle_in_flight:
             self.set_frp_status(bool(snap.get("frp_running", False)))
+        self.set_cert_fingerprint(str(snap.get("cert_fingerprint") or ""))
         self._refresh_connection_guidance(snap=snap)
 
         cap_status = str(perf.get("capture_status") or "")
@@ -2085,11 +2143,55 @@ class HostConsoleWindow(QWidget):
         self._refresh_detected_lan_ip()
         self._apply_listen_target("0.0.0.0", port, connection_mode="lan", on_success=_after_rebind)
 
+    def _read_runtime_cert_fp(self) -> str:
+        """安全读取运行中主机的 TLS 证书指纹（兼容未实现该方法的测试桩对象）。"""
+        if self.runtime is None:
+            return ""
+        getter = getattr(self.runtime, "get_cert_fingerprint", None)
+        if not callable(getter):
+            return ""
+        raw = getter()
+        return raw.strip() if isinstance(raw, str) else ""
+
+    def set_cert_fingerprint(self, raw_fp: str) -> None:
+        """同步展示当前主机 TLS 证书的格式化 SHA-256 指纹（不变时不重置选区）。"""
+        raw = raw_fp.strip() if isinstance(raw_fp, str) else ""
+        if raw:
+            try:
+                formatted = format_fingerprint(raw)
+            except ValueError:
+                formatted = raw
+        else:
+            formatted = ""
+        if formatted == self._cert_fp_formatted and self._overview_fp_in.text() == formatted:
+            return
+        self._cert_fp_formatted = formatted
+        self._overview_fp_in.setText(formatted)
+        self._overview_fp_in.setCursorPosition(0)
+        self._auth_fp_in.setText(formatted)
+        self._auth_fp_in.setCursorPosition(0)
+        has_fp = bool(formatted)
+        self._overview_copy_fp_btn.setEnabled(has_fp)
+        self._auth_copy_fp_btn.setEnabled(has_fp)
+
+    def _on_copy_cert_fingerprint(self) -> None:
+        if not self._cert_fp_formatted and self.runtime is not None:
+            self.set_cert_fingerprint(self._read_runtime_cert_fp())
+        if not self._cert_fp_formatted:
+            self.set_status("主机 TLS 证书指纹尚未就绪", error=True)
+            return
+        cb = QGuiApplication.clipboard()
+        if cb is not None:
+            cb.setText(self._cert_fp_formatted)
+        msg = "已复制主机 TLS 证书 SHA-256 指纹"
+        self.set_status(msg, error=False)
+        get_announcer().announce(self._status_lbl, msg, urgency="polite")
+
     def _on_copy_local_test_invite(self) -> None:
         port = int(self._port_spin.value())
         local_addr = format_addr("127.0.0.1", port)
         room = self._room_name_in.text().strip()
-        cert_fp = self.runtime.get_cert_fingerprint() if self.runtime is not None else ""
+        cert_fp = self._read_runtime_cert_fp()
         try:
             code = make_invite(local_addr, room_name=room, cert_fp=cert_fp)
         except InviteError as exc:
@@ -2111,7 +2213,7 @@ class HostConsoleWindow(QWidget):
         mode = self._current_connection_mode()
         addr = self._public_addr_in.text().strip()
         room = self._room_name_in.text().strip()
-        cert_fp = self.runtime.get_cert_fingerprint() if self.runtime is not None else ""
+        cert_fp = self._read_runtime_cert_fp()
         if not addr:
             if mode == "local":
                 self._show_invite_warning(
