@@ -835,7 +835,7 @@ QPushButton[variant="pill"]:hover {{
     color: {T.FG_PRIMARY};
 }}
 
-QPushButton[variant="pill"][active="true"] {{
+QPushButton[variant="pill"]:checked {{
     background-color: {T.ACCENT_MUTED};
     color: {T.ACCENT_TEXT};
     border: 1px solid {T.BORDER_FOCUS};
@@ -847,7 +847,7 @@ QPushButton[variant="pill"]:focus {{
     padding: 4px 9px;
 }}
 
-QPushButton[variant="pill"][active="true"]:focus {{
+QPushButton[variant="pill"]:checked:focus {{
     border: {T.FOCUS_RING_WIDTH}px solid {T.FOCUS_RING_ON_FILL};
     padding: 4px 9px;
 }}
@@ -867,7 +867,7 @@ QPushButton[variant="nav"]:hover {{
     color: {T.FG_PRIMARY};
 }}
 
-QPushButton[variant="nav"][active="true"] {{
+QPushButton[variant="nav"]:checked {{
     background-color: {T.ACCENT_MUTED};
     color: {T.ACCENT_TEXT};
     border: 1px solid {T.BORDER_FOCUS};
@@ -879,7 +879,7 @@ QPushButton[variant="nav"]:focus {{
     padding: 7px 11px;
 }}
 
-QPushButton[variant="nav"][active="true"]:focus {{
+QPushButton[variant="nav"]:checked:focus {{
     border: {T.FOCUS_RING_WIDTH}px solid {T.FOCUS_RING_ON_FILL};
     padding: 7px 11px;
 }}
@@ -900,7 +900,7 @@ QPushButton[variant="rail-icon"]:hover {{
     border-radius: 12px;
 }}
 
-QPushButton[variant="rail-icon"][active="true"] {{
+QPushButton[variant="rail-icon"]:checked {{
     background-color: {T.ACCENT};
     color: {T.FG_ON_ACCENT};
     border: 1px solid {T.ACCENT_TEXT};
@@ -911,7 +911,7 @@ QPushButton[variant="rail-icon"]:focus {{
     border: {T.FOCUS_RING_WIDTH}px solid {T.FOCUS_RING_COLOR};
 }}
 
-QPushButton[variant="rail-icon"][active="true"]:focus {{
+QPushButton[variant="rail-icon"]:checked:focus {{
     border: {T.FOCUS_RING_WIDTH}px solid {T.FOCUS_RING_ON_FILL};
 }}
 

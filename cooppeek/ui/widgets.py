@@ -717,7 +717,8 @@ class ChannelRailButton(QWidget):
         monogram = (label.strip()[:2] or "?").upper()
         self._btn = QPushButton(monogram, self)
         self._btn.setProperty("variant", "rail-icon")
-        self._btn.setProperty("active", "true" if self._active else "false")
+        self._btn.setCheckable(True)
+        self._btn.setChecked(self._active)
         self._btn.ensurePolished()
         btn_fm = self._btn.fontMetrics()
         btn_side = max(38, btn_fm.height() + 10, btn_fm.horizontalAdvance(monogram) + 12)
@@ -725,7 +726,7 @@ class ChannelRailButton(QWidget):
         self._btn.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
         self._btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn.setToolTip(tooltip)
-        self._btn.clicked.connect(self.clicked.emit)
+        self._btn.clicked.connect(self._on_btn_clicked)
         lay.addWidget(self._btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self._dot = StatusDot(status, size=8, parent=self)
@@ -779,6 +780,12 @@ class ChannelRailButton(QWidget):
         super().showEvent(event)
         self._position_overlays()
 
+    def _on_btn_clicked(self) -> None:
+        # 重复点击当前活跃频道按钮时保持原生选中态，避免脱离互斥组时被本地反选
+        if self._active and not self._btn.isChecked():
+            self._btn.setChecked(True)
+        self.clicked.emit()
+
     def _refresh_accessible_name(self) -> None:
         status_text = channel_status_label(self._status, auth_required=self._auth_required)
         suffix = "（当前频道）" if self._active else ""
@@ -805,9 +812,8 @@ class ChannelRailButton(QWidget):
         if active_changed:
             self._active = active_flag
             self._indicator.setFixedHeight(24 if active_flag else 0)
-            self._btn.setProperty("active", "true" if active_flag else "false")
-            self._btn.style().unpolish(self._btn)
-            self._btn.style().polish(self._btn)
+        if self._btn.isChecked() != active_flag:
+            self._btn.setChecked(active_flag)
 
         if status_changed:
             self._status = status
