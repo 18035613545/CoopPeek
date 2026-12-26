@@ -724,10 +724,11 @@ class Channel:
             return False
 
     def set_share(self, enabled: bool) -> tuple[bool, str]:
-        """开启或停止本机向当前频道共享屏幕。"""
+        """开启或停止本机向当前频道共享屏幕（离线 fail-closed，绝不在未连接时预置开启态）。"""
         want = bool(enabled)
-        self.share_enabled = want
         if not want:
+            with self._share_lock:
+                self.share_enabled = False
             self._stop_share()
             sock = self._active_sock
             if sock is not None:
@@ -738,13 +739,28 @@ class Channel:
             return True, "已停止共享屏幕"
         sock = self._active_sock
         if sock is None:
-            return False, "尚未连接到共享端，连上后将自动开启共享"
+            with self._share_lock:
+                self.share_enabled = False
+            return False, "频道尚未连接，连接成功后可开启共享"
         if not self.multiview:
             self._cap_event.wait(timeout=2.0)
+        if self._active_sock is not sock:
+            with self._share_lock:
+                self.share_enabled = False
+            return False, "连接已断开，请重连后再开启共享"
         if not self.multiview:
-            self.share_enabled = False
+            with self._share_lock:
+                self.share_enabled = False
             return False, "服务端未确认支持多人共享"
-        return self._start_share(sock)
+        with self._share_lock:
+            if self._active_sock is not sock:
+                self.share_enabled = False
+                return False, "连接已断开，请重连后再开启共享"
+            self.share_enabled = True
+            ok, msg = self._start_share(sock)
+            if not ok:
+                self.share_enabled = False
+            return ok, msg
 
     def switch_share_source(self, config: dict[str, Any] | None) -> tuple[bool, str]:
         """在不发送 UNSHARE 的前提下热切换当前共享采集源，并保留按需暂停状态。"""
@@ -1694,13 +1710,35 @@ class Channel:
             state = parse_room_state(msg)
             if state is not None:
                 with self.lock:
+                    prev_state = self.room_state
                     self.multiview = True
                     self.room_state = state
                     live_sharers = {m.id for m in state.members if m.sharing}
                     watching = self.watch_source
                 self._cap_event.set()
                 if watching != "local" and watching not in live_sharers:
+                    stopped_raw = ""
+                    for member in state.members:
+                        if member.id == watching:
+                            stopped_raw = member.name or member.addr or ""
+                            break
+                    if not stopped_raw and prev_state is not None:
+                        for member in prev_state.members:
+                            if member.id == watching:
+                                stopped_raw = member.name or member.addr or ""
+                                break
+                    stopped_name = _clamp_ui_text(
+                        stopped_raw, _MAX_INVITE_FROM_LEN, default=watching
+                    )
                     self.switch_source("local")
+                    fallback_owner = self.owner
+                    if fallback_owner is not None:
+                        fallback_msg = "队友「%s」已停止共享，已自动切回房主画面" % stopped_name
+
+                        def _show_fallback() -> None:
+                            fallback_owner.show_panel_status(fallback_msg, error=False)
+
+                        fallback_owner.post_ui(_show_fallback)
                 self._notify_room()
         elif action == Act.REQ_KEYFRAME:
             self.request_keyframe()
@@ -1986,15 +2024,32 @@ class Channel:
                 self.multiview = False
                 self.audio_capable = False
                 self.flush_audio()
+                if self._share_sync_timer is not None:
+                    self._share_sync_timer.cancel()
+                    self._share_sync_timer = None
+                with self._share_lock:
+                    was_sharing = self.share_enabled or (
+                        self._share is not None and self._share.alive
+                    )
+                    self.share_enabled = False
                 with self.lock:
                     had_room = self.room_state is not None or self.watch_source != "local"
                     self.room_state = None
                     self.watch_source = "local"
                 self._stop_sender(sock, join=False)
+                self._stop_share()
                 self._invalidate_media()
                 if had_room:
                     self._notify_room()
-                self._stop_share()
+                if was_sharing and self._running and not self._kicked:
+                    stop_owner = self.owner
+                    if stop_owner is not None:
+                        stop_msg = "频道[%s] 连接断开，屏幕共享已自动停止" % self.name
+
+                        def _notify_share_stopped() -> None:
+                            stop_owner.show_panel_status(stop_msg, error=True)
+
+                        stop_owner.post_ui(_notify_share_stopped)
                 if sock is not None:
                     try:
                         sock.close()

@@ -831,6 +831,7 @@ class ViewerApp(QObject):
                 source_label=snap.share_source_label,
                 quality_label=snap.share_quality_label,
                 demand_active=snap.share_demand_active,
+                connected=(snap.status == "receiving"),
             )
 
     def _open_share_picker(self, *, title_suffix: str = "") -> ShareSelection | None:
@@ -919,6 +920,7 @@ class ViewerApp(QObject):
             return
 
         snap = active.snapshot()
+        can_share = snap.status == "receiving"
         if ok:
             self.panel.set_share_state(
                 enabled,
@@ -926,6 +928,7 @@ class ViewerApp(QObject):
                 source_label=snap.share_source_label if enabled else "",
                 quality_label=snap.share_quality_label if enabled else "",
                 demand_active=snap.share_demand_active if enabled else True,
+                connected=can_share,
             )
             if switching:
                 if snap.share_source_label:
@@ -947,6 +950,7 @@ class ViewerApp(QObject):
                 source_label=snap.share_source_label if actual else "",
                 quality_label=snap.share_quality_label if actual else "",
                 demand_active=snap.share_demand_active if actual else True,
+                connected=can_share,
             )
             self.panel.set_status(msg or "屏幕共享操作失败", error=True)
 
@@ -1407,6 +1411,10 @@ class ViewerApp(QObject):
             self._last_share_window_status = ""
             self._dispatch_set_share(active, False)
             return
+        if active.status != "receiving":
+            self._sync_active_share_state()
+            self.panel.set_status("频道尚未连接，连接成功后可开启共享", error=True)
+            return
         if self._share_controller.is_in_flight(active):
             return
         selection = self._open_share_picker(title_suffix=active.name)
@@ -1767,9 +1775,14 @@ class ViewerApp(QObject):
             return
         if self._share_controller.is_in_flight(active):
             return
-        if bool(active.snapshot().sharing):
+        snap = active.snapshot()
+        if bool(snap.sharing):
             self._last_share_window_status = ""
             self._dispatch_set_share(active, False)
+            return
+        if snap.status != "receiving":
+            self._sync_active_share_state()
+            self.panel.set_status("频道尚未连接，连接成功后可开启共享", error=True)
             return
         cfg_dict = dict(self.controller.share_settings)
         self._dispatch_set_share(active, True, share_config=cfg_dict)
