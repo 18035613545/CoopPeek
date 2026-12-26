@@ -67,7 +67,27 @@ class TestFrpManager(unittest.TestCase):
         ):
             ok, msg = mgr.start()
         self.assertFalse(ok)
-        self.assertIn("token", msg)
+        self.assertIn("访问密钥", msg)
+        self.assertIn("隧道 ID", msg)
+        self.assertNotIn("host.frp", msg)
+        self.assertNotIn("tunnel_ids", msg)
+
+    def test_missing_frpc_executable_returns_plain_guidance(self) -> None:
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["host"]["frp"]["token"] = "tok-missing-exe"
+        cfg["host"]["frp"]["tunnel_ids"] = "12345"
+        cfg["host"]["frp"]["frpc_path"] = "/nonexistent/path/frpc.exe"
+        mgr = FrpManager(cfg)
+        with (
+            patch.object(mgr, "_sakura_service_running", return_value=False),
+            patch.object(mgr, "_locate_frpc", return_value="/nonexistent/path/frpc.exe"),
+        ):
+            ok, msg = mgr.start()
+        self.assertFalse(ok)
+        self.assertIn("frpc.exe", msg)
+        self.assertIn("浏览", msg)
+        self.assertNotIn("host.frp", msg)
+        self.assertNotIn("tok-missing-exe", msg)
 
     def test_external_running_latch_clears_when_service_exits(self) -> None:
         cfg = copy.deepcopy(DEFAULT_CONFIG)
@@ -157,6 +177,8 @@ class TestFrpManager(unittest.TestCase):
         elapsed_ms = (time.monotonic() - t0) * 1000.0
         self.assertFalse(ok)
         self.assertNotIn("tok-bad", msg)
+        self.assertNotIn("rc=", msg)
+        self.assertIn("实时日志", msg)
         self.assertIn("invalid token", msg)
         self.assertLess(elapsed_ms, 200.0)
 

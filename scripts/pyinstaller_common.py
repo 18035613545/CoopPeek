@@ -142,11 +142,6 @@ B1_PRUNE: tuple[str, ...] = (
     "icuin",
 )
 
-# 兼容别名（便于与历史 spec 命名对照）
-_QT_EXCLUDES = QT_EXCLUDES
-_B1_PRUNE = B1_PRUNE
-_splash_datas = list(SPLASH_DATAS)
-
 CollectAllFn = Callable[[str], tuple[list[Any], list[Any], list[str]]]
 
 

@@ -395,11 +395,6 @@ class CaptureManager:
         return self._camera is not None or self._mss is not None
 
     @property
-    def effective_backend(self) -> str:
-        """当前实际生效的后端名称（dxgi / mss）。"""
-        return self._effective
-
-    @property
     def consecutive_errors(self) -> int:
         """连续采集异常次数，成功抓到一帧即清零。"""
         return self._errors

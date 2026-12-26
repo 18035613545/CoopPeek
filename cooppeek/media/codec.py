@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from fractions import Fraction
 from typing import Any, Literal, cast, overload
 
@@ -656,17 +656,6 @@ class VideoDecoder:
                 out.append(arr)
         self.decoded_frames += len(out)
         return out
-
-    def decode_batch(self, packets: Sequence[bytes | memoryview]) -> FrameBGR | None:
-        """批量解码多个 Annex-B NAL，维护帧间参考状态，仅将最后一帧 AVFrame 转为 BGR24。"""
-        last_av: Any = None
-        for pkt in packets:
-            frames = self.decode(pkt, convert_to_bgr=False)
-            if frames:
-                last_av = frames[-1]
-        if last_av is None:
-            return None
-        return self.frame_to_bgr(last_av)
 
     def close(self) -> None:
         ctx, self._ctx = self._ctx, None

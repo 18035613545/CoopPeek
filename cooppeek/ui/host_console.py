@@ -37,6 +37,7 @@ from PySide6.QtWidgets import (
 from cooppeek.core.config import (
     cfg_section,
     decrypt_frp_token,
+    ensure_cfg_section,
     register_policy,
     safe_float,
     safe_int,
@@ -49,6 +50,7 @@ from cooppeek.core.logging import BoundedLogQueueHandler, get_logger
 from cooppeek.core.paths import logs_dir
 from cooppeek.core.update import (
     FAQ_URL,
+    PANEL_URL,
     RELEASES_URL,
     ReleaseInfo,
     check_release,
@@ -77,6 +79,7 @@ from cooppeek.media.codec import normalize_encoder_sel
 from cooppeek.media.windows import WindowInfo, list_capturable_windows
 from cooppeek.protocol.invite import InviteError, make_invite, parse_frpc_config
 from cooppeek.protocol.messages import QualityFeedback, feedback_is_stuck
+from cooppeek.protocol.tls import format_fingerprint
 from cooppeek.ui import tokens as T
 from cooppeek.ui.dialogs import AboutDialog, AccountsDialog
 from cooppeek.ui.share_picker import SHARE_RESOLUTION_PRESETS
@@ -84,6 +87,7 @@ from cooppeek.ui.splash import SplashWindow
 from cooppeek.ui.viewer_app import ensure_qt_app, load_app_icon
 from cooppeek.ui.widgets import (
     ClientMetricRow,
+    CollapsibleSection,
     LabeledField,
     PillBadge,
     SectionCard,
@@ -99,13 +103,22 @@ _MAX_LOG_LINES = 400
 _LOG_FMT = logging.Formatter("%(asctime)s %(levelname)-5s %(message)s", "%H:%M:%S")
 _SERVER_DETECT_LAN_IPV4 = detect_lan_ipv4
 _ENCODER_OPTIONS: tuple[tuple[str, str], ...] = (
-    ("auto", "自动选择（硬件优先）"),
-    ("nvenc", "NVENC（NVIDIA H.264 硬件编码）"),
-    ("qsv", "QSV（Intel 核显硬件编码）"),
-    ("amf", "AMF（AMD 显卡硬件编码）"),
-    ("hevc", "HEVC / H.265（高压缩）"),
-    ("x264", "x264（CPU 软件编码）"),
-    ("jpeg", "JPEG（逐帧兼容模式）"),
+    ("auto", "自动选择（推荐，硬件优先）"),
+    ("nvenc", "NVIDIA 显卡硬件加速（低占用）"),
+    ("qsv", "Intel 核显硬件加速（低占用）"),
+    ("amf", "AMD 显卡硬件加速（低占用）"),
+    ("hevc", "高压缩硬件编码（更省带宽）"),
+    ("x264", "处理器软件编码（通用兼容）"),
+    ("jpeg", "逐帧兼容模式（无视频编码）"),
+)
+_CAPTURE_BACKEND_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("dxgi", "硬件加速捕获（推荐，低延迟）"),
+    ("mss", "通用兼容捕获（遇到黑屏时切换）"),
+)
+_REG_POLICY_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("closed", "仅房主手动添加队友（推荐）"),
+    ("bootstrap", "允许第一位队友自助注册后自动锁定"),
+    ("open", "允许任意队友自助注册加入"),
 )
 _NET_PILL_MAX_CHARS = 22
 _VIEWER_WARN_RTT_MS = 150.0
@@ -237,6 +250,7 @@ class HostConsoleWindow(QWidget):
         self._last_net_status: tuple[str, str, str] | None = None
         self._last_frp_running: bool | None = None
         self._loading_forms = False
+        self._syncing_public_addr = False
         self._detected_lan_ip: str | None = None
         self._detected_lan_ips: list[str] = []
         self._warn_banner_source = ""
@@ -260,6 +274,7 @@ class HostConsoleWindow(QWidget):
         self._pending_fill_lan = False
         self._pending_fill_lan_and_save = False
         self._rebind_in_flight = False
+        self._rebind_announce_status = True
         self._rebind_followup: Callable[[], None] | None = None
         self._pending_config_saves = 0
         self._config_io_lock = threading.Lock()
@@ -380,6 +395,7 @@ class HostConsoleWindow(QWidget):
         right_col.setSpacing(0)
         body.addLayout(right_col, 1)
 
+        self._cert_fp_formatted = ""
         self._stack = QStackedWidget(self)
         self._stack.addWidget(self._build_overview_page())
         self._stack.addWidget(self._build_video_page())
@@ -388,39 +404,55 @@ class HostConsoleWindow(QWidget):
         self._stack.addWidget(self._build_auth_page())
         right_col.addWidget(self._stack, 1)
 
-        # ==================== 底部运行日志抽屉 ====================
-        log_frame = QFrame(self)
-        log_frame.setStyleSheet(
-            f"background-color: {T.BG_SIDEBAR}; border-top: 1px solid {T.DIVIDER};"
-        )
-        lf_lay = QVBoxLayout(log_frame)
-        lf_lay.setContentsMargins(14, 8, 14, 10)
-        lf_lay.setSpacing(6)
+        # ==================== 底部运行日志抽屉（默认折叠） ====================
+        self._log_frame = QFrame(self)
+        self._log_frame.setProperty("role", "log-drawer")
+        self._log_frame_lay = QVBoxLayout(self._log_frame)
+        self._log_frame_lay.setContentsMargins(14, 6, 14, 6)
+        self._log_frame_lay.setSpacing(6)
 
-        self._log_view = QPlainTextEdit(log_frame)
+        self._log_view = QPlainTextEdit(self._log_frame)
         self._log_view.setProperty("role", "log")
         self._log_view.setReadOnly(True)
         self._log_view.setTabChangesFocus(True)
         self._log_view.setMaximumBlockCount(_MAX_LOG_LINES)
         self._log_view.setFixedHeight(136)
+        self._log_view.setVisible(False)
 
         lh = QHBoxLayout()
-        ltitle = bind_accessible_label(
+        lh.setSpacing(8)
+        self._log_title_lbl = bind_accessible_label(
             "实时日志",
             self._log_view,
+            description="查看共享端与隧道的实时运行日志",
             role="section-cap",
-            parent=log_frame,
+            parent=self._log_frame,
         )
-        lh.addWidget(ltitle)
-        lh.addStretch(1)
-        copy_log_btn = QPushButton("复制日志", log_frame)
-        copy_log_btn.setProperty("variant", "ghost")
-        copy_log_btn.clicked.connect(self._on_copy_logs)
-        lh.addWidget(copy_log_btn)
-        lf_lay.addLayout(lh)
+        lh.addWidget(self._log_title_lbl)
 
-        lf_lay.addWidget(self._log_view)
-        right_col.addWidget(log_frame)
+        self._log_toggle_btn = QPushButton("▸ 展开日志", self._log_frame)
+        self._log_toggle_btn.setProperty("variant", "ghost")
+        self._log_toggle_btn.setCheckable(True)
+        self._log_toggle_btn.setChecked(False)
+        self._log_toggle_btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self._log_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._log_toggle_btn.setAccessibleName("展开运行日志")
+        self._log_toggle_btn.setAccessibleDescription("展开或收起底部运行日志抽屉")
+        self._log_toggle_btn.toggled.connect(self._on_toggle_log_drawer)
+        lh.addWidget(self._log_toggle_btn)
+
+        lh.addStretch(1)
+        self._copy_log_btn = QPushButton("复制日志", self._log_frame)
+        self._copy_log_btn.setProperty("variant", "ghost")
+        self._copy_log_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._copy_log_btn.setAccessibleName("复制运行日志")
+        self._copy_log_btn.setAccessibleDescription("将当前运行日志内容复制到剪贴板")
+        self._copy_log_btn.clicked.connect(self._on_copy_logs)
+        lh.addWidget(self._copy_log_btn)
+        self._log_frame_lay.addLayout(lh)
+
+        self._log_frame_lay.addWidget(self._log_view)
+        right_col.addWidget(self._log_frame)
 
         # 底部状态条
         sbar = QFrame(self)
@@ -434,6 +466,8 @@ class HostConsoleWindow(QWidget):
 
         self._select_page(0)
         self._load_config_into_forms()
+        if self.runtime is None:
+            self._refresh_connection_guidance()
         self._apply_pause_ui_state(self._local_paused, announce=False)
 
         app_icon = load_app_icon()
@@ -501,12 +535,12 @@ class HostConsoleWindow(QWidget):
         )
         save_room_btn = QPushButton("保存并同步", room_card)
         save_room_btn.clicked.connect(self._on_save_room_info)
-        probe_btn = QPushButton("连通性自检", room_card)
-        probe_btn.clicked.connect(self._on_probe_tunnel)
+        self._probe_btn = QPushButton("连通性自检", room_card)
+        self._probe_btn.clicked.connect(self._on_probe_tunnel)
         row1.addWidget(room_field, 1)
         row1.addWidget(addr_field, 2)
         row1.addWidget(save_room_btn, 0, Qt.AlignmentFlag.AlignBottom)
-        row1.addWidget(probe_btn, 0, Qt.AlignmentFlag.AlignBottom)
+        row1.addWidget(self._probe_btn, 0, Qt.AlignmentFlag.AlignBottom)
         room_card.body.addLayout(row1)
 
         listen_row = QHBoxLayout()
@@ -547,6 +581,30 @@ class HostConsoleWindow(QWidget):
         listen_row.addWidget(self._apply_listen_btn)
         listen_row.addStretch(1)
         room_card.body.addLayout(listen_row)
+
+        fp_row = QHBoxLayout()
+        fp_row.setSpacing(8)
+        self._overview_fp_in = QLineEdit(room_card)
+        self._overview_fp_in.setProperty("role", "mono-readonly")
+        self._overview_fp_in.setReadOnly(True)
+        self._overview_fp_in.setPlaceholderText("等待加载主机 TLS 证书 SHA-256 指纹…")
+        self._overview_fp_in.setToolTip("手工直连观看端核对主机证书时使用此 SHA-256 指纹")
+        self._overview_copy_fp_btn = QPushButton("复制指纹", room_card)
+        self._overview_copy_fp_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._overview_copy_fp_btn.setEnabled(False)
+        self._overview_copy_fp_btn.setAccessibleName("复制主机 TLS 证书 SHA-256 指纹")
+        self._overview_copy_fp_btn.clicked.connect(self._on_copy_cert_fingerprint)
+        fp_row.addWidget(
+            bind_accessible_label(
+                "证书指纹",
+                self._overview_fp_in,
+                description="当前主机 TLS 证书的 SHA-256 指纹（只读可选中）",
+                parent=room_card,
+            )
+        )
+        fp_row.addWidget(self._overview_fp_in, 1)
+        fp_row.addWidget(self._overview_copy_fp_btn)
+        room_card.body.addLayout(fp_row)
 
         self._lan_helper_frame = QWidget(room_card)
         self._lan_helper_frame.setProperty("role", "transparent")
@@ -649,6 +707,24 @@ class HostConsoleWindow(QWidget):
         self._clients_box.addWidget(self._empty_clients_lbl)
         cli_card.body.addLayout(self._clients_box)
         lay.addWidget(cli_card)
+
+        update_card = SectionCard(
+            "应用更新",
+            "默认关闭联网检查以保护隐私；开启后启动时检查 GitHub Releases，也可随时手动检查",
+            parent=page,
+        )
+        upd_row = QHBoxLayout()
+        upd_row.setSpacing(12)
+        self._update_en_chk = ToggleSwitch("启动时自动检查更新（GitHub Releases）", update_card)
+        self._update_en_chk.toggled.connect(self._on_update_check_toggled)
+        self._check_update_btn = QPushButton("立即检查更新", update_card)
+        self._check_update_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._check_update_btn.clicked.connect(self._on_manual_update_check)
+        upd_row.addWidget(self._update_en_chk, 1)
+        upd_row.addWidget(self._check_update_btn)
+        update_card.body.addLayout(upd_row)
+        lay.addWidget(update_card)
+
         lay.addStretch(1)
         return self._wrap_scroll(page)
 
@@ -659,8 +735,8 @@ class HostConsoleWindow(QWidget):
         lay.setSpacing(14)
 
         card = SectionCard(
-            "编码与自适应码率",
-            "分辨率、帧率、缩放、编码器与码率保存后均实时生效",
+            "画面流畅度与清晰度",
+            "分辨率、帧率、自动画质调节及高级编码选项保存后均实时生效",
             parent=page,
         )
 
@@ -691,61 +767,75 @@ class HostConsoleWindow(QWidget):
             bind_accessible_label(
                 "目标帧率 (FPS)",
                 self._fps_spin,
-                description="推流目标帧率，范围 5~120 FPS",
+                description="每秒画面刷新次数，推荐 30 或 60，范围 5~120",
                 parent=card,
             )
         )
         r1.addWidget(self._fps_spin)
-        r1.addSpacing(16)
-        self._scale_spin = QDoubleSpinBox(card)
+        r1.addStretch(1)
+        card.body.addLayout(r1)
+
+        self._abr_chk = ToggleSwitch(
+            "网络波动时自动调节画质（卡顿时自动降码率，恢复后自动提清）",
+            card,
+        )
+        self._abr_chk.setChecked(True)
+        card.body.addWidget(self._abr_chk)
+
+        self._video_adv_section = CollapsibleSection(
+            "高级画质与编码选项",
+            expanded=False,
+            description="展开或收起画面缩放比例、目标码率与编码方案偏好等高级设置",
+            parent=card,
+        )
+
+        adv_r1 = QHBoxLayout()
+        self._scale_spin = QDoubleSpinBox(self._video_adv_section.content)
         self._scale_spin.setRange(0.25, 1.0)
         self._scale_spin.setSingleStep(0.05)
         self._scale_spin.setValue(0.75)
-        r1.addWidget(
+        adv_r1.addWidget(
             bind_accessible_label(
                 "画面缩放比例",
                 self._scale_spin,
                 description="输出分辨率缩放比例，范围 0.25~1.00",
-                parent=card,
+                parent=self._video_adv_section.content,
             )
         )
-        r1.addWidget(self._scale_spin)
-        r1.addStretch(1)
-        card.body.addLayout(r1)
-
-        r2 = QHBoxLayout()
-        self._enc_combo = QComboBox(card)
-        for key, label in _ENCODER_OPTIONS:
-            self._enc_combo.addItem(label, key)
-        r2.addWidget(
-            bind_accessible_label(
-                "编码器偏好",
-                self._enc_combo,
-                description="优先使用的视频编码后端，保存后实时切换",
-                parent=card,
-            )
-        )
-        r2.addWidget(self._enc_combo)
-        r2.addSpacing(16)
-        self._br_spin = QSpinBox(card)
+        adv_r1.addWidget(self._scale_spin)
+        adv_r1.addSpacing(16)
+        self._br_spin = QSpinBox(self._video_adv_section.content)
         self._br_spin.setRange(300, 12000)
         self._br_spin.setSingleStep(200)
         self._br_spin.setValue(2000)
-        r2.addWidget(
+        adv_r1.addWidget(
             bind_accessible_label(
                 "目标码率 (kbps)",
                 self._br_spin,
-                description="视频编码目标码率，单位 kbps，范围 300~12000",
-                parent=card,
+                description="画面传输目标码率，单位 kbps，范围 300~12000",
+                parent=self._video_adv_section.content,
             )
         )
-        r2.addWidget(self._br_spin)
-        r2.addStretch(1)
-        card.body.addLayout(r2)
+        adv_r1.addWidget(self._br_spin)
+        adv_r1.addStretch(1)
+        self._video_adv_section.body.addLayout(adv_r1)
 
-        self._abr_chk = ToggleSwitch("开启自适应降档/恢复（ABR：网络或解码吃紧时自动调节）", card)
-        self._abr_chk.setChecked(True)
-        card.body.addWidget(self._abr_chk)
+        adv_r2 = QHBoxLayout()
+        self._enc_combo = QComboBox(self._video_adv_section.content)
+        for key, label in _ENCODER_OPTIONS:
+            self._enc_combo.addItem(label, key)
+        adv_r2.addWidget(
+            bind_accessible_label(
+                "编码方案偏好",
+                self._enc_combo,
+                description="优先使用的画面编码方案，保存后实时切换",
+                parent=self._video_adv_section.content,
+            )
+        )
+        adv_r2.addWidget(self._enc_combo)
+        adv_r2.addStretch(1)
+        self._video_adv_section.body.addLayout(adv_r2)
+        card.body.addWidget(self._video_adv_section)
 
         save_btn = QPushButton("保存画质设置", card)
         save_btn.setProperty("variant", "primary")
@@ -762,8 +852,8 @@ class HostConsoleWindow(QWidget):
         lay.setSpacing(14)
 
         card = SectionCard(
-            "屏幕采集源",
-            "支持热切换应用窗口、显示器、采集后端与局部裁剪区域（移动或缩放窗口会自动追踪）",
+            "共享画面来源",
+            "选择要共享给队友的显示器或游戏窗口，切换后立即生效（移动或缩放窗口会自动追踪）",
             parent=page,
         )
 
@@ -772,13 +862,13 @@ class HostConsoleWindow(QWidget):
         self._capture_mode_combo = QComboBox(card)
         self._capture_mode_combo.addItem("整屏 / 显示器", "monitor")
         self._capture_mode_combo.addItem("指定应用窗口（自动追踪）", "window")
-        self._capture_mode_combo.addItem("自定义区域（手动像素）", "region")
+        self._capture_mode_combo.addItem("自定义局部区域", "region")
         self._capture_mode_combo.currentIndexChanged.connect(self._on_capture_mode_changed)
         r0.addWidget(
             bind_accessible_label(
                 "采集模式",
                 self._capture_mode_combo,
-                description="选择整屏显示器、自动追踪应用窗口或手动像素区域模式",
+                description="选择共享整台显示器、自动追踪应用窗口或仅共享自定义区域",
                 parent=card,
             )
         )
@@ -790,6 +880,22 @@ class HostConsoleWindow(QWidget):
         r0.addWidget(self._refresh_sources_btn)
         card.body.addLayout(r0)
 
+        r1 = QHBoxLayout()
+        r1.setSpacing(10)
+        self._mon_combo = QComboBox(card)
+        for label in self._monitors:
+            self._mon_combo.addItem(label)
+        r1.addWidget(
+            bind_accessible_label(
+                "目标显示器",
+                self._mon_combo,
+                description="选择要共享的显示器编号",
+                parent=card,
+            )
+        )
+        r1.addWidget(self._mon_combo, 1)
+        card.body.addLayout(r1)
+
         rw = QHBoxLayout()
         rw.setSpacing(10)
         self._win_combo = QComboBox(card)
@@ -798,7 +904,7 @@ class HostConsoleWindow(QWidget):
             bind_accessible_label(
                 "目标窗口",
                 self._win_combo,
-                description="选择要追踪采集的可见应用窗口",
+                description="选择要追踪共享的可见应用窗口",
                 parent=card,
             )
         )
@@ -815,48 +921,44 @@ class HostConsoleWindow(QWidget):
         cw_lay.addWidget(self._capture_warn_lbl, 1)
         card.body.addWidget(self._capture_warn_frame)
 
-        r1 = QHBoxLayout()
-        self._mon_combo = QComboBox(card)
-        for label in self._monitors:
-            self._mon_combo.addItem(label)
-        r1.addWidget(
-            bind_accessible_label(
-                "目标显示器",
-                self._mon_combo,
-                description="选择要共享的显示器编号",
-                parent=card,
-            )
+        self._capture_adv_section = CollapsibleSection(
+            "高级采集与裁剪选项",
+            expanded=False,
+            description="展开或收起画面捕获方式与自定义裁剪坐标设置",
+            parent=card,
         )
-        r1.addWidget(self._mon_combo, 1)
-        r1.addSpacing(12)
-        self._backend_combo = QComboBox(card)
-        self._backend_combo.addItems(["dxgi", "mss"])
-        r1.addWidget(
+
+        adv_b = QHBoxLayout()
+        self._backend_combo = QComboBox(self._capture_adv_section.content)
+        for key, label in _CAPTURE_BACKEND_OPTIONS:
+            self._backend_combo.addItem(label, key)
+        adv_b.addWidget(
             bind_accessible_label(
-                "采集后端",
+                "画面捕获方式",
                 self._backend_combo,
-                description="选择屏幕采集后端（dxgi 或 mss）",
-                parent=card,
+                description="默认使用硬件加速捕获，如游戏画面黑屏可切换为通用兼容捕获",
+                parent=self._capture_adv_section.content,
             )
         )
-        r1.addWidget(self._backend_combo)
-        card.body.addLayout(r1)
+        adv_b.addWidget(self._backend_combo)
+        adv_b.addStretch(1)
+        self._capture_adv_section.body.addLayout(adv_b)
 
         r2 = QHBoxLayout()
-        self._reg_x = QSpinBox(card)
-        self._reg_y = QSpinBox(card)
-        self._reg_w = QSpinBox(card)
-        self._reg_h = QSpinBox(card)
+        self._reg_x = QSpinBox(self._capture_adv_section.content)
+        self._reg_y = QSpinBox(self._capture_adv_section.content)
+        self._reg_w = QSpinBox(self._capture_adv_section.content)
+        self._reg_h = QSpinBox(self._capture_adv_section.content)
         for sp in (self._reg_x, self._reg_y, self._reg_w, self._reg_h):
             sp.setRange(0, 8192)
-        region_hint = "宽高为 0 表示采集整个显示器；填入具体像素后仅推送局部区域"
+        region_hint = "宽高为 0 表示共享整个显示器；填入具体像素后仅推送局部区域"
         r2.addWidget(
             bind_accessible_label(
                 "左:",
                 self._reg_x,
-                accessible_name="采集区域左偏移 (像素)",
+                accessible_name="裁剪区域左偏移 (像素)",
                 description=region_hint,
-                parent=card,
+                parent=self._capture_adv_section.content,
             )
         )
         r2.addWidget(self._reg_x)
@@ -864,9 +966,9 @@ class HostConsoleWindow(QWidget):
             bind_accessible_label(
                 "上:",
                 self._reg_y,
-                accessible_name="采集区域上偏移 (像素)",
+                accessible_name="裁剪区域上偏移 (像素)",
                 description=region_hint,
-                parent=card,
+                parent=self._capture_adv_section.content,
             )
         )
         r2.addWidget(self._reg_y)
@@ -874,9 +976,9 @@ class HostConsoleWindow(QWidget):
             bind_accessible_label(
                 "宽:",
                 self._reg_w,
-                accessible_name="采集区域宽度 (像素)",
+                accessible_name="裁剪区域宽度 (像素)",
                 description=region_hint,
-                parent=card,
+                parent=self._capture_adv_section.content,
             )
         )
         r2.addWidget(self._reg_w)
@@ -884,21 +986,22 @@ class HostConsoleWindow(QWidget):
             bind_accessible_label(
                 "高:",
                 self._reg_h,
-                accessible_name="采集区域高度 (像素)",
+                accessible_name="裁剪区域高度 (像素)",
                 description=region_hint,
-                parent=card,
+                parent=self._capture_adv_section.content,
             )
         )
         r2.addWidget(self._reg_h)
-        card.body.addLayout(r2)
+        self._capture_adv_section.body.addLayout(r2)
 
         hint = plain_label(
-            "应用窗口模式会自动追踪窗口移动与缩放；自定义区域模式下宽高为 0 表示采集整个显示器。",
-            card,
+            "应用窗口模式会自动追踪窗口移动与缩放；自定义局部区域模式下宽高为 0 表示共享整个显示器。",
+            self._capture_adv_section.content,
             role="hint",
             word_wrap=True,
         )
-        card.body.addWidget(hint)
+        self._capture_adv_section.body.addWidget(hint)
+        card.body.addWidget(self._capture_adv_section)
 
         self._audio_en_chk = ToggleSwitch("共享系统音频（WASAPI 环回 · Opus 48kHz 立体声）", card)
         self._audio_en_chk.setChecked(False)
@@ -928,14 +1031,14 @@ class HostConsoleWindow(QWidget):
         lay.setSpacing(14)
 
         import_card = SectionCard(
-            "一键粘贴导入 frpc 配置",
-            "粘贴 SakuraFrp 的 frpc.ini 或 frpc.toml 片段，自动填充访问密钥、隧道 ID 与公网地址",
+            "一键粘贴导入 SakuraFrp 配置",
+            "在 SakuraFrp 控制台复制隧道配置后，点击下方按钮自动填充访问密钥、隧道 ID 与公网地址",
             parent=page,
         )
         self._frp_paste_in = QPlainTextEdit(import_card)
         self._frp_paste_in.setTabChangesFocus(True)
         self._frp_paste_in.setPlaceholderText(
-            "粘贴 frpc.ini 或 frpc.toml 配置文本，点击下方按钮即可自动解析填充…"
+            "粘贴 frpc.ini 或 frpc.toml 配置文本，或直接点击「从剪贴板一键粘贴」…"
         )
         self._frp_paste_in.setFixedHeight(88)
         import_card.body.addWidget(
@@ -948,10 +1051,33 @@ class HostConsoleWindow(QWidget):
         )
         import_card.body.addWidget(self._frp_paste_in)
         irow = QHBoxLayout()
+        irow.setSpacing(8)
         self._frp_import_btn = QPushButton("解析并填充配置", import_card)
         self._frp_import_btn.setProperty("variant", "primary")
+        self._frp_import_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._frp_import_btn.clicked.connect(self._on_import_frpc_config)
+        self._frp_paste_clip_btn = QPushButton("从剪贴板一键粘贴", import_card)
+        self._frp_paste_clip_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._frp_paste_clip_btn.setAccessibleName("从剪贴板一键粘贴 SakuraFrp 配置")
+        self._frp_paste_clip_btn.setAccessibleDescription(
+            "读取剪贴板中的 SakuraFrp 配置并同步填充访问密钥、隧道 ID 与公网地址"
+        )
+        self._frp_paste_clip_btn.setToolTip(
+            "直接读取剪贴板中的 SakuraFrp 配置文件并自动填充全部隧道字段与概览页公网地址"
+        )
+        self._frp_paste_clip_btn.clicked.connect(self._on_paste_frpc_clipboard)
+        self._frp_panel_btn = QPushButton("打开 SakuraFrp 控制台", import_card)
+        self._frp_panel_btn.setProperty("variant", "ghost")
+        self._frp_panel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._frp_panel_btn.setAccessibleName("打开 SakuraFrp 网页控制台")
+        self._frp_panel_btn.setAccessibleDescription(
+            "在默认浏览器中打开 SakuraFrp 控制台以复制隧道配置"
+        )
+        self._frp_panel_btn.setToolTip("在浏览器中打开 %s" % PANEL_URL)
+        self._frp_panel_btn.clicked.connect(self._on_open_frp_panel)
         irow.addWidget(self._frp_import_btn)
+        irow.addWidget(self._frp_paste_clip_btn)
+        irow.addWidget(self._frp_panel_btn)
         irow.addStretch(1)
         import_card.body.addLayout(irow)
 
@@ -971,7 +1097,9 @@ class HostConsoleWindow(QWidget):
         lay.addWidget(import_card)
 
         card = SectionCard(
-            "SakuraFrp 内网穿透", "配置访问密钥与隧道 ID，可一键启停内置 frpc", parent=page
+            "SakuraFrp 内网穿透",
+            "在一处完成访问密钥、隧道 ID、公网地址与 frpc.exe 路径配置并一键启停隧道",
+            parent=page,
         )
 
         self._frp_token_in = QLineEdit(card)
@@ -979,9 +1107,18 @@ class HostConsoleWindow(QWidget):
         self._frp_token_in.setPlaceholderText("SakuraFrp 访问密钥（token）")
         self._frp_tunnels_in = QLineEdit(card)
         self._frp_tunnels_in.setPlaceholderText("隧道 ID（多个用逗号分隔，如 123456）")
+        self._frp_public_addr_in = QLineEdit(card)
+        self._frp_public_addr_in.setPlaceholderText(
+            "公网访问地址（如 frp.example.com:20001，与概览页实时同步）"
+        )
+        self._frp_public_addr_in.textChanged.connect(self._on_frp_public_addr_changed)
         self._frp_path_in = QLineEdit(card)
         self._frp_path_in.setPlaceholderText("frpc.exe 路径（留空自动查找同目录或樱花启动器）")
         self._frp_browse_btn = QPushButton("浏览…", card)
+        self._frp_browse_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._frp_browse_btn.setAccessibleName("浏览选择 frpc.exe 程序")
+        self._frp_browse_btn.setAccessibleDescription("打开文件选择器以指定本地 frpc.exe 路径")
+        self._frp_browse_btn.setToolTip("选择本地 frpc.exe 可执行文件")
         self._frp_browse_btn.clicked.connect(self._on_browse_frpc)
         self._frp_auto_chk = ToggleSwitch("启动共享端时自动拉起 frpc", card)
 
@@ -1003,6 +1140,15 @@ class HostConsoleWindow(QWidget):
             )
         )
         card.body.addWidget(self._frp_tunnels_in)
+        card.body.addWidget(
+            bind_accessible_label(
+                "公网地址（自动同步到概览页）",
+                self._frp_public_addr_in,
+                description="供好友连接的公网地址，与概览页公网或局域网地址字段双向同步",
+                parent=card,
+            )
+        )
+        card.body.addWidget(self._frp_public_addr_in)
         card.body.addWidget(
             bind_accessible_label(
                 "frpc 程序路径",
@@ -1040,28 +1186,34 @@ class HostConsoleWindow(QWidget):
         lay.setSpacing(14)
 
         card = SectionCard(
-            "账户准入与挑战-应答认证",
-            "v3.0 全程采用 PBKDF2 + HMAC-SHA256 挑战应答，口令不走明文",
+            "房间访问保护",
+            "开启后只有获得授权的队友才能进入房间，口令全程加密校验不明文传输",
             parent=page,
         )
-        self._auth_en_chk = ToggleSwitch("开启连接认证（公网映射强烈建议开启）", card)
+        self._auth_en_chk = ToggleSwitch("开启房间访问验证（公网共享时强烈建议开启）", card)
         card.body.addWidget(self._auth_en_chk)
 
+        self._auth_adv_section = CollapsibleSection(
+            "高级准入选项",
+            expanded=False,
+            description="展开或收起新队友自助注册策略等高级准入设置",
+            parent=card,
+        )
         prow = QHBoxLayout()
-        self._reg_policy_combo = QComboBox(card)
-        self._reg_policy_combo.addItem("closed（仅房主手动添加）", "closed")
-        self._reg_policy_combo.addItem("bootstrap（首个账号自动注册后关闭）", "bootstrap")
-        self._reg_policy_combo.addItem("open（允许任意队友自助注册）", "open")
+        self._reg_policy_combo = QComboBox(self._auth_adv_section.content)
+        for key, label in _REG_POLICY_OPTIONS:
+            self._reg_policy_combo.addItem(label, key)
         prow.addWidget(
             bind_accessible_label(
-                "自助注册策略",
+                "新队友加入方式",
                 self._reg_policy_combo,
-                description="控制队友是否允许自行注册观看账号",
-                parent=card,
+                description="控制未授权队友连接时是否允许自助注册账号",
+                parent=self._auth_adv_section.content,
             )
         )
         prow.addWidget(self._reg_policy_combo, 1)
-        card.body.addLayout(prow)
+        self._auth_adv_section.body.addLayout(prow)
+        card.body.addWidget(self._auth_adv_section)
 
         brow = QHBoxLayout()
         save_auth = QPushButton("保存准入策略", card)
@@ -1075,6 +1227,36 @@ class HostConsoleWindow(QWidget):
         card.body.addLayout(brow)
 
         lay.addWidget(card)
+
+        tls_card = SectionCard(
+            "主机 TLS 证书指纹",
+            "观看端手工输入地址直连时，请将此 SHA-256 指纹与确认弹窗逐段核对后再信任固定",
+            parent=page,
+        )
+        auth_fp_row = QHBoxLayout()
+        auth_fp_row.setSpacing(8)
+        self._auth_fp_in = QLineEdit(tls_card)
+        self._auth_fp_in.setProperty("role", "mono-readonly")
+        self._auth_fp_in.setReadOnly(True)
+        self._auth_fp_in.setPlaceholderText("等待加载主机 TLS 证书 SHA-256 指纹…")
+        self._auth_fp_in.setToolTip("当前主机本地自签名 TLS 1.3 证书的 SHA-256 指纹（只读可选中）")
+        self._auth_copy_fp_btn = QPushButton("复制指纹", tls_card)
+        self._auth_copy_fp_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._auth_copy_fp_btn.setEnabled(False)
+        self._auth_copy_fp_btn.setAccessibleName("复制主机 TLS 证书 SHA-256 指纹")
+        self._auth_copy_fp_btn.clicked.connect(self._on_copy_cert_fingerprint)
+        tls_card.body.addWidget(
+            bind_accessible_label(
+                "SHA-256 证书指纹",
+                self._auth_fp_in,
+                description="当前主机 TLS 证书的完整 SHA-256 十六进制指纹",
+                parent=tls_card,
+            )
+        )
+        auth_fp_row.addWidget(self._auth_fp_in, 1)
+        auth_fp_row.addWidget(self._auth_copy_fp_btn)
+        tls_card.body.addLayout(auth_fp_row)
+        lay.addWidget(tls_card)
         lay.addStretch(1)
         return self._wrap_scroll(page)
 
@@ -1139,6 +1321,8 @@ class HostConsoleWindow(QWidget):
 
     def _on_capture_mode_changed(self, _index: int) -> None:
         self._sync_capture_mode_controls()
+        if not self._loading_forms and self._current_capture_mode() == "region":
+            self._capture_adv_section.set_expanded(True)
 
     def _on_refresh_capture_sources(self) -> None:
         """按需重新探测显示器与可见应用窗口，支持房间运行中动态发现新开游戏或插拔屏。"""
@@ -1184,7 +1368,9 @@ class HostConsoleWindow(QWidget):
             auth = cfg_section(host, "auth")
 
             self._room_name_in.setText(str(host.get("room_name", "") or ""))
-            self._public_addr_in.setText(str(frp.get("public_addr", "") or ""))
+            public_addr = str(frp.get("public_addr", "") or "")
+            self._public_addr_in.setText(public_addr)
+            self._frp_public_addr_in.setText(public_addr)
             _listen_host, listen_port, _bind_all = listen_target(self.runtime.cfg)
             mode = normalize_connection_mode(self.runtime.cfg)
             midx = self._conn_mode_combo.findData(mode)
@@ -1213,7 +1399,7 @@ class HostConsoleWindow(QWidget):
             )
             if 0 <= mon < self._mon_combo.count():
                 self._mon_combo.setCurrentIndex(mon)
-            bidx = self._backend_combo.findText(str(cap.get("backend", "dxgi") or "dxgi"))
+            bidx = self._backend_combo.findData(str(cap.get("backend", "dxgi") or "dxgi"))
             if bidx >= 0:
                 self._backend_combo.setCurrentIndex(bidx)
             reg = cap.get("region")
@@ -1248,6 +1434,10 @@ class HostConsoleWindow(QWidget):
             pidx = self._reg_policy_combo.findData(pol)
             if pidx >= 0:
                 self._reg_policy_combo.setCurrentIndex(pidx)
+
+            update_cfg = cfg_section(self.runtime.cfg, "update_check")
+            self._update_en_chk.setChecked(bool(update_cfg.get("enabled", False)))
+            self.set_cert_fingerprint(self._read_runtime_cert_fp())
         finally:
             self._loading_forms = False
         self._refresh_lan_ip_options()
@@ -1316,15 +1506,42 @@ class HostConsoleWindow(QWidget):
         self._net_pill.setToolTip(tooltip)
         tone = {"ok": "online", "busy": "busy", "error": "error"}.get(norm_state, "neutral")
         self._net_pill.set_tone(tone)
+        is_busy = norm_state == "busy"
+        self._probe_btn.setEnabled(not is_busy)
+        self._probe_btn.setText("自检中…" if is_busy else "连通性自检")
         get_announcer().announce(
             self._net_pill,
             "网络状态：%s" % (tooltip or text),
             urgency="assertive" if norm_state == "error" else "polite",
         )
 
+    def _apply_net_status_snapshot(self, net: dict[str, Any]) -> None:
+        net_state = str(net.get("state", "unknown") or "unknown")
+        net_detail = str(net.get("detail", "未自检") or "未自检")
+        pill_label = (
+            net_detail[: _NET_PILL_MAX_CHARS - 1] + "…"
+            if len(net_detail) > _NET_PILL_MAX_CHARS
+            else net_detail
+        )
+        ui_net_state = {
+            "ok": "ok",
+            "fail": "error",
+            "error": "error",
+            "unknown": "neutral",
+        }.get(net_state, "busy")
+        self.set_net_status(pill_label, ui_net_state, tooltip=net_detail)
+
+    def _reset_net_status(self) -> None:
+        if self.runtime is not None:
+            setter = getattr(self.runtime, "set_net_status", None)
+            if callable(setter):
+                setter("unknown", "未自检")
+        self.set_net_status("未自检", "neutral", tooltip="未自检")
+
     def set_frp_status(self, running: bool) -> None:
         running_flag = bool(running)
-        if running_flag == self._last_frp_running:
+        prev_running = self._last_frp_running
+        if running_flag == prev_running:
             return
         self._last_frp_running = running_flag
         text = "隧道运行中" if running_flag else "隧道未启动"
@@ -1335,10 +1552,15 @@ class HostConsoleWindow(QWidget):
         self._frp_toggle_btn.style().unpolish(self._frp_toggle_btn)
         self._frp_toggle_btn.style().polish(self._frp_toggle_btn)
         get_announcer().announce(self._frp_pill, text, urgency="polite")
+        if prev_running is True and not running_flag:
+            self._reset_net_status()
+        self._refresh_connection_guidance()
 
     def set_room_fields(self, room_name: str, public_addr: str) -> None:
         self._room_name_in.setText(room_name)
         self._public_addr_in.setText(public_addr)
+        if self._frp_public_addr_in.text() != public_addr:
+            self._frp_public_addr_in.setText(public_addr)
 
     def set_clients(
         self,
@@ -1462,23 +1684,11 @@ class HostConsoleWindow(QWidget):
             )
 
         net = snap.get("net_status", {})
-        net_state = str(net.get("state", "unknown") or "unknown")
-        net_detail = str(net.get("detail", "未自检") or "未自检")
-        pill_label = (
-            net_detail[: _NET_PILL_MAX_CHARS - 1] + "…"
-            if len(net_detail) > _NET_PILL_MAX_CHARS
-            else net_detail
-        )
-        ui_net_state = {
-            "ok": "ok",
-            "fail": "error",
-            "error": "error",
-            "unknown": "neutral",
-        }.get(net_state, "busy")
-        self.set_net_status(pill_label, ui_net_state, tooltip=net_detail)
+        self._apply_net_status_snapshot(net if isinstance(net, dict) else {})
 
         if not self._frp_toggle_in_flight:
             self.set_frp_status(bool(snap.get("frp_running", False)))
+        self.set_cert_fingerprint(str(snap.get("cert_fingerprint") or ""))
         self._refresh_connection_guidance(snap=snap)
 
         cap_status = str(perf.get("capture_status") or "")
@@ -1535,18 +1745,21 @@ class HostConsoleWindow(QWidget):
         *,
         section: str = "host",
         after_save: Callable[[], None] | None = None,
+        snapshot_in_worker: bool = False,
     ) -> concurrent.futures.Future[bool] | None:
         """在主线程深拷贝配置快照并投递至单线程串行写盘执行器，避免竞态丢更新。"""
         if self.runtime is None or self._shutting_down:
             return None
-        cfg_snapshot = copy.deepcopy(self.runtime.cfg)
+        runtime = self.runtime
+        cfg_snapshot = None if snapshot_in_worker else copy.deepcopy(runtime.cfg)
         with self._config_io_lock:
             self._pending_config_saves += 1
 
         def _work() -> bool:
             ok = False
             try:
-                ok = bool(save_config(cfg_snapshot, section))
+                to_save = copy.deepcopy(runtime.cfg) if cfg_snapshot is None else cfg_snapshot
+                ok = bool(save_config(to_save, section))
                 if after_save is not None:
                     after_save()
             except Exception as exc:
@@ -1601,10 +1814,37 @@ class HostConsoleWindow(QWidget):
     def _on_port_spin_changed(self, _value: int) -> None:
         self._refresh_lan_ip_options()
 
-    def _on_public_addr_changed(self, _text: str) -> None:
+    def _on_public_addr_changed(self, text: str) -> None:
+        if not self._syncing_public_addr and self._frp_public_addr_in.text() != text:
+            self._syncing_public_addr = True
+            try:
+                self._frp_public_addr_in.setText(text)
+            finally:
+                self._syncing_public_addr = False
         if self._loading_forms:
             return
         self._refresh_connection_guidance()
+
+    def _on_frp_public_addr_changed(self, text: str) -> None:
+        if not self._syncing_public_addr and self._public_addr_in.text() != text:
+            self._syncing_public_addr = True
+            try:
+                self._public_addr_in.setText(text)
+            finally:
+                self._syncing_public_addr = False
+        if self._loading_forms:
+            return
+        self._refresh_connection_guidance()
+
+    def _on_toggle_log_drawer(self, checked: bool) -> None:
+        expanded = bool(checked)
+        self._log_view.setVisible(expanded)
+        self._log_frame_lay.setContentsMargins(14, 8 if expanded else 6, 14, 10 if expanded else 6)
+        self._log_toggle_btn.setText("▾ 收起日志" if expanded else "▸ 展开日志")
+        acc_name = "收起运行日志" if expanded else "展开运行日志"
+        if acc_name != self._log_toggle_btn.accessibleName():
+            self._log_toggle_btn.setAccessibleName(acc_name)
+            get_announcer().notify_name_changed(self._log_toggle_btn)
 
     def _refresh_detected_lan_ip(self) -> str | None:
         if self._lan_probe_in_flight or self._shutting_down:
@@ -1696,6 +1936,7 @@ class HostConsoleWindow(QWidget):
         *,
         connection_mode: str | None = None,
         on_success: Callable[[], None] | None = None,
+        announce_status: bool = True,
     ) -> bool:
         if self.runtime is None:
             fake_snap = {
@@ -1707,7 +1948,8 @@ class HostConsoleWindow(QWidget):
             }
             text, state = self._format_server_status(fake_snap)
             self.set_server_status(text, state)
-            self.set_status("已切换监听目标为 %s:%d" % (target_host, target_port))
+            if announce_status:
+                self.set_status("已切换监听目标为 %s:%d" % (target_host, target_port))
             self._refresh_connection_guidance(snap=fake_snap)
             if on_success is not None:
                 on_success()
@@ -1716,9 +1958,11 @@ class HostConsoleWindow(QWidget):
             return False
         runtime = self.runtime
         self._rebind_in_flight = True
+        self._rebind_announce_status = announce_status
         self._rebind_followup = on_success
         self._set_listen_controls_enabled(False)
-        self.set_status("正在切换监听目标至 %s:%d…" % (target_host, target_port))
+        if announce_status:
+            self.set_status("正在切换监听目标至 %s:%d…" % (target_host, target_port))
 
         def _work() -> None:
             ok = False
@@ -1763,6 +2007,8 @@ class HostConsoleWindow(QWidget):
         snap_obj: object,
     ) -> None:
         self._rebind_in_flight = False
+        announce_status = self._rebind_announce_status
+        self._rebind_announce_status = True
         self._set_listen_controls_enabled(True)
         followup = self._rebind_followup
         self._rebind_followup = None
@@ -1778,7 +2024,8 @@ class HostConsoleWindow(QWidget):
             self.set_server_status(srv_text, srv_state)
         elif not ok:
             self.set_server_status("重绑失败 · %s" % msg, "error")
-        self.set_status(msg, error=not ok)
+        if announce_status or not ok:
+            self.set_status(msg, error=not ok)
         if ok:
             if (
                 self._pending_frp_local_port is not None
@@ -1798,6 +2045,8 @@ class HostConsoleWindow(QWidget):
         mode = self._current_connection_mode()
         if mode == "lan":
             self._refresh_detected_lan_ip()
+        if mode != "frp":
+            self._reset_net_status()
         self._hide_invite_warning()
         self._on_apply_listen()
         self._refresh_connection_guidance()
@@ -1865,6 +2114,11 @@ class HostConsoleWindow(QWidget):
             bound_addr = "0.0.0.0" if mode == "lan" else "127.0.0.1"
             frp_running = bool(self._last_frp_running)
 
+        show_frp_controls = (mode == "frp") or frp_running
+        self._probe_btn.setVisible(show_frp_controls)
+        self._net_pill.setVisible(show_frp_controls)
+        self._frp_pill.setVisible(show_frp_controls)
+
         self._lan_helper_frame.setVisible(mode == "lan")
         show_frp_helper = mode == "frp" and (not frp_running or not addr)
         if show_frp_helper:
@@ -1924,14 +2178,59 @@ class HostConsoleWindow(QWidget):
             self._set_connection_mode_ui("lan")
         finally:
             self._loading_forms = False
+        self._reset_net_status()
         self._refresh_detected_lan_ip()
         self._apply_listen_target("0.0.0.0", port, connection_mode="lan", on_success=_after_rebind)
+
+    def _read_runtime_cert_fp(self) -> str:
+        """安全读取运行中主机的 TLS 证书指纹（兼容未实现该方法的测试桩对象）。"""
+        if self.runtime is None:
+            return ""
+        getter = getattr(self.runtime, "get_cert_fingerprint", None)
+        if not callable(getter):
+            return ""
+        raw = getter()
+        return raw.strip() if isinstance(raw, str) else ""
+
+    def set_cert_fingerprint(self, raw_fp: str) -> None:
+        """同步展示当前主机 TLS 证书的格式化 SHA-256 指纹（不变时不重置选区）。"""
+        raw = raw_fp.strip() if isinstance(raw_fp, str) else ""
+        if raw:
+            try:
+                formatted = format_fingerprint(raw)
+            except ValueError:
+                formatted = raw
+        else:
+            formatted = ""
+        if formatted == self._cert_fp_formatted and self._overview_fp_in.text() == formatted:
+            return
+        self._cert_fp_formatted = formatted
+        self._overview_fp_in.setText(formatted)
+        self._overview_fp_in.setCursorPosition(0)
+        self._auth_fp_in.setText(formatted)
+        self._auth_fp_in.setCursorPosition(0)
+        has_fp = bool(formatted)
+        self._overview_copy_fp_btn.setEnabled(has_fp)
+        self._auth_copy_fp_btn.setEnabled(has_fp)
+
+    def _on_copy_cert_fingerprint(self) -> None:
+        if not self._cert_fp_formatted and self.runtime is not None:
+            self.set_cert_fingerprint(self._read_runtime_cert_fp())
+        if not self._cert_fp_formatted:
+            self.set_status("主机 TLS 证书指纹尚未就绪", error=True)
+            return
+        cb = QGuiApplication.clipboard()
+        if cb is not None:
+            cb.setText(self._cert_fp_formatted)
+        msg = "已复制主机 TLS 证书 SHA-256 指纹"
+        self.set_status(msg, error=False)
+        get_announcer().announce(self._status_lbl, msg, urgency="polite")
 
     def _on_copy_local_test_invite(self) -> None:
         port = int(self._port_spin.value())
         local_addr = format_addr("127.0.0.1", port)
         room = self._room_name_in.text().strip()
-        cert_fp = self.runtime.get_cert_fingerprint() if self.runtime is not None else ""
+        cert_fp = self._read_runtime_cert_fp()
         try:
             code = make_invite(local_addr, room_name=room, cert_fp=cert_fp)
         except InviteError as exc:
@@ -1953,7 +2252,7 @@ class HostConsoleWindow(QWidget):
         mode = self._current_connection_mode()
         addr = self._public_addr_in.text().strip()
         room = self._room_name_in.text().strip()
-        cert_fp = self.runtime.get_cert_fingerprint() if self.runtime is not None else ""
+        cert_fp = self._read_runtime_cert_fp()
         if not addr:
             if mode == "local":
                 self._show_invite_warning(
@@ -2072,12 +2371,10 @@ class HostConsoleWindow(QWidget):
         if self.runtime is None:
             return
         runtime = self.runtime
-        host = cfg_section(runtime.cfg, "host")
-        frp = cfg_section(host, "frp")
+        host = ensure_cfg_section(runtime.cfg, "host")
+        frp = ensure_cfg_section(host, "frp")
         host["room_name"] = self._room_name_in.text().strip()
         frp["public_addr"] = self._public_addr_in.text().strip()
-        host["frp"] = frp
-        runtime.cfg["host"] = host
 
         def _after_save() -> None:
             broadcast = getattr(runtime, "broadcast_room_state", None)
@@ -2101,6 +2398,12 @@ class HostConsoleWindow(QWidget):
         if not result.started:
             self.set_status(result.message, error=True)
             return
+        snap = self.runtime.get_snapshot()
+        net = snap.get("net_status", {}) if isinstance(snap, dict) else {}
+        if isinstance(net, dict) and net.get("state"):
+            self._apply_net_status_snapshot(net)
+        else:
+            self._apply_net_status_snapshot({"state": "busy", "detail": result.message})
         self.set_status(result.message, error=False)
 
     def _on_save_video(self) -> None:
@@ -2127,18 +2430,15 @@ class HostConsoleWindow(QWidget):
                 apply_bitrate=False,
             )
         else:
-            host = cfg_section(runtime.cfg, "host")
-            codec = cfg_section(host, "codec")
-            perf = cfg_section(host, "perf")
+            host = ensure_cfg_section(runtime.cfg, "host")
+            codec = ensure_cfg_section(host, "codec")
+            perf = ensure_cfg_section(host, "perf")
             host["fps"] = fps
             host["scale"] = scale
             codec["target_width"] = target_width
             codec["encoder"] = encoder
             codec["bitrate_kbps"] = bitrate_kbps
             perf["adaptive"] = adaptive
-            host["codec"] = codec
-            host["perf"] = perf
-            runtime.cfg["host"] = host
             with runtime.slot_lock:
                 runtime.slot["fps"] = fps
                 runtime.slot["scale"] = scale
@@ -2159,7 +2459,8 @@ class HostConsoleWindow(QWidget):
             return
         mode = self._current_capture_mode()
         mon = self._mon_combo.currentIndex()
-        backend = self._backend_combo.currentText()
+        raw_backend = self._backend_combo.currentData()
+        backend = str(raw_backend) if isinstance(raw_backend, str) and raw_backend else "dxgi"
         region: dict[str, int] | None = None
         window_hwnd: int | None = None
         window_title = ""
@@ -2218,11 +2519,9 @@ class HostConsoleWindow(QWidget):
         if callable(set_audio):
             set_audio(flag, persist=False)
         else:
-            host = cfg_section(self.runtime.cfg, "host")
-            audio_cfg = cfg_section(host, "audio")
+            host = ensure_cfg_section(self.runtime.cfg, "host")
+            audio_cfg = ensure_cfg_section(host, "audio")
             audio_cfg["enabled"] = flag
-            host["audio"] = audio_cfg
-            self.runtime.cfg["host"] = host
         self._submit_config_save(
             "系统音频共享已%s" % ("开启" if flag else "关闭"),
             "音频共享设置已生效但配置未能写盘",
@@ -2241,23 +2540,41 @@ class HostConsoleWindow(QWidget):
     def _on_browse_frpc(self) -> None:
         selected, _ = QFileDialog.getOpenFileName(
             self,
-            "选择 frpc 可执行文件",
+            "选择 frpc.exe 可执行文件",
             self._frp_path_in.text().strip() or "",
-            "可执行文件 (*.exe);;所有文件 (*)",
+            "SakuraFrp 客户端 (frpc.exe *.exe);;所有文件 (*)",
         )
         if selected:
             self._frp_path_in.setText(selected)
-            self.set_status("已选择 frpc 程序路径")
+            self.set_status("已选择 frpc.exe 程序路径")
+
+    def _on_open_frp_panel(self) -> None:
+        if open_url(PANEL_URL):
+            self.set_status("已在浏览器中打开 SakuraFrp 控制台")
+        else:
+            self.set_status("未能打开默认浏览器，请手动访问 %s" % PANEL_URL, error=True)
+
+    def _on_paste_frpc_clipboard(self) -> None:
+        cb = QGuiApplication.clipboard()
+        raw = cb.text() if cb is not None else ""
+        if not raw.strip():
+            self.set_status("剪贴板为空，请先在 SakuraFrp 控制台复制隧道配置", error=True)
+            return
+        self._apply_frpc_config_text(raw, from_clipboard=True)
 
     def _on_import_frpc_config(self) -> None:
         raw = self._frp_paste_in.toPlainText()
         if not raw.strip():
             self.set_status("请先粘贴 frpc.ini 或 frpc.toml 配置内容", error=True)
             return
+        self._apply_frpc_config_text(raw, from_clipboard=False)
+
+    def _apply_frpc_config_text(self, raw: str, *, from_clipboard: bool) -> None:
         try:
             parsed = parse_frpc_config(raw)
         except InviteError as exc:
-            self.set_status("解析 frpc 配置失败：%s" % exc, error=True)
+            prefix = "解析剪贴板配置失败" if from_clipboard else "解析 frpc 配置失败"
+            self.set_status("%s：%s" % (prefix, exc), error=True)
             return
 
         if parsed.token:
@@ -2265,27 +2582,49 @@ class HostConsoleWindow(QWidget):
         if parsed.tunnel_ids:
             self._frp_tunnels_in.setText(parsed.tunnel_ids)
         if parsed.public_addr:
+            self._frp_public_addr_in.setText(parsed.public_addr)
             self._public_addr_in.setText(parsed.public_addr)
             self._invite_warn_frame.setVisible(False)
 
+        prev_mode = self._current_connection_mode()
+        prev_host, current_port = (
+            listen_target(self.runtime.cfg)[:2]
+            if self.runtime is not None
+            else ("0.0.0.0" if prev_mode == "lan" else "127.0.0.1", int(self._port_spin.value()))
+        )
+        self._loading_forms = True
+        try:
+            self._set_connection_mode_ui("frp")
+        finally:
+            self._loading_forms = False
+
         if self.runtime is not None:
-            host = cfg_section(self.runtime.cfg, "host")
-            frp = cfg_section(host, "frp")
+            host = ensure_cfg_section(self.runtime.cfg, "host")
+            frp = ensure_cfg_section(host, "frp")
             store_frp_token(frp, self._frp_token_in.text().strip())
             frp["tunnel_ids"] = self._frp_tunnels_in.text().strip()
             frp["public_addr"] = self._public_addr_in.text().strip()
-            host["frp"] = frp
-            self.runtime.cfg["host"] = host
-            self._submit_config_save("", "隧道配置写盘失败")
+
+        needs_rebind = prev_mode != "frp" or prev_host != "127.0.0.1"
+        if needs_rebind:
+            self._apply_listen_target(
+                "127.0.0.1",
+                current_port,
+                connection_mode="frp",
+                announce_status=False,
+            )
+
+        if self.runtime is not None:
+            self._submit_config_save(
+                "",
+                "隧道配置写盘失败",
+                snapshot_in_worker=needs_rebind,
+            )
 
         # 导入成功后清空明文粘贴框，避免 token 长时间停留在可见输入框中。
         self._frp_paste_in.clear()
+        self._refresh_connection_guidance()
 
-        current_port = (
-            listen_target(self.runtime.cfg)[1]
-            if self.runtime is not None
-            else int(self._port_spin.value())
-        )
         if parsed.local_port != current_port:
             self._pending_frp_local_port = parsed.local_port
             self._frp_port_warn_lbl.setText(
@@ -2315,31 +2654,37 @@ class HostConsoleWindow(QWidget):
         if self._pending_frp_local_port is None:
             return
         target_port = self._pending_frp_local_port
-        cur_host = (
-            listen_target(self.runtime.cfg)[0]
-            if self.runtime is not None
-            else ("0.0.0.0" if self._current_connection_mode() == "lan" else "127.0.0.1")
-        )
-        self._port_spin.setValue(target_port)
+        self._loading_forms = True
+        try:
+            self._set_connection_mode_ui("frp")
+            self._port_spin.setValue(target_port)
+        finally:
+            self._loading_forms = False
+        self._refresh_lan_ip_options()
+        self._refresh_connection_guidance()
 
         def _after_align() -> None:
             self._pending_frp_local_port = None
             self._frp_port_warn_frame.setVisible(False)
 
-        self._apply_listen_target(cur_host, target_port, on_success=_after_align)
+        self._apply_listen_target(
+            "127.0.0.1",
+            target_port,
+            connection_mode="frp",
+            on_success=_after_align,
+        )
 
     def _on_save_frp(self) -> None:
         if self.runtime is None:
             return
-        host = cfg_section(self.runtime.cfg, "host")
-        frp = cfg_section(host, "frp")
+        host = ensure_cfg_section(self.runtime.cfg, "host")
+        frp = ensure_cfg_section(host, "frp")
         raw_token = self._frp_token_in.text().strip()
         token_persisted = store_frp_token(frp, raw_token)
         frp["tunnel_ids"] = self._frp_tunnels_in.text().strip()
+        frp["public_addr"] = self._frp_public_addr_in.text().strip()
         frp["frpc_path"] = self._frp_path_in.text().strip() or "frpc.exe"
         frp["auto_start"] = bool(self._frp_auto_chk.isChecked())
-        host["frp"] = frp
-        self.runtime.cfg["host"] = host
         ok_msg = (
             "隧道配置已保存（当前环境不支持 DPAPI，访问密钥仅本次运行有效，未明文落盘）"
             if raw_token and not token_persisted
@@ -2353,17 +2698,17 @@ class HostConsoleWindow(QWidget):
         runtime = self.runtime
         token = self._frp_token_in.text().strip()
         tunnel_ids = self._frp_tunnels_in.text().strip()
+        public_addr = self._frp_public_addr_in.text().strip()
         frpc_path = self._frp_path_in.text().strip() or "frpc.exe"
         auto_start = bool(self._frp_auto_chk.isChecked())
 
-        host = cfg_section(runtime.cfg, "host")
-        frp = cfg_section(host, "frp")
+        host = ensure_cfg_section(runtime.cfg, "host")
+        frp = ensure_cfg_section(host, "frp")
         store_frp_token(frp, token)
         frp["tunnel_ids"] = tunnel_ids
+        frp["public_addr"] = public_addr
         frp["frpc_path"] = frpc_path
         frp["auto_start"] = auto_start
-        host["frp"] = frp
-        runtime.cfg["host"] = host
         save_future = self._submit_config_save("", "")
 
         self._frp_toggle_in_flight = True
@@ -2414,17 +2759,36 @@ class HostConsoleWindow(QWidget):
             return
         self.set_status(msg, error=is_error)
         self.set_frp_status(running)
+        if running:
+            cur_mode = self._current_connection_mode()
+            cur_host, cur_port = (
+                listen_target(self.runtime.cfg)[:2]
+                if self.runtime is not None
+                else ("0.0.0.0" if cur_mode == "lan" else "127.0.0.1", int(self._port_spin.value()))
+            )
+            if cur_mode != "frp" or cur_host != "127.0.0.1":
+                self._loading_forms = True
+                try:
+                    self._set_connection_mode_ui("frp")
+                finally:
+                    self._loading_forms = False
+                self._apply_listen_target(
+                    "127.0.0.1",
+                    cur_port,
+                    connection_mode="frp",
+                    announce_status=False,
+                )
+        else:
+            self._reset_net_status()
         self._refresh_connection_guidance()
 
     def _on_save_auth(self) -> None:
         if self.runtime is None:
             return
-        host = cfg_section(self.runtime.cfg, "host")
-        auth = cfg_section(host, "auth")
+        host = ensure_cfg_section(self.runtime.cfg, "host")
+        auth = ensure_cfg_section(host, "auth")
         auth["enabled"] = bool(self._auth_en_chk.isChecked())
         auth["allow_register"] = str(self._reg_policy_combo.currentData() or "closed")
-        host["auth"] = auth
-        self.runtime.cfg["host"] = host
         self._submit_config_save("账户准入策略已保存", "策略写盘失败")
 
     def _on_kick_client(self, member_id: str) -> None:
@@ -2600,22 +2964,30 @@ class HostConsoleWindow(QWidget):
     def _on_toggle_auto_update(self, enabled: bool) -> None:
         if self.runtime is None:
             return
-        sec = cfg_section(self.runtime.cfg, "update_check")
-        if self.runtime.cfg.get("update_check") is not sec:
-            self.runtime.cfg["update_check"] = sec
-        sec["enabled"] = bool(enabled)
+        flag = bool(enabled)
+        sec = ensure_cfg_section(self.runtime.cfg, "update_check")
+        sec["enabled"] = flag
+        if self._update_en_chk.isChecked() != flag:
+            prev_loading = self._loading_forms
+            self._loading_forms = True
+            try:
+                self._update_en_chk.setChecked(flag)
+            finally:
+                self._loading_forms = prev_loading
         self._submit_config_save(
-            "已开启启动自动检查更新" if enabled else "已关闭启动自动检查更新",
+            "已开启启动自动检查更新" if flag else "已关闭启动自动检查更新",
             "更新检查设置写盘失败",
             section="update_check",
         )
 
-    def _start_manual_update_check(self, on_result: Callable[[ReleaseInfo], None]) -> bool:
+    def _start_manual_update_check(self, on_result: Callable[[ReleaseInfo], None] | None) -> bool:
         if self._update_check_in_flight or self._shutting_down:
             return False
         self._update_check_in_flight = True
+        self._check_update_btn.setEnabled(False)
 
         def _work() -> None:
+            info: ReleaseInfo
             try:
                 info = check_release("host", current=APP_VERSION, force=True)
             except Exception as exc:
@@ -2631,11 +3003,13 @@ class HostConsoleWindow(QWidget):
             self._worker_pool.submit(_work)
         except RuntimeError:
             self._update_check_in_flight = False
+            self._check_update_btn.setEnabled(True)
             return False
         return True
 
-    def _on_manual_update_done(self, info: object, on_result: object) -> None:
+    def _on_manual_update_done(self, info: object, on_result: object = None) -> None:
         self._update_check_in_flight = False
+        self._check_update_btn.setEnabled(True)
         if self._shutting_down:
             return
         data: ReleaseInfo = (
@@ -2644,9 +3018,14 @@ class HostConsoleWindow(QWidget):
             else {"update": False, "source": "none"}
         )
         if data.get("update"):
-            tag = str(data.get("tag") or data.get("version") or "")
-            url = str(data.get("url") or RELEASES_URL)
+            tag = str(data.get("tag") or data.get("version") or "").strip()
+            url = str(data.get("url") or RELEASES_URL).strip()
             self._on_update_hint("有新版 %s 可下载（GitHub Releases） - %s" % (tag, url))
+        elif on_result is None:
+            if data.get("source") == "releases":
+                self.set_status("当前已是最新版本（v%s）" % APP_VERSION)
+            else:
+                self.set_status("检查更新失败，请检查网络或前往 GitHub 发布页查看", error=True)
         if callable(on_result):
             on_result(data)
 
@@ -2662,10 +3041,21 @@ class HostConsoleWindow(QWidget):
         )
         dlg.exec()
 
+    def _on_update_check_toggled(self, checked: bool) -> None:
+        if self._loading_forms or self.runtime is None:
+            return
+        self._on_toggle_auto_update(checked)
+
+    def _on_manual_update_check(self) -> None:
+        if self._start_manual_update_check(None):
+            self.set_status("正在检查 GitHub Releases 新版本…")
+
     def _on_update_hint(self, msg: str) -> None:
         self._update_url = extract_url(msg) or ""
         head = hint_headline(msg)
-        self._update_btn.setText(head.replace("有新版 ", "").split(" ")[0] if head else "新版本")
+        raw_ver = head.replace("有新版 ", "").split(" ")[0].strip() if head else ""
+        ver = raw_ver.lstrip("vV")
+        self._update_btn.setText(("新版本 v%s" % ver) if ver else "新版本")
         self._update_btn.setVisible(True)
         self.set_status(head or msg)
 

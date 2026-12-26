@@ -266,7 +266,7 @@ class CodecTests(unittest.TestCase):
         dec.clear_needs_keyframe()
         self.assertFalse(dec.needs_keyframe)
 
-    def test_decode_batch_converts_only_final_frame(self) -> None:
+    def test_decode_without_bgr_conversion_and_frame_to_bgr(self) -> None:
         enc = codec.VideoEncoder(160, 96, fps=30, bitrate=600_000, keyint=30, encoder_sel="x264")
         self.addCleanup(enc.close)
         if not enc.available:
@@ -292,9 +292,9 @@ class CodecTests(unittest.TestCase):
         self.assertIsNotNone(full_last)
         assert full_last is not None
 
-        dec_batch = codec.VideoDecoder(CODEC_H264)
-        self.addCleanup(dec_batch.close)
-        self.assertTrue(dec_batch.available)
+        dec_raw = codec.VideoDecoder(CODEC_H264)
+        self.addCleanup(dec_raw.close)
+        self.assertTrue(dec_raw.available)
 
         to_ndarray_calls = 0
 
@@ -307,7 +307,7 @@ class CodecTests(unittest.TestCase):
                 to_ndarray_calls += 1
                 return self._inner.to_ndarray(*args, **kwargs)  # type: ignore[attr-defined]
 
-        real_ctx = dec_batch._ctx
+        real_ctx = dec_raw._ctx
 
         class _CtxProxy:
             def decode(self, pkt: object) -> list[_FrameSpy]:
@@ -316,20 +316,24 @@ class CodecTests(unittest.TestCase):
             def flush_buffers(self) -> None:
                 real_ctx.flush_buffers()
 
-        dec_batch._ctx = _CtxProxy()
-        batch_last = dec_batch.decode_batch(nals)
-        self.assertIsNotNone(batch_last)
-        assert batch_last is not None
-        self.assertEqual(to_ndarray_calls, 1)
-        self.assertTrue(batch_last.flags["C_CONTIGUOUS"])
-        self.assertEqual(dec_batch.decoded_frames, dec_full.decoded_frames)
-        self.assertTrue(np.array_equal(batch_last, full_last))
-
+        dec_raw._ctx = _CtxProxy()
         # convert_to_bgr=False 直接返回原始 AVFrame，不触发 to_ndarray
-        to_ndarray_calls = 0
-        raw_frames = dec_batch.decode(nals[0], convert_to_bgr=False)
-        self.assertGreaterEqual(len(raw_frames), 1)
+        last_av = None
+        for nal in nals:
+            raw_frames = dec_raw.decode(nal, convert_to_bgr=False)
+            if raw_frames:
+                last_av = raw_frames[-1]
+        self.assertIsNotNone(last_av)
         self.assertEqual(to_ndarray_calls, 0)
+        self.assertEqual(dec_raw.decoded_frames, dec_full.decoded_frames)
+
+        # 仅对最后一帧调用 frame_to_bgr，返回与逐帧解码一致的 C 连续 BGR 数组
+        converted = dec_raw.frame_to_bgr(last_av)
+        self.assertIsNotNone(converted)
+        assert converted is not None
+        self.assertEqual(to_ndarray_calls, 1)
+        self.assertTrue(converted.flags["C_CONTIGUOUS"])
+        self.assertTrue(np.array_equal(converted, full_last))
 
     def test_hw_open_failure_cached_and_sw_not_cached(self) -> None:
         probed: list[str] = []

@@ -1458,18 +1458,13 @@ class TestChannelUnit(unittest.TestCase):
                                 "reason": "你已被房主移出\r\n恶意换行\x07" + ("X" * 260),
                             },
                         )
-                        try:
-                            conn.shutdown(socket.SHUT_WR)
-                        except OSError:
-                            pass
-                        # 排空客户端连接初始化发来的 CAP_PROBE / REQ_KEYFRAME 并等待其收到 KICK 后关闭，
-                        # 避免 Windows 上接收缓冲存在未读数据时 close() 发送 TCP RST 抢先打断客户端读取 KICK。
+                        # 消费客户端发来的 REQ_KEYFRAME/CAP_PROBE 等消息并等待其读完 KICK 后关闭，
+                        # 避免服务端接收缓冲区残留未读数据时立刻 close() 触发 TCP RST 丢弃 KICK 帧。
+                        conn.settimeout(0.2)
                         drain_end = time.monotonic() + 2.0
-                        conn.settimeout(0.1)
                         while not stop_srv.is_set() and time.monotonic() < drain_end:
                             try:
-                                chunk = conn.recv(4096)
-                                if not chunk:
+                                if not conn.recv(4096):
                                     break
                             except TimeoutError:
                                 continue

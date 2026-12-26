@@ -168,6 +168,7 @@ class TestShareControllerAndInvites(unittest.TestCase):
         self.addCleanup(c_sock.close)
         self.addCleanup(s_sock.close)
         active._active_sock = c_sock
+        active.status = "receiving"
         active.multiview = False
         active._cap_event.clear()
 
@@ -206,6 +207,8 @@ class TestShareControllerAndInvites(unittest.TestCase):
             ]
         )
         ch0, ch1 = vapp.controller.channels
+        ch0.status = "receiving"
+        ch1.status = "receiving"
         started = threading.Event()
         gate = threading.Event()
         self.addCleanup(gate.set)
@@ -296,12 +299,12 @@ class TestShareControllerAndInvites(unittest.TestCase):
             self.assertTrue(toast.testAttribute(Qt.WidgetAttribute.WA_DeleteOnClose))
             self.assertTrue(bool(toast.windowFlags() & Qt.WindowType.WindowDoesNotAcceptFocus))
 
-        # 校验三条 Toast 纵向坐标严格互不重叠（从底向上依次递增高度）
-        y0 = toasts[0].y()
+        # 校验三条 Toast 位于右上角且纵向坐标严格互不重叠（自上而下依次递增）
+        y0, h0 = toasts[0].y(), max(toasts[0].height(), toasts[0].sizeHint().height())
         y1, h1 = toasts[1].y(), max(toasts[1].height(), toasts[1].sizeHint().height())
-        y2, h2 = toasts[2].y(), max(toasts[2].height(), toasts[2].sizeHint().height())
-        self.assertLessEqual(y1 + h1, y0)
-        self.assertLessEqual(y2 + h2, y1)
+        y2 = toasts[2].y()
+        self.assertLessEqual(y0 + h0, y1)
+        self.assertLessEqual(y1 + h1, y2)
 
         # 4) 第 4 条不同频道邀请到达时淘汰最旧项，可见浮窗与横幅均保持上限 3 且重排不重叠
         self.assertTrue(mgr.push_invite(ch_d, "小李"))
