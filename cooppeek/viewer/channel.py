@@ -121,6 +121,9 @@ class ChannelSnapshot:
     kicked: bool = False
     kick_code: str = ""
     kick_reason: str = ""
+    share_source_label: str = ""
+    share_quality_label: str = ""
+    share_demand_active: bool = True
 
 
 class Channel:
@@ -475,6 +478,20 @@ class Channel:
             kicked = self._kicked
             kick_code = self.kick_code
             kick_reason = self.kick_reason
+        with self._share_lock:
+            sess = self._share
+            sharing = self.share_enabled and sess is not None and sess.alive
+            if sharing and sess is not None:
+                raw_source = getattr(sess, "source_label", "")
+                raw_quality = getattr(sess, "quality_label", "")
+                raw_demand = getattr(sess, "demand_active", True)
+                share_source_label = raw_source if isinstance(raw_source, str) else ""
+                share_quality_label = raw_quality if isinstance(raw_quality, str) else ""
+                share_demand_active = raw_demand if isinstance(raw_demand, bool) else True
+            else:
+                share_source_label = ""
+                share_quality_label = ""
+                share_demand_active = True
         return ChannelSnapshot(
             name=self.name,
             addr=self.addr,
@@ -487,7 +504,7 @@ class Channel:
             video_mode=self.video_mode,
             codec_name=self.codec_label,
             watch_source=watch_src,
-            sharing=self.share_enabled and self.share_alive,
+            sharing=sharing,
             backlog_ms=self._fb_backlog_ms,
             drop_pct=self._fb_drop_pct,
             room_name=rname,
@@ -498,6 +515,9 @@ class Channel:
             kicked=kicked,
             kick_code=kick_code,
             kick_reason=kick_reason,
+            share_source_label=share_source_label,
+            share_quality_label=share_quality_label,
+            share_demand_active=share_demand_active,
         )
 
     @property
@@ -611,7 +631,44 @@ class Channel:
             return False, "服务端未确认支持多人共享"
         return self._start_share(sock)
 
-    def _start_share(self, sock: socket.socket) -> tuple[bool, str]:
+    def switch_share_source(self, config: dict[str, Any] | None) -> tuple[bool, str]:
+        """在不发送 UNSHARE 的前提下热切换当前共享采集源，并保留按需暂停状态。"""
+        sock = self._active_sock
+        if sock is None:
+            return False, "尚未连接到共享端，无法切换共享源"
+        if not self.multiview:
+            return False, "服务端未确认支持多人共享"
+        with self._share_lock:
+            if not self.share_enabled:
+                return False, "当前未开启屏幕共享"
+            old = self._share
+            prev_demand = True
+            if old is not None:
+                raw_demand = getattr(old, "demand_active", True)
+                prev_demand = raw_demand if isinstance(raw_demand, bool) else True
+            self._share = None
+            if isinstance(config, dict):
+                self._share_config = dict(config)
+        if old is not None:
+            old.stop()
+        if self._active_sock is not sock or not self.share_enabled:
+            self.share_enabled = False
+            self._notify_status()
+            return False, "连接已断开，无法切换共享源"
+        try:
+            ok, msg = self._start_share(sock, demand_active=prev_demand)
+        except Exception as exc:
+            self.share_enabled = False
+            self._notify_status()
+            return False, "切换共享源失败：%s" % exc
+        if not ok:
+            self.share_enabled = False
+            self._notify_status()
+            return False, msg
+        self._notify_status()
+        return True, "已切换共享源"
+
+    def _start_share(self, sock: socket.socket, *, demand_active: bool = True) -> tuple[bool, str]:
         with self._share_lock:
             if self._share is not None and self._share.alive:
                 return True, "正在共享屏幕"
@@ -634,6 +691,9 @@ class Channel:
                     self.name,
                     share_config=share_cfg,
                 )
+            if not demand_active:
+                # 在启动采集线程前先应用按需暂停态，避免无人观看时短暂上传多余帧。
+                sess.set_demand(False)
             sess.start()
             self._share = sess
         return True, "已开始共享屏幕"
@@ -1507,6 +1567,7 @@ class Channel:
                 sess = self._share
             if sess is not None:
                 sess.set_demand(active)
+                self._notify_status()
         elif action == Act.WATCH_REJECT:
             rej = msg.get("source")
             with self.lock:
