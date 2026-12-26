@@ -182,6 +182,33 @@ class ScreenShareSession:
         else:
             self._demand.clear()
 
+    @property
+    def demand_active(self) -> bool:
+        """当前是否存在观看需求（未处于按需暂停状态）。"""
+        return self._demand.is_set()
+
+    @property
+    def source_label(self) -> str:
+        """返回当前共享采集源的可读标签（窗口标题或显示器编号）。"""
+        if self._window_hwnd is not None:
+            title = self._window_title.strip()
+            return title if title else "应用窗口"
+        if self._monitor == 0:
+            return "全部屏幕"
+        return "显示器 %d" % self._monitor
+
+    @property
+    def quality_label(self) -> str:
+        """返回当前共享画质预设的可读摘要（分辨率档位 · 帧率）。"""
+        width_labels = {
+            0: "原始分辨率",
+            854: "480p",
+            1280: "720p",
+            1920: "1080p",
+        }
+        res = width_labels.get(self._target_width, "%dpx" % self._target_width)
+        return "%s · %d FPS" % (res, self._fps)
+
     def apply_feedback(self, fb: QualityFeedback | dict[str, Any] | None) -> int | None:
         """收到卡顿反馈时按冷却步进下调码率；返回新码率(Kbps)或 None。"""
         parsed = fb if isinstance(fb, QualityFeedback) else parse_feedback(fb)

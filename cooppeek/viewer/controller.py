@@ -136,6 +136,9 @@ class ViewerController:
         self.overlay_visible = bool(viewer_cfg.get("overlay_visible", True))
         self.audio_muted = bool(viewer_cfg.get("audio_muted", False))
         self.audio_volume = safe_float(viewer_cfg.get("audio_volume", 1.0), 1.0, 0.0, 1.0)
+        self.stage_geometry: tuple[int, int, int, int] | None = self._parse_stage_geometry(
+            viewer_cfg.get("stage_geometry")
+        )
         hotkeys_cfg = cfg_section(viewer_cfg, "hotkeys")
         if viewer_cfg.get("hotkeys") is not hotkeys_cfg:
             viewer_cfg["hotkeys"] = hotkeys_cfg
@@ -210,6 +213,18 @@ class ViewerController:
             and not isinstance(raw[1], bool)
         ):
             return int(raw[0]), int(raw[1])
+        return None
+
+    @staticmethod
+    def _parse_stage_geometry(raw: object) -> tuple[int, int, int, int] | None:
+        if (
+            isinstance(raw, (list, tuple))
+            and len(raw) == 4
+            and all(isinstance(v, int) and not isinstance(v, bool) for v in raw)
+        ):
+            x, y, w, h = int(raw[0]), int(raw[1]), int(raw[2]), int(raw[3])
+            if w > 0 and h > 0:
+                return x, y, w, h
         return None
 
     @staticmethod
@@ -585,6 +600,22 @@ class ViewerController:
             ch.set_audio_volume(val)
         self._saver.schedule(self.cfg, "viewer")
         return val
+
+    def set_stage_geometry(
+        self, geom: tuple[int, int, int, int] | None
+    ) -> tuple[int, int, int, int] | None:
+        """持久化独立舞台窗口最近一次非全屏几何 (x, y, w, h)。"""
+        if geom is None:
+            self.stage_geometry = None
+            self.cfg["viewer"]["stage_geometry"] = None
+        else:
+            x, y, w, h = int(geom[0]), int(geom[1]), int(geom[2]), int(geom[3])
+            if w <= 0 or h <= 0:
+                return self.stage_geometry
+            self.stage_geometry = (x, y, w, h)
+            self.cfg["viewer"]["stage_geometry"] = [x, y, w, h]
+        self._saver.schedule(self.cfg, "viewer")
+        return self.stage_geometry
 
     def effective_hotkey_bindings(self) -> dict[str, str]:
         specs = resolve_hotkey_specs(self.hotkey_bindings)

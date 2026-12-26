@@ -139,6 +139,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "overlay_visible": True,
         "audio_muted": False,
         "audio_volume": 1.0,
+        "stage_geometry": None,
         "channels": [],
         "wizard_done": False,
         "panel_topmost": True,
