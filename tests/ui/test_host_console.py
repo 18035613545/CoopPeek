@@ -433,62 +433,72 @@ class TestHostConsoleLanAndFrp(unittest.TestCase):
                 QApplication.processEvents()
         self.assertTrue(win._shutting_down)
 
-    def test_encoder_dropdown_canonical_keys_legacy_load_and_restart_banner(self) -> None:
+    def test_encoder_dropdown_canonical_keys_legacy_load_and_live_resolution(self) -> None:
         from PySide6.QtWidgets import QLabel
 
         from cooppeek.media.codec import _ENCODER_CHAIN, CANONICAL_ENCODERS
+        from cooppeek.ui.share_picker import SHARE_RESOLUTION_PRESETS
 
         rt, win = self._make_console()
-        # 1. 下拉选项必须全部映射到规范键（非 jpeg 键均在 _ENCODER_CHAIN 中）
+        # 1. 下拉选项必须全部映射到规范键（含 qsv / amf，非 jpeg 键均在 _ENCODER_CHAIN 中）
         keys = [win._enc_combo.itemData(i) for i in range(win._enc_combo.count())]
         self.assertEqual(tuple(keys), CANONICAL_ENCODERS)
         for key in keys:
             if key != "jpeg":
                 self.assertIn(key, _ENCODER_CHAIN)
 
-        # 2. 画质卡片副标题不再声称重连生效，而应明确提示切换编码器需重启共享端
+        # 2. 画质卡片已支持热切换，不再显示重启提示横幅或“需重启共享端”文案
+        self.assertFalse(hasattr(win, "_enc_restart_banner"))
         video_page = win._stack.widget(1)
         labels_text = " ".join(lbl.text() for lbl in video_page.findChildren(QLabel))
-        self.assertIn("重启共享端", labels_text)
-        self.assertNotIn("重连生效", labels_text)
+        self.assertNotIn("需重启共享端", labels_text)
+        self.assertIn("实时生效", labels_text)
 
         # 3. 加载旧版原始 FFmpeg 名称时自动映射为规范键
         for legacy, expected in (
             ("h264_nvenc", "nvenc"),
             ("hevc_nvenc", "hevc"),
+            ("h264_qsv", "qsv"),
+            ("hevc_qsv", "qsv"),
+            ("h264_amf", "amf"),
+            ("hevc_amf", "amf"),
             ("libx264", "x264"),
-            ("h264_qsv", "auto"),
             ("jpeg", "jpeg"),
         ):
             rt.cfg["host"]["codec"]["encoder"] = legacy
             win._load_config_into_forms()
             self.assertEqual(win._enc_combo.currentData(), expected)
 
-        # 4. 切换编码器应展示重启提示横幅，保存并重载后仍保留；切回启动编码器并保存后隐藏
-        rt.cfg["host"]["codec"]["encoder"] = "auto"
-        win._load_config_into_forms()
-        self.assertTrue(win._enc_restart_banner.isHidden())
+        # 4. 分辨率预设加载、保存并热同步到 runtime.slot
+        preset_widths = [win._res_combo.itemData(i) for i in range(win._res_combo.count())]
+        self.assertEqual(preset_widths, [w for _lbl, w in SHARE_RESOLUTION_PRESETS])
+        self.assertEqual(win._res_combo.currentData(), 1280)
 
-        nvenc_idx = win._enc_combo.findData("nvenc")
-        self.assertGreaterEqual(nvenc_idx, 0)
-        win._enc_combo.setCurrentIndex(nvenc_idx)
-        self.assertFalse(win._enc_restart_banner.isHidden())
-        self.assertIn("重启共享端", win._enc_restart_lbl.text())
+        idx_1080 = win._res_combo.findData(1920)
+        self.assertGreaterEqual(idx_1080, 0)
+        win._res_combo.setCurrentIndex(idx_1080)
+        qsv_idx = win._enc_combo.findData("qsv")
+        self.assertGreaterEqual(qsv_idx, 0)
+        win._enc_combo.setCurrentIndex(qsv_idx)
 
         with patch("cooppeek.ui.host_console.save_config", return_value=True):
             win._on_save_video()
             self.assertTrue(_pump_until(lambda: win._pending_config_saves == 0))
-        self.assertEqual(rt.cfg["host"]["codec"]["encoder"], "nvenc")
-        win._load_config_into_forms()
-        self.assertEqual(win._enc_combo.currentData(), "nvenc")
-        self.assertFalse(win._enc_restart_banner.isHidden())
+        self.assertEqual(rt.cfg["host"]["codec"]["target_width"], 1920)
+        self.assertEqual(rt.cfg["host"]["codec"]["encoder"], "qsv")
+        self.assertEqual(rt.slot["target_width"], 1920)
+        self.assertEqual(rt.slot["encoder_sel"], "qsv")
 
-        auto_idx = win._enc_combo.findData("auto")
-        win._enc_combo.setCurrentIndex(auto_idx)
+        # 5. 自定义 target_width 不在预设列表中时应被保留而不被覆盖
+        rt.cfg["host"]["codec"]["target_width"] = 1600
+        win._load_config_into_forms()
+        self.assertEqual(win._res_combo.currentData(), 1600)
+        self.assertIn("1600", win._res_combo.currentText())
         with patch("cooppeek.ui.host_console.save_config", return_value=True):
             win._on_save_video()
             self.assertTrue(_pump_until(lambda: win._pending_config_saves == 0))
-        self.assertTrue(win._enc_restart_banner.isHidden())
+        self.assertEqual(rt.cfg["host"]["codec"]["target_width"], 1600)
+        self.assertEqual(rt.slot["target_width"], 1600)
 
     def test_save_video_applies_live_bitrate_asynchronously(self) -> None:
         applied = threading.Event()

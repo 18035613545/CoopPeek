@@ -69,6 +69,7 @@ from cooppeek.protocol.invite import InviteError, make_invite, parse_frpc_config
 from cooppeek.protocol.messages import QualityFeedback, feedback_is_stuck
 from cooppeek.ui import tokens as T
 from cooppeek.ui.dialogs import AboutDialog, AccountsDialog
+from cooppeek.ui.share_picker import SHARE_RESOLUTION_PRESETS
 from cooppeek.ui.splash import SplashWindow
 from cooppeek.ui.viewer_app import ensure_qt_app
 from cooppeek.ui.widgets import (
@@ -89,22 +90,18 @@ _LOG_FMT = logging.Formatter("%(asctime)s %(levelname)-5s %(message)s", "%H:%M:%
 _SERVER_DETECT_LAN_IPV4 = detect_lan_ipv4
 _ENCODER_OPTIONS: tuple[tuple[str, str], ...] = (
     ("auto", "自动选择（硬件优先）"),
-    ("nvenc", "NVENC（H.264 硬件编码）"),
+    ("nvenc", "NVENC（NVIDIA H.264 硬件编码）"),
+    ("qsv", "QSV（Intel 核显硬件编码）"),
+    ("amf", "AMF（AMD 显卡硬件编码）"),
     ("hevc", "HEVC / H.265（高压缩）"),
     ("x264", "x264（CPU 软件编码）"),
     ("jpeg", "JPEG（逐帧兼容模式）"),
 )
-_ENCODER_LABEL_MAP: dict[str, str] = dict(_ENCODER_OPTIONS)
 _NET_PILL_MAX_CHARS = 22
 _VIEWER_WARN_RTT_MS = 150.0
 _VIEWER_WARN_BACKLOG_MS = 120.0
 _VIEWER_WARN_DROP_PCT = 1.0
 _VIEWER_ERR_DROPPED_FRAMES = 10
-
-
-def _encoder_label(key: str) -> str:
-    norm = normalize_encoder_sel(key)
-    return _ENCODER_LABEL_MAP.get(norm, norm)
 
 
 def _format_viewer_health(
@@ -221,9 +218,6 @@ class HostConsoleWindow(QWidget):
         self._last_server_status: tuple[str, str] | None = None
         self._last_net_status: tuple[str, str, str] | None = None
         self._last_frp_running: bool | None = None
-        self._startup_encoder = self._resolve_startup_encoder()
-        self._saved_encoder = self._startup_encoder
-        self._last_enc_restart_msg = ""
         self._loading_forms = False
         self._detected_lan_ip: str | None = None
         self._detected_lan_ips: list[str] = []
@@ -609,9 +603,28 @@ class HostConsoleWindow(QWidget):
 
         card = SectionCard(
             "编码与自适应码率",
-            "帧率、缩放与码率保存后实时生效；切换编码器需重启共享端后生效",
+            "分辨率、帧率、缩放、编码器与码率保存后均实时生效",
             parent=page,
         )
+
+        r0 = QHBoxLayout()
+        self._res_combo = QComboBox(card)
+        for label, width in SHARE_RESOLUTION_PRESETS:
+            self._res_combo.addItem(label, width)
+        default_res_idx = self._res_combo.findData(1280)
+        if default_res_idx >= 0:
+            self._res_combo.setCurrentIndex(default_res_idx)
+        r0.addWidget(
+            bind_accessible_label(
+                "输出分辨率",
+                self._res_combo,
+                description="传输画面最大宽度预设，保存后实时生效",
+                parent=card,
+            )
+        )
+        r0.addWidget(self._res_combo)
+        r0.addStretch(1)
+        card.body.addLayout(r0)
 
         r1 = QHBoxLayout()
         self._fps_spin = QSpinBox(card)
@@ -647,12 +660,11 @@ class HostConsoleWindow(QWidget):
         self._enc_combo = QComboBox(card)
         for key, label in _ENCODER_OPTIONS:
             self._enc_combo.addItem(label, key)
-        self._enc_combo.currentIndexChanged.connect(self._on_encoder_selection_changed)
         r2.addWidget(
             bind_accessible_label(
                 "编码器偏好",
                 self._enc_combo,
-                description="优先使用的视频编码后端（切换后需重启共享端生效）",
+                description="优先使用的视频编码后端，保存后实时切换",
                 parent=card,
             )
         )
@@ -673,16 +685,6 @@ class HostConsoleWindow(QWidget):
         r2.addWidget(self._br_spin)
         r2.addStretch(1)
         card.body.addLayout(r2)
-
-        self._enc_restart_banner = QFrame(card)
-        self._enc_restart_banner.setProperty("role", "warning-banner")
-        self._enc_restart_banner.setVisible(False)
-        enc_b_lay = QHBoxLayout(self._enc_restart_banner)
-        enc_b_lay.setContentsMargins(12, 8, 12, 8)
-        enc_b_lay.setSpacing(8)
-        self._enc_restart_lbl = plain_label("", self._enc_restart_banner, word_wrap=True)
-        enc_b_lay.addWidget(self._enc_restart_lbl, 1)
-        card.body.addWidget(self._enc_restart_banner)
 
         self._abr_chk = ToggleSwitch("开启自适应降档/恢复（ABR：网络或解码吃紧时自动调节）", card)
         self._abr_chk.setChecked(True)
@@ -1131,11 +1133,13 @@ class HostConsoleWindow(QWidget):
             self._scale_spin.setValue(
                 safe_float(host.get("scale", 0.75), 0.75, 0.25, 1.0, warn=False)
             )
+            raw_tw = codec.get("target_width", 1280)
+            target_width = safe_int(0 if raw_tw is None else raw_tw, 1280, 0, warn=False)
+            self._set_resolution_value(target_width)
             enc = normalize_encoder_sel(codec.get("encoder", "auto"))
             eidx = self._enc_combo.findData(enc)
             if eidx >= 0:
                 self._enc_combo.setCurrentIndex(eidx)
-            self._saved_encoder = enc
             self._br_spin.setValue(
                 safe_int(codec.get("bitrate_kbps", 2000), 2000, 300, 12000, warn=False)
             )
@@ -1184,48 +1188,27 @@ class HostConsoleWindow(QWidget):
             self._loading_forms = False
         self._refresh_lan_ip_options()
         self._refresh_connection_guidance()
-        self._refresh_encoder_restart_banner(announce=False)
 
-    def _resolve_startup_encoder(self) -> str:
-        if self.runtime is None:
-            return "auto"
-        startup = getattr(self.runtime, "startup_encoder", None)
-        if isinstance(startup, str) and startup:
-            return normalize_encoder_sel(startup)
-        codec = cfg_section(cfg_section(self.runtime.cfg, "host"), "codec")
-        return normalize_encoder_sel(codec.get("encoder", "auto"))
+    def _set_resolution_value(self, target_width: int) -> None:
+        tw = max(0, int(target_width))
+        while self._res_combo.count() > len(SHARE_RESOLUTION_PRESETS):
+            self._res_combo.removeItem(self._res_combo.count() - 1)
+        idx = self._res_combo.findData(tw)
+        if idx >= 0:
+            self._res_combo.setCurrentIndex(idx)
+            return
+        self._res_combo.addItem("自定义 (%dpx)" % tw, tw)
+        self._res_combo.setCurrentIndex(self._res_combo.count() - 1)
+
+    def _current_target_width(self) -> int:
+        data = self._res_combo.currentData()
+        if isinstance(data, int):
+            return max(0, data)
+        return safe_int(data, 1280, 0, warn=False)
 
     def _current_encoder_key(self) -> str:
         data = self._enc_combo.currentData()
         return normalize_encoder_sel(data if isinstance(data, str) else "auto")
-
-    def _on_encoder_selection_changed(self, _index: int) -> None:
-        if self._loading_forms:
-            return
-        self._refresh_encoder_restart_banner(announce=True)
-
-    def _refresh_encoder_restart_banner(self, *, announce: bool = True) -> None:
-        selected = self._current_encoder_key()
-        startup = self._startup_encoder
-        saved = self._saved_encoder
-        if saved != startup and selected == saved:
-            msg = "需重启共享端生效：当前运行编码器为「%s」，已保存编码器偏好为「%s」。" % (
-                _encoder_label(startup),
-                _encoder_label(saved),
-            )
-        elif selected != startup:
-            msg = (
-                "切换编码器需重启共享端：当前运行「%s」，所选「%s」将在保存并重启共享端后生效。"
-                % (_encoder_label(startup), _encoder_label(selected))
-            )
-        else:
-            msg = ""
-        visible = bool(msg)
-        self._enc_restart_lbl.setText(msg)
-        self._enc_restart_banner.setVisible(visible)
-        if visible and announce and msg != self._last_enc_restart_msg:
-            get_announcer().announce(self._enc_restart_lbl, msg, urgency="polite")
-        self._last_enc_restart_msg = msg
 
     # ------------------------- 公开更新方法（也供截图脚本直接调用） -------------------------
 
@@ -2031,6 +2014,7 @@ class HostConsoleWindow(QWidget):
         runtime = self.runtime
         fps = int(self._fps_spin.value())
         scale = round(float(self._scale_spin.value()), 2)
+        target_width = self._current_target_width()
         encoder = self._current_encoder_key()
         bitrate_kbps = int(self._br_spin.value())
         adaptive = bool(self._abr_chk.isChecked())
@@ -2040,6 +2024,7 @@ class HostConsoleWindow(QWidget):
             update_video(
                 fps=fps,
                 scale=scale,
+                target_width=target_width,
                 encoder=encoder,
                 bitrate_kbps=bitrate_kbps,
                 adaptive=adaptive,
@@ -2052,6 +2037,7 @@ class HostConsoleWindow(QWidget):
             perf = cfg_section(host, "perf")
             host["fps"] = fps
             host["scale"] = scale
+            codec["target_width"] = target_width
             codec["encoder"] = encoder
             codec["bitrate_kbps"] = bitrate_kbps
             perf["adaptive"] = adaptive
@@ -2061,12 +2047,11 @@ class HostConsoleWindow(QWidget):
             with runtime.slot_lock:
                 runtime.slot["fps"] = fps
                 runtime.slot["scale"] = scale
-
-        self._saved_encoder = encoder
-        self._refresh_encoder_restart_banner(announce=True)
+                runtime.slot["target_width"] = target_width
+                runtime.slot["encoder_sel"] = encoder
 
         apply_bitrate = getattr(runtime, "apply_target_bitrate", None)
-        if callable(apply_bitrate) and not self._shutting_down:
+        if callable(apply_bitrate) and encoder != "jpeg" and not self._shutting_down:
             try:
                 self._worker_pool.submit(apply_bitrate)
             except RuntimeError:
