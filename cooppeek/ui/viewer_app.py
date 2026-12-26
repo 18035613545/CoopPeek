@@ -152,6 +152,7 @@ class ViewerApp(QObject):
             on_position_changed=self._on_overlay_position_changed,
             on_width_resized=self._on_overlay_width_resized,
             on_toggle_visible=self._toggle_overlay_visible,
+            on_toggle_mute=self._toggle_audio_muted,
         )
         self.panel = ViewerPanelWindow()
         self._share_controller = AsyncShareController(self._worker_pool, parent=self)
@@ -204,6 +205,8 @@ class ViewerApp(QObject):
         self.panel.sig_toggle_share.connect(self._on_toggle_share)
         self.panel.sig_width_changed.connect(self._on_width_changed)
         self.panel.sig_alpha_changed.connect(self._on_alpha_changed)
+        self.panel.sig_audio_muted_toggled.connect(self._on_audio_muted_changed)
+        self.panel.sig_audio_volume_changed.connect(self._on_audio_volume_changed)
         self.panel.sig_preset_clicked.connect(self._on_preset_clicked)
         self.panel.sig_click_through_toggled.connect(self._on_click_through_changed)
         self.panel.sig_overlay_visible_toggled.connect(self._on_overlay_visible_changed)
@@ -250,9 +253,12 @@ class ViewerApp(QObject):
         self.overlay.set_display_width(self.controller.display_width)
         self.overlay.set_alpha(self.controller.alpha)
         self.overlay.set_click_through(self.controller.click_through)
+        self.overlay.set_audio_muted(self.controller.audio_muted)
 
         self.panel.set_width_value(self.controller.display_width)
         self.panel.set_alpha_value(self.controller.alpha)
+        self.panel.set_audio_muted_value(self.controller.audio_muted)
+        self.panel.set_audio_volume_value(self.controller.audio_volume)
         self.panel.set_click_through_value(self.controller.click_through)
         self.panel.set_overlay_visible_value(self.controller.overlay_visible)
         self.panel.set_panel_topmost_value(self.controller.panel_topmost)
@@ -1204,6 +1210,19 @@ class ViewerApp(QObject):
     def _on_alpha_changed(self, alpha: float) -> None:
         actual = self.controller.set_alpha(alpha)
         self.overlay.set_alpha(actual)
+
+    def _on_audio_muted_changed(self, muted: bool) -> None:
+        val = self.controller.set_audio_muted(muted)
+        self.overlay.set_audio_muted(val)
+        self.panel.set_audio_muted_value(val)
+        self.panel.set_status("伴音已%s" % ("静音" if val else "恢复"))
+
+    def _toggle_audio_muted(self) -> None:
+        self._on_audio_muted_changed(not self.controller.audio_muted)
+
+    def _on_audio_volume_changed(self, volume: float) -> None:
+        actual = self.controller.set_audio_volume(volume)
+        self.panel.set_audio_volume_value(actual)
 
     def _on_preset_clicked(self, key: str) -> None:
         screen = QGuiApplication.primaryScreen()

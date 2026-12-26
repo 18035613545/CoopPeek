@@ -42,15 +42,15 @@ class TestMessages(unittest.TestCase):
                 "action": "auth_result",
                 "ok": True,
                 "msg": "已登录",
-                "proto": [3, 0],
+                "proto": [3, 1],
                 "room": "小队",
             },
         )
         self.assertEqual(extra["proto"], [2, 6])
 
     def test_protocol_version_compatibility_and_validation(self) -> None:
-        self.assertEqual(proto_compatible({"proto": [3, 0]}), (True, False))
-        self.assertEqual(proto_compatible({"proto": [3, 1]}), (True, True))
+        self.assertEqual(proto_compatible({"proto": [3, 1]}), (True, False))
+        self.assertEqual(proto_compatible({"proto": [3, 0]}), (True, True))
         for msg in (
             None,
             {},

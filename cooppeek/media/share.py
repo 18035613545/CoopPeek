@@ -10,6 +10,7 @@ from typing import Any
 
 from cooppeek.core.config import cfg_section, normalize_region, safe_int
 from cooppeek.core.logging import get_logger
+from cooppeek.media.audio import AudioCapturePipeline, AudioCaptureSource
 from cooppeek.media.capture import FrameBGR, encode_bgr
 from cooppeek.media.codec import VideoEncoder
 from cooppeek.media.pipeline import CaptureSource, FrameEncoder, PipelineParams, StillGate
@@ -34,11 +35,15 @@ class ScreenShareSession:
         capture: Any = None,
         *,
         send_fn: Callable[[bytes], bool] | None = None,
+        audio_send_fn: Callable[[bytes], bool] | None = None,
+        audio_capture_factory: Callable[[], AudioCaptureSource] | None = None,
         share_config: dict[str, Any] | None = None,
     ) -> None:
         self._sock = sock
         self._tx = tx_lock
         self._send_fn = send_fn
+        self._audio_send_fn = audio_send_fn
+        self._audio_capture_factory = audio_capture_factory
         self._name = name
         self._stop = threading.Event()
         self._key_evt = threading.Event()
@@ -98,6 +103,10 @@ class ScreenShareSession:
             self._bitrate = safe_int(eff_share.get("bitrate_kbps", 2500), 2500, 64) * 1000
         else:
             self._bitrate = safe_int(codec_cfg.get("bitrate_kbps", 2500), 2500, 64) * 1000
+        self._audio_enabled = bool(eff_share.get("audio_enabled", False))
+        audio_cfg = cfg_section(host_cfg, "audio")
+        self._audio_bitrate = safe_int(audio_cfg.get("bitrate_kbps", 64), 64, 16, 128) * 1000
+        self._audio_thread: threading.Thread | None = None
         self._cfg_bitrate = self._bitrate
         self._min_bitrate = min(self._cfg_bitrate, params.min_bitrate)
         self._fb_stuck_at = 0.0
@@ -137,6 +146,11 @@ class ScreenShareSession:
         self.exit_reason = None
         self._thread = threading.Thread(target=self._run, name="share-upload", daemon=True)
         self._thread.start()
+        if self._audio_enabled:
+            self._audio_thread = threading.Thread(
+                target=self._run_audio, name="share-audio", daemon=True
+            )
+            self._audio_thread.start()
         return self
 
     def signal_stop(self) -> None:
@@ -144,6 +158,11 @@ class ScreenShareSession:
 
     def stop(self) -> None:
         self.signal_stop()
+        ath = self._audio_thread
+        if ath is not None and ath.is_alive():
+            ath.join(timeout=2.0)
+        if ath is None or not ath.is_alive():
+            self._audio_thread = None
         th = self._thread
         if th is not None:
             th.join(timeout=2.0)
@@ -385,6 +404,61 @@ class ScreenShareSession:
             get_logger().warning("频道[%s] 缓存帧 JPEG 回退编码失败: %s", self._name, exc)
             return False
         return self._send_msg(pack_frame(jpeg, time.time_ns() // 1000))
+
+    def _run_audio(self) -> None:
+        """队友端系统音频环回采集与 Opus 上行线程；无音频硬件时软降级且不影响画面共享。"""
+        pipe: AudioCapturePipeline | None = None
+        warned = False
+        try:
+            while not self._stop.is_set():
+                if not self._demand.is_set():
+                    if pipe is not None:
+                        pipe.close()
+                        pipe = None
+                    self._stop.wait(0.1)
+                    continue
+                if pipe is None:
+                    pipe = AudioCapturePipeline(
+                        bitrate=self._audio_bitrate,
+                        capture_factory=self._audio_capture_factory,
+                    )
+                    if not pipe.available:
+                        if not warned:
+                            warned = True
+                            get_logger().warning(
+                                "频道[%s] 系统音频环回采集不可用，继续纯画面共享", self._name
+                            )
+                        pipe.close()
+                        pipe = None
+                        self._stop.wait(2.0)
+                        continue
+                    warned = False
+                packets = pipe.poll_packets(timeout_s=0.02)
+                for pkt in packets:
+                    if self._stop.is_set() or not self._demand.is_set():
+                        break
+                    if not self._send_audio_msg(pkt):
+                        return
+                if not pipe.available:
+                    pipe.close()
+                    pipe = None
+                    self._stop.wait(1.0)
+        finally:
+            if pipe is not None:
+                pipe.close()
+
+    def _send_audio_msg(self, msg: bytes) -> bool:
+        fn = self._audio_send_fn if self._audio_send_fn is not None else self._send_fn
+        if fn is not None:
+            try:
+                return bool(fn(msg))
+            except OSError:
+                return False
+        try:
+            send_with_timeout(self._sock, self._tx, msg, 2.0)
+            return True
+        except OSError:
+            return False
 
     def _send_msg(self, msg: bytes) -> bool:
         """优先通过单写者发送回调异步入队；未提供回调时回退到同步写锁发送。"""

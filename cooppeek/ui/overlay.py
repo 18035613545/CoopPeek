@@ -110,6 +110,7 @@ class OverlayWindow(QWidget):
         on_position_changed: Callable[[int, int], None] | None = None,
         on_width_resized: Callable[[int], None] | None = None,
         on_toggle_visible: Callable[[], None] | None = None,
+        on_toggle_mute: Callable[[], None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -132,6 +133,8 @@ class OverlayWindow(QWidget):
         self._display_width = 480
         self._alpha = 0.9
         self._click_through = False
+        self._audio_muted = False
+        self._mute_btn: QPushButton | None = None
         self._user_moved = False
         self._drag_origin: QPoint | None = None
         self._drag_win_pos: QPoint | None = None
@@ -204,6 +207,17 @@ class OverlayWindow(QWidget):
         qb_lay = QHBoxLayout(self._quick_box)
         qb_lay.setContentsMargins(0, 0, 0, 0)
         qb_lay.setSpacing(6)
+        if on_toggle_mute is not None:
+            mute_btn = QPushButton("静音", self._quick_box)
+            mute_btn.setProperty("variant", "overlay-quick")
+            mute_btn.setCheckable(True)
+            mute_btn.setMinimumSize(T.MIN_TARGET_SIZE, T.MIN_TARGET_SIZE)
+            mute_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            mute_btn.setAccessibleName("切换静音")
+            mute_btn.setToolTip("点击静音或恢复伴音")
+            mute_btn.clicked.connect(on_toggle_mute)
+            qb_lay.addWidget(mute_btn)
+            self._mute_btn = mute_btn
         for text, cb in (
             ("切源", on_next_source),
             ("面板", on_toggle_panel),
@@ -242,6 +256,20 @@ class OverlayWindow(QWidget):
 
     def alpha(self) -> float:
         return self._alpha
+
+    def set_audio_muted(self, muted: bool) -> None:
+        """同步悬浮窗快捷工具栏的静音按钮状态。"""
+        flag = bool(muted)
+        self._audio_muted = flag
+        if self._mute_btn is not None:
+            self._mute_btn.blockSignals(True)
+            self._mute_btn.setChecked(flag)
+            self._mute_btn.setText("已静音" if flag else "静音")
+            self._mute_btn.setToolTip("点击恢复伴音" if flag else "点击静音")
+            self._mute_btn.blockSignals(False)
+
+    def audio_muted(self) -> bool:
+        return self._audio_muted
 
     def set_click_through(self, enabled: bool) -> None:
         """切换鼠标穿透：重建 HWND 后显式恢复窗口位置，防止跳回原点。"""

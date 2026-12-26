@@ -134,6 +134,8 @@ class ViewerController:
             viewer_cfg.get("overlay_pos")
         )
         self.overlay_visible = bool(viewer_cfg.get("overlay_visible", True))
+        self.audio_muted = bool(viewer_cfg.get("audio_muted", False))
+        self.audio_volume = safe_float(viewer_cfg.get("audio_volume", 1.0), 1.0, 0.0, 1.0)
         hotkeys_cfg = cfg_section(viewer_cfg, "hotkeys")
         if viewer_cfg.get("hotkeys") is not hotkeys_cfg:
             viewer_cfg["hotkeys"] = hotkeys_cfg
@@ -562,6 +564,28 @@ class ViewerController:
         self._saver.schedule(self.cfg, "viewer")
         return val
 
+    def set_audio_muted(self, muted: bool) -> bool:
+        val = bool(muted)
+        self.audio_muted = val
+        self.cfg["viewer"]["audio_muted"] = val
+        with self._channels_lock:
+            chans = list(self.channels)
+        for ch in chans:
+            ch.set_audio_muted(val)
+        self._saver.schedule(self.cfg, "viewer")
+        return val
+
+    def set_audio_volume(self, volume: float) -> float:
+        val = round(max(0.0, min(1.0, float(volume))), 3)
+        self.audio_volume = val
+        self.cfg["viewer"]["audio_volume"] = val
+        with self._channels_lock:
+            chans = list(self.channels)
+        for ch in chans:
+            ch.set_audio_volume(val)
+        self._saver.schedule(self.cfg, "viewer")
+        return val
+
     def effective_hotkey_bindings(self) -> dict[str, str]:
         specs = resolve_hotkey_specs(self.hotkey_bindings)
         return {action: label for _hk_id, _mods, _vk, label, action in specs}
@@ -615,6 +639,7 @@ class ViewerController:
             "fps": safe_int(src.get("fps", 30), 30, 1, 240, warn=False),
             "target_width": safe_int(src.get("target_width", 1280) or 0, 1280, 0, warn=False),
             "bitrate_kbps": safe_int(src.get("bitrate_kbps", 2500), 2500, 64, warn=False),
+            "audio_enabled": bool(src.get("audio_enabled", False)),
         }
 
     def set_share_settings(self, settings: dict[str, Any]) -> dict[str, Any]:

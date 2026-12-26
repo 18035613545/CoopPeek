@@ -335,6 +335,7 @@ class HostRuntime:
         *,
         accounts: AccountStore | None = None,
         capture_factory: Callable[[str, int, MonitorRect | None], Any] | None = None,
+        audio_capture_factory: Callable[[], Any] | None = None,
         cert_dir: str | None = None,
     ) -> None:
         self.cfg = cfg
@@ -343,11 +344,13 @@ class HostRuntime:
         self._sharers_by_id: dict[str, tuple[socket.socket, ClientInfo]] = {}
         self.clients_lock = threading.Lock()
         self.capture_factory = capture_factory
+        self.audio_capture_factory = audio_capture_factory
 
         host = cfg_section(cfg, "host")
         net_cfg = cfg_section(host, "net")
         codec_cfg = cfg_section(host, "codec")
         capture_cfg = cfg_section(host, "capture")
+        audio_cfg = cfg_section(host, "audio")
 
         self.max_clients = safe_int(net_cfg.get("max_clients", 32), 32, 1, 4096)
         self.msg_timeout = safe_float(net_cfg.get("msg_timeout_s", 15.0), 15.0, 1.0, 600.0)
@@ -383,6 +386,13 @@ class HostRuntime:
         self.up_max_fps = safe_int(net_cfg.get("upstream_max_fps", 0), 0, 0) or max(
             8, 2 * safe_int(host.get("fps", 30), 30, 1, 240)
         )
+        self.up_audio_max_kbps = 160.0
+        self.up_audio_max_pps = 75.0
+        self.audio_enabled = bool(audio_cfg.get("enabled", False))
+        self.audio_bitrate_bps = safe_int(audio_cfg.get("bitrate_kbps", 64), 64, 16, 128) * 1000
+        self.audio_enabled_evt = threading.Event()
+        if self.audio_enabled:
+            self.audio_enabled_evt.set()
 
         self.slot: dict[str, Any] = {
             "raw": None,
@@ -767,6 +777,25 @@ class HostRuntime:
             with self._roster_lock:
                 self._roster_sending = False
             raise
+
+    def set_audio_enabled(self, enabled: bool, *, persist: bool = True) -> bool:
+        """在线切换共享端系统音频采集开关并按需持久化。"""
+        want = bool(enabled)
+        self.audio_enabled = want
+        if want:
+            self.audio_enabled_evt.set()
+        else:
+            self.audio_enabled_evt.clear()
+        host = cfg_section(self.cfg, "host")
+        if self.cfg.get("host") is not host:
+            self.cfg["host"] = host
+        audio_cfg = cfg_section(host, "audio")
+        if host.get("audio") is not audio_cfg:
+            host["audio"] = audio_cfg
+        audio_cfg["enabled"] = want
+        if not persist:
+            return True
+        return save_config(self.cfg, "host")
 
     def update_capture(
         self,
