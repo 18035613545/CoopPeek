@@ -202,6 +202,7 @@ class ViewerApp(QObject):
         self.panel.sig_next_source.connect(lambda: self._step_source(1))
         self.panel.sig_request_member_share.connect(self._on_request_member_share)
         self.panel.sig_toggle_share.connect(self._on_toggle_share)
+        self.panel.sig_switch_share_source.connect(self._on_switch_share_source)
         self.panel.sig_width_changed.connect(self._on_width_changed)
         self.panel.sig_alpha_changed.connect(self._on_alpha_changed)
         self.panel.sig_preset_clicked.connect(self._on_preset_clicked)
@@ -678,9 +679,20 @@ class ViewerApp(QObject):
             return
         pending_target = self._share_controller.pending_target(active)
         if pending_target is not None:
-            self.panel.set_share_state(pending_target, pending=True)
+            self.panel.set_share_state(
+                pending_target,
+                pending=True,
+                switching=self._share_controller.pending_switching(active),
+            )
         else:
-            self.panel.set_share_state(active.snapshot().sharing, pending=False)
+            snap = active.snapshot()
+            self.panel.set_share_state(
+                snap.sharing,
+                pending=False,
+                source_label=snap.share_source_label,
+                quality_label=snap.share_quality_label,
+                demand_active=snap.share_demand_active,
+            )
 
     def _open_share_picker(self, *, title_suffix: str = "") -> ShareSelection | None:
         """弹出统一共享源选择器；用户取消时返回 None，绝不提前上传任何画面。"""
@@ -714,6 +726,20 @@ class ViewerApp(QObject):
         if self.controller.active_channel is ch:
             self.panel.set_share_state(enabled, pending=True)
 
+    def _dispatch_switch_share(
+        self,
+        ch: Channel,
+        *,
+        share_config: dict[str, Any] | None = None,
+    ) -> None:
+        req_id = self._share_controller.request_switch_share(ch, share_config)
+        if req_id is None:
+            return
+        with self._io_lock:
+            self._in_flight_actions.add("share_toggle")
+        if self.controller.active_channel is ch:
+            self.panel.set_share_state(True, pending=True, switching=True)
+
     def _on_share_result(
         self,
         ch_obj: object,
@@ -721,7 +747,9 @@ class ViewerApp(QObject):
         ok: bool,
         msg: str,
     ) -> None:
-        is_current, enabled, requester = self._share_controller.consume_result(ch_obj, req_id)
+        is_current, enabled, requester, switching = self._share_controller.consume_result_detail(
+            ch_obj, req_id
+        )
         if not self._share_controller.has_in_flight():
             with self._io_lock:
                 self._in_flight_actions.discard("share_toggle")
@@ -735,7 +763,7 @@ class ViewerApp(QObject):
             self._invite_manager.dismiss_channel(ch_obj)
 
         active = self.controller.active_channel
-        if active is not ch_obj:
+        if active is None or active is not ch_obj:
             # 目标频道不是当前活跃频道：绝不改动当前频道的共享按钮，仅同步活跃频道快照
             self._sync_active_share_state()
             if requester:
@@ -751,9 +779,21 @@ class ViewerApp(QObject):
                     self.panel.set_status(msg or "屏幕共享操作失败", error=True)
             return
 
+        snap = active.snapshot()
         if ok:
-            self.panel.set_share_state(enabled, pending=False)
-            if requester:
+            self.panel.set_share_state(
+                enabled,
+                pending=False,
+                source_label=snap.share_source_label if enabled else "",
+                quality_label=snap.share_quality_label if enabled else "",
+                demand_active=snap.share_demand_active if enabled else True,
+            )
+            if switching:
+                if snap.share_source_label:
+                    self.panel.set_status("已切换共享源：%s" % snap.share_source_label)
+                else:
+                    self.panel.set_status(msg or "已切换共享源")
+            elif requester:
                 self.panel.set_status("已应 %s 邀请开启屏幕共享" % requester)
             else:
                 self.panel.set_status("已开启本机屏幕共享" if enabled else "已停止本机屏幕共享")
@@ -762,7 +802,13 @@ class ViewerApp(QObject):
                 getattr(ch_obj, "share_enabled", False) is True
                 and getattr(ch_obj, "share_alive", False) is True
             )
-            self.panel.set_share_state(actual, pending=False)
+            self.panel.set_share_state(
+                actual,
+                pending=False,
+                source_label=snap.share_source_label if actual else "",
+                quality_label=snap.share_quality_label if actual else "",
+                demand_active=snap.share_demand_active if actual else True,
+            )
             self.panel.set_status(msg or "屏幕共享操作失败", error=True)
 
     def _on_member_share_result(self, ch_obj: object, ok: bool, err_msg: str) -> None:
@@ -1190,6 +1236,22 @@ class ViewerApp(QObject):
             return
         cfg_dict = self.controller.set_share_settings(selection.to_config_dict())
         self._dispatch_set_share(active, True, share_config=cfg_dict)
+
+    def _on_switch_share_source(self) -> None:
+        active = self.controller.active_channel
+        if active is None:
+            return
+        if not (active.share_enabled and active.share_alive):
+            self._sync_active_share_state()
+            return
+        if self._share_controller.is_in_flight(active):
+            return
+        selection = self._open_share_picker(title_suffix=active.name)
+        if selection is None:
+            return
+        self._last_share_window_status = ""
+        cfg_dict = self.controller.set_share_settings(selection.to_config_dict())
+        self._dispatch_switch_share(active, share_config=cfg_dict)
 
     def _on_width_changed(self, width: int) -> None:
         screen = QGuiApplication.primaryScreen()
