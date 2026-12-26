@@ -62,6 +62,9 @@ class ClientInfo:
         self._ctrl_queue: deque[bytes] = deque()
         self._ctrl_queue_max = max(1, int(ctrl_queue_max))
         self._ctrl_overflow = False
+        self._pending_kick: bytes | None = None
+        self._kick_done = threading.Event()
+        self._kick_done.set()
         self._pending_room_state: bytes | dict[str, Any] | None = None
         self._pending_keyframe = False
         self.sender_active = False
@@ -359,6 +362,27 @@ class ClientInfo:
                 return None
             return self._ctrl_queue.popleft()
 
+    def enqueue_kick(self, raw: bytes) -> bool:
+        """若发送线程活跃则投递最高优先级踢出帧并唤醒写出；未启动发送线程时返回 False。"""
+        with self._send_cond:
+            if not self.sender_active or self._stop.is_set():
+                return False
+            self._pending_kick = raw
+            self._kick_done.clear()
+            self._send_cond.notify_all()
+            return True
+
+    def consume_kick(self) -> bytes | None:
+        """原子取出待发踢出控制帧。"""
+        with self._lock:
+            raw = self._pending_kick
+            self._pending_kick = None
+            return raw
+
+    def wait_kick_flushed(self, timeout: float = 0.5) -> bool:
+        """等待发送线程完成踢出帧写出（或退出），不持锁且有界超时。"""
+        return self._kick_done.wait(timeout=max(0.0, float(timeout)))
+
     def has_ctrl_overflow(self) -> bool:
         """检查控制队列是否已发生溢出。"""
         with self._lock:
@@ -366,7 +390,8 @@ class ClientInfo:
 
     def _has_pending_work_locked(self) -> bool:
         return (
-            self._ctrl_overflow
+            self._pending_kick is not None
+            or self._ctrl_overflow
             or bool(self._ctrl_queue)
             or self._pending_room_state is not None
             or self._pending_keyframe
@@ -444,6 +469,8 @@ class ClientInfo:
                 self._sender_tid = None
             self.sender_active = False
             self._ctrl_queue.clear()
+            self._pending_kick = None
+            self._kick_done.set()
             self._send_cond.notify_all()
 
     def signal_stop_sender(self) -> None:
@@ -489,6 +516,15 @@ def client_sender_loop(
                 continue
             if info.send_stop.is_set() or runtime.stop_event.is_set():
                 break
+            kick_raw = info.consume_kick()
+            if kick_raw is not None:
+                try:
+                    sock.sendall(kick_raw)
+                except OSError as exc:
+                    get_logger().debug("异步发送踢出控制消息失败: %s", exc)
+                finally:
+                    info._kick_done.set()
+                return
             if info.has_ctrl_overflow():
                 runtime.drop_client(sock, "控制消息写入失败")
                 return

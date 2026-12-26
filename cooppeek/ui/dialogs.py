@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 from cooppeek.core.constants import APP_NAME, APP_VERSION, PROTOCOL_VERSION
+from cooppeek.core.logging import get_logger
 from cooppeek.core.update import open_url
 from cooppeek.core.win32 import canonical_addr
 from cooppeek.protocol.auth import AccountStore
@@ -420,9 +421,16 @@ class AccountsDialog(QDialog):
     sig_add_done = Signal(str, bool, str)
     sig_delete_done = Signal(str, bool, str)
 
-    def __init__(self, store: AccountStore, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        store: AccountStore,
+        parent: QWidget | None = None,
+        *,
+        on_account_deleted: Callable[[str], int | None] | None = None,
+    ) -> None:
         super().__init__(parent)
         self._store = store
+        self._on_account_deleted = on_account_deleted
         self._closed = False
         self._busy = False
         self._worker_shutdown = False
@@ -571,7 +579,8 @@ class AccountsDialog(QDialog):
         reply = QMessageBox.question(
             self,
             "确认删除账号",
-            "确定要永久删除已授权账号「%s」吗？删除后该账号将无法继续连接。" % user,
+            "确定要永久删除已授权账号「%s」吗？删除后将立即断开该账号的在线连接，且无法继续登录。"
+            % user,
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -584,6 +593,13 @@ class AccountsDialog(QDialog):
             msg = ""
             try:
                 ok, msg = self._store.remove(user)
+                if ok and self._on_account_deleted is not None:
+                    try:
+                        dropped = self._on_account_deleted(user)
+                        if isinstance(dropped, int) and dropped > 0:
+                            msg = "%s（已断开 %d 个在线连接）" % (msg, dropped)
+                    except Exception as exc:
+                        get_logger().warning("删除账号「%s」后断开在线会话失败: %s", user, exc)
             except Exception as exc:
                 ok = False
                 msg = str(exc)

@@ -35,6 +35,7 @@ from cooppeek.ui.widgets import (
     EmptyStateCard,
     HotkeyConflictBanner,
     IconButton,
+    KickBanner,
     MemberRow,
     PillBadge,
     SectionCard,
@@ -87,6 +88,7 @@ class ViewerPanelWindow(QWidget):
     sig_copy_diag = Signal()
     sig_open_update = Signal()
     sig_retry_auth = Signal()
+    sig_reconnect_channel = Signal()
     sig_switch_account = Signal()
     sig_hidden_to_tray = Signal()
     sig_closing = Signal()
@@ -363,6 +365,11 @@ class ViewerPanelWindow(QWidget):
         self.auth_banner.retry_clicked.connect(self.sig_retry_auth.emit)
         self.auth_banner.switch_account_clicked.connect(self.sig_switch_account.emit)
         st_lay.addWidget(self.auth_banner)
+
+        self.kick_banner = KickBanner(stage_page)
+        self.kick_banner.reconnect_clicked.connect(self.sig_reconnect_channel.emit)
+        self.kick_banner.switch_account_clicked.connect(self.sig_switch_account.emit)
+        st_lay.addWidget(self.kick_banner)
 
         content_scroll = QScrollArea(stage_page)
         content_scroll.setWidgetResizable(True)
@@ -907,6 +914,7 @@ class ViewerPanelWindow(QWidget):
                 self._share_btn,
                 self._switch_account_btn,
                 self.auth_banner,
+                self.kick_banner,
                 self._stage_page,
             ]
             had_losing_focus = any(self._is_focus_within(w) for w in losing)
@@ -929,6 +937,7 @@ class ViewerPanelWindow(QWidget):
             self._room_title.setText("未加入房间")
             self._last_announced_status_key = None
             self.auth_banner.hide_banner()
+            self.kick_banner.hide_banner()
             if not self._switch_account_btn.isHidden():
                 self._switch_account_btn.setVisible(False)
             self._clear_sidebar_rows()
@@ -1024,18 +1033,45 @@ class ViewerPanelWindow(QWidget):
             "receiving": "online",
             "connecting": "busy",
             "auth": "error",
+            "kicked": "error",
             "disconnected": "offline",
         }
+        is_kicked = cur.kicked or cur.status == "kicked"
         st_txt = channel_status_label(cur.status)
         st_tone = tone_map.get(cur.status, "neutral")
-        if cur.auth_msg:
+        if is_kicked:
+            st_txt = "账号已撤销" if cur.kick_code == "account_revoked" else "已被移出"
+            st_tone = "error"
+        elif cur.auth_msg:
             st_txt = cur.auth_msg
             st_tone = "error"
         self._badge_status.setText(st_txt)
         self._badge_status.set_tone(st_tone)
 
-        needs_auth = cur.auth_pending or cur.status == "auth" or bool(cur.auth_msg)
-        if needs_auth:
+        needs_auth = (not is_kicked) and (
+            cur.auth_pending or cur.status == "auth" or bool(cur.auth_msg)
+        )
+        if is_kicked:
+            if not self.auth_banner.isHidden():
+                self._relocate_focus_if_within(
+                    self.auth_banner,
+                    [self.kick_banner.reconnect_btn, *self._sidebar_fallback_candidates()],
+                )
+            self.auth_banner.hide_banner()
+            self.kick_banner.show_kicked(cur.name, cur.kick_reason, code=cur.kick_code)
+            if not self._switch_account_btn.isHidden():
+                self._relocate_focus_if_within(
+                    self._switch_account_btn,
+                    [self.kick_banner.reconnect_btn, *self._sidebar_fallback_candidates()],
+                )
+                self._switch_account_btn.setVisible(False)
+        elif needs_auth:
+            if not self.kick_banner.isHidden():
+                self._relocate_focus_if_within(
+                    self.kick_banner,
+                    [self.auth_banner.retry_btn, *self._sidebar_fallback_candidates()],
+                )
+            self.kick_banner.hide_banner()
             banner_msg = cur.auth_error or cur.auth_msg or "该频道需要登录后观看"
             self.auth_banner.show_auth(cur.name, banner_msg)
             if not self._switch_account_btn.isHidden():
@@ -1045,6 +1081,12 @@ class ViewerPanelWindow(QWidget):
                 )
                 self._switch_account_btn.setVisible(False)
         else:
+            if not self.kick_banner.isHidden():
+                self._relocate_focus_if_within(
+                    self.kick_banner,
+                    self._sidebar_fallback_candidates(),
+                )
+            self.kick_banner.hide_banner()
             if not self.auth_banner.isHidden():
                 self._relocate_focus_if_within(
                     self.auth_banner,
