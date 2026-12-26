@@ -712,6 +712,163 @@ class TestPackagingContracts(unittest.TestCase):
         self.assertIn("Remove-ImportedCodeSigningCert", text)
         self.assertIn("} finally {", text)
 
+    @staticmethod
+    def _normalize_pkg_name(name: str) -> str:
+        """按 PEP 503 归一化包名（小写并折叠 [-_.] 为单连字符）。"""
+        return re.sub(r"[-_.]+", "-", name).lower()
+
+    @classmethod
+    def _parse_hashed_lockfile(cls, text: str) -> dict[str, tuple[str, list[str]]]:
+        """解析带 SHA-256 哈希的 pip 锁文件；发现未钉死或缺失哈希的条目立即抛出 ValueError。"""
+        logical_lines: list[tuple[int, str]] = []
+        buf = ""
+        start_lineno = 0
+        for lineno, raw_line in enumerate(text.splitlines(), 1):
+            stripped = raw_line.strip()
+            if not buf:
+                if not stripped or stripped.startswith("#"):
+                    continue
+                start_lineno = lineno
+            if stripped.endswith("\\"):
+                buf += stripped[:-1].rstrip() + " "
+                continue
+            buf += stripped
+            logical_lines.append((start_lineno, buf.strip()))
+            buf = ""
+        if buf.strip():
+            logical_lines.append((start_lineno, buf.strip()))
+
+        pin_re = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)==([A-Za-z0-9][A-Za-z0-9.+!_-]*)$")
+        hash_re = re.compile(r"^--hash=sha256:([0-9a-f]{64})$")
+        parsed: dict[str, tuple[str, list[str]]] = {}
+
+        for lineno, entry in logical_lines:
+            # 去掉行尾注释（如 uv 输出的 # via ...）
+            code_part = entry.split("#", 1)[0].strip()
+            if not code_part:
+                continue
+            tokens = code_part.split()
+            spec = tokens[0]
+            pin_match = pin_re.match(spec)
+            if not pin_match:
+                raise ValueError("第 %d 行未使用精确 == 锁定: %r" % (lineno, spec))
+
+            pkg_name = cls._normalize_pkg_name(pin_match.group(1))
+            version = pin_match.group(2)
+            if pkg_name in parsed:
+                raise ValueError("第 %d 行重复锁定依赖: %s" % (lineno, pkg_name))
+
+            hashes: list[str] = []
+            for token in tokens[1:]:
+                hash_match = hash_re.match(token)
+                if not hash_match:
+                    raise ValueError("第 %d 行包含非法哈希参数: %r" % (lineno, token))
+                hashes.append(hash_match.group(1))
+
+            if not hashes:
+                raise ValueError("第 %d 行依赖 %s==%s 缺少 --hash=sha256" % (lineno, pkg_name, version))
+
+            parsed[pkg_name] = (version, hashes)
+
+        return parsed
+
+    def test_release_lockfile_pins_hashes_and_excludes_vendored_packages(self) -> None:
+        lock_path = ROOT / "requirements.lock"
+        self.assertTrue(lock_path.is_file(), "缺少发布锁文件 requirements.lock")
+        raw = lock_path.read_bytes()
+        self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), "requirements.lock 不得带 UTF-8 BOM")
+        lock_text = raw.decode("utf-8")
+
+        locked = self._parse_hashed_lockfile(lock_text)
+        self.assertGreaterEqual(len(locked), 8, "requirements.lock 至少应包含全部 8 个直接运行依赖")
+
+        # 校验 requirements.txt 保留全部 8 个直接依赖的上下界约束，且不含 dxcam/comtypes
+        req_text = (ROOT / "requirements.txt").read_text(encoding="utf-8")
+        range_re = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)\s*>=[^,\s]+,\s*<[^,\s]+$")
+        direct_pkgs: set[str] = set()
+        for line in req_text.splitlines():
+            code = line.split("#", 1)[0].strip()
+            if not code:
+                continue
+            match = range_re.match(code)
+            self.assertIsNotNone(
+                match,
+                "requirements.txt 依赖必须保留上下界 (>=...,<...): %r" % code,
+            )
+            assert match is not None
+            direct_pkgs.add(self._normalize_pkg_name(match.group(1)))
+
+        expected_direct = {
+            "mss",
+            "pyside6",
+            "opencv-python-headless",
+            "numpy",
+            "pillow",
+            "pywin32",
+            "av",
+            "cryptography",
+        }
+        self.assertEqual(direct_pkgs, expected_direct)
+
+        for pkg in expected_direct:
+            self.assertIn(pkg, locked, "requirements.lock 缺少直接运行依赖: %s" % pkg)
+
+        for vendored in ("dxcam", "comtypes"):
+            self.assertNotIn(vendored, direct_pkgs, "requirements.txt 不得包含 vendored 依赖: %s" % vendored)
+            self.assertNotIn(vendored, locked, "requirements.lock 不得包含 vendored 依赖: %s" % vendored)
+
+        # 负向校验：解析器必须拒绝未锁定版本、范围约束与缺失哈希的条目
+        with self.assertRaises(ValueError):
+            self._parse_hashed_lockfile("mss>=9.0.1,<11 --hash=sha256:" + "a" * 64)
+        with self.assertRaises(ValueError):
+            self._parse_hashed_lockfile("mss==10.2.0")
+        with self.assertRaises(ValueError):
+            self._parse_hashed_lockfile("mss==10.2.0 --hash=sha256:not-a-valid-hex")
+
+    def test_release_workflow_uses_hashed_lockfile_and_pyinstaller_matches_build_bat(self) -> None:
+        release_wf = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        self.assertRegex(
+            release_wf,
+            r"(?m)^\s+cache-dependency-path:\s*requirements\.lock\s*$",
+        )
+        self.assertRegex(
+            release_wf,
+            r"(?m)^\s+run:\s*pip install --require-hashes --no-deps -r requirements\.lock\s*$",
+        )
+        self.assertNotRegex(
+            release_wf,
+            r"(?m)^\s+run:\s*pip install\s+-r\s+requirements\.txt\s*$",
+        )
+
+        # release.yml 与 build_exe.bat 必须锁定完全相同的 PyInstaller 版本
+        wf_pyinstaller = re.findall(r"\bpyinstaller==([0-9]+(?:\.[0-9]+)*)\b", release_wf)
+        self.assertEqual(
+            len(wf_pyinstaller),
+            1,
+            "release.yml 应精确声明一处 pyinstaller==<ver>: %r" % wf_pyinstaller,
+        )
+
+        bat_raw = (ROOT / "build_exe.bat").read_bytes()
+        self.assertFalse(bat_raw.startswith(b"\xef\xbb\xbf"), "build_exe.bat 不得带 UTF-8 BOM")
+        bat_text = bat_raw.decode("cp936")
+        self.assertRegex(bat_text.splitlines()[1], r"(?i)^\s*chcp\s+936\b")
+
+        bat_pyinstaller = re.findall(
+            r"(?m)^\s*python\s+-m\s+pip\s+install\b[^\r\n]*\bpyinstaller==([0-9]+(?:\.[0-9]+)*)\b",
+            bat_text,
+        )
+        self.assertEqual(
+            bat_pyinstaller,
+            wf_pyinstaller,
+            "build_exe.bat 的 pyinstaller 版本 (%r) 与 release.yml (%r) 不一致"
+            % (bat_pyinstaller, wf_pyinstaller),
+        )
+        self.assertNotRegex(
+            bat_text,
+            r"(?m)^\s*python\s+-m\s+pip\s+install\b[^\r\n]*\bpyinstaller(?:\s|$)",
+            "build_exe.bat 不得存在未锁定版本的 pyinstaller 安装命令",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
