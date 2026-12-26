@@ -22,6 +22,7 @@ REPO = "18035613545/CoopPeek"
 RELEASES_LIST_URL = "https://api.github.com/repos/%s/releases?per_page=10" % REPO
 RELEASES_URL = "https://github.com/%s/releases" % REPO
 FAQ_URL = "https://github.com/%s/blob/main/docs/faq.md" % REPO
+PANEL_URL = "https://console.natfrp.com/"
 CACHE_NAME = "update_check.json"
 CACHE_TTL_S = 24 * 3600.0
 HTTP_TIMEOUT_S = 5.0
