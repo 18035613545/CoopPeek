@@ -491,14 +491,7 @@ class CaptureSource:
             time.sleep(self._sleep_on_error)
             return self.working()
         try:
-            if norm_hwnd is not None:
-                self.cap.set_params(backend, self._monitor, region, window_hwnd=norm_hwnd)
-            else:
-                try:
-                    self.cap.set_params(backend, self._monitor, region, window_hwnd=None)
-                except TypeError:
-                    # 兼容单测中仅接收 3 个参数的自定义采集替身
-                    self.cap.set_params(backend, self._monitor, region)
+            self.cap.set_params(backend, self._monitor, region, window_hwnd=norm_hwnd)
             return True
         except Exception as exc:
             self._errors += 1

@@ -1839,7 +1839,13 @@ class _CountingCaptureSource:
     def working(self) -> bool:
         return True
 
-    def set_params(self, _backend: str, _monitor: int, _region: object) -> bool:
+    def set_params(
+        self,
+        _backend: str,
+        _monitor: int,
+        _region: object,
+        window_hwnd: int | None = None,
+    ) -> bool:
         return True
 
     def grab(self) -> np.ndarray:
