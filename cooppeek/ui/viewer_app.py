@@ -685,11 +685,13 @@ class ViewerApp(QObject):
                 self._last_share_window_status = ""
                 self.panel.set_share_state(False, pending=False)
                 if "窗口已关闭" in err_obj or "窗口句柄无效" in err_obj:
+                    self.panel.set_share_warning(err_obj, severity="error")
                     self.panel.set_status(
                         "本机屏幕共享已停止：%s（可点击「共享我的屏幕」重新选择源）" % err_obj,
                         error=True,
                     )
                 else:
+                    self.panel.set_share_warning("")
                     self.panel.set_status("本机屏幕共享已停止：%s" % err_obj, error=True)
             else:
                 ch_name = str(getattr(ch_obj, "name", "") or "后台频道")
@@ -700,9 +702,17 @@ class ViewerApp(QObject):
             prev_status = self._last_share_window_status
             self._last_share_window_status = active_status
             if active_status:
+                self.panel.set_share_warning(active_status, severity="warn")
                 self.panel.set_status(active_status)
-            elif prev_status and active is not None and active.share_enabled and active.share_alive:
-                self.panel.set_status("共享窗口已恢复，画面继续上传")
+            else:
+                self.panel.set_share_warning("")
+                if (
+                    prev_status
+                    and active is not None
+                    and active.share_enabled
+                    and active.share_alive
+                ):
+                    self.panel.set_status("共享窗口已恢复，画面继续上传")
 
     def _enqueue_source_request(
         self,
@@ -920,6 +930,8 @@ class ViewerApp(QObject):
 
         snap = active.snapshot()
         if ok:
+            self._last_share_window_status = ""
+            self.panel.set_share_warning("")
             self.panel.set_share_state(
                 enabled,
                 pending=False,
@@ -1300,6 +1312,8 @@ class ViewerApp(QObject):
     def _on_select_channel(self, index: int) -> None:
         ch = self.controller.switch_channel(index)
         self._last_drawn_serial = (-1, -1)
+        self._last_share_window_status = ""
+        self.panel.set_share_warning("")
         self._sync_active_share_state()
         self._refresh_all_views()
         if ch is not None:
@@ -1405,6 +1419,7 @@ class ViewerApp(QObject):
             return
         if not enabled:
             self._last_share_window_status = ""
+            self.panel.set_share_warning("")
             self._dispatch_set_share(active, False)
             return
         if self._share_controller.is_in_flight(active):
@@ -1414,6 +1429,8 @@ class ViewerApp(QObject):
             self._sync_active_share_state()
             self.panel.set_status("已取消屏幕共享")
             return
+        self._last_share_window_status = ""
+        self.panel.set_share_warning("")
         cfg_dict = self.controller.set_share_settings(selection.to_config_dict())
         self._dispatch_set_share(active, True, share_config=cfg_dict)
 
@@ -1430,6 +1447,7 @@ class ViewerApp(QObject):
         if selection is None:
             return
         self._last_share_window_status = ""
+        self.panel.set_share_warning("")
         cfg_dict = self.controller.set_share_settings(selection.to_config_dict())
         self._dispatch_switch_share(active, share_config=cfg_dict)
 
@@ -1778,11 +1796,15 @@ class ViewerApp(QObject):
         if action == "prev_channel":
             self.controller.step_channel(-1)
             self._last_drawn_serial = (-1, -1)
+            self._last_share_window_status = ""
+            self.panel.set_share_warning("")
             self._sync_active_share_state()
             self._refresh_all_views()
         elif action == "next_channel":
             self.controller.step_channel(1)
             self._last_drawn_serial = (-1, -1)
+            self._last_share_window_status = ""
+            self.panel.set_share_warning("")
             self._sync_active_share_state()
             self._refresh_all_views()
         elif action == "prev_source":

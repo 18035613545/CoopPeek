@@ -678,6 +678,7 @@ class ViewerController:
             "monitor": safe_int(src.get("monitor", 1), 1, 0, warn=False),
             "window_hwnd": safe_int(src.get("window_hwnd", 0), 0, 0, warn=False),
             "window_title": str(src.get("window_title", "") or ""),
+            "process_name": str(src.get("process_name", "") or "").strip(),
             "backend": backend,
             "fps": safe_int(src.get("fps", 30), 30, 1, 240, warn=False),
             "target_width": safe_int(src.get("target_width", 1280) or 0, 1280, 0, warn=False),

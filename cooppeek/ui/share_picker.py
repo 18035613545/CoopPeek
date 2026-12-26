@@ -3,13 +3,14 @@
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 
 import numpy as np
-from PySide6.QtCore import QSize, Qt
-from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPixmap
+from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtGui import QCloseEvent, QColor, QIcon, QImage, QLinearGradient, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -71,6 +72,7 @@ class ShareSelection:
             "monitor": int(self.monitor),
             "window_hwnd": int(self.window_hwnd) if self.window_hwnd else 0,
             "window_title": self.window_title,
+            "process_name": self.process_name,
             "backend": self.backend,
             "fps": int(self.fps),
             "target_width": int(self.target_width),
@@ -138,6 +140,29 @@ def bgr_to_qpixmap(
     return canvas
 
 
+def _make_loading_pixmap(
+    *,
+    width: int = _THUMB_W,
+    height: int = _THUMB_H,
+    label: str = "加载预览…",
+) -> QPixmap:
+    """绘制暗色加载占位骨架缩略图（必须在 Qt 主线程调用）。"""
+    canvas = QPixmap(width, height)
+    canvas.fill(QColor(T.BG_DEEP))
+    painter = QPainter(canvas)
+    grad = QLinearGradient(0.0, 0.0, float(width), 0.0)
+    grad.setColorAt(0.0, QColor(T.BG_SIDEBAR))
+    grad.setColorAt(0.5, QColor(T.BG_RAISED))
+    grad.setColorAt(1.0, QColor(T.BG_SIDEBAR))
+    painter.fillRect(1, 1, max(0, width - 2), max(0, height - 2), grad)
+    painter.setPen(QColor(T.BORDER_SUBTLE))
+    painter.drawRect(0, 0, width - 1, height - 1)
+    painter.setPen(QColor(T.FG_TERTIARY))
+    painter.drawText(canvas.rect(), Qt.AlignmentFlag.AlignCenter, label)
+    painter.end()
+    return canvas
+
+
 def _truncate_text(text: str, max_chars: int = 24) -> str:
     cleaned = text.strip()
     if len(cleaned) <= max_chars:
@@ -146,7 +171,11 @@ def _truncate_text(text: str, max_chars: int = 24) -> str:
 
 
 class SharePickerDialog(QDialog):
-    """统一预共享选择器：支持选择单个应用窗口或整个屏幕，并预设清晰度与帧率。"""
+    """统一预共享选择器：后台异步枚举与缩略图采集、选项卡保活、画质预设与窗口提示。"""
+
+    _sig_sources_ready = Signal(int, object, object, str, str)
+    _sig_thumb_ready = Signal(int, str, int, object)
+    _sig_refresh_done = Signal(int)
 
     def __init__(
         self,
@@ -186,7 +215,20 @@ class SharePickerDialog(QDialog):
 
         self._windows: list[WindowInfo] = []
         self._monitors: list[MonitorRect] = []
+        self._win_items_by_hwnd: dict[int, QListWidgetItem] = {}
+        self._scr_items_by_idx: dict[int, QListWidgetItem] = {}
+        self._refresh_gen: int = 0
+        self._cancel_event: threading.Event | None = None
+        self._refresh_loading: bool = False
+        self._closed: bool = False
+        self._initial_tab_applied: bool = False
+        self._user_switched_tab: bool = False
+        self._programmatic_tab_change: bool = False
         self.result_selection: ShareSelection | None = None
+
+        self._sig_sources_ready.connect(self._on_sources_ready, Qt.ConnectionType.QueuedConnection)
+        self._sig_thumb_ready.connect(self._on_thumb_ready, Qt.ConnectionType.QueuedConnection)
+        self._sig_refresh_done.connect(self._on_refresh_done, Qt.ConnectionType.QueuedConnection)
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(20, 18, 20, 18)
@@ -220,13 +262,34 @@ class SharePickerDialog(QDialog):
 
         # 选项卡：应用窗口 / 整个屏幕
         self._tabs = QTabWidget(self)
-        self._tabs.currentChanged.connect(self._on_selection_changed)
 
         win_tab = QWidget(self)
         win_tab.setProperty("role", "tab-body")
         win_lay = QVBoxLayout(win_tab)
         win_lay.setContentsMargins(12, 12, 12, 12)
         win_lay.setSpacing(8)
+
+        # 最小化窗口与遮挡提示条
+        notice_bar = QFrame(win_tab)
+        notice_bar.setProperty("role", "info-bar")
+        notice_bar.setStyleSheet(
+            f'QFrame[role="info-bar"] {{ background-color: {T.BG_SIDEBAR}; '
+            f"border: 1px solid {T.BORDER_SUBTLE}; border-radius: {T.RADIUS_SM}px; }}"
+        )
+        notice_lay = QHBoxLayout(notice_bar)
+        notice_lay.setContentsMargins(10, 7, 10, 7)
+        notice_lay.setSpacing(6)
+        notice_icon = plain_label("ⓘ", notice_bar, role="muted")
+        notice_lay.addWidget(notice_icon, 0, Qt.AlignmentFlag.AlignTop)
+        self._win_notice_lbl = plain_label(
+            "最小化的窗口需先还原才会显示；重叠在目标窗口上方的其他窗口也会被采集",
+            notice_bar,
+            role="muted",
+            word_wrap=True,
+        )
+        notice_lay.addWidget(self._win_notice_lbl, 1)
+        win_lay.addWidget(notice_bar)
+
         self._win_list = self._make_card_list(win_tab)
         self._win_list.currentRowChanged.connect(self._on_selection_changed)
         self._win_list.itemDoubleClicked.connect(lambda _item: self._on_confirm())
@@ -240,7 +303,7 @@ class SharePickerDialog(QDialog):
         )
         win_lay.addWidget(self._win_list, 1)
         self._win_empty_lbl = plain_label(
-            "未检测到可采集的应用窗口，请先打开目标游戏或点击右上角「刷新列表」，也可切换到「整个屏幕」。",
+            "未检测到可采集的应用窗口。若目标窗口已最小化，请先还原后再点击「刷新列表」，也可切换到「整个屏幕」。",
             win_tab,
             role="muted",
             word_wrap=True,
@@ -266,7 +329,19 @@ class SharePickerDialog(QDialog):
             )
         )
         scr_lay.addWidget(self._scr_list, 1)
+        self._scr_empty_lbl = plain_label(
+            "未检测到可用显示器，请点击右上角「刷新列表」或错误提示中的「重试」重新扫描。",
+            scr_tab,
+            role="muted",
+            word_wrap=True,
+        )
+        self._scr_empty_lbl.setVisible(False)
+        scr_lay.addWidget(self._scr_empty_lbl)
         self._tabs.addTab(scr_tab, "整个屏幕")
+
+        pref_type = str(self._initial.get("source_type", "window") or "window").lower()
+        self._set_tab_programmatically(1 if pref_type == "monitor" else 0)
+        self._tabs.currentChanged.connect(self._on_tab_changed)
         lay.addWidget(self._tabs, 1)
 
         # 画质与帧率预设栏
@@ -337,7 +412,7 @@ class SharePickerDialog(QDialog):
         lw.setIconSize(QSize(_THUMB_W, _THUMB_H))
         lw.setGridSize(QSize(_THUMB_W + 28, _THUMB_H + 62))
         lw.setUniformItemSizes(False)
-        lw.setMinimumHeight(230)
+        lw.setMinimumHeight(180)
         return lw
 
     def _apply_initial_quality(self) -> None:
@@ -355,39 +430,226 @@ class SharePickerDialog(QDialog):
         if fidx >= 0:
             self._fps_combo.setCurrentIndex(fidx)
 
+    def _set_tab_programmatically(self, idx: int) -> None:
+        self._programmatic_tab_change = True
+        try:
+            self._tabs.setCurrentIndex(idx)
+        finally:
+            self._programmatic_tab_change = False
+
+    def _on_tab_changed(self, _index: int) -> None:
+        if not self._programmatic_tab_change:
+            self._user_switched_tab = True
+        self._on_selection_changed()
+
+    def _set_refresh_loading(self, loading: bool) -> None:
+        self._refresh_loading = bool(loading)
+        if self._refresh_loading:
+            self._refresh_btn.setText("刷新中…")
+            self._refresh_btn.setProperty("loading", "true")
+            self._refresh_btn.setToolTip("正在后台扫描与加载预览，点击可重新扫描")
+        else:
+            self._refresh_btn.setText("刷新列表")
+            self._refresh_btn.setProperty("loading", "false")
+            self._refresh_btn.setToolTip("重新扫描当前打开的应用窗口与显示器")
+
+    @staticmethod
+    def _safe_emit(signal: Any, *args: Any) -> None:
+        try:
+            signal.emit(*args)
+        except RuntimeError:
+            pass
+
+    def _cancel_active_refresh(self) -> None:
+        self._refresh_gen += 1
+        prev = self._cancel_event
+        if prev is not None:
+            prev.set()
+        self._cancel_event = None
+
+    def done(self, r: int) -> None:
+        self._closed = True
+        self._cancel_active_refresh()
+        super().done(r)
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        self._closed = True
+        self._cancel_active_refresh()
+        super().closeEvent(event)
+
+    @staticmethod
+    def _ordered_monitor_indices(rects: list[MonitorRect]) -> list[int]:
+        if not rects:
+            return []
+        if len(rects) == 1:
+            return [0]
+        ordered = list(range(1, len(rects)))
+        ordered.append(0)
+        return ordered
+
     def refresh_sources(self) -> None:
-        """重新扫描当前可见应用窗口与显示器并刷新缩略图卡片。"""
+        """在后台线程重新扫描可见应用窗口与显示器，并异步增量回填缩略图。"""
+        if self._closed:
+            return
+        self._cancel_active_refresh()
+        gen = self._refresh_gen
+        cancel_evt = threading.Event()
+        self._cancel_event = cancel_evt
+
         self._err.clear_message()
-        try:
-            self._windows = list(self._windows_provider())
-        except Exception:
-            self._windows = []
-        try:
-            self._monitors = list(self._monitors_provider())
-        except Exception:
-            self._monitors = []
+        self._set_refresh_loading(True)
+        self._on_selection_changed()
+
+        active_tab = self._tabs.currentIndex()
+        win_provider = self._windows_provider
+        mon_provider = self._monitors_provider
+        win_thumb_provider = self._window_thumb_provider
+        mon_thumb_provider = self._monitor_thumb_provider
+
+        def _worker() -> None:
+            try:
+                if cancel_evt.is_set():
+                    return
+                win_err = ""
+                mon_err = ""
+                try:
+                    windows = list(win_provider())
+                except Exception as exc:
+                    windows = []
+                    win_err = str(exc).strip() or type(exc).__name__
+                if cancel_evt.is_set():
+                    return
+                try:
+                    monitors = list(mon_provider())
+                except Exception as exc:
+                    monitors = []
+                    mon_err = str(exc).strip() or type(exc).__name__
+                if cancel_evt.is_set():
+                    return
+
+                self._safe_emit(self._sig_sources_ready, gen, windows, monitors, win_err, mon_err)
+
+                def _capture_windows() -> None:
+                    for win in windows:
+                        if cancel_evt.is_set():
+                            return
+                        try:
+                            thumb = win_thumb_provider(win)
+                        except Exception:
+                            thumb = None
+                        if cancel_evt.is_set():
+                            return
+                        self._safe_emit(self._sig_thumb_ready, gen, "window", int(win.hwnd), thumb)
+
+                def _capture_monitors() -> None:
+                    for mon_idx in self._ordered_monitor_indices(monitors):
+                        if cancel_evt.is_set():
+                            return
+                        rect = monitors[mon_idx]
+                        try:
+                            thumb = mon_thumb_provider(rect)
+                        except Exception:
+                            thumb = None
+                        if cancel_evt.is_set():
+                            return
+                        self._safe_emit(self._sig_thumb_ready, gen, "monitor", int(mon_idx), thumb)
+
+                if active_tab == 1:
+                    _capture_monitors()
+                    _capture_windows()
+                else:
+                    _capture_windows()
+                    _capture_monitors()
+            finally:
+                self._safe_emit(self._sig_refresh_done, gen)
+
+        th = threading.Thread(target=_worker, name="share-picker-thumb-%d" % gen, daemon=True)
+        th.start()
+
+    def _on_sources_ready(
+        self,
+        gen: int,
+        windows_obj: object,
+        monitors_obj: object,
+        win_err: str,
+        mon_err: str,
+    ) -> None:
+        if self._closed or gen != self._refresh_gen:
+            return
+        self._windows = list(windows_obj) if isinstance(windows_obj, list) else []
+        self._monitors = list(monitors_obj) if isinstance(monitors_obj, list) else []
 
         self._populate_windows()
         self._populate_monitors()
 
-        # 按上次偏好或默认策略选中初始选项卡
-        pref_type = str(self._initial.get("source_type", "window") or "window").lower()
-        if pref_type == "monitor" or not self._windows:
-            self._tabs.setCurrentIndex(1)
+        # 仅首次打开按 initial_settings["source_type"] 选择初始选项卡；手动刷新保留当前选项卡
+        if not self._initial_tab_applied:
+            self._initial_tab_applied = True
+            if not self._user_switched_tab:
+                pref_type = str(self._initial.get("source_type", "window") or "window").lower()
+                if pref_type == "monitor" or (not self._windows and self._monitors):
+                    self._set_tab_programmatically(1)
+                else:
+                    self._set_tab_programmatically(0)
+
+        err_parts: list[str] = []
+        if win_err:
+            err_parts.append("扫描应用窗口失败：%s" % win_err)
+        if mon_err:
+            err_parts.append("扫描显示器失败：%s" % mon_err)
+        if err_parts:
+            self._err.show_error(
+                "；".join(err_parts),
+                focus_target=False,
+                action_text="重试",
+                on_action=self.refresh_sources,
+            )
         else:
-            self._tabs.setCurrentIndex(0)
+            self._err.clear_message()
+
         self._on_selection_changed()
 
+    def _on_thumb_ready(self, gen: int, kind: str, key: int, thumb_obj: object) -> None:
+        if self._closed or gen != self._refresh_gen:
+            return
+        thumb: FrameBGR | None = thumb_obj if isinstance(thumb_obj, np.ndarray) else None
+        if kind == "window":
+            item = self._win_items_by_hwnd.get(key)
+            if item is None:
+                return
+            win = item.data(Qt.ItemDataRole.UserRole)
+            placeholder = (
+                win.process_name if isinstance(win, WindowInfo) and win.process_name else "窗口预览"
+            )
+            pix = bgr_to_qpixmap(thumb, placeholder=placeholder)
+            item.setIcon(QIcon(pix))
+        elif kind == "monitor":
+            item = self._scr_items_by_idx.get(key)
+            if item is None:
+                return
+            name = "全部屏幕" if key == 0 else ("显示器 %d" % key)
+            pix = bgr_to_qpixmap(thumb, placeholder=name)
+            item.setIcon(QIcon(pix))
+
+    def _on_refresh_done(self, gen: int) -> None:
+        if self._closed or gen != self._refresh_gen:
+            return
+        self._set_refresh_loading(False)
+
     def _populate_windows(self) -> None:
+        prev_hwnd = 0
+        cur_item = self._win_list.currentItem()
+        if cur_item is not None:
+            cur_win = cur_item.data(Qt.ItemDataRole.UserRole)
+            if isinstance(cur_win, WindowInfo):
+                prev_hwnd = cur_win.hwnd
+
         self._win_list.clear()
-        saved_hwnd = int(self._initial.get("window_hwnd", 0) or 0)
+        self._win_items_by_hwnd.clear()
+        target_hwnd = prev_hwnd or int(self._initial.get("window_hwnd", 0) or 0)
         selected_row = 0
+        loading_icon = QIcon(_make_loading_pixmap())
         for idx, win in enumerate(self._windows):
-            try:
-                thumb = self._window_thumb_provider(win)
-            except Exception:
-                thumb = None
-            pix = bgr_to_qpixmap(thumb, placeholder=win.process_name or "窗口预览")
             sub = win.process_name or ("%dx%d" % (win.rect["width"], win.rect["height"]))
             text = "%s\n%s · %dx%d" % (
                 _truncate_text(win.title, 22),
@@ -395,7 +657,7 @@ class SharePickerDialog(QDialog):
                 int(win.rect["width"]),
                 int(win.rect["height"]),
             )
-            item = QListWidgetItem(QIcon(pix), text)
+            item = QListWidgetItem(loading_icon, text)
             item.setSizeHint(QSize(_THUMB_W + 20, _THUMB_H + 54))
             item.setTextAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
             item.setData(Qt.ItemDataRole.UserRole, win)
@@ -404,7 +666,8 @@ class SharePickerDialog(QDialog):
                 % (win.title, win.process_name or "未知", win.rect["width"], win.rect["height"])
             )
             self._win_list.addItem(item)
-            if saved_hwnd and win.hwnd == saved_hwnd:
+            self._win_items_by_hwnd[int(win.hwnd)] = item
+            if target_hwnd and win.hwnd == target_hwnd:
                 selected_row = idx
 
         has_windows = len(self._windows) > 0
@@ -413,44 +676,41 @@ class SharePickerDialog(QDialog):
             self._win_list.setCurrentRow(selected_row)
 
     def _populate_monitors(self) -> None:
-        self._scr_list.clear()
-        rects = self._monitors
-        if not rects:
-            rects = [
-                {"left": 0, "top": 0, "width": 1920, "height": 1080},
-                {"left": 0, "top": 0, "width": 1920, "height": 1080},
-            ]
-        # 优先列出各独立显示器（1..N），末尾保留全部屏幕（0）
-        ordered_indices: list[int] = list(range(1, len(rects)))
-        if len(rects) > 1:
-            ordered_indices.append(0)
-        elif len(rects) == 1:
-            ordered_indices = [0]
+        prev_mon: int | None = None
+        cur_item = self._scr_list.currentItem()
+        if cur_item is not None:
+            cur_mon = cur_item.data(Qt.ItemDataRole.UserRole)
+            if isinstance(cur_mon, int):
+                prev_mon = cur_mon
 
-        saved_mon = int(self._initial.get("monitor", 1) or 1)
+        self._scr_list.clear()
+        self._scr_items_by_idx.clear()
+        rects = self._monitors
+        ordered_indices = self._ordered_monitor_indices(rects)
+
+        saved_mon = prev_mon if prev_mon is not None else int(self._initial.get("monitor", 1) or 1)
         selected_row = 0
+        loading_icon = QIcon(_make_loading_pixmap())
         for row_idx, mon_idx in enumerate(ordered_indices):
             rect = rects[mon_idx]
-            try:
-                thumb = self._monitor_thumb_provider(rect)
-            except Exception:
-                thumb = None
             name = "全部屏幕" if mon_idx == 0 else ("显示器 %d" % mon_idx)
-            pix = bgr_to_qpixmap(thumb, placeholder=name)
             w = int(rect.get("width", 0))
             h = int(rect.get("height", 0))
             left = int(rect.get("left", 0))
             top = int(rect.get("top", 0))
-            item = QListWidgetItem(QIcon(pix), "%s\n%dx%d" % (name, w, h))
+            item = QListWidgetItem(loading_icon, "%s\n%dx%d" % (name, w, h))
             item.setSizeHint(QSize(_THUMB_W + 20, _THUMB_H + 54))
             item.setTextAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
             item.setData(Qt.ItemDataRole.UserRole, mon_idx)
             item.setToolTip("%s (%dx%d @%d,%d)" % (name, w, h, left, top))
             self._scr_list.addItem(item)
+            self._scr_items_by_idx[int(mon_idx)] = item
             if mon_idx == saved_mon:
                 selected_row = row_idx
 
-        if self._scr_list.count() > 0:
+        has_monitors = self._scr_list.count() > 0
+        self._scr_empty_lbl.setVisible(not has_monitors)
+        if has_monitors:
             self._scr_list.setCurrentRow(selected_row)
 
     def current_selection(self) -> ShareSelection | None:
@@ -498,6 +758,8 @@ class SharePickerDialog(QDialog):
         if not hasattr(self, "_res_combo") or not hasattr(self, "_summary_lbl"):
             return
         sel = self.current_selection()
+        if hasattr(self, "_start_btn"):
+            self._start_btn.setEnabled(sel is not None)
         if sel is None:
             self._summary_lbl.setText("未选择共享源")
         else:
