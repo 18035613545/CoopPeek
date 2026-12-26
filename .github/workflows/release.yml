@@ -22,6 +22,7 @@ jobs:
     timeout-minutes: 30
     outputs:
       artifact_name: ${{ steps.artifact-meta.outputs.name }}
+      app_version: ${{ steps.version-meta.outputs.app_version }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
@@ -31,22 +32,38 @@ jobs:
           cache-dependency-path: requirements.txt
       - name: Verify tag matches APP_VERSION
         # 保留版本真源契约（constants.py / version_info.txt / installer.iss）：
-        # v* tag 与 APP_VERSION 不一致时立即快速失败，避免白跑约 10 分钟打包或发错版本。
-        if: startsWith(github.ref, 'refs/tags/v')
+        # 每次运行都读取并导出 APP_VERSION，供下游精确绑定安装包文件名；
+        # v* tag 触发时额外校验 tag == v<APP_VERSION>，不一致立即快速失败。
+        id: version-meta
         shell: pwsh
         env:
+          REF: ${{ github.ref }}
           TAG_NAME: ${{ github.ref_name }}
         run: |
           $ErrorActionPreference = "Stop"
-          $expected = python -c "from cooppeek.core.constants import APP_VERSION; print('v' + APP_VERSION)"
+          $appVersion = python -c "from cooppeek.core.constants import APP_VERSION; print(APP_VERSION)"
           if ($LASTEXITCODE -ne 0) { throw "无法读取 cooppeek.core.constants.APP_VERSION" }
-          $expected = $expected.Trim()
-          if ($env:TAG_NAME -ne $expected) {
-            throw "Tag 与 APP_VERSION 不一致: tag='$($env:TAG_NAME)', expected='$expected'"
+          $appVersion = "$appVersion".Trim()
+          if (-not $appVersion) { throw "cooppeek.core.constants.APP_VERSION 为空" }
+          if ("$($env:REF)".StartsWith("refs/tags/v")) {
+            $expected = "v$appVersion"
+            if ($env:TAG_NAME -ne $expected) {
+              throw "Tag 与 APP_VERSION 不一致: tag='$($env:TAG_NAME)', expected='$expected'"
+            }
+            "Tag 校验通过: $($env:TAG_NAME) == $expected"
+          } else {
+            "非 tag 触发（workflow_dispatch），读取 APP_VERSION=$appVersion"
           }
-          "Tag 校验通过: $($env:TAG_NAME) == $expected"
+          "app_version=$appVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
       - name: Install deps
         run: pip install -r requirements.txt
+      - name: Unit tests (run_tests.bat，口径单一来源)
+        # 在打包前运行完整单元测试（含 tests/dist/test_packaging.py 对 constants.py /
+        # version_info.txt / installer.iss 的版本一致性校验），避免未测代码进入发布产物。
+        shell: cmd
+        env:
+          TV_CI_NO_CONDA: "1"
+        run: cmd /c run_tests.bat
       - name: Vendor dxcam/comtypes (spec 的硬校验缺一即失败)
         # cooppeek-host.spec 里有一道硬校验：产物分析里找不到 dxcam/comtypes 就 SystemExit。
         # vendor/ 被 .gitignore（里面是第三方代码），干净克隆必然缺——必须在这里补上，
@@ -65,13 +82,25 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          foreach ($p in @("dist\cooppeek-host\cooppeek-host.exe", "dist\cooppeek-viewer\cooppeek-viewer.exe")) {
-            if (-not (Test-Path $p)) { throw "产物缺失: $p" }
+          foreach ($app in @("cooppeek-host", "cooppeek-viewer")) {
+            $exePath = "dist\$app\$app.exe"
+            if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) { throw "产物缺失: $exePath" }
+            $internalDir = "dist\$app\_internal"
+            if (-not (Test-Path -LiteralPath $internalDir -PathType Container)) {
+              throw "未找到 $internalDir 目录，PyInstaller onedir 产物不完整"
+            }
+            $pyDll = Get-ChildItem -Path $internalDir -Filter "python*.dll" -File -ErrorAction SilentlyContinue
+            if (-not $pyDll) {
+              throw "$internalDir 内没有 python*.dll —— 装完启动即 Failed to load Python DLL"
+            }
+            # 视频编解码的 FFmpeg DLL 必须打进去：漏了 import av 失败被 codec.py 静默
+            # 吞掉，用户端无声退回 JPEG（带宽 5-20 倍回退）——这正是 dist-068 的成因。
+            $avLibs = Test-Path -LiteralPath (Join-Path $internalDir "av.libs") -PathType Container
+            $avDlls = Get-ChildItem -Recurse -Path $internalDir -Filter "av*.dll" -File -ErrorAction SilentlyContinue
+            if (-not $avLibs -and -not $avDlls) {
+              throw "$internalDir 内没有 av.libs 或 av*.dll —— collect_all('av') 可能被抹掉了"
+            }
           }
-          # 视频编解码的 FFmpeg DLL 必须打进去：漏了 import av 失败被 codec.py 静默
-          # 吞掉，用户端无声退回 JPEG（带宽 5-20 倍回退）——这正是 dist-068 的成因。
-          $av = Get-ChildItem -Recurse "dist\cooppeek-viewer\_internal" -Filter "av*.dll" -ErrorAction SilentlyContinue
-          if (-not $av) { throw "观看端产物里没有 av 的 FFmpeg DLL —— collect_all('av') 可能被抹掉了" }
       - name: Install Inno Setup 6
         run: choco install innosetup --version 6.7.1 --yes --no-progress
       - name: Compile installer
@@ -84,11 +113,22 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "ISCC 退出码 $LASTEXITCODE" }
       - name: Verify installer
         shell: pwsh
+        env:
+          APP_VERSION: ${{ steps.version-meta.outputs.app_version }}
         run: |
           $ErrorActionPreference = "Stop"
-          $exe = Get-ChildItem dist -Filter "CoopPeek-Setup-*.exe" | Select-Object -First 1
-          if (-not $exe) { throw "安装包未生成" }
-          "安装包: $($exe.Name) $([math]::Round($exe.Length/1MB,1)) MB" | Write-Output
+          $installerPath = Join-Path "dist" "CoopPeek-Setup-$($env:APP_VERSION).exe"
+          if (-not (Test-Path -LiteralPath $installerPath -PathType Leaf)) {
+            throw "安装包未生成或文件名与 APP_VERSION 不匹配: $installerPath"
+          }
+          $exe = Get-Item -LiteralPath $installerPath
+          if ($exe.Length -lt 1048576) {
+            throw "安装包体积异常小（$($exe.Length) 字节 < 1048576），疑似空壳包: $installerPath"
+          }
+          if ($exe.Length -lt 94371840) {
+            throw "安装包体积 $($exe.Length) 字节低于完整产物下限 94371840 字节（90 MiB），疑似 _internal 缺 DLL 或依赖漏装: $installerPath"
+          }
+          "安装包: $($exe.Name) $($exe.Length) 字节 ($([math]::Round($exe.Length/1MB,1)) MB)" | Write-Output
       - name: Smoke test (装到临时目录 → 跑一次 cooppeek-host.exe --console → 写出 config.json)
         # 设计文档 §4.2：把"能编出来"变成"能用"。
         # 这一步验的是**上一道门验不到的东西**：产物能不能被真正装起来、
@@ -99,10 +139,15 @@ jobs:
         # 那既是污染，也让"写出了 config.json"这条断言失去意义（可能是上一轮留下的）。
         # 为什么用 /NOICONS 与不建快捷方式：CI runner 上建桌面快捷方式没意义。
         shell: pwsh
+        env:
+          APP_VERSION: ${{ steps.version-meta.outputs.app_version }}
         run: |
           $ErrorActionPreference = "Stop"
-          $setup = Get-ChildItem dist -Filter "CoopPeek-Setup-*.exe" | Select-Object -First 1
-          if (-not $setup) { throw "安装包未生成" }
+          $installerPath = Join-Path "dist" "CoopPeek-Setup-$($env:APP_VERSION).exe"
+          if (-not (Test-Path -LiteralPath $installerPath -PathType Leaf)) {
+            throw "安装包未生成或文件名与 APP_VERSION 不匹配: $installerPath"
+          }
+          $setup = Get-Item -LiteralPath $installerPath
           $installDir = Join-Path $env:RUNNER_TEMP "tv-install"
           $dataDir = Join-Path $env:RUNNER_TEMP "tv-data"
           New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
@@ -141,10 +186,15 @@ jobs:
         # 输出标准 sha256sum 格式（小写十六进制 + 两个空格 + 仅文件名，UTF-8 无 BOM + LF），
         # 便于用户直接用 sha256sum -c SHA256SUMS.txt 或 Get-FileHash 校验。
         shell: pwsh
+        env:
+          APP_VERSION: ${{ steps.version-meta.outputs.app_version }}
         run: |
           $ErrorActionPreference = "Stop"
-          $exe = Get-ChildItem dist -Filter "CoopPeek-Setup-*.exe" | Select-Object -First 1
-          if (-not $exe) { throw "安装包未生成" }
+          $installerPath = Join-Path "dist" "CoopPeek-Setup-$($env:APP_VERSION).exe"
+          if (-not (Test-Path -LiteralPath $installerPath -PathType Leaf)) {
+            throw "安装包未生成或文件名与 APP_VERSION 不匹配: $installerPath"
+          }
+          $exe = Get-Item -LiteralPath $installerPath
           $hash = (Get-FileHash -Path $exe.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
           $line = "$hash  $($exe.Name)`n"
           $outPath = Join-Path $exe.DirectoryName "SHA256SUMS.txt"
@@ -168,7 +218,7 @@ jobs:
         with:
           name: ${{ steps.artifact-meta.outputs.name }}
           path: |
-            dist/CoopPeek-Setup-*.exe
+            dist/CoopPeek-Setup-${{ steps.version-meta.outputs.app_version }}.exe
             dist/SHA256SUMS.txt
           if-no-files-found: error
 
@@ -189,21 +239,42 @@ jobs:
         with:
           name: ${{ needs.package.outputs.artifact_name }}
           path: release-assets
+      - name: Verify SHA256SUMS.txt
+        env:
+          APP_VERSION: ${{ needs.package.outputs.app_version }}
+        run: |
+          set -euo pipefail
+          installer="CoopPeek-Setup-${APP_VERSION}.exe"
+          if [[ ! -f "release-assets/$installer" ]]; then
+            echo "Missing expected installer release-assets/$installer" >&2
+            ls -la release-assets/ >&2
+            exit 1
+          fi
+          if [[ ! -f release-assets/SHA256SUMS.txt ]]; then
+            echo "Missing release-assets/SHA256SUMS.txt" >&2
+            exit 1
+          fi
+          if ! grep -Fq "  $installer" release-assets/SHA256SUMS.txt; then
+            echo "SHA256SUMS.txt does not reference $installer" >&2
+            cat release-assets/SHA256SUMS.txt >&2
+            exit 1
+          fi
+          (cd release-assets && sha256sum -c SHA256SUMS.txt)
       - name: Attest build provenance
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
         with:
-          subject-path: release-assets/CoopPeek-Setup-*.exe
+          subject-path: release-assets/CoopPeek-Setup-${{ needs.package.outputs.app_version }}.exe
       - name: Create draft GitHub Release
         # 始终以 --draft 创建，避免未经人工复核的版本被 cooppeek/core/update.py 自动推送给用户。
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG_NAME: ${{ github.ref_name }}
+          APP_VERSION: ${{ needs.package.outputs.app_version }}
         run: |
           set -euo pipefail
-          shopt -s nullglob
-          installers=(release-assets/CoopPeek-Setup-*.exe)
-          if [[ ${#installers[@]} -ne 1 ]]; then
-            echo "Expected exactly 1 installer in release-assets/, found ${#installers[@]}" >&2
+          installer="release-assets/CoopPeek-Setup-${APP_VERSION}.exe"
+          if [[ ! -f "$installer" ]]; then
+            echo "Missing expected installer $installer" >&2
             ls -la release-assets/ >&2
             exit 1
           fi
@@ -212,7 +283,7 @@ jobs:
             exit 1
           fi
           gh release create "$TAG_NAME" \
-            "${installers[0]}" \
+            "$installer" \
             release-assets/SHA256SUMS.txt \
             --repo "$GITHUB_REPOSITORY" \
             --draft \

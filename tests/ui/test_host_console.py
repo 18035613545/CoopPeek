@@ -626,6 +626,162 @@ class TestHostConsoleLanAndFrp(unittest.TestCase):
         self.assertLessEqual(len(win._net_pill._raw_text), 22)
         self.assertIn((win._net_pill, QAccessible.Event.Alert), recorded)
 
+    def test_frp_clipboard_paste_console_link_and_public_addr_sync(self) -> None:
+        from cooppeek.core.update import PANEL_URL
+
+        port = _free_port()
+        rt, win = self._make_console(port=port)
+        cb = QGuiApplication.clipboard()
+        assert cb is not None
+
+        # 1. 一键粘贴合法剪贴板配置：同步填充 token、tunnel_ids 以及 FRP/概览双页 public_addr
+        secret_tok = "clip-secret-token-7788"
+        cb.setText(
+            f"[common]\n"
+            f"server_addr = frp.clip.test\n"
+            f"token = {secret_tok}\n"
+            f"[tcp_demo]\n"
+            f"name = 654321\n"
+            f"local_port = {port}\n"
+            f"remote_port = 31001\n"
+        )
+        with patch("cooppeek.ui.host_console.save_config", return_value=True):
+            win._frp_paste_clip_btn.click()
+            self.assertTrue(_pump_until(lambda: win._pending_config_saves == 0))
+
+        self.assertEqual(win._frp_token_in.text(), secret_tok)
+        self.assertEqual(win._frp_tunnels_in.text(), "654321")
+        self.assertEqual(win._frp_public_addr_in.text(), "frp.clip.test:31001")
+        self.assertEqual(win._public_addr_in.text(), "frp.clip.test:31001")
+        self.assertEqual(rt.cfg["host"]["frp"]["public_addr"], "frp.clip.test:31001")
+        self.assertFalse(win._status_lbl.is_error())
+        self.assertNotIn(secret_tok, win._status_lbl.text())
+
+        # 2. 在 FRP 页手动修改 public_addr，概览页实时同步；反之亦然
+        win._frp_public_addr_in.setText("frp.sync.test:32002")
+        self.assertEqual(win._public_addr_in.text(), "frp.sync.test:32002")
+        win._public_addr_in.setText("frp.overview.test:33003")
+        self.assertEqual(win._frp_public_addr_in.text(), "frp.overview.test:33003")
+
+        # 3. 粘贴无效剪贴板内容：显示清晰错误且不回显剪贴板敏感原文
+        bad_secret = "not-a-valid-config-SECRET_BLOB_XYZ"
+        cb.setText(bad_secret)
+        win._frp_paste_clip_btn.click()
+        self.assertTrue(win._status_lbl.is_error())
+        self.assertIn("未找到可用隧道信息", win._status_lbl.text())
+        self.assertNotIn(bad_secret, win._status_lbl.text())
+
+        # 4. 点击控制台链接按钮应调用 open_url(PANEL_URL)
+        with patch("cooppeek.ui.host_console.open_url", return_value=True) as mock_open:
+            win._frp_panel_btn.click()
+        mock_open.assert_called_once_with(PANEL_URL)
+        self.assertFalse(win._status_lbl.is_error())
+
+    def test_log_drawer_starts_collapsed_toggles_by_keyboard_and_buffers_logs(self) -> None:
+        _, win = self._make_console()
+        win.show()
+        QApplication.processEvents()
+
+        # 默认折叠，且折叠期间仍正常缓冲日志行
+        self.assertTrue(win._log_view.isHidden())
+        self.assertFalse(win._log_toggle_btn.isChecked())
+        self.assertIs(win._log_title_lbl.buddy(), win._log_view)
+        self.assertTrue(bool(win._log_view.accessibleName()))
+        self.assertFalse(win._copy_log_btn.isHidden())
+
+        win.append_log("12:00:01 INFO  折叠期间写入的日志")
+        self.assertIn("折叠期间写入的日志", win._log_view.toPlainText())
+
+        # 键盘 Space 展开抽屉
+        win._log_toggle_btn.setFocus(Qt.FocusReason.TabFocusReason)
+        QApplication.processEvents()
+        QTest.keyClick(win._log_toggle_btn, Qt.Key.Key_Space)
+        QApplication.processEvents()
+        self.assertFalse(win._log_view.isHidden())
+        self.assertTrue(win._log_toggle_btn.isChecked())
+        self.assertIn("收起", win._log_toggle_btn.text())
+        self.assertIn("折叠期间写入的日志", win._log_view.toPlainText())
+
+        # 鼠标点击再次收起
+        win._log_toggle_btn.click()
+        QApplication.processEvents()
+        self.assertTrue(win._log_view.isHidden())
+        self.assertFalse(win._log_toggle_btn.isChecked())
+        self.assertIn("展开", win._log_toggle_btn.text())
+
+    def test_progressive_disclosure_plain_labels_and_backward_compatible_config(self) -> None:
+        from PySide6.QtWidgets import QLabel
+
+        rt, win = self._make_console()
+
+        # 1. 高级选项区在窗口打开时全部默认折叠
+        self.assertFalse(win._video_adv_section.is_expanded())
+        self.assertTrue(win._video_adv_section.content.isHidden())
+        self.assertFalse(win._capture_adv_section.is_expanded())
+        self.assertTrue(win._capture_adv_section.content.isHidden())
+        self.assertFalse(win._auth_adv_section.is_expanded())
+        self.assertTrue(win._auth_adv_section.content.isHidden())
+
+        # 2. 画质、采集、准入页面文案不含底层工程术语
+        video_text = " ".join(lbl.text() for lbl in win._stack.widget(1).findChildren(QLabel))
+        video_text += " " + win._abr_chk.text()
+        for idx in range(win._enc_combo.count()):
+            video_text += " " + win._enc_combo.itemText(idx)
+        for jargon in ("ABR", "h264_nvenc", "libx264", "hevc_nvenc"):
+            self.assertNotIn(jargon, video_text)
+
+        capture_text = " ".join(lbl.text() for lbl in win._stack.widget(2).findChildren(QLabel))
+        for idx in range(win._backend_combo.count()):
+            capture_text += " " + win._backend_combo.itemText(idx)
+        for jargon in ("dxgi", "mss"):
+            self.assertNotIn(jargon, capture_text.lower())
+
+        auth_text = " ".join(lbl.text() for lbl in win._stack.widget(4).findChildren(QLabel))
+        for idx in range(win._reg_policy_combo.count()):
+            auth_text += " " + win._reg_policy_combo.itemText(idx)
+        for jargon in ("PBKDF2", "HMAC-SHA256", "closed", "bootstrap", "open"):
+            self.assertNotIn(jargon, auth_text)
+
+        # 3. 友好标签通过 itemData 映射到原有配置值并保持完全向后兼容
+        backend_keys = [win._backend_combo.itemData(i) for i in range(win._backend_combo.count())]
+        self.assertEqual(backend_keys, ["dxgi", "mss"])
+        policy_keys = [
+            win._reg_policy_combo.itemData(i) for i in range(win._reg_policy_combo.count())
+        ]
+        self.assertEqual(policy_keys, ["closed", "bootstrap", "open"])
+
+        # 保存画质、采集、准入设置后落盘配置键完全一致
+        win._fps_spin.setValue(60)
+        win._scale_spin.setValue(0.85)
+        win._br_spin.setValue(4200)
+        win._abr_chk.setChecked(False)
+        win._enc_combo.setCurrentIndex(win._enc_combo.findData("hevc"))
+        with patch("cooppeek.ui.host_console.save_config", return_value=True):
+            win._on_save_video()
+            self.assertTrue(_pump_until(lambda: win._pending_config_saves == 0))
+        self.assertEqual(rt.cfg["host"]["fps"], 60)
+        self.assertEqual(rt.cfg["host"]["scale"], 0.85)
+        self.assertEqual(rt.cfg["host"]["codec"]["encoder"], "hevc")
+        self.assertEqual(rt.cfg["host"]["codec"]["bitrate_kbps"], 4200)
+        self.assertFalse(rt.cfg["host"]["perf"]["adaptive"])
+
+        win._backend_combo.setCurrentIndex(win._backend_combo.findData("mss"))
+        with (
+            patch.object(rt, "update_capture") as mock_cap,
+            patch("cooppeek.ui.host_console.save_config", return_value=True),
+        ):
+            win._on_apply_capture()
+            self.assertTrue(_pump_until(lambda: win._pending_config_saves == 0))
+        self.assertEqual(mock_cap.call_args.kwargs["backend"], "mss")
+
+        win._auth_en_chk.setChecked(True)
+        win._reg_policy_combo.setCurrentIndex(win._reg_policy_combo.findData("bootstrap"))
+        with patch("cooppeek.ui.host_console.save_config", return_value=True):
+            win._on_save_auth()
+            self.assertTrue(_pump_until(lambda: win._pending_config_saves == 0))
+        self.assertTrue(rt.cfg["host"]["auth"]["enabled"])
+        self.assertEqual(rt.cfg["host"]["auth"]["allow_register"], "bootstrap")
+
     def test_sidebar_nav_buttons_expose_native_checkable_and_checked_state(self) -> None:
         from PySide6.QtGui import QAccessible
 
