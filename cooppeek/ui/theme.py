@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import gc
+
 from PySide6.QtCore import QPointF, QRect, QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QPainter, QPalette, QPen
 from PySide6.QtWidgets import (
@@ -1215,13 +1217,25 @@ QToolTip {{
 
 def apply_theme(app: QApplication, *, text_scale: float | None = None) -> None:
     """为 QApplication 应用共享 QProxyStyle、暗色 QPalette、系统缩放后的点值字体与完整 QSS。"""
-    style = CoopPeekStyle()
-    app.setStyle(style)
-    app.setProperty("_cooppeek_style_name", style.objectName())
-    app.setPalette(build_palette())
-    scale = resolve_text_scale(text_scale)
-    fam = pick_ui_font_family()
-    font = QFont(fam)
-    font.setPointSizeF(scaled_pt(T.FS_BODY_PT, scale))
-    app.setFont(font)
-    app.setStyleSheet(build_qss(text_scale=scale))
+    # 先回收已失效的 Python 控件循环引用，再在切换全局 QStyle/QSS 期间暂停循环 GC，
+    # 防止 Qt 遍历 allWidgets() 快照回调 Python 样式方法时触发 GC 释放控件引发悬垂指针崩溃。
+    gc.collect()
+    gc_was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        if app.property("_cooppeek_style_name") != "CoopPeekStyle":
+            style = CoopPeekStyle()
+            app.setStyle(style)
+            app.setProperty("_cooppeek_style_name", style.objectName())
+        app.setPalette(build_palette())
+        scale = resolve_text_scale(text_scale)
+        fam = pick_ui_font_family()
+        font = QFont(fam)
+        font.setPointSizeF(scaled_pt(T.FS_BODY_PT, scale))
+        app.setFont(font)
+        qss = build_qss(text_scale=scale)
+        if app.styleSheet() != qss:
+            app.setStyleSheet(qss)
+    finally:
+        if gc_was_enabled:
+            gc.enable()
