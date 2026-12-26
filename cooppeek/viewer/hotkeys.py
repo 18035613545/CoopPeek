@@ -22,6 +22,7 @@ _VK_LEFT = 0x25
 _VK_UP = 0x26
 _VK_RIGHT = 0x27
 _VK_DOWN = 0x28
+_VK_F = 0x46
 _VK_O = 0x4F
 _VK_P = 0x50
 _VK_S = 0x53
@@ -36,7 +37,14 @@ HOTKEY_SPECS: tuple[tuple[int, int, int, str, str], ...] = (
     (5, _MOD_CONTROL | _MOD_ALT | _MOD_NOREPEAT, _VK_X, "Ctrl+Alt+X", "toggle_click_through"),
     (6, _MOD_CONTROL | _MOD_ALT | _MOD_NOREPEAT, _VK_P, "Ctrl+Alt+P", "toggle_panel"),
     (7, _MOD_CONTROL | _MOD_ALT | _MOD_NOREPEAT, _VK_O, "Ctrl+Alt+O", "toggle_overlay"),
-    (8, _MOD_CONTROL | _MOD_ALT | _MOD_NOREPEAT, _VK_S, "Ctrl+Alt+S", "toggle_share"),
+    (
+        8,
+        _MOD_CONTROL | _MOD_ALT | _MOD_NOREPEAT,
+        _VK_F,
+        "Ctrl+Alt+F",
+        "toggle_stage_fullscreen",
+    ),
+    (9, _MOD_CONTROL | _MOD_ALT | _MOD_NOREPEAT, _VK_S, "Ctrl+Alt+S", "toggle_share"),
 )
 
 #: 动作名 -> 界面可读标签
@@ -48,6 +56,7 @@ HOTKEY_ACTION_LABELS: dict[str, str] = {
     "toggle_click_through": "切换鼠标穿透",
     "toggle_panel": "显隐控制面板",
     "toggle_overlay": "显隐悬浮窗",
+    "toggle_stage_fullscreen": "独立舞台全屏",
     "toggle_share": "启停屏幕共享",
 }
 

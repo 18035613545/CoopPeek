@@ -21,11 +21,13 @@ class TestHotkeyManager(unittest.TestCase):
     def test_hotkey_specs_unique_ids(self) -> None:
         ids = [spec[0] for spec in HOTKEY_SPECS]
         self.assertEqual(len(ids), len(set(ids)))
-        self.assertGreaterEqual(len(ids), 8)
+        self.assertGreaterEqual(len(ids), 9)
         by_action = {spec[4]: spec for spec in HOTKEY_SPECS}
         self.assertIn("toggle_overlay", by_action)
+        self.assertIn("toggle_stage_fullscreen", by_action)
+        self.assertEqual(by_action["toggle_stage_fullscreen"][0], 8)
         self.assertIn("toggle_share", by_action)
-        self.assertEqual(by_action["toggle_share"][0], 8)
+        self.assertEqual(by_action["toggle_share"][0], 9)
         self.assertEqual(by_action["toggle_share"][2], 0x53)
         self.assertEqual(by_action["toggle_share"][3], "Ctrl+Alt+S")
         self.assertIn("toggle_share", HOTKEY_ACTION_LABELS)

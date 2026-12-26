@@ -1513,6 +1513,8 @@ class VideoCanvas(QWidget):
     4. 帧尺寸未变时原地复用 `self._image`，60fps 零堆分配抖动。
     """
 
+    double_clicked = Signal()
+
     def __init__(
         self,
         placeholder: str = "",
@@ -1620,6 +1622,13 @@ class VideoCanvas(QWidget):
             p.setPen(QPen(QColor(T.BORDER_SUBTLE), 1))
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawRoundedRect(rect.adjusted(0, 0, -1, -1), T.RADIUS_SM, T.RADIUS_SM)
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.double_clicked.emit()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
 
 
 _HOTKEY_MODIFIER_KEYS: frozenset[int] = frozenset(

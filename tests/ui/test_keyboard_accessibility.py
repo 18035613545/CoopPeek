@@ -1185,10 +1185,14 @@ class TestKeyboardAccessibility(unittest.TestCase):
         self.assertFalse(panel._hotkey_conflict_badges["toggle_share"].isVisible())
 
         # Tab 遍历不应被 HotkeyCaptureEdit 截留
+        stage_edit = panel._hotkey_inputs["toggle_stage_fullscreen"]
         overlay_edit.setFocus()
         QApplication.processEvents()
         self.assertIs(panel.focusWidget(), overlay_edit)
         QTest.keyClick(overlay_edit, Qt.Key.Key_Tab)
+        QApplication.processEvents()
+        self.assertIs(panel.focusWidget(), stage_edit)
+        QTest.keyClick(stage_edit, Qt.Key.Key_Tab)
         QApplication.processEvents()
         self.assertIs(panel.focusWidget(), share_edit)
 
