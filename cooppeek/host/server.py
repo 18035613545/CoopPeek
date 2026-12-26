@@ -37,7 +37,7 @@ from cooppeek.core.win32 import parse_addr
 from cooppeek.host.client import ClientInfo, client_sender_loop
 from cooppeek.host.runtime import HostRuntime, SelfcheckStartResult
 from cooppeek.media.capture import FrameBGR, encode_bgr
-from cooppeek.media.codec import VideoEncoder
+from cooppeek.media.codec import VideoEncoder, normalize_encoder_sel
 from cooppeek.media.pipeline import (
     CaptureSource,
     EncodedFrame,
@@ -1887,6 +1887,12 @@ def _encode_loop(runtime: HostRuntime, params: PipelineParams) -> None:
             params.keyint,
         )
 
+    def _on_drop() -> None:
+        with runtime.codec_lock:
+            runtime.video_encoder = None
+        with runtime.stats_lock:
+            runtime.stats["codec_name"] = ""
+
     def _on_error(err: Exception) -> None:
         nonlocal cooldown_until
         now = time.perf_counter()
@@ -1903,6 +1909,7 @@ def _encode_loop(runtime: HostRuntime, params: PipelineParams) -> None:
         target_width=params.target_width,
         quality=params.base_quality,
         on_build=_on_build,
+        on_drop=_on_drop,
         on_error=_on_error,
     )
     paused = False
@@ -1924,6 +1931,15 @@ def _encode_loop(runtime: HostRuntime, params: PipelineParams) -> None:
                 scale = float(runtime.slot["scale"])
                 quality = int(runtime.slot["quality"])
                 fps_now = safe_int(runtime.slot["fps"], params.base_fps, 1, 240, warn=False)
+                target_width = safe_int(
+                    runtime.slot.get("target_width", params.target_width),
+                    params.target_width,
+                    0,
+                    warn=False,
+                )
+                encoder_sel = normalize_encoder_sel(
+                    runtime.slot.get("encoder_sel", params.encoder_sel)
+                )
             if raw is None or raw_ts == last_raw_ts:
                 if runtime.force_key:
                     cooldown_until = _encode_static_keyframe(
@@ -1945,6 +1961,8 @@ def _encode_loop(runtime: HostRuntime, params: PipelineParams) -> None:
                 quality=quality,
                 fps=fps_now,
                 bitrate=target_b,
+                target_width=target_width,
+                encoder_sel=encoder_sel,
             )
             if ef is None:
                 if force_key:
@@ -1963,6 +1981,8 @@ def _encode_loop(runtime: HostRuntime, params: PipelineParams) -> None:
                 runtime.stats["encode_ms"] = ef.ms
                 if ef.is_video:
                     runtime.stats["keyframe_total"] = ef.keyframes
+                else:
+                    runtime.stats["codec_name"] = "jpeg"
     finally:
         fe.close()
         with runtime.codec_lock:

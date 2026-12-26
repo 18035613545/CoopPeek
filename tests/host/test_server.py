@@ -1907,6 +1907,8 @@ class TestLocalDemandGating(unittest.TestCase):
             quality: int = 80,
             fps: int | None = None,
             bitrate: int | None = None,
+            target_width: int | None = None,
+            encoder_sel: str | None = None,
         ) -> EncodedFrame:
             nonlocal encode_calls, force_key_calls, keyframes_total
             encode_calls += 1
