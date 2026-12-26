@@ -247,9 +247,23 @@ class TestPackagingContracts(unittest.TestCase):
         self.assertIn("branches: [main]", wf)
         self.assertIn("pull_request:", wf)
         self.assertIn("workflow_dispatch:", wf)
-        self.assertIn("ruff check host.py viewer.py gen_assets.py cooppeek scripts tests", wf)
+        self.assertIn("requirements-dev.txt", wf)
+        self.assertIn("PRE_COMMIT_HOME", wf)
+        self.assertIn(".mypy_cache", wf)
+        self.assertIn("actions/cache@", wf)
+        self.assertIn("pre-commit run --all-files", wf)
+        self.assertNotIn("ruff check host.py viewer.py gen_assets.py cooppeek scripts tests", wf)
+        self.assertIn("ruff format --check host.py viewer.py gen_assets.py cooppeek scripts tests", wf)
         self.assertIn("python -m mypy", wf)
         self.assertIn("cmd /c run_tests.bat", wf)
+
+        precommit_cfg = (ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8")
+        self.assertIn("ruff-check", precommit_cfg)
+
+        req_dev = (ROOT / "requirements-dev.txt").read_text(encoding="utf-8")
+        self.assertIn("pre-commit==4.6.2", req_dev)
+        self.assertIn("ruff==0.16.8", req_dev)
+        self.assertIn("mypy==1.17.1", req_dev)
 
     def test_workflows_define_pr_concurrency_and_job_timeouts(self) -> None:
         test_wf = (ROOT / ".github" / "workflows" / "test.yml").read_text(encoding="utf-8")

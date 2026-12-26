@@ -1,0 +1,4 @@
+# CoopPeek 本地开发与 CI 质量门禁工具链（与 .github/workflows/test.yml 保持一致）
+pre-commit==4.6.2
+ruff==0.16.8
+mypy==1.17.1
