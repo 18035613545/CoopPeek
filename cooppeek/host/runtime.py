@@ -12,7 +12,14 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from cooppeek.core.config import cfg_section, normalize_region, safe_float, safe_int, save_config
+from cooppeek.core.config import (
+    cfg_section,
+    ensure_cfg_section,
+    normalize_region,
+    safe_float,
+    safe_int,
+    save_config,
+)
 from cooppeek.core.constants import CODEC_H264, MAX_PENDING_AUTH_PER_IP, ROOM_MEMBER_NAME_MAX
 from cooppeek.core.logging import get_logger
 from cooppeek.host.client import ClientInfo
@@ -935,12 +942,8 @@ class HostRuntime:
             self.audio_enabled_evt.set()
         else:
             self.audio_enabled_evt.clear()
-        host = cfg_section(self.cfg, "host")
-        if self.cfg.get("host") is not host:
-            self.cfg["host"] = host
-        audio_cfg = cfg_section(host, "audio")
-        if host.get("audio") is not audio_cfg:
-            host["audio"] = audio_cfg
+        host = ensure_cfg_section(self.cfg, "host")
+        audio_cfg = ensure_cfg_section(host, "audio")
         audio_cfg["enabled"] = want
         if not persist:
             return True
@@ -957,12 +960,8 @@ class HostRuntime:
         persist: bool = True,
     ) -> bool:
         """在线热更新采集源参数并按需持久化；返回配置是否成功落盘（persist=False 时返回 True）。"""
-        host = cfg_section(self.cfg, "host")
-        if self.cfg.get("host") is not host:
-            self.cfg["host"] = host
-        capture = cfg_section(host, "capture")
-        if host.get("capture") is not capture:
-            host["capture"] = capture
+        host = ensure_cfg_section(self.cfg, "host")
+        capture = ensure_cfg_section(host, "capture")
         if monitor is not UNSET:
             monitor = safe_int(monitor, 1, 0)
             capture["monitor"] = monitor
@@ -1018,15 +1017,9 @@ class HostRuntime:
         apply_bitrate: bool = True,
     ) -> bool:
         """线程安全地更新画质与编码配置，热应用帧率/缩放/分辨率/编码器/码率并刷新 ABR 上限。"""
-        host = cfg_section(self.cfg, "host")
-        if self.cfg.get("host") is not host:
-            self.cfg["host"] = host
-        codec = cfg_section(host, "codec")
-        if host.get("codec") is not codec:
-            host["codec"] = codec
-        perf = cfg_section(host, "perf")
-        if host.get("perf") is not perf:
-            host["perf"] = perf
+        host = ensure_cfg_section(self.cfg, "host")
+        codec = ensure_cfg_section(host, "codec")
+        perf = ensure_cfg_section(host, "perf")
 
         new_fps: int | None = None
         new_scale: float | None = None
