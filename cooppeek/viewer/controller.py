@@ -220,6 +220,10 @@ class ViewerController:
         for action, key_str in raw.items():
             if action not in valid_actions or not isinstance(key_str, str):
                 continue
+            if not key_str.strip():
+                # 保留用户显式清除的热键绑定，避免重载配置后恢复默认
+                cleaned[action] = ""
+                continue
             try:
                 mods, vk, canonical = parse_hotkey_string(key_str)
             except ValueError:
@@ -563,24 +567,31 @@ class ViewerController:
         return val
 
     def effective_hotkey_bindings(self) -> dict[str, str]:
-        specs = resolve_hotkey_specs(self.hotkey_bindings)
-        return {action: label for _hk_id, _mods, _vk, label, action in specs}
+        effective = {action: "" for action in DEFAULT_HOTKEY_BINDINGS}
+        for _hk_id, _mods, _vk, label, action in resolve_hotkey_specs(self.hotkey_bindings):
+            effective[action] = label
+        return effective
 
     def set_hotkey_binding(self, action: str, key_str: str) -> str:
-        """校验并更新单个全局热键绑定；无效或重复时抛出 ValueError 并保留旧绑定。"""
+        """校验并更新单个全局热键绑定；传空字符串表示显式清除，无效或重复时抛出 ValueError 并保留旧绑定。"""
         if action not in DEFAULT_HOTKEY_BINDINGS:
             raise ValueError("未知热键动作：%s" % action)
-        mods, vk, canonical = parse_hotkey_string(key_str)
-
-        current_specs = resolve_hotkey_specs(self.hotkey_bindings)
-        for _hk_id, other_mods, other_vk, other_label, other_action in current_specs:
-            if other_action != action and (other_mods, other_vk) == (mods, vk):
-                raise ValueError("快捷键 %s 已被其他动作占用" % other_label)
-
-        if canonical == DEFAULT_HOTKEY_BINDINGS[action]:
-            self.hotkey_bindings.pop(action, None)
+        raw = (key_str or "").strip()
+        if not raw:
+            self.hotkey_bindings[action] = ""
+            canonical = ""
         else:
-            self.hotkey_bindings[action] = canonical
+            mods, vk, canonical = parse_hotkey_string(raw)
+
+            current_specs = resolve_hotkey_specs(self.hotkey_bindings)
+            for _hk_id, other_mods, other_vk, other_label, other_action in current_specs:
+                if other_action != action and (other_mods, other_vk) == (mods, vk):
+                    raise ValueError("快捷键 %s 已被其他动作占用" % other_label)
+
+            if canonical == DEFAULT_HOTKEY_BINDINGS[action]:
+                self.hotkey_bindings.pop(action, None)
+            else:
+                self.hotkey_bindings[action] = canonical
 
         hotkeys_cfg = cfg_section(self.cfg["viewer"], "hotkeys")
         if self.cfg["viewer"].get("hotkeys") is not hotkeys_cfg:

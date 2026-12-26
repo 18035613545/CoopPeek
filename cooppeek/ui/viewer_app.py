@@ -121,6 +121,7 @@ class ViewerApp(QObject):
         self._quitting = False
         self._tray_notice_shown = False
         self._last_share_window_status = ""
+        self._hotkey_capturing = False
         self._tray: QSystemTrayIcon | None = None
         self._tray_menu: QMenu | None = None
         self._act_toggle_panel: QAction | None = None
@@ -213,6 +214,7 @@ class ViewerApp(QObject):
         self.panel.sig_nudge_overlay_pos.connect(self._on_nudge_overlay_pos)
         self.panel.sig_reset_overlay_pos.connect(self._on_reset_overlay_pos)
         self.panel.sig_hotkey_changed.connect(self._on_hotkey_changed)
+        self.panel.sig_hotkey_capture_changed.connect(self._on_hotkey_capture_changed)
         self.panel.sig_hotkeys_reset.connect(self._on_hotkeys_reset)
         self.panel.sig_open_about.connect(self._on_open_about)
         self.panel.sig_copy_diag.connect(self._on_copy_diag)
@@ -339,7 +341,10 @@ class ViewerApp(QObject):
             return
         assert self._tray is not None
         self._tray_notice_shown = True
-        panel_key = self.controller.effective_hotkey_bindings().get("toggle_panel", "Ctrl+Alt+P")
+        panel_key = (
+            self.controller.effective_hotkey_bindings().get("toggle_panel", "Ctrl+Alt+P")
+            or "未绑定"
+        )
         self._tray.showMessage(
             APP_NAME,
             "控制面板已隐藏到系统托盘，点击托盘图标或按 %s 可重新打开。" % panel_key,
@@ -1271,6 +1276,16 @@ class ViewerApp(QObject):
         self.overlay.reset_position()
         self.panel.set_status("已将悬浮窗重置到屏幕右上角")
 
+    def _on_hotkey_capture_changed(self, capturing: bool) -> None:
+        """录制热键时暂停 Win32 全局热键监听，避免系统钩子抢先拦截按键；结束录制后重载。"""
+        self._hotkey_capturing = bool(capturing)
+        if self._hotkeys is None:
+            return
+        if self._hotkey_capturing:
+            self._hotkeys.stop()
+        else:
+            self._hotkeys.reload(self.controller.hotkey_bindings)
+
     def _on_hotkey_changed(self, action: str, key_str: str) -> None:
         try:
             canonical = self.controller.set_hotkey_binding(action, key_str)
@@ -1279,10 +1294,13 @@ class ViewerApp(QObject):
             self.panel.set_status("热键设置无效：%s" % exc, error=True)
             return
         self.panel.set_hotkey_bindings(self.controller.effective_hotkey_bindings())
-        if self._hotkeys is not None:
+        if self._hotkeys is not None and not self._hotkey_capturing:
             self._hotkeys.reload(self.controller.hotkey_bindings)
         act_name = HOTKEY_ACTION_LABELS.get(action, action)
-        self.panel.set_status("已将「%s」热键更新为 %s" % (act_name, canonical))
+        if canonical:
+            self.panel.set_status("已将「%s」热键更新为 %s" % (act_name, canonical))
+        else:
+            self.panel.set_status("已清除「%s」全局热键" % act_name)
 
     def _on_hotkeys_reset(self) -> None:
         bindings = self.controller.reset_hotkey_bindings()
@@ -1370,6 +1388,20 @@ class ViewerApp(QObject):
         else:
             self.show_panel()
 
+    def _toggle_share_by_hotkey(self) -> None:
+        """全局热键一键启停屏幕共享：直接复用已保存的共享设置，不弹 SharePickerDialog。"""
+        active = self.controller.active_channel
+        if active is None:
+            return
+        if self._share_controller.is_in_flight(active):
+            return
+        if bool(active.snapshot().sharing):
+            self._last_share_window_status = ""
+            self._dispatch_set_share(active, False)
+            return
+        cfg_dict = dict(self.controller.share_settings)
+        self._dispatch_set_share(active, True, share_config=cfg_dict)
+
     def _dispatch_hotkey(self, action: str) -> None:
         if action == "prev_channel":
             self.controller.step_channel(-1)
@@ -1391,3 +1423,5 @@ class ViewerApp(QObject):
             self.toggle_panel()
         elif action == "toggle_overlay":
             self._toggle_overlay_visible()
+        elif action == "toggle_share":
+            self._toggle_share_by_hotkey()

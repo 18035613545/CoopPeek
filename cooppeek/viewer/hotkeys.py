@@ -24,6 +24,7 @@ _VK_RIGHT = 0x27
 _VK_DOWN = 0x28
 _VK_O = 0x4F
 _VK_P = 0x50
+_VK_S = 0x53
 _VK_X = 0x58
 
 #: 热键定义：(id, modifiers, vk, 可读键名, 动作名)
@@ -35,6 +36,7 @@ HOTKEY_SPECS: tuple[tuple[int, int, int, str, str], ...] = (
     (5, _MOD_CONTROL | _MOD_ALT | _MOD_NOREPEAT, _VK_X, "Ctrl+Alt+X", "toggle_click_through"),
     (6, _MOD_CONTROL | _MOD_ALT | _MOD_NOREPEAT, _VK_P, "Ctrl+Alt+P", "toggle_panel"),
     (7, _MOD_CONTROL | _MOD_ALT | _MOD_NOREPEAT, _VK_O, "Ctrl+Alt+O", "toggle_overlay"),
+    (8, _MOD_CONTROL | _MOD_ALT | _MOD_NOREPEAT, _VK_S, "Ctrl+Alt+S", "toggle_share"),
 )
 
 #: 动作名 -> 界面可读标签
@@ -46,6 +48,7 @@ HOTKEY_ACTION_LABELS: dict[str, str] = {
     "toggle_click_through": "切换鼠标穿透",
     "toggle_panel": "显隐控制面板",
     "toggle_overlay": "显隐悬浮窗",
+    "toggle_share": "启停屏幕共享",
 }
 
 #: 动作名 -> 默认快捷键字符串
@@ -155,7 +158,7 @@ def parse_hotkey_string(text: str) -> tuple[int, int, str]:
 def resolve_hotkey_specs(
     bindings: dict[str, str] | None = None,
 ) -> tuple[tuple[int, int, int, str, str], ...]:
-    """结合用户自定义热键映射生成最终注册规格；非法或重复项自动回退默认规格。"""
+    """结合用户自定义热键映射生成最终注册规格；显式空串跳过注册，非法或重复项自动回退默认规格。"""
     if not bindings:
         return HOTKEY_SPECS
 
@@ -163,7 +166,11 @@ def resolve_hotkey_specs(
     resolved: list[tuple[int, int, int, str, str]] = []
     used_combos: set[tuple[int, int]] = set()
     for hk_id, default_mods, default_vk, default_label, action in HOTKEY_SPECS:
-        custom_raw = bindings.get(action)
+        has_custom = action in bindings
+        custom_raw = bindings.get(action) if has_custom else None
+        if has_custom and isinstance(custom_raw, str) and not custom_raw.strip():
+            # 显式空字符串表示用户清除该热键：跳过注册且不占用按键组合
+            continue
         mods, vk, label = default_mods, default_vk, default_label
         if isinstance(custom_raw, str) and custom_raw.strip():
             try:

@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 
 from cooppeek.viewer.hotkeys import (
     DEFAULT_HOTKEY_BINDINGS,
+    HOTKEY_ACTION_LABELS,
     HOTKEY_SPECS,
     HotkeyManager,
     parse_hotkey_string,
@@ -20,9 +21,14 @@ class TestHotkeyManager(unittest.TestCase):
     def test_hotkey_specs_unique_ids(self) -> None:
         ids = [spec[0] for spec in HOTKEY_SPECS]
         self.assertEqual(len(ids), len(set(ids)))
-        self.assertGreaterEqual(len(ids), 7)
-        actions = {spec[4] for spec in HOTKEY_SPECS}
-        self.assertIn("toggle_overlay", actions)
+        self.assertGreaterEqual(len(ids), 8)
+        by_action = {spec[4]: spec for spec in HOTKEY_SPECS}
+        self.assertIn("toggle_overlay", by_action)
+        self.assertIn("toggle_share", by_action)
+        self.assertEqual(by_action["toggle_share"][0], 8)
+        self.assertEqual(by_action["toggle_share"][2], 0x53)
+        self.assertEqual(by_action["toggle_share"][3], "Ctrl+Alt+S")
+        self.assertIn("toggle_share", HOTKEY_ACTION_LABELS)
 
     def test_parse_hotkey_string_valid_and_invalid(self) -> None:
         mods, vk, label = parse_hotkey_string("alt + ctrl + x")
@@ -56,6 +62,22 @@ class TestHotkeyManager(unittest.TestCase):
         self.assertEqual(by_action["toggle_overlay"][2], DEFAULT_HOTKEY_BINDINGS["toggle_overlay"])
         # invalid toggle_panel -> falls back to default
         self.assertEqual(by_action["toggle_panel"][2], DEFAULT_HOTKEY_BINDINGS["toggle_panel"])
+
+    def test_resolve_hotkey_specs_empty_string_skips_registration(self) -> None:
+        specs = resolve_hotkey_specs(
+            {
+                "toggle_share": "",
+                "toggle_overlay": "   ",
+                # 已解绑动作的默认按键可被其他动作复用而不冲突
+                "toggle_panel": "Ctrl+Alt+S",
+            }
+        )
+        by_action = {act: label for _id, _m, _vk, label, act in specs}
+        self.assertNotIn("toggle_share", by_action)
+        self.assertNotIn("toggle_overlay", by_action)
+        self.assertEqual(by_action["toggle_panel"], "Ctrl+Alt+S")
+        # 未指定的动作仍保留默认值
+        self.assertEqual(by_action["prev_channel"], DEFAULT_HOTKEY_BINDINGS["prev_channel"])
 
     def test_non_windows_start_and_reload_are_safe_noops(self) -> None:
         with patch.object(sys, "platform", "linux"):

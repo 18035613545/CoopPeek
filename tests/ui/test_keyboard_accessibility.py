@@ -33,7 +33,13 @@ from cooppeek.ui.share_picker import ShareSelection
 from cooppeek.ui.theme import CoopPeekStyle, apply_theme, build_qss
 from cooppeek.ui.viewer_app import ViewerApp
 from cooppeek.ui.viewer_panel import ViewerPanelWindow
-from cooppeek.ui.widgets import ChannelRailButton, MemberRow, SourceRow, ToggleSwitch
+from cooppeek.ui.widgets import (
+    ChannelRailButton,
+    HotkeyCaptureEdit,
+    MemberRow,
+    SourceRow,
+    ToggleSwitch,
+)
 from cooppeek.viewer.channel import ChannelSnapshot
 from cooppeek.viewer.controller import LAYOUT_PRESETS
 
@@ -1097,6 +1103,243 @@ class TestKeyboardAccessibility(unittest.TestCase):
         )
         self.assertGreaterEqual(h_slider.width(), T.MIN_TARGET_SIZE)
         self.assertGreaterEqual(h_slider.height(), T.MIN_TARGET_SIZE)
+
+    def test_hotkey_capture_edit_record_cancel_clear_and_reject_invalid(self) -> None:
+        edit = HotkeyCaptureEdit("Ctrl+Alt+S")
+        edit.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        self.addCleanup(edit.close)
+        edit.show()
+        edit.setFocus()
+        QApplication.processEvents()
+
+        recorded: list[str] = []
+        rec_states: list[bool] = []
+        invalid_msgs: list[str] = []
+        edit.hotkey_recorded.connect(recorded.append)
+        edit.recording_changed.connect(rec_states.append)
+        edit.invalid_input.connect(invalid_msgs.append)
+
+        # 1. 点击进入录制态，仅按修饰键或无修饰主键均不退出录制、不发出损坏绑定
+        QTest.mouseClick(edit, Qt.MouseButton.LeftButton)
+        self.assertTrue(edit.is_recording())
+        self.assertTrue(bool(edit.property("recording")))
+        self.assertEqual(rec_states, [True])
+
+        QTest.keyClick(edit, Qt.Key.Key_Control, Qt.KeyboardModifier.ControlModifier)
+        self.assertTrue(edit.is_recording())
+        self.assertEqual(recorded, [])
+
+        QTest.keyClick(edit, Qt.Key.Key_A)
+        self.assertTrue(edit.is_recording())
+        self.assertEqual(recorded, [])
+        self.assertEqual(len(invalid_msgs), 1)
+
+        # 2. 按 Esc 取消录制并恢复原快捷键
+        QTest.keyClick(edit, Qt.Key.Key_Escape)
+        self.assertFalse(edit.is_recording())
+        self.assertFalse(bool(edit.property("recording")))
+        self.assertEqual(edit.text(), "Ctrl+Alt+S")
+        self.assertEqual(recorded, [])
+        self.assertEqual(rec_states, [True, False])
+
+        # 3. 键盘 Enter 进入录制态，按下组合键 Alt+Left 规范化为 Alt+←
+        QTest.keyClick(edit, Qt.Key.Key_Return)
+        self.assertTrue(edit.is_recording())
+        QTest.keyClick(edit, Qt.Key.Key_Left, Qt.KeyboardModifier.AltModifier)
+        self.assertFalse(edit.is_recording())
+        self.assertEqual(edit.text(), "Alt+←")
+        self.assertEqual(edit.hotkey(), "Alt+←")
+        self.assertEqual(recorded, ["Alt+←"])
+
+        # 4. 键盘 Space 进入录制态，按 Backspace 清除绑定
+        QTest.keyClick(edit, Qt.Key.Key_Space)
+        self.assertTrue(edit.is_recording())
+        QTest.keyClick(edit, Qt.Key.Key_Backspace)
+        self.assertFalse(edit.is_recording())
+        self.assertEqual(edit.text(), "")
+        self.assertEqual(edit.hotkey(), "")
+        self.assertEqual(recorded, ["Alt+←", ""])
+
+    def test_viewer_panel_hotkey_conflicts_and_tab_navigation(self) -> None:
+        panel = ViewerPanelWindow()
+        panel.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        self.addCleanup(panel.close)
+        panel.set_channels([_sample_snapshot()], 0)
+        panel.show()
+        QApplication.processEvents()
+
+        share_edit = panel._hotkey_inputs["toggle_share"]
+        overlay_edit = panel._hotkey_inputs["toggle_overlay"]
+        self.assertIsInstance(share_edit, HotkeyCaptureEdit)
+        self.assertEqual(share_edit.text(), "Ctrl+Alt+S")
+
+        # 冲突提示应同步设置徽章可见性与输入框 conflict 动态属性
+        panel.set_hotkey_conflicts(["Ctrl+Alt+S"])
+        self.assertTrue(bool(share_edit.property("conflict")))
+        self.assertTrue(panel._hotkey_conflict_badges["toggle_share"].isVisible())
+        self.assertFalse(bool(overlay_edit.property("conflict")))
+        self.assertFalse(panel._hotkey_conflict_badges["toggle_overlay"].isVisible())
+
+        panel.set_hotkey_conflicts([])
+        self.assertFalse(bool(share_edit.property("conflict")))
+        self.assertFalse(panel._hotkey_conflict_badges["toggle_share"].isVisible())
+
+        # Tab 遍历不应被 HotkeyCaptureEdit 截留
+        overlay_edit.setFocus()
+        QApplication.processEvents()
+        self.assertIs(panel.focusWidget(), overlay_edit)
+        QTest.keyClick(overlay_edit, Qt.Key.Key_Tab)
+        QApplication.processEvents()
+        self.assertIs(panel.focusWidget(), share_edit)
+
+        # QSS 应包含录制态与冲突态规则
+        qss = build_qss()
+        self.assertIn('QLineEdit[recording="true"]', qss)
+        self.assertIn('QLineEdit[conflict="true"]', qss)
+
+    def test_viewer_app_pauses_hotkeys_during_capture_and_reloads_on_exit(self) -> None:
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["viewer"]["channels"] = []
+        vapp = ViewerApp(cfg, auto_start_channels=False, enable_hotkeys=False)
+        vapp.panel.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        vapp.overlay.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        self.addCleanup(vapp.shutdown)
+        self.addCleanup(vapp.panel.close)
+        self.addCleanup(vapp.overlay.close)
+
+        fake_mgr = MagicMock()
+        vapp._hotkeys = fake_mgr
+
+        vapp.panel.show()
+        QApplication.processEvents()
+
+        share_edit = vapp.panel._hotkey_inputs["toggle_share"]
+        share_edit.setFocus()
+        QApplication.processEvents()
+
+        # 进入录制态 -> 暂停全局热键
+        QTest.mouseClick(share_edit, Qt.MouseButton.LeftButton)
+        fake_mgr.stop.assert_called_once()
+        fake_mgr.reload.assert_not_called()
+
+        # 录制新热键 Ctrl+Shift+F9 -> 持久化并重载一次（不重复重载）
+        QTest.keyClick(
+            share_edit,
+            Qt.Key.Key_F9,
+            Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier,
+        )
+        self.assertEqual(
+            vapp.controller.effective_hotkey_bindings()["toggle_share"], "Ctrl+Shift+F9"
+        )
+        fake_mgr.reload.assert_called_once_with(vapp.controller.hotkey_bindings)
+
+        # 再次录制并按 Esc 取消 -> 暂停后恢复重载
+        fake_mgr.reset_mock()
+        QTest.mouseClick(share_edit, Qt.MouseButton.LeftButton)
+        fake_mgr.stop.assert_called_once()
+        QTest.keyClick(share_edit, Qt.Key.Key_Escape)
+        fake_mgr.reload.assert_called_once_with(vapp.controller.hotkey_bindings)
+
+    def test_viewer_app_dispatch_hotkey_toggle_share_uses_saved_settings(self) -> None:
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["viewer"]["channels"] = []
+        cfg["viewer"]["share"] = {
+            "source_type": "monitor",
+            "monitor": 2,
+            "window_hwnd": 0,
+            "window_title": "",
+            "backend": "dxgi",
+            "fps": 60,
+            "target_width": 1920,
+            "bitrate_kbps": 4500,
+        }
+        vapp = ViewerApp(cfg, auto_start_channels=False, enable_hotkeys=False)
+        vapp.panel.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        vapp.overlay.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        self.addCleanup(vapp.shutdown)
+        self.addCleanup(vapp.panel.close)
+        self.addCleanup(vapp.overlay.close)
+
+        fake_ch = MagicMock()
+        fake_ch.name = "开黑房"
+        fake_ch.share_enabled = False
+        fake_ch.share_alive = False
+        fake_ch.snapshot.return_value = _sample_snapshot()
+        fake_ch.set_share.return_value = (True, "")
+        vapp.controller.channels = [fake_ch]
+        vapp.controller.active_idx = 0
+
+        # 1. 未共享时触发 toggle_share -> 不弹 SharePickerDialog，直接用已保存 share_settings 启动共享
+        with patch.object(vapp, "_open_share_picker") as mock_picker:
+            vapp._dispatch_hotkey("toggle_share")
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline:
+                QApplication.processEvents()
+                if fake_ch.set_share.call_count >= 1 and not vapp._share_controller.is_in_flight(
+                    fake_ch
+                ):
+                    break
+                time.sleep(0.005)
+            mock_picker.assert_not_called()
+
+        fake_ch.set_share_config.assert_called_once_with(dict(vapp.controller.share_settings))
+        fake_ch.set_share.assert_called_once_with(True)
+
+        # 2. 已共享时再次触发 toggle_share -> 停止共享
+        fake_ch.reset_mock()
+        sharing_snap = ChannelSnapshot(
+            name="主房",
+            addr="127.0.0.1:5700",
+            status="receiving",
+            auth_msg="",
+            fps=60.0,
+            latency_ms=14.0,
+            latency_p50=13.0,
+            latency_p95=20.0,
+            video_mode=True,
+            codec_name="H.264",
+            watch_source="local",
+            sharing=True,
+            backlog_ms=0.0,
+            drop_pct=0.0,
+            room_name="小队",
+        )
+        fake_ch.snapshot.return_value = sharing_snap
+        fake_ch.set_share.return_value = (True, "")
+        vapp._dispatch_hotkey("toggle_share")
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            QApplication.processEvents()
+            if fake_ch.set_share.call_count >= 1 and not vapp._share_controller.is_in_flight(
+                fake_ch
+            ):
+                break
+            time.sleep(0.005)
+        fake_ch.set_share.assert_called_once_with(False)
+
+        # 3. 共享请求在途时忽略重复 toggle_share 热键
+        fake_ch.reset_mock()
+        with patch.object(vapp._share_controller, "is_in_flight", return_value=True):
+            vapp._dispatch_hotkey("toggle_share")
+        fake_ch.set_share.assert_not_called()
+
+        # 4. 已保存窗口句柄失效（set_share 返回失败）时通过状态栏汇报错误且不崩溃
+        vapp.controller.set_share_settings(
+            {"source_type": "window", "window_hwnd": 0, "window_title": "已关闭窗口"}
+        )
+        fake_ch.reset_mock()
+        fake_ch.snapshot.return_value = _sample_snapshot()
+        fake_ch.set_share.return_value = (False, "共享窗口已关闭")
+        vapp._dispatch_hotkey("toggle_share")
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            QApplication.processEvents()
+            if fake_ch.set_share.call_count >= 1 and not vapp._share_controller.is_in_flight(
+                fake_ch
+            ):
+                break
+            time.sleep(0.005)
+        self.assertIn("共享窗口已关闭", vapp.panel._status_bar_label.text())
 
 
 if __name__ == "__main__":
