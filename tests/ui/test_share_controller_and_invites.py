@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import socket
 import threading
 import time
@@ -570,6 +571,294 @@ class TestShareControllerAndInvites(unittest.TestCase):
             "成员共享邀请冷却结束后未恢复按钮",
         )
         self.assertEqual(panel._member_request_buttons["peer:2"].text(), "请他共享")
+
+    def test_channel_snapshot_share_metadata_and_demand_notifies_status(self) -> None:
+        vapp = self._make_viewer_app([{"name": "主房", "addr": "127.0.0.1:5701"}])
+        vapp.panel.show()
+        ch = vapp.controller.channels[0]
+        sess = MagicMock()
+        sess.alive = True
+        sess.source_label = "Hollow Knight"
+        sess.quality_label = "720p · 60 FPS"
+        sess.demand_active = True
+
+        def _set_demand(active: bool) -> None:
+            sess.demand_active = bool(active)
+
+        sess.set_demand.side_effect = _set_demand
+        ch._share = sess
+        ch.share_enabled = True
+
+        snap = ch.snapshot()
+        self.assertTrue(snap.sharing)
+        self.assertEqual(snap.share_source_label, "Hollow Knight")
+        self.assertEqual(snap.share_quality_label, "720p · 60 FPS")
+        self.assertTrue(snap.share_demand_active)
+
+        vapp._sync_active_share_state()
+        self.assertIn("Hollow Knight", vapp.panel._share_hint.text())
+        self.assertIn("720p · 60 FPS", vapp.panel._share_hint.text())
+        self.assertIn("队友观看中", vapp.panel._share_hint.text())
+        self.assertFalse(vapp.panel._switch_share_btn.isHidden())
+
+        # 收到 SHARE_DEMAND(active=False) 应立即触发状态刷新并更新为暂停上传文案
+        ch._handle_ctrl(json.dumps({"action": "share_demand", "active": False}).encode("utf-8"))
+        self.assertTrue(_pump_until(lambda: "无人观看" in vapp.panel._share_hint.text()))
+        self.assertFalse(ch.snapshot().share_demand_active)
+
+        # 恢复观看需求后立即切回观看中文案
+        ch._handle_ctrl(json.dumps({"action": "share_demand", "active": True}).encode("utf-8"))
+        self.assertTrue(_pump_until(lambda: "队友观看中" in vapp.panel._share_hint.text()))
+        self.assertTrue(ch.snapshot().share_demand_active)
+
+    def test_channel_switch_share_source_preserves_demand_and_omits_unshare(self) -> None:
+        vapp = self._make_viewer_app([{"name": "主房", "addr": "127.0.0.1:5701"}])
+        ch = vapp.controller.channels[0]
+        c_sock, s_sock = socket.socketpair()
+        self.addCleanup(c_sock.close)
+        self.addCleanup(s_sock.close)
+        s_sock.setblocking(False)
+        ch._active_sock = c_sock
+        ch.multiview = True
+        ch.share_enabled = True
+
+        old_sess = MagicMock()
+        old_sess.alive = True
+        old_sess.demand_active = False
+        old_sess.source_label = "显示器 1"
+        old_sess.quality_label = "720p · 30 FPS"
+        ch._share = old_sess
+
+        events: list[str] = []
+        created_cfgs: list[dict[str, Any] | None] = []
+
+        class _FakeSession:
+            def __init__(
+                self,
+                _sock: Any,
+                _tx: Any,
+                _cfg: Any,
+                _name: str,
+                *,
+                send_fn: Any = None,
+                share_config: dict[str, Any] | None = None,
+            ) -> None:
+                del send_fn
+                created_cfgs.append(share_config)
+                self._demand_flag = True
+                self.alive = False
+                self.source_label = "Valorant"
+                self.quality_label = "1080p · 60 FPS"
+
+            @property
+            def demand_active(self) -> bool:
+                return self._demand_flag
+
+            def set_demand(self, active: bool) -> None:
+                events.append("set_demand:%s" % active)
+                self._demand_flag = bool(active)
+
+            def start(self) -> _FakeSession:
+                events.append("start")
+                self.alive = True
+                return self
+
+            def signal_stop(self) -> None:
+                self.alive = False
+
+            def stop(self) -> None:
+                self.alive = False
+
+        new_cfg = {
+            "source_type": "window",
+            "monitor": 1,
+            "window_hwnd": 8888,
+            "window_title": "Valorant",
+            "backend": "mss",
+            "fps": 60,
+            "target_width": 1920,
+        }
+        with patch("cooppeek.viewer.channel.ScreenShareSession", _FakeSession):
+            ok, msg = ch.switch_share_source(new_cfg)
+
+        self.assertTrue(ok)
+        self.assertIn("已切换共享源", msg)
+        old_sess.stop.assert_called_once()
+        # 新会话必须在 start() 之前先恢复 demand=False，避免无人观看时上传帧
+        self.assertEqual(events, ["set_demand:False", "start"])
+        self.assertEqual(created_cfgs, [new_cfg])
+        # 热切换期间绝不向服务端发送 Act.UNSHARE
+        with self.assertRaises(BlockingIOError):
+            s_sock.recv(1024)
+
+        snap = ch.snapshot()
+        self.assertTrue(snap.sharing)
+        self.assertEqual(snap.share_source_label, "Valorant")
+        self.assertEqual(snap.share_quality_label, "1080p · 60 FPS")
+        self.assertFalse(snap.share_demand_active)
+
+        # 断连或未共享状态下调用 switch_share_source 返回明确失败原因
+        ch._active_sock = None
+        ok_disc, msg_disc = ch.switch_share_source(new_cfg)
+        self.assertFalse(ok_disc)
+        self.assertIn("尚未连接", msg_disc)
+
+        ch._active_sock = c_sock
+        ch.share_enabled = False
+        ok_off, msg_off = ch.switch_share_source(new_cfg)
+        self.assertFalse(ok_off)
+        self.assertIn("未开启", msg_off)
+
+    def test_switch_share_source_canceled_picker_noop_and_live_swap_flow(self) -> None:
+        vapp = self._make_viewer_app([{"name": "主房", "addr": "127.0.0.1:5701"}])
+        ch = vapp.controller.channels[0]
+        sess = MagicMock()
+        sess.alive = True
+        sess.source_label = "显示器 1"
+        sess.quality_label = "720p · 30 FPS"
+        sess.demand_active = True
+        ch._share = sess
+        ch.share_enabled = True
+        vapp._sync_active_share_state()
+
+        # 1. 取消选择器：保持当前共享运行，不发起任何切换请求
+        with (
+            patch.object(vapp, "_open_share_picker", return_value=None),
+            patch.object(ch, "switch_share_source") as spy_switch,
+        ):
+            vapp.panel._switch_share_btn.click()
+        spy_switch.assert_not_called()
+        self.assertFalse(vapp._share_controller.has_in_flight())
+        self.assertTrue(vapp.panel._share_enabled)
+        self.assertIn("显示器 1", vapp.panel._share_hint.text())
+
+        # 2. 确认新源：进入待定切换态、禁用双按钮，完成后刷新源信息与状态栏
+        started = threading.Event()
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+
+        def _fake_swap(cfg: dict[str, Any] | None) -> tuple[bool, str]:
+            started.set()
+            gate.wait(timeout=1.5)
+            assert cfg is not None
+            new_sess = MagicMock()
+            new_sess.alive = True
+            new_sess.source_label = str(cfg.get("window_title", ""))
+            new_sess.quality_label = "1080p · 60 FPS"
+            new_sess.demand_active = True
+            ch._share = new_sess
+            ch.share_enabled = True
+            return True, "已切换共享源"
+
+        ch.switch_share_source = _fake_swap  # type: ignore[method-assign]
+        sel = ShareSelection(
+            source_type="window",
+            monitor=1,
+            window_hwnd=5555,
+            window_title="Elden Ring",
+            backend="mss",
+            target_width=1920,
+            fps=60,
+        )
+        with patch.object(vapp, "_open_share_picker", return_value=sel):
+            vapp.panel._switch_share_btn.click()
+
+        self.assertTrue(started.wait(timeout=1.0))
+        self.assertTrue(vapp.panel._share_pending)
+        self.assertFalse(vapp.panel._share_btn.isEnabled())
+        self.assertFalse(vapp.panel._switch_share_btn.isEnabled())
+        self.assertIn("正在切换共享源", vapp.panel._share_btn.text())
+
+        gate.set()
+        self.assertTrue(_pump_until(lambda: not vapp._share_controller.has_in_flight()))
+        self.assertFalse(vapp.panel._share_pending)
+        self.assertTrue(vapp.panel._share_enabled)
+        self.assertTrue(vapp.panel._share_btn.isEnabled())
+        self.assertTrue(vapp.panel._switch_share_btn.isEnabled())
+        self.assertIn("Elden Ring", vapp.panel._share_hint.text())
+        self.assertIn("1080p · 60 FPS", vapp.panel._share_hint.text())
+        self.assertIn("Elden Ring", vapp.panel._status_bar_label.text())
+        self.assertEqual(vapp.controller.share_settings["window_title"], "Elden Ring")
+
+        # 3. 切换失败且底层会话已停止：回退到实际未共享状态并展示错误提示
+        def _fail_swap(_cfg: dict[str, Any] | None) -> tuple[bool, str]:
+            ch._share = None
+            ch.share_enabled = False
+            return False, "连接已断开，无法切换共享源"
+
+        ch.switch_share_source = _fail_swap  # type: ignore[method-assign]
+        with patch.object(vapp, "_open_share_picker", return_value=sel):
+            vapp.panel._switch_share_btn.click()
+        self.assertTrue(_pump_until(lambda: not vapp._share_controller.has_in_flight()))
+        self.assertFalse(vapp.panel._share_enabled)
+        self.assertTrue(vapp.panel._switch_share_btn.isHidden())
+        self.assertTrue(vapp.panel._status_bar_label.is_error())
+        self.assertIn("连接已断开", vapp.panel._status_bar_label.text())
+
+    def test_viewer_panel_share_dock_states_and_focus_relocation(self) -> None:
+        panel = ViewerPanelWindow()
+        panel.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        panel.show()
+        self.addCleanup(panel.close)
+
+        panel.set_channels([_make_snap("主房", "127.0.0.1:5701")], 0)
+        QApplication.processEvents()
+
+        # 空闲未共享态：隐藏「切换共享源」按钮
+        self.assertTrue(panel._switch_share_btn.isHidden())
+        self.assertEqual(panel._share_btn.text(), "共享我的屏幕")
+
+        # 待开启态：禁用按钮且隐藏切换源按钮
+        panel.set_share_state(True, pending=True)
+        self.assertFalse(panel._share_btn.isEnabled())
+        self.assertFalse(panel._switch_share_btn.isEnabled())
+        self.assertTrue(panel._switch_share_btn.isHidden())
+
+        # 活跃共享（队友观看中）
+        panel.set_share_state(
+            True,
+            pending=False,
+            source_label="显示器 1",
+            quality_label="720p · 30 FPS",
+            demand_active=True,
+        )
+        self.assertFalse(panel._switch_share_btn.isHidden())
+        self.assertTrue(panel._switch_share_btn.isEnabled())
+        self.assertIn("显示器 1", panel._share_hint.text())
+        self.assertIn("720p · 30 FPS", panel._share_hint.text())
+        self.assertIn("队友观看中", panel._share_hint.text())
+
+        # 活跃共享（无人观看暂停上传）
+        panel.set_share_state(
+            True,
+            pending=False,
+            source_label="显示器 1",
+            quality_label="720p · 30 FPS",
+            demand_active=False,
+        )
+        self.assertIn("无人观看（已暂停上传）", panel._share_hint.text())
+
+        # 焦点在「切换共享源」按钮上进入切换待定态时，焦点必须迁出并禁用双按钮
+        panel._switch_share_btn.setFocus(Qt.FocusReason.OtherFocusReason)
+        QApplication.processEvents()
+        panel.set_share_state(True, pending=True, switching=True)
+        self.assertFalse(panel._share_btn.isEnabled())
+        self.assertFalse(panel._switch_share_btn.isEnabled())
+        self.assertFalse(panel._is_focus_within(panel._switch_share_btn))
+
+        # 切换完成后更新新源摘要并恢复可用
+        panel.set_share_state(
+            True,
+            pending=False,
+            source_label="Hollow Knight",
+            quality_label="1080p · 60 FPS",
+            demand_active=True,
+        )
+        self.assertTrue(panel._share_btn.isEnabled())
+        self.assertTrue(panel._switch_share_btn.isEnabled())
+        self.assertIn("Hollow Knight", panel._share_hint.text())
+        self.assertIn("1080p · 60 FPS", panel._share_hint.text())
+        self.assertIn("队友观看中", panel._share_hint.text())
 
 
 if __name__ == "__main__":

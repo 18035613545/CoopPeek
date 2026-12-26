@@ -37,7 +37,7 @@ from cooppeek.core.win32 import parse_addr
 from cooppeek.host.client import ClientInfo, client_sender_loop
 from cooppeek.host.runtime import HostRuntime, SelfcheckStartResult
 from cooppeek.media.capture import FrameBGR, encode_bgr
-from cooppeek.media.codec import VideoEncoder
+from cooppeek.media.codec import VideoEncoder, normalize_encoder_sel
 from cooppeek.media.pipeline import (
     CaptureSource,
     EncodedFrame,
@@ -494,26 +494,26 @@ def route_frame(
             if not is_jpeg and is_key:
                 info.need_key = False
             targets.append((sock, info))
-    need_peer_key = False
+    dropped_infos: list[ClientInfo] = []
     for sock, info in targets:
         if info.sender_active:
             dropped = info.enqueue_frame(frame)
             if dropped and not is_jpeg and not is_key:
-                info.need_key = True
-                if source == "local":
-                    with runtime.slot_lock:
-                        runtime.force_key = True
-                    runtime.raw_evt.set()
-                elif source.startswith("peer:"):
-                    need_peer_key = True
+                dropped_infos.append(info)
         else:
             try:
                 info.send_raw_sync(sock, frame, send_timeout=send_timeout)
                 info.record_sent(len(frame))
             except OSError:
                 runtime.drop_client(sock, "发送失败")
-    if need_peer_key:
-        _request_peer_keyframe(runtime, source)
+    if dropped_infos:
+        with runtime.clients_lock:
+            for info in dropped_infos:
+                info.need_key = True
+        if source == "local":
+            _request_local_keyframe(runtime)
+        elif source.startswith("peer:"):
+            _request_peer_keyframe(runtime, source)
     return len(targets)
 
 
@@ -795,6 +795,8 @@ def _dispatch_ctrl(
             if switched:
                 info.clear_feedback()
             runtime.sync_local_demand()
+            # 先同步队友按需共享状态再请求关键帧，避免处于暂停态的共享端先收到 REQ_KEYFRAME 仅重发旧帧。
+            runtime.sync_peer_demand()
             if src == "local":
                 _request_local_keyframe(runtime)
             else:
@@ -1885,6 +1887,12 @@ def _encode_loop(runtime: HostRuntime, params: PipelineParams) -> None:
             params.keyint,
         )
 
+    def _on_drop() -> None:
+        with runtime.codec_lock:
+            runtime.video_encoder = None
+        with runtime.stats_lock:
+            runtime.stats["codec_name"] = ""
+
     def _on_error(err: Exception) -> None:
         nonlocal cooldown_until
         now = time.perf_counter()
@@ -1901,6 +1909,7 @@ def _encode_loop(runtime: HostRuntime, params: PipelineParams) -> None:
         target_width=params.target_width,
         quality=params.base_quality,
         on_build=_on_build,
+        on_drop=_on_drop,
         on_error=_on_error,
     )
     paused = False
@@ -1922,6 +1931,15 @@ def _encode_loop(runtime: HostRuntime, params: PipelineParams) -> None:
                 scale = float(runtime.slot["scale"])
                 quality = int(runtime.slot["quality"])
                 fps_now = safe_int(runtime.slot["fps"], params.base_fps, 1, 240, warn=False)
+                target_width = safe_int(
+                    runtime.slot.get("target_width", params.target_width),
+                    params.target_width,
+                    0,
+                    warn=False,
+                )
+                encoder_sel = normalize_encoder_sel(
+                    runtime.slot.get("encoder_sel", params.encoder_sel)
+                )
             if raw is None or raw_ts == last_raw_ts:
                 if runtime.force_key:
                     cooldown_until = _encode_static_keyframe(
@@ -1943,6 +1961,8 @@ def _encode_loop(runtime: HostRuntime, params: PipelineParams) -> None:
                 quality=quality,
                 fps=fps_now,
                 bitrate=target_b,
+                target_width=target_width,
+                encoder_sel=encoder_sel,
             )
             if ef is None:
                 if force_key:
@@ -1961,6 +1981,8 @@ def _encode_loop(runtime: HostRuntime, params: PipelineParams) -> None:
                 runtime.stats["encode_ms"] = ef.ms
                 if ef.is_video:
                     runtime.stats["keyframe_total"] = ef.keyframes
+                else:
+                    runtime.stats["codec_name"] = "jpeg"
     finally:
         fe.close()
         with runtime.codec_lock:
@@ -2248,24 +2270,7 @@ def _perf_loop(runtime: HostRuntime, params: PipelineParams) -> None:
 
 def _demand_tick(runtime: HostRuntime) -> None:
     runtime.sync_local_demand()
-    with runtime.clients_lock:
-        sharers = [(s, c) for s, c in runtime.clients.items() if c.share_id]
-        counts: dict[str, int] = {}
-        for c in runtime.clients.values():
-            if c.watch_source:
-                counts[c.watch_source] = counts.get(c.watch_source, 0) + 1
-    for sock, info in sharers:
-        share_id = info.share_id
-        if not share_id:
-            continue
-        active = counts.get(share_id, 0) > 0
-        if runtime._demand_state.get(share_id) == active:
-            continue
-        runtime._demand_state[share_id] = active
-        _send_ctrl_safe(runtime, sock, {"action": Act.SHARE_DEMAND.value, "active": active})
-        get_logger().info(
-            "成员 %s 当前%s订阅者，已下发按需共享状态", share_id, "有" if active else "无"
-        )
+    runtime.sync_peer_demand()
 
 
 def _room_state_tick(runtime: HostRuntime) -> None:

@@ -363,3 +363,72 @@ class ShareSessionTests(unittest.TestCase):
         }
         sess_swap = ScreenShareSession(sock, threading.Lock(), cfg_swap, "peer-swap")
         self.assertEqual(sess_swap._min_bitrate, 1_000_000)
+
+    def test_share_metadata_properties_window_monitor_quality_and_demand(self) -> None:
+        sock = _FakeSock()
+        sess_win = ScreenShareSession(
+            sock,
+            threading.Lock(),
+            {},
+            "meta-win",
+            share_config={
+                "source_type": "window",
+                "window_hwnd": 1001,
+                "window_title": "Hollow Knight",
+                "target_width": 1280,
+                "fps": 60,
+            },
+        )
+        self.assertEqual(sess_win.source_label, "Hollow Knight")
+        self.assertEqual(sess_win.quality_label, "720p · 60 FPS")
+        self.assertTrue(sess_win.demand_active)
+        sess_win.set_demand(False)
+        self.assertFalse(sess_win.demand_active)
+        sess_win.set_demand(True)
+        self.assertTrue(sess_win.demand_active)
+
+        sess_untitled = ScreenShareSession(
+            sock,
+            threading.Lock(),
+            {},
+            "meta-untitled",
+            share_config={
+                "source_type": "window",
+                "window_hwnd": 1002,
+                "window_title": "   ",
+                "target_width": 0,
+                "fps": 30,
+            },
+        )
+        self.assertEqual(sess_untitled.source_label, "应用窗口")
+        self.assertEqual(sess_untitled.quality_label, "原始分辨率 · 30 FPS")
+
+        sess_mon = ScreenShareSession(
+            sock,
+            threading.Lock(),
+            {},
+            "meta-mon",
+            share_config={
+                "source_type": "monitor",
+                "monitor": 2,
+                "target_width": 1920,
+                "fps": 30,
+            },
+        )
+        self.assertEqual(sess_mon.source_label, "显示器 2")
+        self.assertEqual(sess_mon.quality_label, "1080p · 30 FPS")
+
+        sess_all = ScreenShareSession(
+            sock,
+            threading.Lock(),
+            {},
+            "meta-all",
+            share_config={
+                "source_type": "monitor",
+                "monitor": 0,
+                "target_width": 1600,
+                "fps": 15,
+            },
+        )
+        self.assertEqual(sess_all.source_label, "全部屏幕")
+        self.assertEqual(sess_all.quality_label, "1600px · 15 FPS")

@@ -330,3 +330,243 @@ class CodecTests(unittest.TestCase):
         raw_frames = dec_batch.decode(nals[0], convert_to_bgr=False)
         self.assertGreaterEqual(len(raw_frames), 1)
         self.assertEqual(to_ndarray_calls, 0)
+
+    def test_hw_open_failure_cached_and_sw_not_cached(self) -> None:
+        probed: list[str] = []
+        sw_fail_once = {"libx265": True}
+
+        def _fake_create_ctx(name: str, _bitrate: int) -> object:
+            probed.append(name)
+            if name in codec._HW_ENCODERS:
+                raise RuntimeError("no hardware gpu")
+            if name == "libx265" and sw_fail_once["libx265"]:
+                sw_fail_once["libx265"] = False
+                raise RuntimeError("transient sw error")
+            return type("_FakeCtx", (), {"width": 160, "height": 96})()
+
+        with (
+            patch.object(codec, "_FAILED_HW_ENCODERS", set()),
+            patch.object(codec.av, "Codec", return_value=object()),
+            patch.object(codec.VideoEncoder, "_create_ctx", side_effect=_fake_create_ctx),
+        ):
+            enc = codec.VideoEncoder(160, 96, fps=30, bitrate=1_000_000, encoder_sel="auto")
+            self.addCleanup(enc.close)
+            self.assertEqual(enc.name, "libx264")
+            self.assertEqual(codec._FAILED_HW_ENCODERS, set(codec._HW_ENCODERS))
+            self.assertNotIn("libx265", codec._FAILED_HW_ENCODERS)
+            self.assertNotIn("libx264", codec._FAILED_HW_ENCODERS)
+
+            # 后续多次动态重建不再重复探测已失败的硬件编码器，且优先复用当前 active 编码器
+            self.assertTrue(enc.set_fps(60))
+            self.assertTrue(enc.set_size(320, 180))
+            self.assertTrue(enc.set_bitrate(2_000_000))
+            self.assertTrue(enc._recreate(2_000_000))
+            for hw_name in codec._HW_ENCODERS:
+                self.assertEqual(probed.count(hw_name), 1)
+
+            # 软件编码器失败不被永久缓存，新实例仍可正常打开 libx265
+            enc2 = codec.VideoEncoder(160, 96, fps=30, bitrate=1_000_000, encoder_sel="hevc")
+            self.addCleanup(enc2.close)
+            self.assertEqual(enc2.name, "libx265")
+            for hw_name in codec._HW_ENCODERS:
+                self.assertEqual(probed.count(hw_name), 1)
+
+    def test_pick_encoder_prioritizes_active_codec(self) -> None:
+        with (
+            patch.object(codec, "_FAILED_HW_ENCODERS", set()),
+            patch.object(codec.av, "Codec", return_value=object()),
+        ):
+            enc = codec.VideoEncoder(160, 96, fps=30, bitrate=1_000_000, encoder_sel="jpeg")
+            enc._encoder_sel = "auto"
+            enc.name = "libx264"
+            picked = enc._pick_encoder()
+            self.assertEqual(picked[0], "libx264")
+            self.assertEqual(
+                picked,
+                [
+                    "libx264",
+                    "hevc_nvenc",
+                    "hevc_qsv",
+                    "hevc_amf",
+                    "h264_nvenc",
+                    "h264_qsv",
+                    "h264_amf",
+                    "libx265",
+                ],
+            )
+
+            # 确认未修改全局 _ENCODER_CHAIN 顺序
+            self.assertEqual(
+                codec._ENCODER_CHAIN["auto"],
+                [
+                    "hevc_nvenc",
+                    "hevc_qsv",
+                    "hevc_amf",
+                    "h264_nvenc",
+                    "h264_qsv",
+                    "h264_amf",
+                    "libx265",
+                    "libx264",
+                ],
+            )
+
+    def test_qsv_and_amf_chains_normalization_and_build_options(self) -> None:
+        from cooppeek.core.constants import CODEC_HEVC
+
+        # 规范键、旧名映射与 codec_id 映射
+        self.assertIn("qsv", codec.CANONICAL_ENCODERS)
+        self.assertIn("amf", codec.CANONICAL_ENCODERS)
+        for raw, expected in (
+            ("qsv", "qsv"),
+            ("h264_qsv", "qsv"),
+            ("hevc_qsv", "qsv"),
+            ("amf", "amf"),
+            ("h264_amf", "amf"),
+            ("hevc_amf", "amf"),
+        ):
+            self.assertEqual(codec.normalize_encoder_sel(raw), expected)
+
+        self.assertEqual(codec._ENCODER_CHAIN["qsv"], ["h264_qsv", "libx264"])
+        self.assertEqual(codec._ENCODER_CHAIN["amf"], ["h264_amf", "libx264"])
+        self.assertEqual(codec._CODEC_BY_NAME["hevc_qsv"], CODEC_HEVC)
+        self.assertEqual(codec._CODEC_BY_NAME["hevc_amf"], CODEC_HEVC)
+        self.assertEqual(codec._CODEC_BY_NAME["h264_qsv"], CODEC_H264)
+        self.assertEqual(codec._CODEC_BY_NAME["h264_amf"], CODEC_H264)
+
+        # QSV 低延迟参数与预设校验
+        enc_qsv_ok = codec.VideoEncoder(
+            160, 96, fps=30, bitrate=1_000_000, encoder_sel="jpeg", preset="fast"
+        )
+        for qsv_name in ("h264_qsv", "hevc_qsv"):
+            with patch.object(codec, "_warn_once") as warn_mock:
+                opts = enc_qsv_ok._build_options(qsv_name, 2_000_000)
+            self.assertEqual(opts["preset"], "fast")
+            self.assertEqual(opts["async_depth"], "1")
+            self.assertEqual(opts["look_ahead"], "0")
+            self.assertEqual(opts["bf"], "0")
+            self.assertEqual(opts["b"], "2000000")
+            warn_mock.assert_not_called()
+
+        enc_qsv_bad = codec.VideoEncoder(
+            160, 96, fps=30, bitrate=1_000_000, encoder_sel="jpeg", preset="p5"
+        )
+        with patch.object(codec, "_warn_once") as warn_mock:
+            opts_bad = enc_qsv_bad._build_options("h264_qsv", 2_000_000)
+        self.assertEqual(opts_bad["preset"], codec._QSV_PRESET)
+        warn_mock.assert_called_once()
+
+        # AMF 低延迟参数与预设校验
+        enc_amf_ok = codec.VideoEncoder(
+            160, 96, fps=30, bitrate=1_000_000, encoder_sel="jpeg", preset="balanced"
+        )
+        for amf_name in ("h264_amf", "hevc_amf"):
+            with patch.object(codec, "_warn_once") as warn_mock:
+                opts = enc_amf_ok._build_options(amf_name, 2_000_000)
+            self.assertEqual(opts["usage"], "ultralowlatency")
+            self.assertEqual(opts["quality"], "balanced")
+            self.assertEqual(opts["rc"], "vbr_latency")
+            self.assertEqual(opts["header_insertion_mode"], "idr")
+            self.assertEqual(opts["b"], "2000000")
+            warn_mock.assert_not_called()
+
+        enc_amf_bad = codec.VideoEncoder(
+            160, 96, fps=30, bitrate=1_000_000, encoder_sel="jpeg", preset="p5"
+        )
+        with patch.object(codec, "_warn_once") as warn_mock:
+            opts_bad_amf = enc_amf_bad._build_options("hevc_amf", 2_000_000)
+        self.assertEqual(opts_bad_amf["quality"], codec._AMF_PRESET)
+        warn_mock.assert_called_once()
+
+        # 无 QSV/AMF 硬件时选择 qsv 或 amf 应安全跳过硬件并回退至 libx264
+        def _only_sw(name: str, _mode: str) -> object:
+            if name in codec._HW_ENCODERS:
+                raise RuntimeError("hw unavailable")
+            return object()
+
+        with (
+            patch.object(codec, "_FAILED_HW_ENCODERS", set()),
+            patch.object(codec.av, "Codec", side_effect=_only_sw),
+        ):
+            enc_fallback = codec.VideoEncoder(
+                160, 96, fps=30, bitrate=1_000_000, encoder_sel="jpeg"
+            )
+            enc_fallback._encoder_sel = "qsv"
+            self.assertEqual(enc_fallback._pick_encoder(), ["libx264"])
+            enc_fallback._encoder_sel = "amf"
+            self.assertEqual(enc_fallback._pick_encoder(), ["libx264"])
+
+    def test_context_retired_strictly_outside_lock(self) -> None:
+        class _TrackingRLock:
+            def __init__(self) -> None:
+                self._inner = threading.RLock()
+                self.depth = 0
+
+            def __enter__(self) -> _TrackingRLock:
+                self._inner.acquire()
+                self.depth += 1
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                self.depth -= 1
+                self._inner.release()
+
+        del_depths: list[tuple[str, int]] = []
+        lock = _TrackingRLock()
+
+        class _TrackedCtx:
+            def __init__(self, tag: str, width: int = 160, height: int = 96) -> None:
+                self.tag = tag
+                self.width = width
+                self.height = height
+
+            def __del__(self) -> None:
+                del_depths.append((self.tag, lock.depth))
+
+        enc = codec.VideoEncoder(160, 96, fps=30, bitrate=1_000_000, encoder_sel="jpeg")
+        enc._lock = lock  # type: ignore[assignment]
+        enc._encoder_sel = "x264"
+        enc._ctx = _TrackedCtx("init")
+        enc.name = "libx264"
+        enc._last_bitrate = 1_000_000
+
+        # 验证 _install_ctx 与 _close_ctx 返回被替换的旧上下文
+        replaced = enc._install_ctx(_TrackedCtx("manual"), "libx264", 1_000_000)
+        self.assertEqual(replaced.tag, "init")
+        del replaced
+
+        specs = iter(
+            [
+                ("after_fps", 160, 96),
+                ("after_size", 320, 180),
+                ("after_bitrate", 320, 180),
+            ]
+        )
+
+        def _make_next(_names: list[str], _bps: int) -> tuple[object, str]:
+            tag, w, h = next(specs)
+            return _TrackedCtx(tag, w, h), "libx264"
+
+        with patch.object(enc, "_create_ctx_with", side_effect=_make_next):
+            self.assertTrue(enc.set_fps(60))
+            self.assertTrue(enc.set_size(320, 180))
+            self.assertTrue(enc.set_bitrate(2_000_000))
+
+        # 模拟重建期间编码器被关闭：新构造的废弃上下文也应在锁外释放
+        def _create_then_close(_names: list[str], _bps: int) -> tuple[object, str]:
+            enc.close()
+            return _TrackedCtx("discarded_new", 320, 180), "libx264"
+
+        with patch.object(enc, "_create_ctx_with", side_effect=_create_then_close):
+            self.assertFalse(enc.set_bitrate(3_000_000))
+
+        expected_tags = {
+            "init",
+            "manual",
+            "after_fps",
+            "after_size",
+            "after_bitrate",
+            "discarded_new",
+        }
+        self.assertEqual({tag for tag, _ in del_depths}, expected_tags)
+        for tag, depth in del_depths:
+            self.assertEqual(depth, 0, f"上下文 {tag} 在持有 self._lock (depth={depth}) 时被释放")

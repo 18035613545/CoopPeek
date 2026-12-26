@@ -111,12 +111,12 @@ class TestTelemetryTickPerf(unittest.TestCase):
             self.assertEqual(panel._rail_buttons, initial_btns)
             self.assertEqual(mock_init.call_count, 0)
             self.assertEqual(counts["del"], 0)
-            self.assertEqual(initial_btns[0]._btn.property("active"), "false")
-            self.assertEqual(initial_btns[1]._btn.property("active"), "true")
+            self.assertFalse(initial_btns[0]._btn.isChecked())
+            self.assertTrue(initial_btns[1]._btn.isChecked())
             self.assertEqual(initial_btns[0]._indicator.height(), 0)
             self.assertEqual(initial_btns[1]._indicator.height(), 24)
-            self.assertEqual(mock_unpolish.call_count, 2)
-            self.assertEqual(mock_polish.call_count, 2)
+            self.assertEqual(mock_unpolish.call_count, 0)
+            self.assertEqual(mock_polish.call_count, 0)
 
             # 仅状态变化：原地刷新状态点与提示，不重建也不 repolish 按钮
             mock_unpolish.reset_mock()
