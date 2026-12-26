@@ -869,6 +869,29 @@ class TestPackagingContracts(unittest.TestCase):
             "build_exe.bat 不得存在未锁定版本的 pyinstaller 安装命令",
         )
 
+    def test_release_workflow_smoke_tests_installed_viewer(self) -> None:
+        release_wf = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        smoke_idx = release_wf.index("- name: Smoke test")
+        sha_idx = release_wf.index("- name: Generate SHA256SUMS.txt")
+        self.assertLess(smoke_idx, sha_idx)
+        smoke_section = release_wf[smoke_idx:sha_idx]
+
+        # 保留既有共享端 --console 冒烟，同时校验安装后的观看端可执行文件
+        self.assertIn(r"cooppeek-host\cooppeek-host.exe", smoke_section)
+        self.assertIn("--console", smoke_section)
+        self.assertIn(r"cooppeek-viewer\cooppeek-viewer.exe", smoke_section)
+        self.assertIn("--smoke-test", smoke_section)
+        self.assertIn("Test-Path -LiteralPath $viewerExe -PathType Leaf", smoke_section)
+        self.assertIn("tv-viewer-data", smoke_section)
+        self.assertIn(r"CoopPeek\logs", smoke_section)
+        self.assertIn("app_*.log", smoke_section)
+
+        # 观看端冒烟必须在 finally 中兜底清理超时残留进程
+        viewer_start_idx = smoke_section.index("--smoke-test")
+        viewer_section = smoke_section[viewer_start_idx:]
+        self.assertIn("} finally {", viewer_section)
+        self.assertIn("Stop-Process -Id $viewerProc.Id", viewer_section)
+
 
 if __name__ == "__main__":
     unittest.main()
