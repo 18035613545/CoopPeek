@@ -4,23 +4,34 @@
 from __future__ import annotations
 
 import concurrent.futures
+import copy
 import os
 import queue
 import sys
 import threading
 from collections.abc import Callable
-from typing import Any
+from typing import Any, cast
 
-from PySide6.QtCore import QObject, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QGuiApplication, QIcon
-from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QStyle, QSystemTrayIcon
+from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QAction, QDesktopServices, QGuiApplication, QIcon
+from PySide6.QtWidgets import (
+    QApplication,
+    QFileDialog,
+    QMenu,
+    QMessageBox,
+    QStyle,
+    QSystemTrayIcon,
+)
 
 from cooppeek.core.constants import APP_NAME, APP_VERSION
-from cooppeek.core.diag import build_report_text
+from cooppeek.core.diag import build_report_text, build_report_zip
 from cooppeek.core.logging import get_logger
-from cooppeek.core.paths import exe_dir
+from cooppeek.core.paths import exe_dir, logs_dir
 from cooppeek.core.update import (
+    FAQ_URL,
     RELEASES_URL,
+    ReleaseInfo,
+    check_release,
     extract_url,
     hint_headline,
     open_url,
@@ -97,6 +108,8 @@ class ViewerApp(QObject):
     sig_share_health_result = Signal(object)
     sig_remove_channel_result = Signal(object, str)
     sig_persist_channels_error = Signal(str)
+    sig_diag_export_done = Signal(bool, str, str)
+    sig_manual_update_done = Signal(object, object)
 
     def __init__(
         self,
@@ -120,6 +133,8 @@ class ViewerApp(QObject):
         self.controller.has_cert_confirm_ui = True
         self._shutting_down = False
         self._quitting = False
+        self._diag_export_in_flight = False
+        self._update_check_in_flight = False
         self._stage_geometry_restored = False
         self._overlay_suppressed_by_stage = False
         self._tray_notice_shown = False
@@ -199,6 +214,12 @@ class ViewerApp(QObject):
         self.sig_persist_channels_error.connect(
             self._on_persist_channels_error, Qt.ConnectionType.QueuedConnection
         )
+        self.sig_diag_export_done.connect(
+            self._on_diag_export_done, Qt.ConnectionType.QueuedConnection
+        )
+        self.sig_manual_update_done.connect(
+            self._on_manual_update_done, Qt.ConnectionType.QueuedConnection
+        )
 
         self.controller.on_ui_wake = self.sig_ui_wake.emit
         self.controller.on_frame_hook = lambda ch: self.sig_frame.emit(ch)
@@ -234,6 +255,8 @@ class ViewerApp(QObject):
         self.panel.sig_hotkeys_reset.connect(self._on_hotkeys_reset)
         self.panel.sig_open_about.connect(self._on_open_about)
         self.panel.sig_copy_diag.connect(self._on_copy_diag)
+        self.panel.sig_export_diag.connect(self._on_export_diag)
+        self.panel.sig_open_logs_dir.connect(self._on_open_logs_dir)
         self.panel.sig_open_update.connect(self._on_open_update)
         self.panel.sig_retry_auth.connect(self._on_retry_auth)
         self.panel.sig_switch_account.connect(self._on_switch_account)
@@ -1494,17 +1517,62 @@ class ViewerApp(QObject):
             self._hotkeys.reload(self.controller.hotkey_bindings)
         self.panel.set_status("已恢复默认全局热键")
 
+    def _on_toggle_auto_update(self, enabled: bool) -> None:
+        val = self.controller.set_update_check_enabled(enabled)
+        self.panel.set_status("已开启启动自动检查更新" if val else "已关闭启动自动检查更新")
+
+    def _start_manual_update_check(self, on_result: Callable[[ReleaseInfo], None]) -> bool:
+        if self._update_check_in_flight or self._shutting_down:
+            return False
+        self._update_check_in_flight = True
+
+        def _work() -> None:
+            try:
+                info = check_release("viewer", current=APP_VERSION, force=True)
+            except Exception as exc:
+                get_logger().info("手动检查更新异常（不影响使用）：%s", exc)
+                info = {"update": False, "source": "none"}
+            self._safe_emit(self.sig_manual_update_done, info, on_result)
+
+        if not self._submit_io(_work):
+            self._update_check_in_flight = False
+            return False
+        return True
+
+    def _on_manual_update_done(self, info: object, on_result: object) -> None:
+        self._update_check_in_flight = False
+        if self._shutting_down:
+            return
+        data: ReleaseInfo = (
+            cast(ReleaseInfo, info)
+            if isinstance(info, dict)
+            else {"update": False, "source": "none"}
+        )
+        if data.get("update"):
+            tag = str(data.get("tag") or data.get("version") or "")
+            url = str(data.get("url") or RELEASES_URL)
+            self._on_update_msg("有新版 %s 可下载（GitHub Releases） - %s" % (tag, url))
+        if callable(on_result):
+            on_result(data)
+
     def _on_open_about(self) -> None:
+        controller = getattr(self, "controller", None)
+        auto_update = bool(controller.update_check_enabled) if controller is not None else False
         dlg = AboutDialog(
             version=APP_VERSION,
-            links=[("GitHub 发布页", RELEASES_URL)],
+            links=[("GitHub 发布页", RELEASES_URL), ("常见问题 (FAQ)", FAQ_URL)],
             parent=self.panel,
+            auto_update_enabled=auto_update,
+            on_auto_update_toggled=self._on_toggle_auto_update,
+            on_check_update=self._start_manual_update_check,
         )
         dlg.exec()
 
     def _on_copy_diag(self) -> None:
         text = build_report_text(
-            self.controller.cfg, extra_text=self.controller.build_diag_summary()
+            self.controller.cfg,
+            extra_text=self.controller.build_diag_summary(),
+            role="viewer",
         )
         cb = QGuiApplication.clipboard()
         if cb is not None:
@@ -1512,6 +1580,66 @@ class ViewerApp(QObject):
             self.panel.set_status("诊断摘要已复制到剪贴板")
         else:
             get_logger().info("诊断摘要:\n%s", text)
+
+    def _on_export_diag(self) -> None:
+        if self._diag_export_in_flight or self._shutting_down:
+            return
+        dest = QFileDialog.getExistingDirectory(self.panel, "选择诊断包保存目录")
+        if not dest or self._shutting_down or self._diag_export_in_flight:
+            return
+        cfg = copy.deepcopy(self.controller.cfg)
+        extra = self.controller.build_diag_summary()
+        log_root = logs_dir()
+        pid = os.getpid()
+
+        self._diag_export_in_flight = True
+        self.panel.set_diag_export_busy(True)
+        self.panel.set_status("正在导出诊断包…")
+
+        def _work() -> None:
+            ok = False
+            msg = ""
+            fallback_text = ""
+            try:
+                out = build_report_zip(
+                    dest,
+                    config=cfg,
+                    logs_dir=log_root,
+                    extra_text=extra,
+                    pid=pid,
+                    role="viewer",
+                )
+                ok = True
+                msg = "诊断包已导出：%s" % out.name
+            except Exception as exc:
+                fallback_text = build_report_text(cfg, extra_text=extra, role="viewer")
+                msg = "打包失败（已复制文本诊断）：%s" % exc
+            self._safe_emit(self.sig_diag_export_done, ok, msg, fallback_text)
+
+        if not self._submit_io(_work):
+            self._diag_export_in_flight = False
+            self.panel.set_diag_export_busy(False)
+
+    def _on_diag_export_done(self, ok: bool, msg: str, fallback_text: str) -> None:
+        self._diag_export_in_flight = False
+        self.panel.set_diag_export_busy(False)
+        if self._shutting_down:
+            return
+        if not ok and fallback_text:
+            cb = QGuiApplication.clipboard()
+            if cb is not None:
+                cb.setText(fallback_text)
+        self.panel.set_status(msg, error=not ok)
+
+    def _on_open_logs_dir(self) -> None:
+        path = logs_dir()
+        if not path:
+            self.panel.set_status("日志目录不可用", error=True)
+            return
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(path)):
+            self.panel.set_status("无法打开日志目录：%s" % path, error=True)
+            return
+        self.panel.set_status("已打开日志目录：%s" % path)
 
     def _on_open_update(self) -> None:
         if self._update_url:

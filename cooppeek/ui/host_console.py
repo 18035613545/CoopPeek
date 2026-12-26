@@ -47,11 +47,17 @@ from cooppeek.core.diag import build_report_text, build_report_zip
 from cooppeek.core.logging import BoundedLogQueueHandler, get_logger
 from cooppeek.core.paths import logs_dir
 from cooppeek.core.update import (
+    FAQ_URL,
     RELEASES_URL,
+    ReleaseInfo,
+    check_release,
     extract_url,
     hint_headline,
     open_url,
     start_background_check,
+)
+from cooppeek.core.update import (
+    enabled as update_check_enabled,
 )
 from cooppeek.core.win32 import format_addr, parse_addr
 from cooppeek.host.frp import sanitize_secret
@@ -192,6 +198,7 @@ class HostConsoleWindow(QWidget):
     sig_lan_ip_detected = Signal(object)
     sig_rebind_done = Signal(str, int, bool, str, object)
     sig_diag_export_done = Signal(bool, str, str)
+    sig_manual_update_done = Signal(object, object)
     sig_hidden_to_tray = Signal()
 
     def __init__(
@@ -242,6 +249,7 @@ class HostConsoleWindow(QWidget):
         self._local_paused = bool(is_paused_fn()) if callable(is_paused_fn) else False
         self._frp_toggle_in_flight = False
         self._diag_export_in_flight = False
+        self._update_check_in_flight = False
         self._lan_probe_in_flight = False
         self._pending_fill_lan = False
         self._pending_fill_lan_and_save = False
@@ -269,6 +277,9 @@ class HostConsoleWindow(QWidget):
         self.sig_rebind_done.connect(self._on_rebind_done, Qt.ConnectionType.QueuedConnection)
         self.sig_diag_export_done.connect(
             self._on_diag_export_done, Qt.ConnectionType.QueuedConnection
+        )
+        self.sig_manual_update_done.connect(
+            self._on_manual_update_done, Qt.ConnectionType.QueuedConnection
         )
 
         root = QVBoxLayout(self)
@@ -1483,6 +1494,7 @@ class HostConsoleWindow(QWidget):
         ok_msg: str,
         err_msg: str,
         *,
+        section: str = "host",
         after_save: Callable[[], None] | None = None,
     ) -> concurrent.futures.Future[bool] | None:
         """在主线程深拷贝配置快照并投递至单线程串行写盘执行器，避免竞态丢更新。"""
@@ -1495,7 +1507,7 @@ class HostConsoleWindow(QWidget):
         def _work() -> bool:
             ok = False
             try:
-                ok = bool(save_config(cfg_snapshot, "host"))
+                ok = bool(save_config(cfg_snapshot, section))
                 if after_save is not None:
                     after_save()
             except Exception as exc:
@@ -2446,11 +2458,68 @@ class HostConsoleWindow(QWidget):
                 cb.setText(fallback_text)
         self.set_status(msg, error=not ok)
 
+    def _on_toggle_auto_update(self, enabled: bool) -> None:
+        if self.runtime is None:
+            return
+        sec = cfg_section(self.runtime.cfg, "update_check")
+        if self.runtime.cfg.get("update_check") is not sec:
+            self.runtime.cfg["update_check"] = sec
+        sec["enabled"] = bool(enabled)
+        self._submit_config_save(
+            "已开启启动自动检查更新" if enabled else "已关闭启动自动检查更新",
+            "更新检查设置写盘失败",
+            section="update_check",
+        )
+
+    def _start_manual_update_check(self, on_result: Callable[[ReleaseInfo], None]) -> bool:
+        if self._update_check_in_flight or self._shutting_down:
+            return False
+        self._update_check_in_flight = True
+
+        def _work() -> None:
+            try:
+                info = check_release("host", current=APP_VERSION, force=True)
+            except Exception as exc:
+                get_logger().info("手动检查更新异常（不影响使用）：%s", exc)
+                info = {"update": False, "source": "none"}
+            if not self._shutting_down:
+                try:
+                    self.sig_manual_update_done.emit(info, on_result)
+                except RuntimeError:
+                    pass
+
+        try:
+            self._worker_pool.submit(_work)
+        except RuntimeError:
+            self._update_check_in_flight = False
+            return False
+        return True
+
+    def _on_manual_update_done(self, info: object, on_result: object) -> None:
+        self._update_check_in_flight = False
+        if self._shutting_down:
+            return
+        data: ReleaseInfo = (
+            cast(ReleaseInfo, info)
+            if isinstance(info, dict)
+            else {"update": False, "source": "none"}
+        )
+        if data.get("update"):
+            tag = str(data.get("tag") or data.get("version") or "")
+            url = str(data.get("url") or RELEASES_URL)
+            self._on_update_hint("有新版 %s 可下载（GitHub Releases） - %s" % (tag, url))
+        if callable(on_result):
+            on_result(data)
+
     def _on_open_about(self) -> None:
+        auto_update = update_check_enabled(self.runtime.cfg) if self.runtime is not None else False
         dlg = AboutDialog(
             version=APP_VERSION,
-            links=[("GitHub 发布页", RELEASES_URL)],
+            links=[("GitHub 发布页", RELEASES_URL), ("常见问题 (FAQ)", FAQ_URL)],
             parent=self,
+            auto_update_enabled=auto_update,
+            on_auto_update_toggled=self._on_toggle_auto_update,
+            on_check_update=self._start_manual_update_check,
         )
         dlg.exec()
 

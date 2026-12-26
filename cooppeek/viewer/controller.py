@@ -16,6 +16,7 @@ from cooppeek.core.config import (
     save_config,
 )
 from cooppeek.core.logging import get_logger
+from cooppeek.core.update import enabled as update_check_is_enabled
 from cooppeek.core.win32 import canonical_addr
 from cooppeek.viewer.channel import Channel, ChannelSnapshot
 from cooppeek.viewer.hotkeys import (
@@ -682,6 +683,20 @@ class ViewerController:
         self.cfg["viewer"]["share"] = dict(norm)
         self._saver.schedule(self.cfg, "viewer")
         return dict(norm)
+
+    @property
+    def update_check_enabled(self) -> bool:
+        return update_check_is_enabled(self.cfg)
+
+    def set_update_check_enabled(self, enabled: bool) -> bool:
+        """切换启动自动检查更新开关并仅落盘 update_check 节。"""
+        val = bool(enabled)
+        sec = cfg_section(self.cfg, "update_check")
+        if self.cfg.get("update_check") is not sec:
+            self.cfg["update_check"] = sec
+        sec["enabled"] = val
+        self._saver.schedule(self.cfg, "update_check")
+        return val
 
     def build_diag_summary(self) -> str:
         lines = ["频道状态:"]

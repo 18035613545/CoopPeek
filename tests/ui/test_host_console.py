@@ -11,6 +11,7 @@ import time
 import unittest
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 from PySide6.QtCore import Qt
@@ -664,6 +665,62 @@ class TestHostConsoleLanAndFrp(unittest.TestCase):
         win._nav_buttons[3].click()
         QApplication.processEvents()
         _assert_active(3)
+
+    def test_auto_update_toggle_persists_update_check_section(self) -> None:
+        rt, win = self._make_console()
+        saved_calls: list[tuple[dict[str, Any], str | None]] = []
+
+        def _fake_save(cfg: dict[str, Any], section: str | None = None) -> bool:
+            saved_calls.append((cfg, section))
+            return True
+
+        with patch("cooppeek.ui.host_console.save_config", side_effect=_fake_save):
+            win._on_toggle_auto_update(True)
+            self.assertTrue(_pump_until(lambda: win._pending_config_saves == 0))
+
+        self.assertTrue(rt.cfg["update_check"]["enabled"])
+        self.assertEqual(len(saved_calls), 1)
+        self.assertEqual(saved_calls[0][1], "update_check")
+        self.assertTrue(saved_calls[0][0]["update_check"]["enabled"])
+        self.assertIn("已开启", win._status_lbl.text())
+
+    def test_manual_update_check_runs_on_worker_pool_and_deduplicates(self) -> None:
+        _, win = self._make_console()
+        started = threading.Event()
+        release = threading.Event()
+        worker_threads: list[int] = []
+        results: list[dict[str, Any]] = []
+
+        def _fake_check(role: str, **_kwargs: Any) -> dict[str, Any]:
+            worker_threads.append(threading.get_ident())
+            self.assertEqual(role, "host")
+            self.assertTrue(_kwargs.get("force"))
+            started.set()
+            release.wait(timeout=2.0)
+            return {
+                "update": True,
+                "source": "releases",
+                "current": "3.0.0",
+                "version": "3.1.0",
+                "tag": "v3.1.0",
+                "url": "https://github.com/18035613545/CoopPeek/releases/tag/v3.1.0",
+            }
+
+        with patch("cooppeek.ui.host_console.check_release", side_effect=_fake_check) as mock_chk:
+            self.assertTrue(win._start_manual_update_check(lambda info: results.append(dict(info))))
+            self.assertTrue(started.wait(timeout=2.0))
+            self.assertFalse(win._start_manual_update_check(lambda _info: None))
+            release.set()
+            self.assertTrue(
+                _pump_until(lambda: len(results) == 1 and not win._update_check_in_flight)
+            )
+            mock_chk.assert_called_once()
+
+        self.assertEqual(len(worker_threads), 1)
+        self.assertNotEqual(worker_threads[0], threading.get_ident())
+        self.assertTrue(results[0]["update"])
+        self.assertFalse(win._update_btn.isHidden())
+        self.assertIn("v3.1.0", win._update_btn.text())
 
     def test_topbar_pause_button_toggles_runtime_and_perf_pill(self) -> None:
         rt, win = self._make_console()
