@@ -42,7 +42,6 @@ from cooppeek.ui.dialogs import (
     CertConfirmDialog,
     LoginDialog,
     QuickJoinDialog,
-    ShareInviteToast,
     SharePickerDialog,
     ShareSelection,
 )
@@ -603,11 +602,6 @@ class ViewerApp(QObject):
         self._persist_executor.shutdown(wait=True, cancel_futures=False)
         self.controller.shutdown()
         self._worker_pool.shutdown(wait=False, cancel_futures=True)
-
-    @property
-    def _invite_toasts(self) -> list[ShareInviteToast]:
-        """兼容外部与测试访问当前可见的悬浮邀请条列表。"""
-        return self._invite_manager.visible_toasts()
 
     # ------------------------- 后台工作池调度辅助 -------------------------
 
