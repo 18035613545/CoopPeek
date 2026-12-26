@@ -3,8 +3,8 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QGuiApplication, QPainter, QPaintEvent, QPen
+from PySide6.QtCore import QRectF, QSize, Qt
+from PySide6.QtGui import QColor, QFont, QFontMetricsF, QGuiApplication, QPainter, QPaintEvent, QPen
 from PySide6.QtWidgets import QApplication, QLabel, QVBoxLayout, QWidget
 
 from cooppeek.core.constants import APP_NAME, APP_NAME_EN, APP_VERSION
@@ -18,11 +18,52 @@ def find_splash_image() -> str | None:
 
 
 class _SplashBrandCard(QWidget):
-    """抗锯齿矢量品牌卡片：在任意高 DPI 缩放下保持锐利，不依赖位图缩放。"""
+    """抗锯齿矢量品牌卡片：在任意高 DPI 与系统文本缩放下保持锐利且无裁剪。"""
+
+    _HINT_TEXT = "低延迟队友同屏 · 硬件编码直连"
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setMinimumSize(360, 144)
+
+    def _brand_fonts(self) -> tuple[QFont, QFont, QFont]:
+        base_pt = self.font().pointSizeF()
+        if base_pt <= 0.0:
+            base_pt = T.FS_BODY_PT
+        scale = base_pt / T.FS_BODY_PT
+
+        title_font = QFont(self.font())
+        title_font.setPointSizeF((T.FS_DISPLAY_PT + 1.5) * scale)
+        title_font.setWeight(QFont.Weight.Bold)
+
+        sub_font = QFont(self.font())
+        sub_font.setPointSizeF(T.FS_BODY_PT * scale)
+        sub_font.setWeight(QFont.Weight.DemiBold)
+
+        hint_font = QFont(self.font())
+        hint_font.setPointSizeF(T.FS_SMALL_PT * scale)
+        hint_font.setWeight(QFont.Weight.Normal)
+        return title_font, sub_font, hint_font
+
+    def sizeHint(self) -> QSize:
+        title_font, sub_font, hint_font = self._brand_fonts()
+        fm_title = QFontMetricsF(title_font)
+        fm_sub = QFontMetricsF(sub_font)
+        fm_hint = QFontMetricsF(hint_font)
+        ver_text = "%s  ·  v%s" % (APP_NAME_EN, APP_VERSION)
+        text_w = max(
+            fm_title.horizontalAdvance(APP_NAME),
+            fm_sub.horizontalAdvance(ver_text),
+            fm_hint.horizontalAdvance(self._HINT_TEXT),
+        )
+        text_h = fm_title.height() + 4.0 + fm_sub.height() + 6.0 + fm_hint.height()
+        # 左侧徽标(26 + 56 + 18) + 文本宽 + 右侧边距(24)
+        w = max(360, int(100.0 + text_w + 24.0))
+        h = max(144, int(text_h + 48.0))
+        return QSize(w, h)
+
+    def minimumSizeHint(self) -> QSize:
+        return self.sizeHint()
 
     def paintEvent(self, _event: QPaintEvent) -> None:
         p = QPainter(self)
@@ -62,41 +103,39 @@ class _SplashBrandCard(QWidget):
         p.setBrush(QColor(T.ACCENT_TEXT))
         p.drawEllipse(inner_eye.center(), pupil_r, pupil_r)
 
-        # 右侧品牌标题、版本徽章与副标题
+        # 右侧品牌标题、版本徽章与副标题（按实际字体度量垂直居中排布）
         text_x = emblem_rect.right() + 18.0
         text_w = max(80.0, rect.right() - text_x - 20.0)
 
-        title_font = QFont(self.font())
-        title_font.setPixelSize(T.FS_DISPLAY + 2)
-        title_font.setWeight(QFont.Weight.Bold)
+        title_font, sub_font, hint_font = self._brand_fonts()
+        title_h = max(28.0, QFontMetricsF(title_font).height() + 2.0)
+        ver_h = max(22.0, QFontMetricsF(sub_font).height() + 2.0)
+        hint_h = max(20.0, QFontMetricsF(hint_font).height() + 2.0)
+        total_h = title_h + 4.0 + ver_h + 6.0 + hint_h
+        top_y = max(rect.top() + 14.0, rect.center().y() - total_h / 2.0)
+
         p.setFont(title_font)
         p.setPen(QColor(T.FG_PRIMARY))
-        title_rect = QRectF(text_x, rect.top() + 30.0, text_w, 28.0)
+        title_rect = QRectF(text_x, top_y, text_w, title_h)
         p.drawText(title_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, APP_NAME)
 
         # 英文品牌名 + 版本胶囊
-        sub_font = QFont(self.font())
-        sub_font.setPixelSize(T.FS_BODY)
-        sub_font.setWeight(QFont.Weight.DemiBold)
         p.setFont(sub_font)
         p.setPen(QColor(T.ACCENT_TEXT))
-        ver_rect = QRectF(text_x, title_rect.bottom() + 4.0, text_w, 22.0)
+        ver_rect = QRectF(text_x, title_rect.bottom() + 4.0, text_w, ver_h)
         p.drawText(
             ver_rect,
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
             "%s  ·  v%s" % (APP_NAME_EN, APP_VERSION),
         )
 
-        hint_font = QFont(self.font())
-        hint_font.setPixelSize(T.FS_SMALL)
-        hint_font.setWeight(QFont.Weight.Normal)
         p.setFont(hint_font)
         p.setPen(QColor(T.FG_SECONDARY))
-        hint_rect = QRectF(text_x, ver_rect.bottom() + 6.0, text_w, 20.0)
+        hint_rect = QRectF(text_x, ver_rect.bottom() + 6.0, text_w, hint_h)
         p.drawText(
             hint_rect,
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-            "低延迟队友同屏 · 硬件编码直连",
+            self._HINT_TEXT,
         )
         p.end()
 
@@ -113,7 +152,7 @@ class SplashWindow(QWidget):
             | Qt.WindowType.SplashScreen
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, False)
-        self.setFixedSize(420, 220)
+        self.setMinimumSize(420, 220)
         self.setStyleSheet(
             f"QWidget#splash-window {{ background-color: {T.BG_DEEP}; "
             f"border: 1px solid {T.BORDER_SUBTLE}; }}"
@@ -128,12 +167,10 @@ class SplashWindow(QWidget):
 
         self._status = QLabel(subtitle, self)
         self._status.setTextFormat(Qt.TextFormat.PlainText)
+        self._status.setProperty("role", "muted")
         self._status.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._status.setStyleSheet(
-            f"color: {T.FG_SECONDARY}; font-size: {T.FS_SMALL}px; "
-            "border: none; background: transparent;"
-        )
         lay.addWidget(self._status)
+        self.adjustSize()
         self._center_on_primary()
 
     def _center_on_primary(self) -> None:

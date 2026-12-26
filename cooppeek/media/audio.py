@@ -151,18 +151,26 @@ class OpusDecoder:
         self,
         sample_rate: int = AUDIO_SAMPLE_RATE,
         channels: int = AUDIO_CHANNELS,
+        *,
+        lazy: bool = False,
     ) -> None:
         self.sample_rate = int(sample_rate)
         self.channels = int(channels)
+        self._lazy = bool(lazy)
+        self._init_attempted = False
         self._ctx: Any = None
         self._resampler: Any = None
-        self._open()
+        if not self._lazy:
+            self._open()
 
     @property
     def available(self) -> bool:
+        if self._ctx is None and self._lazy and not self._init_attempted:
+            self._open()
         return self._ctx is not None
 
     def _open(self) -> None:
+        self._init_attempted = True
         if _av is None:
             return
         try:
@@ -183,7 +191,11 @@ class OpusDecoder:
 
     def decode(self, opus_bytes: bytes) -> bytes | None:
         """解码单个 Opus 包并返回 48 kHz 立体声 s16 PCM 字节。"""
-        if self._ctx is None or not opus_bytes:
+        if not opus_bytes:
+            return None
+        if self._ctx is None and self._lazy and not self._init_attempted:
+            self._open()
+        if self._ctx is None:
             return None
         try:
             frames = self._ctx.decode(_av.Packet(opus_bytes))
@@ -204,9 +216,13 @@ class OpusDecoder:
     def reset(self) -> None:
         """切源或断线时重建解码器状态，防止残留前一个声源的回声。"""
         self.close()
-        self._open()
+        if self._lazy:
+            self._init_attempted = False
+        else:
+            self._open()
 
     def close(self) -> None:
+        self._init_attempted = True
         ctx, self._ctx = self._ctx, None
         self._resampler = None
         if ctx is not None:

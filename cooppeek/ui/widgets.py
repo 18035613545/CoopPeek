@@ -20,6 +20,8 @@ from PySide6.QtGui import (
     QPainter,
     QPaintEvent,
     QPen,
+    QResizeEvent,
+    QShowEvent,
 )
 from PySide6.QtWidgets import (
     QAbstractButton,
@@ -360,12 +362,12 @@ class ValidationBanner(QFrame):
         lay.setContentsMargins(10, 7, 10, 7)
         lay.setSpacing(6)
 
-        self._icon_lbl = plain_label("", self)
-        self._icon_lbl.setFixedWidth(14)
+        self._icon_lbl = plain_label("", self, role="small-bold")
+        self._icon_lbl.setMinimumWidth(14)
         self._icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lay.addWidget(self._icon_lbl, 0, Qt.AlignmentFlag.AlignTop)
 
-        self._text_lbl = plain_label("", self, word_wrap=True)
+        self._text_lbl = plain_label("", self, role="muted", word_wrap=True)
         lay.addWidget(self._text_lbl, 1)
 
         self.setVisible(False)
@@ -382,12 +384,8 @@ class ValidationBanner(QFrame):
             f"border-radius: {T.RADIUS_SM}px; }}"
         )
         self._icon_lbl.setText(icon)
-        self._icon_lbl.setStyleSheet(
-            f"color: {fg}; font-size: {T.FS_SMALL}px; font-weight: 700; background: transparent;"
-        )
-        self._text_lbl.setStyleSheet(
-            f"color: {fg}; font-size: {T.FS_SMALL}px; background: transparent;"
-        )
+        self._icon_lbl.setStyleSheet(f"color: {fg}; font-weight: 700; background: transparent;")
+        self._text_lbl.setStyleSheet(f"color: {fg}; background: transparent;")
 
     def _show_message(
         self,
@@ -477,6 +475,7 @@ class StatusBarMessage(QWidget):
         announcer: AccessibilityAnnouncer | None = None,
     ) -> None:
         super().__init__(parent)
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
         self._announcer = announcer if announcer is not None else get_announcer()
         self._error = False
         self._last_text: str | None = None
@@ -486,12 +485,14 @@ class StatusBarMessage(QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(6)
 
-        self._icon_lbl = plain_label("", self)
-        self._icon_lbl.setFixedWidth(12)
+        self._icon_lbl = plain_label("", self, role="tiny")
+        self._icon_lbl.setMinimumWidth(12)
+        self._icon_lbl.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Minimum)
         self._icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lay.addWidget(self._icon_lbl)
 
-        self._text_lbl = plain_label("", self)
+        self._text_lbl = plain_label("", self, role="muted")
+        self._text_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Minimum)
         lay.addWidget(self._text_lbl, 1)
 
         self.set_message(initial_text, error=False, announce=False)
@@ -520,12 +521,8 @@ class StatusBarMessage(QWidget):
                 icon = "●"
                 fg = T.FG_SECONDARY
             self._icon_lbl.setText(icon)
-            self._icon_lbl.setStyleSheet(
-                f"color: {fg}; font-size: {T.FS_TINY}px; font-weight: 700; background: transparent;"
-            )
-            self._text_lbl.setStyleSheet(
-                f"color: {fg}; font-size: {T.FS_SMALL}px; background: transparent;"
-            )
+            self._icon_lbl.setStyleSheet(f"color: {fg}; font-weight: 700; background: transparent;")
+            self._text_lbl.setStyleSheet(f"color: {fg}; background: transparent;")
 
         if text_changed:
             self._last_text = display
@@ -658,8 +655,7 @@ class PillBadge(QLabel):
         bg, fg = _PILL_STYLE.get(tone, _PILL_STYLE["neutral"])
         self.setStyleSheet(
             f"background-color: {bg}; color: {fg}; "
-            f"border-radius: {T.RADIUS_XS}px; padding: 2px 7px; "
-            f"font-size: {T.FS_SMALL}px; font-weight: 600;"
+            f"border-radius: {T.RADIUS_XS}px; padding: 2px 7px; font-weight: 600;"
         )
         self._sync_text_and_a11y()
 
@@ -787,7 +783,8 @@ class ChannelRailButton(QWidget):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setFixedSize(T.ICON_RAIL_W - 2, 46)
+        self.setMinimumSize(T.ICON_RAIL_W - 2, 46)
+        self.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Minimum)
         self._tooltip = tooltip
         self.setToolTip(tooltip)
 
@@ -795,39 +792,110 @@ class ChannelRailButton(QWidget):
         self._status = status
         self._active = bool(active)
         self._auth_required = bool(auth_required) or status == "auth"
-        self._indicator = QFrame(self)
-        self._indicator.setFixedSize(3, 24 if self._active else 0)
-        self._indicator.move(0, 11)
-        self._indicator.setStyleSheet(f"background-color: {T.ACCENT_TEXT}; border-radius: 2px;")
+        self._metrics_synced = False
 
-        monogram = (label.strip()[:2] or "?").upper()
-        self._btn = QPushButton(monogram, self)
+        pt = self.font().pointSizeF()
+        scale = (
+            max(T.TEXT_SCALE_MIN, min(T.TEXT_SCALE_MAX, pt / T.FS_BODY_PT))
+            if pt > 0.0
+            else T.TEXT_SCALE_MIN
+        )
+        btn_side = max(38, int(round(38 * scale)))
+        badge_side = max(16, int(round(16 * scale)))
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 4, 4, 4)
+        lay.setSpacing(7)
+
+        self._indicator = QFrame(self)
+        self._indicator.setProperty("role", "rail-indicator")
+        self._indicator.setFixedSize(3, 24 if self._active else 0)
+        lay.addWidget(self._indicator, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._monogram = (label.strip()[:2] or "?").upper()
+        self._btn = QPushButton(self._monogram, self)
         self._btn.setProperty("variant", "rail-icon")
         self._btn.setCheckable(True)
         self._btn.setChecked(self._active)
-        self._btn.setFixedSize(38, 38)
-        self._btn.move(10, 4)
+        self._btn.setMinimumSize(btn_side, btn_side)
+        self._btn.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
         self._btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn.setToolTip(tooltip)
         self._btn.clicked.connect(self._on_btn_clicked)
+        lay.addWidget(self._btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self._dot = StatusDot(status, size=8, parent=self)
-        self._dot.move(39, 32)
         self._dot.raise_()
 
-        self._auth_badge = plain_label("!", self)
+        self._auth_badge = plain_label("!", self, role="rail-badge")
         self._auth_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._auth_badge.setFixedSize(16, 16)
-        self._auth_badge.move(36, 2)
+        self._auth_badge.setMinimumSize(badge_side, badge_side)
+        self._auth_badge.resize(badge_side, badge_side)
         self._auth_badge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        self._auth_badge.setStyleSheet(
-            f"background-color: {T.DANGER}; color: {T.FG_ON_ACCENT}; "
-            f"border: 1px solid {T.BG_DEEP}; border-radius: 8px; "
-            f"font-size: {T.FS_TINY}px; font-weight: 800;"
-        )
         self._auth_badge.setVisible(self._auth_required)
         self._auth_badge.raise_()
         self._refresh_accessible_name()
+
+    def _sync_font_metrics(self) -> None:
+        if self._metrics_synced:
+            return
+        self._metrics_synced = True
+        btn_fm = self._btn.fontMetrics()
+        btn_side = max(
+            38,
+            self._btn.minimumWidth(),
+            btn_fm.height() + 10,
+            btn_fm.horizontalAdvance(self._monogram) + 12,
+        )
+        if self._btn.minimumWidth() != btn_side or self._btn.minimumHeight() != btn_side:
+            self._btn.setMinimumSize(btn_side, btn_side)
+
+        badge_fm = self._auth_badge.fontMetrics()
+        badge_side = max(
+            16,
+            self._auth_badge.minimumWidth(),
+            badge_fm.height() + 4,
+            badge_fm.horizontalAdvance("!") + 8,
+        )
+        if (
+            self._auth_badge.minimumWidth() != badge_side
+            or self._auth_badge.minimumHeight() != badge_side
+        ):
+            self._auth_badge.setMinimumSize(badge_side, badge_side)
+            self._auth_badge.resize(badge_side, badge_side)
+        if badge_side > 16:
+            self._auth_badge.setStyleSheet(f"border-radius: {badge_side // 2}px;")
+
+    def _position_overlays(self) -> None:
+        btn_geo = self._btn.geometry()
+        if btn_geo.width() <= 0 or btn_geo.height() <= 0:
+            return
+        max_dot_x = max(0, self.width() - self._dot.width())
+        max_dot_y = max(0, self.height() - self._dot.height())
+        dot_x = min(max_dot_x, max(0, btn_geo.right() - self._dot.width() + 2))
+        dot_y = min(max_dot_y, max(0, btn_geo.bottom() - self._dot.height() + 2))
+        self._dot.move(dot_x, dot_y)
+        self._dot.raise_()
+
+        badge_sz = self._auth_badge.sizeHint().expandedTo(self._auth_badge.minimumSize())
+        if self._auth_badge.size() != badge_sz:
+            self._auth_badge.resize(badge_sz)
+        max_badge_x = max(0, self.width() - self._auth_badge.width())
+        max_badge_y = max(0, self.height() - self._auth_badge.height())
+        badge_x = min(max_badge_x, max(0, btn_geo.right() - self._auth_badge.width() + 2))
+        badge_y = min(max_badge_y, max(0, btn_geo.top() - 2))
+        self._auth_badge.move(badge_x, badge_y)
+        if self._auth_required:
+            self._auth_badge.raise_()
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        self._position_overlays()
+
+    def showEvent(self, event: QShowEvent) -> None:
+        super().showEvent(event)
+        self._sync_font_metrics()
+        self._position_overlays()
 
     def _on_btn_clicked(self) -> None:
         # 重复点击当前活跃频道按钮时保持原生选中态，避免脱离互斥组时被本地反选
@@ -871,8 +939,7 @@ class ChannelRailButton(QWidget):
         if auth_changed:
             self._auth_required = auth_flag
             self._auth_badge.setVisible(auth_flag)
-            if auth_flag:
-                self._auth_badge.raise_()
+            self._position_overlays()
 
         if tooltip and tooltip != self._tooltip:
             self._tooltip = tooltip

@@ -243,9 +243,10 @@ class Channel:
         self._backoff_factor = safe_float(rc_cfg.get("factor", 2.0), 2.0, 1.0, 10.0)
         self._retry_delay = 0.0
 
-        self._decoder = VideoDecoder()
+        # 解码器延迟到后台接收线程首次解码时打开，避免 UI 线程新增频道阻塞在 FFmpeg 上下文创建上
+        self._decoder = VideoDecoder(lazy=True)
         self._dec_lock = threading.Lock()
-        self._audio_decoder = OpusDecoder()
+        self._audio_decoder = OpusDecoder(lazy=True)
         self._audio_lock = threading.Lock()
         audio_muted = bool(viewer_cfg.get("audio_muted", False))
         audio_volume = safe_float(viewer_cfg.get("audio_volume", 1.0), 1.0, 0.0, 1.0)

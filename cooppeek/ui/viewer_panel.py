@@ -172,20 +172,26 @@ class ViewerPanelWindow(QWidget):
         # ==================== 1. 最左频道图标轨 ====================
         rail = QFrame(self)
         rail.setProperty("role", "rail")
-        rail.setFixedWidth(T.ICON_RAIL_W)
+        self._rail = rail
         rail_lay = QVBoxLayout(rail)
         rail_lay.setContentsMargins(0, 12, 0, 12)
         rail_lay.setSpacing(8)
 
-        brand = plain_label("CP", rail)
+        brand = plain_label("CP", rail, role="brand-badge")
         brand.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        brand.setFixedSize(38, 38)
+        brand.ensurePolished()
+        brand_fm = brand.fontMetrics()
+        brand_side = max(38, brand_fm.height() + 10, brand_fm.horizontalAdvance("CP") + 12)
+        brand.setMinimumSize(brand_side, brand_side)
         brand.setStyleSheet(
             f"background-color: {T.ACCENT_MUTED}; color: {T.ACCENT_TEXT}; "
-            f"border: 1px solid {T.BORDER_FOCUS}; border-radius: 12px; "
-            f"font-weight: 800; font-size: {T.FS_HEADING}px;"
+            f"border: 1px solid {T.BORDER_FOCUS}; border-radius: 12px; font-weight: 800;"
         )
         rail_lay.addWidget(brand, alignment=Qt.AlignmentFlag.AlignHCenter)
+
+        self._rail_min_w = max(T.ICON_RAIL_W, brand_side + 22)
+        rail.setMinimumWidth(self._rail_min_w)
+        rail.setMaximumWidth(self._rail_min_w)
 
         div_top = QFrame(rail)
         div_top.setProperty("role", "divider")
@@ -208,9 +214,9 @@ class ViewerPanelWindow(QWidget):
             "+",
             "加入房间 / 添加频道",
             variant="rail-icon",
-            fixed_size=(38, 38),
             parent=rail,
         )
+        self._add_btn.setMinimumSize(brand_side, brand_side)
         self._add_btn.clicked.connect(self.sig_add_channel.emit)
         rail_lay.addWidget(self._add_btn, alignment=Qt.AlignmentFlag.AlignHCenter)
 
@@ -218,8 +224,10 @@ class ViewerPanelWindow(QWidget):
             "?",
             "关于 CoopPeek",
             variant="ghost",
-            fixed_size=(34, 30),
             parent=rail,
+        )
+        self._about_btn.setMinimumSize(
+            max(34, brand_fm.height() + 8), max(30, brand_fm.height() + 8)
         )
         self._about_btn.clicked.connect(self.sig_open_about.emit)
         rail_lay.addWidget(self._about_btn, alignment=Qt.AlignmentFlag.AlignHCenter)
@@ -229,7 +237,8 @@ class ViewerPanelWindow(QWidget):
         # ==================== 2. 中间小队与源侧栏 ====================
         sidebar = QFrame(self)
         sidebar.setProperty("role", "sidebar")
-        sidebar.setFixedWidth(T.SIDEBAR_W)
+        sidebar.setMinimumWidth(T.SIDEBAR_W_COMPACT)
+        sidebar.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
         self._sidebar = sidebar
         sb_lay = QVBoxLayout(sidebar)
         sb_lay.setContentsMargins(0, 0, 0, 0)
@@ -253,7 +262,8 @@ class ViewerPanelWindow(QWidget):
 
         sb_scroll = QScrollArea(sidebar)
         sb_scroll.setWidgetResizable(True)
-        sb_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        sb_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self._sb_scroll = sb_scroll
         sb_inner = QWidget(sb_scroll)
         sb_inner.setProperty("role", "transparent")
         sb_inner_lay = QVBoxLayout(sb_inner)
@@ -320,10 +330,12 @@ class ViewerPanelWindow(QWidget):
         stage_col.addWidget(self._stage_stack, 1)
         body.addLayout(stage_col, 1)
 
-        # 3A: 空态引导页
-        empty_page = QWidget(self)
+        # 3A: 空态引导页（包裹滚动区，保证 200% 字号在紧凑高度下不挤压状态栏或裁剪）
+        empty_scroll = QScrollArea(self)
+        empty_scroll.setWidgetResizable(True)
+        empty_page = QWidget(empty_scroll)
         el = QVBoxLayout(empty_page)
-        el.setContentsMargins(36, 36, 36, 36)
+        el.setContentsMargins(24, 24, 24, 24)
         el.addStretch(1)
         self._empty_card = EmptyStateCard(
             "还没有加入任何开黑频道",
@@ -337,7 +349,8 @@ class ViewerPanelWindow(QWidget):
         self._empty_cta_btn = self._empty_card.cta_btn
         el.addWidget(self._empty_card, alignment=Qt.AlignmentFlag.AlignHCenter)
         el.addStretch(1)
-        self._stage_stack.addWidget(empty_page)
+        empty_scroll.setWidget(empty_page)
+        self._stage_stack.addWidget(empty_scroll)
 
         # 3B: 活跃频道主舞台
         stage_page = QWidget(self)
@@ -715,11 +728,14 @@ class ViewerPanelWindow(QWidget):
         # ==================== 底部状态栏 ====================
         sbar = QFrame(self)
         sbar.setProperty("role", "statusbar")
-        sbar.setFixedHeight(30)
+        sbar.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
         sb_foot = QHBoxLayout(sbar)
-        sb_foot.setContentsMargins(14, 0, 14, 0)
+        sb_foot.setContentsMargins(14, 4, 14, 4)
         self._status_bar_label = StatusBarMessage("就绪", parent=sbar)
         sb_foot.addWidget(self._status_bar_label, 1)
+        self._status_bar_label.ensurePolished()
+        sbar.ensurePolished()
+        sbar.setMinimumHeight(max(30, sbar.sizeHint().height()))
         root.addWidget(sbar)
 
         self.set_channels([], 0)
@@ -727,20 +743,58 @@ class ViewerPanelWindow(QWidget):
 
     # ------------------------- 响应式布局与关闭行为 -------------------------
 
+    def _effective_text_scale(self) -> float:
+        pt = self.font().pointSizeF()
+        if pt > 0.0:
+            return max(T.TEXT_SCALE_MIN, min(T.TEXT_SCALE_MAX, pt / T.FS_BODY_PT))
+        return T.TEXT_SCALE_MIN
+
+    def _sync_rail_width(self) -> None:
+        rail_w = self._rail_min_w
+        if self._rail_buttons:
+            if self.isVisible():
+                rail_w = max(rail_w, *(btn.sizeHint().width() + 4 for btn in self._rail_buttons))
+            else:
+                rail_w = max(
+                    rail_w,
+                    *(
+                        max(btn.minimumWidth(), btn._btn.minimumWidth() + 14) + 4
+                        for btn in self._rail_buttons
+                    ),
+                )
+        if self._rail.minimumWidth() != rail_w or self._rail.maximumWidth() != rail_w:
+            self._rail.setMinimumWidth(rail_w)
+            self._rail.setMaximumWidth(rail_w)
+
     def _sync_responsive_layout(self, width: int) -> None:
         """在紧凑窗口宽度下平滑收窄中间侧栏并切换单列卡片/双行顶栏，保证 640px 宽度不溢出、控件可读。"""
+        self._sync_rail_width()
+        text_scale = self._effective_text_scale()
+        if text_scale <= 1.01:
+            min_sb_w = T.SIDEBAR_W_COMPACT
+            max_sb_w = T.SIDEBAR_W
+        else:
+            avail_compact = max(T.SIDEBAR_W_COMPACT, width - self._rail.minimumWidth() - 320)
+            min_sb_w = min(int(round(T.SIDEBAR_W_COMPACT * text_scale)), avail_compact)
+            max_sb_w = min(
+                int(round(T.SIDEBAR_W * text_scale)),
+                max(min_sb_w, int(width * 0.42)),
+            )
+
         if width >= T.VIEWER_COMPACT_BREAKPOINT:
-            target_sb_w = T.SIDEBAR_W
+            target_sb_w = max_sb_w
         elif width <= T.VIEWER_PANEL_MIN_W:
-            target_sb_w = T.SIDEBAR_W_COMPACT
+            target_sb_w = min_sb_w
         else:
             span = max(1, T.VIEWER_COMPACT_BREAKPOINT - T.VIEWER_PANEL_MIN_W)
             ratio = (width - T.VIEWER_PANEL_MIN_W) / float(span)
-            target_sb_w = int(
-                round(T.SIDEBAR_W_COMPACT + (T.SIDEBAR_W - T.SIDEBAR_W_COMPACT) * ratio)
-            )
-        if self._sidebar.width() != target_sb_w:
-            self._sidebar.setFixedWidth(target_sb_w)
+            target_sb_w = int(round(min_sb_w + (max_sb_w - min_sb_w) * ratio))
+        if (
+            self._sidebar.minimumWidth() != target_sb_w
+            or self._sidebar.maximumWidth() != target_sb_w
+        ):
+            self._sidebar.setMinimumWidth(target_sb_w)
+            self._sidebar.setMaximumWidth(target_sb_w)
 
         compact_stage = width < 840
         target_dir = (
@@ -1202,6 +1256,7 @@ class ViewerPanelWindow(QWidget):
             self._rail_buttons = new_buttons
             self._rail_keys = keys
             self._sync_rail_tab_order()
+            self._sync_rail_width()
 
         self._stage_stack.setCurrentIndex(1)
         self._remove_btn.setEnabled(True)
