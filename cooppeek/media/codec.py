@@ -549,21 +549,27 @@ class VideoEncoder:
 class VideoDecoder:
     """低延迟 H.264/HEVC 解码器：禁帧级线程重排缓冲，异常自动 flush 并置 needs_keyframe。"""
 
-    def __init__(self, codec: int = CODEC_H264) -> None:
+    def __init__(self, codec: int = CODEC_H264, *, lazy: bool = False) -> None:
         self._codec = codec
+        self._lazy = bool(lazy)
+        self._init_attempted = False
         self._ctx: Any = None
         self.decoded_frames = 0
         self.needs_keyframe = False
-        self._init_ctx()
+        if not self._lazy:
+            self._init_ctx()
 
     def _decoder_name(self) -> str:
         return "hevc" if self._codec == CODEC_HEVC else "h264"
 
     @property
     def available(self) -> bool:
+        if self._ctx is None and self._lazy and not self._init_attempted:
+            self._init_ctx()
         return self._ctx is not None
 
     def _init_ctx(self) -> None:
+        self._init_attempted = True
         if not _AV_AVAILABLE:
             return
         try:
@@ -579,11 +585,16 @@ class VideoDecoder:
             self._ctx = None
 
     def set_codec(self, codec: int) -> None:
-        if codec == self._codec and self._ctx is not None:
+        if codec == self._codec and (
+            self._ctx is not None or (self._lazy and not self._init_attempted)
+        ):
             return
         self.close()
         self._codec = codec
-        self._init_ctx()
+        if self._lazy:
+            self._init_attempted = False
+        else:
+            self._init_ctx()
 
     def reset(self) -> None:
         """优先 flush 复用现有上下文，避免重连风暴下重复创建/泄露解码器线程。"""
@@ -595,7 +606,10 @@ class VideoDecoder:
             except Exception:
                 pass
         self.close()
-        self._init_ctx()
+        if self._lazy:
+            self._init_attempted = False
+        else:
+            self._init_ctx()
         self.needs_keyframe = False
 
     def clear_needs_keyframe(self) -> None:
@@ -628,6 +642,8 @@ class VideoDecoder:
 
     def decode(self, annexb: bytes | memoryview, *, convert_to_bgr: bool = True) -> list[Any]:
         """解码 Annex-B NAL；默认返回 C 连续 BGR 数组列表，convert_to_bgr=False 时保留原始 AVFrame。"""
+        if self._ctx is None and self._lazy and not self._init_attempted:
+            self._init_ctx()
         if self._ctx is None:
             return []
         try:
@@ -658,6 +674,7 @@ class VideoDecoder:
         return out
 
     def close(self) -> None:
+        self._init_attempted = True
         ctx, self._ctx = self._ctx, None
         if ctx is None:
             return
