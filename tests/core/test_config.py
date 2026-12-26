@@ -235,3 +235,49 @@ class ConfigTests(unittest.TestCase):
         self.assertTrue(c.store_frp_token(frp, ""))
         self.assertEqual(frp["token"], "")
         self.assertEqual(frp["token_enc"], "")
+
+    def test_ensure_cfg_section_attaches_and_preserves_identity(self) -> None:
+        logger = c.get_logger.return_value
+        logger.warning.reset_mock()
+
+        # 已存在的字典按对象身份原样返回，不触发告警。
+        existing = {"fps": 60}
+        cfg: dict[str, object] = {"host": existing}
+        got = c.ensure_cfg_section(cfg, "host", {"fps": 30})
+        self.assertIs(got, existing)
+        self.assertIs(cfg["host"], existing)
+        logger.warning.assert_not_called()
+
+        # 缺失配置节时深拷贝默认值并挂回父字典，修改返回值不污染默认模板。
+        default_tpl: dict[str, object] = {"nested": {"flag": True}}
+        created = c.ensure_cfg_section(cfg, "viewer", default_tpl)
+        self.assertIs(cfg["viewer"], created)
+        self.assertEqual(created, default_tpl)
+        self.assertIsNot(created, default_tpl)
+        self.assertIsNot(created["nested"], default_tpl["nested"])
+        created["nested"]["flag"] = False
+        self.assertTrue(default_tpl["nested"]["flag"])
+        logger.warning.assert_not_called()
+
+        # 值为 None 时不告警，挂载新字典。
+        cfg["empty"] = None
+        attached_none = c.ensure_cfg_section(cfg, "empty")
+        self.assertEqual(attached_none, {})
+        self.assertIs(cfg["empty"], attached_none)
+        logger.warning.assert_not_called()
+
+        # 非字典非 None 值时记录告警并替换为深拷贝默认值。
+        cfg["broken"] = ["not", "a", "dict"]
+        repaired = c.ensure_cfg_section(cfg, "broken", {"fallback": 1})
+        self.assertEqual(repaired, {"fallback": 1})
+        self.assertIs(cfg["broken"], repaired)
+        logger.warning.assert_called_once()
+
+    def test_cfg_section_remains_side_effect_free(self) -> None:
+        cfg: dict[str, object] = {"bad": [1, 2]}
+        missing = c.cfg_section(cfg, "missing", {"a": 1})
+        self.assertEqual(missing, {"a": 1})
+        self.assertNotIn("missing", cfg)
+        repaired = c.cfg_section(cfg, "bad", {"a": 2})
+        self.assertEqual(repaired, {"a": 2})
+        self.assertEqual(cfg["bad"], [1, 2])
