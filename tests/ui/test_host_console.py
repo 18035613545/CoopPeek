@@ -1262,6 +1262,206 @@ class TestHostConsoleLanAndFrp(unittest.TestCase):
                 self.assertTrue(created_wins[0]._shutting_down)
                 self.assertTrue(rt.stop_event.is_set())
 
+    def test_frp_controls_scoped_visibility_and_reset_on_mode_switch(self) -> None:
+        rt, win = self._make_console(
+            listen_host="127.0.0.1",
+            connection_mode="local",
+            public_addr="frp.example.test:20001",
+        )
+
+        # 1) 本机测试且 frpc 停止：隐藏自检按钮、_net_pill 和 _frp_pill
+        self.assertTrue(win._probe_btn.isHidden())
+        self.assertTrue(win._net_pill.isHidden())
+        self.assertTrue(win._frp_pill.isHidden())
+
+        # 2) 切换到局域网且 frpc 停止：仍然隐藏三项 FRP 控件
+        with patch("cooppeek.host.server.save_config", return_value=True):
+            self._select_mode(win, "lan")
+            self.assertTrue(_pump_until(lambda: not win._rebind_in_flight))
+        self.assertTrue(win._probe_btn.isHidden())
+        self.assertTrue(win._net_pill.isHidden())
+        self.assertTrue(win._frp_pill.isHidden())
+
+        # 3) 切换到 frp 模式：即使 frpc 未启动也显示三项 FRP 控件
+        with patch("cooppeek.host.server.save_config", return_value=True):
+            self._select_mode(win, "frp")
+            self.assertTrue(_pump_until(lambda: not win._rebind_in_flight))
+        self.assertFalse(win._probe_btn.isHidden())
+        self.assertFalse(win._net_pill.isHidden())
+        self.assertFalse(win._frp_pill.isHidden())
+
+        # 4) 在 frp 模式下置入非中性网络状态，随后切回 local：重置为“未自检”中性态并重新隐藏
+        rt.set_net_status("ok", "frp.example.test:20001 TLS 回连握手成功")
+        win._on_poll()
+        self.assertEqual(win._net_pill._tone, "online")
+        with patch("cooppeek.host.server.save_config", return_value=True):
+            self._select_mode(win, "local")
+            self.assertTrue(_pump_until(lambda: not win._rebind_in_flight))
+        self.assertEqual(win._net_pill._tone, "neutral")
+        self.assertEqual(win._net_pill._raw_text, "未自检")
+        self.assertEqual(rt.get_snapshot()["net_status"]["state"], "unknown")
+        self.assertTrue(win._probe_btn.isHidden())
+        self.assertTrue(win._net_pill.isHidden())
+        self.assertTrue(win._frp_pill.isHidden())
+
+        # 5) 即使处于 local 模式，只要 frpc 正在运行也显示三项 FRP 控件
+        with patch.object(rt.frp, "is_running", return_value=True):
+            win._on_poll()
+        self.assertFalse(win._probe_btn.isHidden())
+        self.assertFalse(win._net_pill.isHidden())
+        self.assertFalse(win._frp_pill.isHidden())
+
+    def test_probe_tunnel_immediately_shows_busy_pill_and_disables_button(self) -> None:
+        rt, win = self._make_console(
+            listen_host="127.0.0.1",
+            connection_mode="frp",
+            public_addr="frp.example.test:20001",
+        )
+        entered = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def _slow_connect(addr: tuple[str, int], timeout: float = 8.0) -> socket.socket:
+            del addr, timeout
+            entered.set()
+            release.wait(timeout=3.0)
+            raise OSError("simulated 8s timeout")
+
+        with (
+            patch.object(rt.frp, "is_running", return_value=True),
+            patch("cooppeek.ui.host_console.save_config", return_value=True),
+            patch("cooppeek.host.server.socket.create_connection", side_effect=_slow_connect),
+        ):
+            win._on_poll()
+            self.assertFalse(win._probe_btn.isHidden())
+            self.assertTrue(win._probe_btn.isEnabled())
+            self.assertEqual(win._probe_btn.text(), "连通性自检")
+
+            t0 = time.monotonic()
+            win._probe_btn.click()
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
+            self.assertLess(elapsed_ms, 500.0)
+            self.assertEqual(win._net_pill._tone, "busy")
+            self.assertFalse(win._probe_btn.isEnabled())
+            self.assertEqual(win._probe_btn.text(), "自检中…")
+            self.assertTrue(entered.wait(timeout=2.0))
+
+            # 释放探测后，轮询同步失败结果并重新启用按钮
+            release.set()
+            self.assertTrue(
+                _pump_until(lambda: rt.get_snapshot()["net_status"]["state"] == "fail", timeout=2.0)
+            )
+            win._on_poll()
+            self.assertEqual(win._net_pill._tone, "error")
+            self.assertTrue(win._probe_btn.isEnabled())
+            self.assertEqual(win._probe_btn.text(), "连通性自检")
+            self.assertTrue(_pump_until(lambda: win._pending_config_saves == 0))
+
+    def test_frp_import_align_and_toggle_sync_connection_mode_and_loopback_listener(self) -> None:
+        lan_port = _free_port()
+        aligned_port = _free_port()
+        rt, win = self._make_console(
+            listen_host="0.0.0.0",
+            connection_mode="lan",
+            port=lan_port,
+        )
+        self.assertEqual(win._current_connection_mode(), "lan")
+        self.assertEqual(rt.bound_addr, "0.0.0.0")
+
+        # 1) 从 lan 模式导入有效 frpc 配置：自动切换 _conn_mode_combo 至 frp 并重绑 127.0.0.1
+        snippet = f"""
+            serverAddr = "frp.sync.test"
+            [auth]
+            token = "tok-sync-001"
+            [[proxies]]
+            name = "2001"
+            localPort = {aligned_port}
+            remotePort = 25001
+        """
+        win._frp_paste_in.setPlainText(snippet)
+        with (
+            patch("cooppeek.ui.host_console.save_config", return_value=True),
+            patch("cooppeek.host.server.save_config", return_value=True),
+        ):
+            win._on_import_frpc_config()
+            self.assertTrue(
+                _pump_until(lambda: not win._rebind_in_flight and win._pending_config_saves == 0)
+            )
+        self.assertEqual(win._current_connection_mode(), "frp")
+        self.assertEqual(rt.cfg["host"]["connection_mode"], "frp")
+        self.assertEqual(rt.cfg["host"]["listen_host"], "127.0.0.1")
+        self.assertEqual(rt.bound_addr, "127.0.0.1")
+        self.assertFalse(win._probe_btn.isHidden())
+
+        # 2) 先切回 lan 模式，再点击“一键对齐监听端口”：绑定 127.0.0.1:<aligned_port> 并置 connection_mode=frp
+        with patch("cooppeek.host.server.save_config", return_value=True):
+            self._select_mode(win, "lan")
+            self.assertTrue(_pump_until(lambda: not win._rebind_in_flight))
+        self.assertEqual(rt.bound_addr, "0.0.0.0")
+        self.assertEqual(win._pending_frp_local_port, aligned_port)
+
+        with patch("cooppeek.host.server.save_config", return_value=True):
+            win._on_align_frp_port()
+            self.assertTrue(_pump_until(lambda: not win._rebind_in_flight))
+        self.assertEqual(win._current_connection_mode(), "frp")
+        self.assertEqual(rt.cfg["host"]["connection_mode"], "frp")
+        self.assertEqual(rt.cfg["host"]["listen_host"], "127.0.0.1")
+        self.assertEqual(rt.cfg["host"]["port"], aligned_port)
+        self.assertEqual(rt.bound_addr, "127.0.0.1")
+
+        # 3) 再次切回 lan 模式后启动 frpc：自动同步 connection_mode=frp 并重绑 127.0.0.1；停止 frpc 重置 _net_pill
+        with patch("cooppeek.host.server.save_config", return_value=True):
+            self._select_mode(win, "lan")
+            self.assertTrue(_pump_until(lambda: not win._rebind_in_flight))
+        self.assertEqual(rt.bound_addr, "0.0.0.0")
+
+        frp_running = [False]
+
+        def _fake_start() -> tuple[bool, str]:
+            frp_running[0] = True
+            return True, "frpc 已启动（隧道: 2001）"
+
+        def _fake_stop() -> str:
+            frp_running[0] = False
+            return "frpc 已停止"
+
+        with (
+            patch.object(rt.frp, "is_running", side_effect=lambda: frp_running[0]),
+            patch.object(rt.frp, "start", side_effect=_fake_start),
+            patch.object(rt.frp, "stop", side_effect=_fake_stop),
+            patch("cooppeek.ui.host_console.save_config", return_value=True),
+            patch("cooppeek.host.server.save_config", return_value=True),
+        ):
+            win._on_toggle_frp()
+            self.assertTrue(
+                _pump_until(
+                    lambda: (
+                        not win._frp_toggle_in_flight
+                        and not win._rebind_in_flight
+                        and win._pending_config_saves == 0
+                    )
+                )
+            )
+            self.assertEqual(win._current_connection_mode(), "frp")
+            self.assertEqual(rt.cfg["host"]["connection_mode"], "frp")
+            self.assertEqual(rt.cfg["host"]["listen_host"], "127.0.0.1")
+            self.assertEqual(rt.bound_addr, "127.0.0.1")
+
+            # 隧道运行时先置 ok，停止隧道后应重置为“未自检”中性态
+            rt.set_net_status("ok", "frp.sync.test:25001 TLS 回连握手成功")
+            win._on_poll()
+            self.assertEqual(win._net_pill._tone, "online")
+
+            win._on_toggle_frp()
+            self.assertTrue(
+                _pump_until(
+                    lambda: not win._frp_toggle_in_flight and win._pending_config_saves == 0
+                )
+            )
+            self.assertEqual(win._net_pill._tone, "neutral")
+            self.assertEqual(win._net_pill._raw_text, "未自检")
+            self.assertEqual(rt.get_snapshot()["net_status"]["state"], "unknown")
+
 
 if __name__ == "__main__":
     unittest.main()

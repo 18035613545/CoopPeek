@@ -476,7 +476,7 @@ class TestTlsCertAndPinning(unittest.TestCase):
             deadline = time.monotonic() + 3.0
             while time.monotonic() < deadline:
                 snap = rt.get_snapshot()
-                if snap["net_status"]["state"] != "unknown":
+                if snap["net_status"]["state"] not in ("unknown", "busy"):
                     break
                 time.sleep(0.02)
             self.assertEqual(rt.get_snapshot()["net_status"]["state"], "ok")
@@ -513,7 +513,7 @@ class TestTlsCertAndPinning(unittest.TestCase):
             start_tunnel_selfcheck(rt2, port, delay=0.01)
             deadline = time.monotonic() + 3.0
             while time.monotonic() < deadline:
-                if rt2.get_snapshot()["net_status"]["state"] != "unknown":
+                if rt2.get_snapshot()["net_status"]["state"] not in ("unknown", "busy"):
                     break
                 time.sleep(0.02)
             st = rt2.get_snapshot()["net_status"]
