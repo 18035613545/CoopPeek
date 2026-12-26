@@ -100,3 +100,63 @@ class PathTests(unittest.TestCase):
             existing.write_bytes(b"existing")
             self.assertFalse(paths.probe_writable(temp))
             self.assertEqual(existing.read_bytes(), b"existing")
+
+    def test_find_bundled_asset_precedence(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            meipass = root / "meipass"
+            exe = root / "exe"
+            repo = root / "repo"
+            fake_paths_file = repo / "cooppeek" / "core" / "paths.py"
+
+            meipass_asset = meipass / "assets" / "demo.ico"
+            exe_asset = exe / "assets" / "demo.ico"
+            repo_asset = repo / "assets" / "demo.ico"
+            for asset in (meipass_asset, exe_asset, repo_asset):
+                asset.parent.mkdir(parents=True, exist_ok=True)
+                asset.write_bytes(b"x")
+
+            with (
+                patch.object(paths, "__file__", str(fake_paths_file)),
+                patch.object(paths, "exe_dir", return_value=str(exe)),
+                patch.object(sys, "_MEIPASS", str(meipass), create=True),
+            ):
+                self.assertEqual(paths.find_bundled_asset("demo.ico"), str(meipass_asset))
+
+                meipass_asset.unlink()
+                self.assertEqual(paths.find_bundled_asset("demo.ico"), str(exe_asset))
+
+                exe_asset.unlink()
+                self.assertEqual(paths.find_bundled_asset("demo.ico"), str(repo_asset))
+
+                repo_asset.unlink()
+                self.assertIsNone(paths.find_bundled_asset("demo.ico"))
+
+    def test_find_bundled_asset_ignores_invalid_meipass_and_directories(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            exe = root / "exe"
+            repo = root / "repo"
+            fake_paths_file = repo / "cooppeek" / "core" / "paths.py"
+
+            # 同名目录不应被视为有效资源文件，应继续回退至仓库根。
+            (exe / "assets" / "demo.png").mkdir(parents=True)
+            repo_asset = repo / "assets" / "demo.png"
+            repo_asset.parent.mkdir(parents=True, exist_ok=True)
+            repo_asset.write_bytes(b"png")
+
+            for invalid_meipass in ("", None, 123):
+                with (
+                    self.subTest(meipass=invalid_meipass),
+                    patch.object(paths, "__file__", str(fake_paths_file)),
+                    patch.object(paths, "exe_dir", return_value=str(exe)),
+                    patch.object(sys, "_MEIPASS", invalid_meipass, create=True),
+                ):
+                    self.assertEqual(paths.find_bundled_asset("demo.png"), str(repo_asset))
+
+            repo_asset.unlink()
+            with (
+                patch.object(paths, "__file__", str(fake_paths_file)),
+                patch.object(paths, "exe_dir", return_value=str(exe)),
+            ):
+                self.assertIsNone(paths.find_bundled_asset("demo.png"))
