@@ -30,6 +30,7 @@ from cooppeek.core.win32 import canonical_addr
 from cooppeek.protocol.auth import AccountStore
 from cooppeek.protocol.invite import INVITE_PREFIX, InviteError, _clean, parse_invite
 from cooppeek.protocol.tls import format_fingerprint
+from cooppeek.ui import tokens as T
 from cooppeek.ui.share_picker import (
     SharePickerDialog as SharePickerDialog,
 )
@@ -403,8 +404,27 @@ class QuickJoinDialog(QDialog):
         self.accept()
 
 
+def _safe_format_fp(fp: str) -> str:
+    """安全格式化 SHA-256 指纹：合法值输出大写冒号分组，非法值原样显示以避免弹窗崩溃。"""
+    raw = (fp or "").strip()
+    if not raw:
+        return ""
+    try:
+        return format_fingerprint(raw)
+    except ValueError:
+        return raw
+
+
+def _wrap_fp_display(formatted_fp: str) -> str:
+    """将 32 字节冒号分组 SHA-256 指纹拆为对称两行展示，防止无空格长串在 QLabel 中被水平裁切。"""
+    parts = formatted_fp.split(":")
+    if len(parts) == 32:
+        return ":".join(parts[:16]) + "\n" + ":".join(parts[16:])
+    return formatted_fp
+
+
 class CertConfirmDialog(QDialog):
-    """首次手工连接主机时的 TLS 证书指纹确认对话框（TOFU）。"""
+    """主机 TLS 证书指纹确认对话框：支持首次手工连接（TOFU）与证书变更双指纹对比模式。"""
 
     def __init__(
         self,
@@ -412,42 +432,135 @@ class CertConfirmDialog(QDialog):
         addr: str,
         fingerprint: str,
         *,
+        previous_fingerprint: str = "",
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("确认主机 TLS 证书")
-        self.setMinimumWidth(460)
+        self._is_pin_mismatch = bool((previous_fingerprint or "").strip())
+        self._formatted_new_fp = _safe_format_fp(fingerprint)
+        self._formatted_old_fp = _safe_format_fp(previous_fingerprint)
+
+        self.setWindowTitle("主机 TLS 证书已变更" if self._is_pin_mismatch else "确认主机 TLS 证书")
+        self.setMinimumWidth(520 if self._is_pin_mismatch else 480)
         self.setModal(True)
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(20, 18, 20, 18)
-        lay.setSpacing(10)
+        lay.setContentsMargins(22, 20, 22, 20)
+        lay.setSpacing(12)
 
-        lay.addWidget(plain_label("首次连接主机证书确认", self, role="title"))
-        lay.addWidget(
-            plain_label(
-                "频道「%s」（%s）未提供邀请码固定指纹。请与房主核对以下 SHA-256 证书指纹，确认后再信任并固定："
-                % (channel_name, addr),
-                self,
-                role="muted",
-                word_wrap=True,
+        hdr_col = QVBoxLayout()
+        hdr_col.setSpacing(3)
+        title_row = QHBoxLayout()
+        title_row.setSpacing(8)
+        title_text = "主机 TLS 证书已变更" if self._is_pin_mismatch else "首次连接主机证书确认"
+        title_lbl = plain_label(title_text, self, role="title")
+        title_row.addWidget(title_lbl)
+        if self._is_pin_mismatch:
+            badge = PillBadge("待核对", tone="busy", show_tone_marker=True, parent=self)
+            title_row.addWidget(badge)
+        title_row.addStretch(1)
+        hdr_col.addLayout(title_row)
+
+        sub_text = "%s · %s" % (addr, channel_name) if channel_name else addr
+        hdr_col.addWidget(plain_label(sub_text, self, role="muted"))
+        lay.addLayout(hdr_col)
+
+        if self._is_pin_mismatch:
+            warn_text = (
+                "检测到远程主机的 TLS 证书指纹与本地已固定记录不一致。"
+                "请与房主确认其 Host Console 中显示的最新 SHA-256 指纹，核对无误后再更新信任。"
             )
+        else:
+            warn_text = (
+                "频道「%s」（%s）未提供邀请码固定指纹。"
+                "请与房主核对以下 SHA-256 证书指纹，确认后再信任并固定：" % (channel_name, addr)
+            )
+        lay.addWidget(plain_label(warn_text, self, role="muted", word_wrap=True))
+
+        self._old_fp_label: QWidget | None = None
+        if self._is_pin_mismatch:
+            old_cap = plain_label("已固定指纹（旧）", self, role="section-cap")
+            lay.addWidget(old_cap)
+            old_box, self._old_fp_label = self._build_fp_box(
+                self._formatted_old_fp,
+                highlight=False,
+                copy_a11y="复制旧指纹",
+            )
+            lay.addWidget(old_box)
+
+            new_hdr = QHBoxLayout()
+            new_hdr.setSpacing(8)
+            new_cap = plain_label("新主机指纹（当前）", self, role="section-cap")
+            new_cap.setStyleSheet(f"color: {T.STATUS_BUSY}; font-weight: 700;")
+            new_hint = plain_label("待核对", self, role="hint")
+            new_hint.setStyleSheet(f"color: {T.STATUS_BUSY}; font-weight: 600;")
+            new_hdr.addWidget(new_cap)
+            new_hdr.addStretch(1)
+            new_hdr.addWidget(new_hint)
+            lay.addLayout(new_hdr)
+
+        new_box, self._new_fp_label = self._build_fp_box(
+            self._formatted_new_fp,
+            highlight=self._is_pin_mismatch,
+            copy_a11y="复制新指纹" if self._is_pin_mismatch else "复制主机指纹",
         )
-        fp_label = plain_label(format_fingerprint(fingerprint), self, role="mono", word_wrap=True)
-        fp_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        lay.addWidget(fp_label)
+        lay.addWidget(new_box)
 
         row = QHBoxLayout()
+        row.setSpacing(10)
         row.addStretch(1)
-        reject_btn = QPushButton("拒绝连接", self)
-        reject_btn.clicked.connect(self.reject)
-        trust_btn = QPushButton("信任并固定", self)
-        trust_btn.setProperty("variant", "primary")
-        trust_btn.setDefault(True)
-        trust_btn.clicked.connect(self.accept)
-        row.addWidget(reject_btn)
-        row.addWidget(trust_btn)
+        self.reject_btn = QPushButton("拒绝连接", self)
+        self.reject_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.reject_btn.setAutoDefault(False)
+        self.reject_btn.clicked.connect(self.reject)
+        self.trust_btn = QPushButton(
+            "信任新证书并更新固定" if self._is_pin_mismatch else "信任并固定",
+            self,
+        )
+        self.trust_btn.setProperty("variant", "primary")
+        self.trust_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.trust_btn.setDefault(True)
+        self.trust_btn.clicked.connect(self.accept)
+        row.addWidget(self.reject_btn)
+        row.addWidget(self.trust_btn)
         lay.addLayout(row)
+
+    def _build_fp_box(
+        self,
+        formatted_fp: str,
+        *,
+        highlight: bool,
+        copy_a11y: str,
+    ) -> tuple[QFrame, QWidget]:
+        box = QFrame(self)
+        box.setProperty("role", "fp-box-highlight" if highlight else "fp-box")
+        box_lay = QHBoxLayout(box)
+        box_lay.setContentsMargins(12, 10, 10, 10)
+        box_lay.setSpacing(10)
+
+        fp_lbl = plain_label(_wrap_fp_display(formatted_fp), box, role="mono", word_wrap=True)
+        fp_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        if highlight:
+            fp_lbl.setStyleSheet(f"color: {T.FG_PRIMARY};")
+        box_lay.addWidget(fp_lbl, 1)
+
+        copy_btn = QPushButton("复制", box)
+        copy_btn.setProperty("variant", "ghost")
+        copy_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        copy_btn.setAutoDefault(False)
+        copy_btn.setDefault(False)
+        copy_btn.setAccessibleName(copy_a11y)
+        copy_btn.clicked.connect(lambda _c=False, text=formatted_fp: self._copy_fp(text))
+        box_lay.addWidget(copy_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        return box, fp_lbl
+
+    def _copy_fp(self, text: str) -> None:
+        if not text:
+            return
+        cb = QGuiApplication.clipboard()
+        if cb is not None:
+            cb.setText(text)
+            get_announcer().announce(self, "已复制 SHA-256 证书指纹", urgency="polite")
 
 
 class AccountsDialog(QDialog):

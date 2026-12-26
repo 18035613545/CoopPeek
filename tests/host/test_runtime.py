@@ -654,6 +654,74 @@ class TestHostRuntime(unittest.TestCase):
                 self.assertLess(time.monotonic() - t0, 2.0)
                 self.assertEqual(probed[-1], ("new.example.test", 20002))
 
+    def test_tunnel_selfcheck_emits_busy_status_during_start_wake_and_probe(self) -> None:
+        rt = self._make_runtime()
+        rt.cfg["host"]["frp"]["public_addr"] = "busy.example.test:20001"
+        entered = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+        observed_during_connect: list[tuple[str, str]] = []
+
+        def _blocking_connect(addr: tuple[str, int], timeout: float = 8.0) -> socket.socket:
+            del addr, timeout
+            snap = rt.get_snapshot()["net_status"]
+            observed_during_connect.append((str(snap["state"]), str(snap["detail"])))
+            entered.set()
+            release.wait(timeout=2.0)
+            raise OSError("simulated timeout")
+
+        running = [True]
+        with (
+            patch.object(rt.frp, "is_running", side_effect=lambda: running[0]),
+            patch("cooppeek.host.server.socket.create_connection", side_effect=_blocking_connect),
+        ):
+            # 1) 首次启动立即置 busy，并在进入连接阶段前保持 busy
+            res_start = rt.ensure_tunnel_selfcheck(delay=0.0)
+            self.assertTrue(res_start.started)
+            self.assertEqual(res_start.reason, "started")
+            self.assertTrue(entered.wait(timeout=2.0))
+            self.assertEqual(observed_during_connect[0][0], "busy")
+            self.assertIn("busy.example.test:20001", observed_during_connect[0][1])
+
+            # 释放阻塞后转入 fail
+            release.set()
+            deadline = time.monotonic() + 2.0
+            while (
+                time.monotonic() < deadline and rt.get_snapshot()["net_status"]["state"] != "fail"
+            ):
+                time.sleep(0.01)
+            self.assertEqual(rt.get_snapshot()["net_status"]["state"], "fail")
+
+            # 2) 唤醒已有自检线程时同样先置 busy
+            entered.clear()
+            release.clear()
+            rt.cfg["host"]["frp"]["public_addr"] = "wake.example.test:20002"
+            res_wake = rt.ensure_tunnel_selfcheck(delay=0.0)
+            self.assertTrue(res_wake.started)
+            self.assertEqual(res_wake.reason, "woken")
+            self.assertTrue(entered.wait(timeout=2.0))
+            self.assertEqual(observed_during_connect[-1][0], "busy")
+            self.assertIn("wake.example.test:20002", observed_during_connect[-1][1])
+            release.set()
+
+            # 3) frpc 停止后再次唤醒：线程退出并重置状态为 unknown / 未自检
+            deadline = time.monotonic() + 2.0
+            while (
+                time.monotonic() < deadline and rt.get_snapshot()["net_status"]["state"] != "fail"
+            ):
+                time.sleep(0.01)
+            running[0] = False
+            rt._selfcheck_wake.set()
+            deadline = time.monotonic() + 2.0
+            while (
+                time.monotonic() < deadline
+                and rt.get_snapshot()["net_status"]["state"] != "unknown"
+            ):
+                time.sleep(0.01)
+            final_net = rt.get_snapshot()["net_status"]
+            self.assertEqual(final_net["state"], "unknown")
+            self.assertEqual(final_net["detail"], "未自检")
+
     def test_local_pause_gates_local_demand_without_dropping_clients_or_peers(self) -> None:
         rt = self._make_runtime()
         s_viewer, c_viewer = socket.socketpair()

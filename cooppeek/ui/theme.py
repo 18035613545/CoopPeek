@@ -592,9 +592,27 @@ QFrame[role="invite-banner"] {{
     border-radius: {T.RADIUS_MD}px;
 }}
 
-QFrame[role="auth-banner"], QFrame[role="kick-banner"] {{
+QFrame[role="auth-banner"], QFrame[role="kick-banner"], QFrame[role="tls-banner"] {{
     background-color: {T.TONE_ERROR_BG};
     border: 1px solid {T.STATUS_ERROR};
+    border-radius: {T.RADIUS_MD}px;
+}}
+
+QFrame[role="tls-banner"][tone="busy"] {{
+    background-color: {T.TONE_BUSY_BG};
+    border: 1px solid {T.STATUS_BUSY};
+    border-radius: {T.RADIUS_MD}px;
+}}
+
+QFrame[role="fp-box"] {{
+    background-color: {T.BG_INPUT};
+    border: 1px solid {T.BORDER_SUBTLE};
+    border-radius: {T.RADIUS_MD}px;
+}}
+
+QFrame[role="fp-box-highlight"] {{
+    background-color: {T.BG_INPUT};
+    border: 1px solid {T.STATUS_BUSY};
     border-radius: {T.RADIUS_MD}px;
 }}
 
@@ -900,6 +918,21 @@ QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox, QPlainTextEdit {{
     placeholder-text-color: {T.FG_TERTIARY};
 }}
 
+QLineEdit[role="mono-readonly"] {{
+    font-family: "{mono}";
+    font-size: {T.FS_SMALL}px;
+    color: {T.FG_PRIMARY};
+    background-color: {T.BG_INPUT};
+    border: 1px solid {T.BORDER_SUBTLE};
+    border-radius: {T.RADIUS_SM}px;
+    padding: 6px 10px;
+}}
+
+QLineEdit[role="mono-readonly"]:focus {{
+    border: {T.FOCUS_RING_WIDTH}px solid {T.BORDER_FOCUS};
+    padding: 5px 9px;
+}}
+
 QSpinBox, QDoubleSpinBox {{
     min-height: {T.MIN_TARGET_SIZE}px;
     padding: 2px 4px 2px 8px;
@@ -1174,6 +1207,37 @@ QTabBar::tab:selected:focus {{
     border: {T.FOCUS_RING_WIDTH}px solid {T.FOCUS_RING_COLOR};
     border-bottom: none;
     padding: 5px 15px 6px 15px;
+}}
+
+QMenu {{
+    background-color: {T.BG_RAISED};
+    color: {T.FG_PRIMARY};
+    border: 1px solid {T.BORDER_SUBTLE};
+    border-radius: {T.RADIUS_SM}px;
+    padding: 4px 0px;
+    font-size: {T.FS_BODY}px;
+}}
+
+QMenu::item {{
+    background-color: transparent;
+    color: {T.FG_PRIMARY};
+    padding: 6px 12px;
+    min-height: {T.MIN_TARGET_SIZE}px;
+}}
+
+QMenu::item:selected {{
+    background-color: {T.ACCENT_MUTED};
+    color: {T.ACCENT_TEXT};
+}}
+
+QMenu::item:disabled {{
+    color: {T.FG_DISABLED};
+}}
+
+QMenu::separator {{
+    height: 1px;
+    background-color: {T.DIVIDER};
+    margin: 4px 8px;
 }}
 
 QToolTip {{

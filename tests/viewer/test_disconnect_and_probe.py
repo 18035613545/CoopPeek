@@ -471,6 +471,227 @@ class TestDisconnectClassificationAndRecovery(unittest.TestCase):
         ch.wake_reconnect.assert_called_once_with()
         dummy_app._refresh_all_views.assert_called_once_with()
 
+    def test_set_share_offline_is_fail_closed_and_never_auto_starts_on_reconnect(self) -> None:
+        owner = _MinimalOwner()
+        ch = Channel("离线共享房", "127.0.0.1:5700", owner=owner, auto_start=False)
+        ch.status = "disconnected"
+        ch._active_sock = None
+
+        ok, msg = ch.set_share(True)
+        self.assertFalse(ok)
+        self.assertIn("尚未连接", msg)
+        self.assertFalse(ch.share_enabled)
+        self.assertFalse(ch.snapshot().sharing)
+
+        # 后续重连收到 Act.CAP(multiview=True) 或触发 _share_sync_after_connect 时绝不自动开播
+        c_sock, s_sock = socket.socketpair()
+        self.addCleanup(c_sock.close)
+        self.addCleanup(s_sock.close)
+        ch._active_sock = c_sock
+        with patch.object(ch, "_start_share") as mock_start:
+            ch._handle_ctrl(b'{"action":"cap","multiview":true,"audio":false}')
+            ch._share_sync_after_connect(c_sock)
+        mock_start.assert_not_called()
+        self.assertFalse(ch.share_enabled)
+
+    def test_disconnect_while_sharing_stops_capture_clears_flag_and_notifies_user(self) -> None:
+        owner = _MinimalOwner()
+        notices: list[tuple[str, bool]] = []
+        owner.show_panel_status = lambda msg, error=False: notices.append((msg, error))  # type: ignore[method-assign]
+
+        ch = Channel("共享断线房", "127.0.0.1:5700", owner=owner, auto_start=False)
+        fake_sess = MagicMock()
+        fake_sess.alive = True
+        ch._share = fake_sess
+        ch.share_enabled = True
+        ch._running = True
+
+        def _fail_connect(_host: str, _port: int) -> socket.socket:
+            # 模拟连接断线后进入 finally 清理（随后 _wait_reconnect 退出循环）
+            raise ConnectionResetError("peer reset")
+
+        with (
+            patch.object(ch, "_open_and_handshake", side_effect=_fail_connect),
+            patch.object(ch, "_wait_reconnect", return_value=True),
+        ):
+            ch._receiver_loop()
+
+        fake_sess.stop.assert_called_once_with()
+        self.assertFalse(ch.share_enabled)
+        self.assertFalse(ch.snapshot().sharing)
+        self.assertTrue(
+            any("屏幕共享已自动停止" in msg and err for msg, err in notices),
+            "断线停止活跃共享时未通知用户：%r" % (notices,),
+        )
+
+    def test_viewer_panel_disables_share_dock_offline_with_hint_and_focus_relocation(self) -> None:
+        panel = ViewerPanelWindow()
+        panel.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        self.addCleanup(panel.close)
+        panel.show()
+        panel.activateWindow()
+        QApplication.processEvents()
+
+        def _snap(status: str, *, reason: str = "", reconnect_at: float = 0.0) -> ChannelSnapshot:
+            return ChannelSnapshot(
+                name="开黑小队 A",
+                addr="192.168.1.42:5566",
+                status=status,
+                auth_msg="",
+                fps=60.0 if status == "receiving" else 0.0,
+                latency_ms=14.0 if status == "receiving" else 0.0,
+                latency_p50=14.0,
+                latency_p95=20.0,
+                video_mode=status == "receiving",
+                codec_name="H.264" if status == "receiving" else "—",
+                watch_source="local",
+                sharing=False,
+                backlog_ms=0.0,
+                drop_pct=0.0,
+                room_name="开黑小队 A",
+                disconnect_code="idle" if reason else "",
+                disconnect_reason=reason,
+                reconnect_at=reconnect_at,
+            )
+
+        # 1. 连接中：禁用共享按钮并展示离线提示
+        panel.set_channels([_snap("connecting")], 0)
+        QApplication.processEvents()
+        self.assertFalse(panel._share_btn.isEnabled())
+        self.assertIn("频道连接成功后可开启共享", panel._share_hint.text())
+
+        # 2. 已连接：启用共享按钮并恢复常规提示，聚焦到共享按钮
+        panel.set_channels([_snap("receiving")], 0)
+        QApplication.processEvents()
+        self.assertTrue(panel._share_btn.isEnabled())
+        self.assertIn("开启后房间内队友可直接切到你的视角", panel._share_hint.text())
+        panel._share_btn.setFocus(Qt.FocusReason.TabFocusReason)
+        QApplication.processEvents()
+        self.assertIs(panel.focusWidget(), panel._share_btn)
+
+        # 3. 断线：禁用共享按钮前安全迁出焦点、显示离线提示与重连横幅
+        panel.set_channels(
+            [
+                _snap(
+                    "disconnected",
+                    reason="5 秒未收到数据，连接停滞",
+                    reconnect_at=time.monotonic() + 8.0,
+                )
+            ],
+            0,
+        )
+        QApplication.processEvents()
+        self.assertFalse(panel._share_btn.isEnabled())
+        self.assertIn("频道连接成功后可开启共享", panel._share_hint.text())
+        self.assertFalse(panel.reconnect_banner.isHidden())
+        focused = panel.focusWidget()
+        self.assertIsNotNone(focused)
+        self.assertIsNot(focused, panel._share_btn)
+
+        # 4. 紧凑 640px 宽度下重连横幅与离线控制坞仍保持布局不溢出
+        panel.resize(640, 540)
+        QApplication.processEvents()
+        self.assertLessEqual(panel.reconnect_banner.width(), panel.width())
+        self.assertFalse(panel._share_btn.isEnabled())
+
+    def test_viewer_app_toggle_share_rejects_offline_before_opening_picker(self) -> None:
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["viewer"]["channels"] = [{"name": "主房", "addr": "127.0.0.1:5701"}]
+        vapp = ViewerApp(cfg, auto_start_channels=False, enable_hotkeys=False)
+        vapp.panel.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        vapp.overlay.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        self.addCleanup(vapp.shutdown)
+        self.addCleanup(vapp.panel.close)
+        self.addCleanup(vapp.overlay.close)
+
+        ch = vapp.controller.active_channel
+        assert ch is not None
+        for offline_status in ("disconnected", "connecting"):
+            ch.status = offline_status
+            with patch.object(vapp, "_open_share_picker") as mock_picker:
+                vapp._on_toggle_share(True)
+            mock_picker.assert_not_called()
+            self.assertFalse(ch.share_enabled)
+            self.assertTrue(vapp.panel._status_bar_label.is_error())
+            self.assertIn("尚未连接", vapp.panel._status_bar_label.text())
+
+    def test_room_state_fallback_posts_teammate_name_notice_for_stopped_and_departed(self) -> None:
+        import json
+
+        owner = _MinimalOwner()
+        notices: list[tuple[str, bool]] = []
+        owner.show_panel_status = lambda msg, error=False: notices.append((msg, error))  # type: ignore[method-assign]
+
+        ch = Channel("开黑小队 A", "127.0.0.1:5700", owner=owner, auto_start=False)
+
+        # 场景 A：队友「小林」停止共享但仍在房间内
+        ch._handle_ctrl(
+            json.dumps(
+                {
+                    "action": Act.ROOM_STATE.value,
+                    "room_name": "开黑小队 A",
+                    "self_id": "viewer:1",
+                    "members": [
+                        {"id": "peer:2", "name": "小林", "sharing": True, "watching": "local"},
+                        {"id": "viewer:1", "name": "我", "sharing": False, "watching": "peer:2"},
+                    ],
+                }
+            ).encode("utf-8")
+        )
+        ch.watch_source = "peer:2"
+        notices.clear()
+        ch._handle_ctrl(
+            json.dumps(
+                {
+                    "action": Act.ROOM_STATE.value,
+                    "room_name": "开黑小队 A",
+                    "self_id": "viewer:1",
+                    "members": [
+                        {"id": "peer:2", "name": "小林", "sharing": False, "watching": "local"},
+                        {"id": "viewer:1", "name": "我", "sharing": False, "watching": "local"},
+                    ],
+                }
+            ).encode("utf-8")
+        )
+        self.assertEqual(ch.watch_source, "local")
+        self.assertEqual(len(notices), 1)
+        self.assertIn("小林", notices[0][0])
+        self.assertIn("已停止共享", notices[0][0])
+        self.assertFalse(notices[0][1])
+
+        # 场景 B：队友「阿杰」直接离开房间（新 ROOM_STATE 已无该成员，需从旧 room_state 捕获昵称）
+        ch._handle_ctrl(
+            json.dumps(
+                {
+                    "action": Act.ROOM_STATE.value,
+                    "room_name": "开黑小队 A",
+                    "self_id": "viewer:1",
+                    "members": [
+                        {"id": "peer:3", "name": "阿杰", "sharing": True, "watching": "local"},
+                        {"id": "viewer:1", "name": "我", "sharing": False, "watching": "peer:3"},
+                    ],
+                }
+            ).encode("utf-8")
+        )
+        ch.watch_source = "peer:3"
+        notices.clear()
+        ch._handle_ctrl(
+            json.dumps(
+                {
+                    "action": Act.ROOM_STATE.value,
+                    "room_name": "开黑小队 A",
+                    "self_id": "viewer:1",
+                    "members": [
+                        {"id": "viewer:1", "name": "我", "sharing": False, "watching": "local"},
+                    ],
+                }
+            ).encode("utf-8")
+        )
+        self.assertEqual(ch.watch_source, "local")
+        self.assertEqual(len(notices), 1)
+        self.assertIn("阿杰", notices[0][0])
+        self.assertIn("已停止共享", notices[0][0])
+
 
 class TestProbeRegistrationPolicyAndLoginDialog(unittest.TestCase):
     def _probe_server(
