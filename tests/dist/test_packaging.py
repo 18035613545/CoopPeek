@@ -265,6 +265,63 @@ class TestPackagingContracts(unittest.TestCase):
         self.assertIn("ruff==0.16.8", req_dev)
         self.assertIn("mypy==1.17.1", req_dev)
 
+    @staticmethod
+    def _parse_workflow_job_timeouts(wf_text: str) -> dict[str, str | None]:
+        """用标准库解析工作流 jobs: 下每个 job 的顶层 timeout-minutes 原始值。"""
+        jobs: dict[str, str | None] = {}
+        in_jobs = False
+        job_indent: int | None = None
+        current_job: str | None = None
+        prop_indent: int | None = None
+        block_indent: int | None = None
+
+        block_scalar_re = re.compile(r":\s*[|>][+-]?\d*\s*(?:#.*)?$")
+        job_key_re = re.compile(r"^([A-Za-z0-9_-]+):\s*(?:#.*)?$")
+        timeout_re = re.compile(r"^timeout-minutes:\s*(.+?)\s*(?:#.*)?$")
+
+        for line in wf_text.splitlines():
+            stripped = line.lstrip(" ")
+            indent = len(line) - len(stripped)
+
+            if block_indent is not None:
+                if not stripped or indent > block_indent:
+                    continue
+                block_indent = None
+
+            if not stripped or stripped.startswith("#"):
+                continue
+
+            if indent == 0:
+                in_jobs = bool(re.match(r"^jobs:\s*(?:#.*)?$", stripped))
+                job_indent = None
+                current_job = None
+                prop_indent = None
+                if block_scalar_re.search(stripped):
+                    block_indent = indent
+                continue
+
+            if in_jobs:
+                if job_indent is None:
+                    job_indent = indent
+                if indent == job_indent:
+                    match = job_key_re.match(stripped)
+                    if match:
+                        current_job = match.group(1)
+                        prop_indent = None
+                        jobs[current_job] = None
+                elif current_job is not None and indent > job_indent:
+                    if prop_indent is None:
+                        prop_indent = indent
+                    if indent == prop_indent:
+                        timeout_match = timeout_re.match(stripped)
+                        if timeout_match:
+                            jobs[current_job] = timeout_match.group(1)
+
+            if block_scalar_re.search(stripped):
+                block_indent = indent
+
+        return jobs
+
     def test_workflows_define_pr_concurrency_and_job_timeouts(self) -> None:
         test_wf = (ROOT / ".github" / "workflows" / "test.yml").read_text(encoding="utf-8")
         self.assertRegex(
@@ -277,10 +334,44 @@ class TestPackagingContracts(unittest.TestCase):
         self.assertRegex(unit_section, r"(?m)^    timeout-minutes:\s*15\s*$")
 
         release_wf = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        self.assertRegex(
+            release_wf,
+            r"(?m)^concurrency:\s*\n"
+            r"  group:\s*\$\{\{\s*github\.workflow\s*\}\}-\$\{\{\s*github\.ref\s*\}\}\s*\n"
+            r"  cancel-in-progress:\s*false\s*$",
+        )
         pkg_idx = release_wf.index("\n  package:\n")
         pub_idx = release_wf.index("\n  publish:\n")
         pkg_section = release_wf[pkg_idx:pub_idx]
+        pub_section = release_wf[pub_idx:]
         self.assertRegex(pkg_section, r"(?m)^    timeout-minutes:\s*30\s*$")
+        self.assertRegex(pub_section, r"(?m)^    timeout-minutes:\s*10\s*$")
+
+        # 所有工作流的每个 job 都必须显式声明正整数 timeout-minutes，避免落回 360 分钟默认值
+        wf_dir = ROOT / ".github" / "workflows"
+        wf_files = sorted(wf_dir.glob("*.yml"))
+        self.assertGreaterEqual(len(wf_files), 2)
+        for wf_path in wf_files:
+            job_timeouts = self._parse_workflow_job_timeouts(wf_path.read_text(encoding="utf-8"))
+            self.assertGreater(len(job_timeouts), 0, "%s 未定义任何 job" % wf_path.name)
+            for job_name, raw_timeout in job_timeouts.items():
+                self.assertIsNotNone(
+                    raw_timeout,
+                    "%s 的 job %r 缺少 timeout-minutes" % (wf_path.name, job_name),
+                )
+                assert raw_timeout is not None
+                self.assertRegex(
+                    raw_timeout,
+                    r"^\d+$",
+                    "%s 的 job %r 的 timeout-minutes 必须为正整数: %r"
+                    % (wf_path.name, job_name, raw_timeout),
+                )
+                self.assertGreater(
+                    int(raw_timeout),
+                    0,
+                    "%s 的 job %r 的 timeout-minutes 必须大于 0: %s"
+                    % (wf_path.name, job_name, raw_timeout),
+                )
 
     def test_release_workflow_permissions_attestation_and_draft_publish(self) -> None:
         wf = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
