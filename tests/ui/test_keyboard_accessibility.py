@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
+    QLineEdit,
     QProxyStyle,
     QScrollBar,
     QSpinBox,
@@ -36,9 +37,11 @@ from cooppeek.ui.viewer_panel import ViewerPanelWindow
 from cooppeek.ui.widgets import (
     ChannelRailButton,
     HotkeyCaptureEdit,
+    HotkeyInputRow,
     MemberRow,
     SourceRow,
     ToggleSwitch,
+    get_announcer,
 )
 from cooppeek.viewer.channel import ChannelSnapshot
 from cooppeek.viewer.controller import LAYOUT_PRESETS
@@ -1153,23 +1156,43 @@ class TestKeyboardAccessibility(unittest.TestCase):
         panel.show()
         QApplication.processEvents()
 
+        share_row = panel._hotkey_rows["toggle_share"]
         share_edit = panel._hotkey_inputs["toggle_share"]
         overlay_edit = panel._hotkey_inputs["toggle_overlay"]
-        self.assertIsInstance(share_edit, HotkeyCaptureEdit)
+        self.assertIsInstance(share_row, HotkeyInputRow)
+        self.assertIsInstance(share_edit, QLineEdit)
         self.assertEqual(share_edit.text(), "Ctrl+Alt+S")
 
-        # 冲突提示应同步设置徽章可见性与输入框 conflict 动态属性
-        panel.set_hotkey_conflicts(["Ctrl+Alt+S"])
+        base_desc = share_edit.accessibleDescription()
+        self.assertIn("启停屏幕共享", base_desc)
+        self.assertNotIn("系统热键冲突", base_desc)
+
+        # 冲突提示应同步设置徽章可见性、输入框 conflict 动态属性、三层无障碍描述并经 announcer 通知
+        get_announcer().reset()
+        with patch("cooppeek.ui.widgets.QAccessible.updateAccessibility") as mock_a11y:
+            panel.set_hotkey_conflicts(["Ctrl+Alt+S"])
         self.assertTrue(bool(share_edit.property("conflict")))
         self.assertTrue(panel._hotkey_conflict_badges["toggle_share"].isVisible())
+        self.assertIn("系统热键冲突", share_edit.accessibleDescription())
+        self.assertIn("启停屏幕共享", share_edit.accessibleDescription())
         self.assertFalse(bool(overlay_edit.property("conflict")))
         self.assertFalse(panel._hotkey_conflict_badges["toggle_overlay"].isVisible())
+        self.assertNotIn("系统热键冲突", overlay_edit.accessibleDescription())
+        desc_events = [
+            call.args[0]
+            for call in mock_a11y.call_args_list
+            if call.args[0].object() is share_edit
+            and call.args[0].type() == QAccessible.Event.DescriptionChanged
+        ]
+        self.assertTrue(desc_events, "冲突态变更必须向辅助技术派发 DescriptionChanged")
 
         panel.set_hotkey_conflicts([])
         self.assertFalse(bool(share_edit.property("conflict")))
         self.assertFalse(panel._hotkey_conflict_badges["toggle_share"].isVisible())
+        self.assertNotIn("系统热键冲突", share_edit.accessibleDescription())
+        self.assertIn("启停屏幕共享", share_edit.accessibleDescription())
 
-        # Tab 遍历不应被 HotkeyCaptureEdit 截留
+        # 未修改行的应用/还原按钮处于禁用态，Tab 遍历在相邻热键输入框之间顺畅移动
         stage_edit = panel._hotkey_inputs["toggle_stage_fullscreen"]
         overlay_edit.setFocus()
         QApplication.processEvents()
@@ -1199,35 +1222,156 @@ class TestKeyboardAccessibility(unittest.TestCase):
         fake_mgr = MagicMock()
         vapp._hotkeys = fake_mgr
 
+        vapp.panel.set_channels([_sample_snapshot()], 0)
         vapp.panel.show()
         QApplication.processEvents()
 
-        share_edit = vapp.panel._hotkey_inputs["toggle_share"]
-        share_edit.setFocus()
-        QApplication.processEvents()
-
-        # 进入录制态 -> 暂停全局热键
-        QTest.mouseClick(share_edit, Qt.MouseButton.LeftButton)
+        # 录制信号暂停/恢复全局热键钩子
+        vapp.panel.sig_hotkey_capture_changed.emit(True)
         fake_mgr.stop.assert_called_once()
         fake_mgr.reload.assert_not_called()
+        vapp.panel.sig_hotkey_capture_changed.emit(False)
+        fake_mgr.reload.assert_called_once_with(vapp.controller.hotkey_bindings)
 
-        # 录制新热键 Ctrl+Shift+F9 -> 持久化并重载一次（不重复重载）
-        QTest.keyClick(
-            share_edit,
-            Qt.Key.Key_F9,
-            Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier,
-        )
+        # 通过 HotkeyInputRow 输入 Ctrl+Shift+F9 并按回车 -> 持久化并重载热键，显示成功横幅
+        fake_mgr.reset_mock()
+        share_edit = vapp.panel._hotkey_inputs["toggle_share"]
+        share_edit.setFocus()
+        share_edit.setText("Ctrl+Shift+F9")
+        QTest.keyClick(share_edit, Qt.Key.Key_Return)
+        QApplication.processEvents()
         self.assertEqual(
             vapp.controller.effective_hotkey_bindings()["toggle_share"], "Ctrl+Shift+F9"
         )
         fake_mgr.reload.assert_called_once_with(vapp.controller.hotkey_bindings)
+        self.assertTrue(vapp.panel.hotkey_validation_banner.isVisible())
+        self.assertEqual(vapp.panel.hotkey_validation_banner.severity(), "success")
+        self.assertIn("[成功]", vapp.panel.hotkey_validation_banner.text())
 
-        # 再次录制并按 Esc 取消 -> 暂停后恢复重载
-        fake_mgr.reset_mock()
-        QTest.mouseClick(share_edit, Qt.MouseButton.LeftButton)
-        fake_mgr.stop.assert_called_once()
-        QTest.keyClick(share_edit, Qt.Key.Key_Escape)
-        fake_mgr.reload.assert_called_once_with(vapp.controller.hotkey_bindings)
+    def test_hotkey_input_row_inline_validation_preserves_text_and_focus(self) -> None:
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["viewer"]["channels"] = []
+        vapp = ViewerApp(cfg, auto_start_channels=False, enable_hotkeys=False)
+        vapp.panel.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        vapp.overlay.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        self.addCleanup(vapp.shutdown)
+        self.addCleanup(vapp.panel.close)
+        self.addCleanup(vapp.overlay.close)
+
+        vapp.panel.set_channels([_sample_snapshot()], 0)
+        vapp.panel.show()
+        QApplication.processEvents()
+
+        panel_row = vapp.panel._hotkey_rows["toggle_panel"]
+        panel_edit = panel_row.edit
+        banner = vapp.panel.hotkey_validation_banner
+
+        # 1. 输入无效热键 "X" 并按回车 -> 保留文本、显示 [错误] 与格式建议、保持焦点、仅由横幅立即播报
+        get_announcer().reset()
+        panel_edit.setFocus()
+        panel_edit.setText("X")
+        with patch("cooppeek.ui.widgets.QAccessible.updateAccessibility") as mock_a11y:
+            QTest.keyClick(panel_edit, Qt.Key.Key_Return)
+            QApplication.processEvents()
+
+        self.assertEqual(panel_edit.text(), "X")
+        self.assertTrue(panel_row.is_dirty())
+        self.assertTrue(panel_row.unsaved_badge.isVisible())
+        self.assertTrue(banner.isVisible())
+        self.assertEqual(banner.severity(), "error")
+        self.assertIn("[错误]", banner.text())
+        self.assertIn("显隐控制面板", banner.text())
+        self.assertIn("Ctrl+Alt+X", banner.text())
+        self.assertIs(vapp.panel.focusWidget(), panel_edit)
+        self.assertIn("显隐控制面板", panel_edit.accessibleDescription())
+        self.assertIn("[错误]", panel_edit.accessibleDescription())
+        alert_targets = [
+            call.args[0].object()
+            for call in mock_a11y.call_args_list
+            if call.args[0].type() == QAccessible.Event.Alert
+        ]
+        self.assertEqual(alert_targets, [banner])
+
+        # 2. 输入不支持的按键 "Ctrl+BadKey" 并点击「应用」按钮 -> 保留文本并将焦点移回失败输入框
+        panel_edit.setText("Ctrl+BadKey")
+        panel_row.apply_btn.setFocus()
+        QApplication.processEvents()
+        QTest.mouseClick(panel_row.apply_btn, Qt.MouseButton.LeftButton)
+        QApplication.processEvents()
+        self.assertEqual(panel_edit.text(), "Ctrl+BadKey")
+        self.assertIn("BadKey", banner.text())
+        self.assertIn("Ctrl+Alt+X", banner.text())
+        self.assertIs(vapp.panel.focusWidget(), panel_edit)
+
+        # 3. 输入已被其他动作占用的快捷键 -> 横幅指明冲突动作名并保留可编辑文本
+        panel_edit.setText("Ctrl+Alt+O")
+        QTest.keyClick(panel_edit, Qt.Key.Key_Return)
+        QApplication.processEvents()
+        self.assertEqual(panel_edit.text(), "Ctrl+Alt+O")
+        self.assertIn("显隐悬浮窗", banner.text())
+        self.assertIn("显隐控制面板", banner.text())
+        self.assertIs(vapp.panel.focusWidget(), panel_edit)
+
+        # 4. 在同时存在系统热键冲突时按 Esc 还原 -> 恢复已保存热键、清除错误横幅、保留基础提示与冲突描述
+        vapp.panel.set_hotkey_conflicts(["Ctrl+Alt+P"])
+        self.assertIn("系统热键冲突", panel_edit.accessibleDescription())
+        self.assertIn("[错误]", panel_edit.accessibleDescription())
+
+        QTest.keyClick(panel_edit, Qt.Key.Key_Escape)
+        QApplication.processEvents()
+        self.assertEqual(panel_edit.text(), "Ctrl+Alt+P")
+        self.assertFalse(panel_row.is_dirty())
+        self.assertFalse(panel_row.unsaved_badge.isVisible())
+        self.assertFalse(banner.isVisible())
+        self.assertNotIn("[错误]", panel_edit.accessibleDescription())
+        self.assertIn("系统热键冲突", panel_edit.accessibleDescription())
+        self.assertIn("显隐控制面板", panel_edit.accessibleDescription())
+
+    def test_hotkey_input_row_tab_away_preserves_unsaved_and_revert_button_restores(self) -> None:
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["viewer"]["channels"] = []
+        vapp = ViewerApp(cfg, auto_start_channels=False, enable_hotkeys=False)
+        vapp.panel.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        vapp.overlay.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        self.addCleanup(vapp.shutdown)
+        self.addCleanup(vapp.panel.close)
+        self.addCleanup(vapp.overlay.close)
+
+        vapp.panel.set_channels([_sample_snapshot()], 0)
+        vapp.panel.show()
+        QApplication.processEvents()
+
+        overlay_row = vapp.panel._hotkey_rows["toggle_overlay"]
+        overlay_edit = overlay_row.edit
+        banner = vapp.panel.hotkey_validation_banner
+
+        # 修改文本后按 Tab 离开：不触发校验、不覆盖输入、不抢回焦点、保留未保存提示
+        overlay_edit.setFocus()
+        overlay_edit.setText("Ctrl+Shift+Z")
+        QApplication.processEvents()
+        self.assertTrue(overlay_row.is_dirty())
+        self.assertTrue(overlay_row.unsaved_badge.isVisible())
+        self.assertTrue(overlay_row.apply_btn.isEnabled())
+        self.assertTrue(overlay_row.revert_btn.isEnabled())
+
+        QTest.keyClick(overlay_edit, Qt.Key.Key_Tab)
+        QApplication.processEvents()
+        self.assertIsNot(vapp.panel.focusWidget(), overlay_edit)
+        self.assertEqual(overlay_edit.text(), "Ctrl+Shift+Z")
+        self.assertTrue(overlay_row.unsaved_badge.isVisible())
+        self.assertFalse(banner.isVisible())
+        self.assertEqual(
+            vapp.controller.effective_hotkey_bindings()["toggle_overlay"], "Ctrl+Alt+O"
+        )
+
+        # 点击「还原」按钮恢复已保存绑定并隐藏未保存提示
+        QTest.mouseClick(overlay_row.revert_btn, Qt.MouseButton.LeftButton)
+        QApplication.processEvents()
+        self.assertEqual(overlay_edit.text(), "Ctrl+Alt+O")
+        self.assertFalse(overlay_row.is_dirty())
+        self.assertFalse(overlay_row.unsaved_badge.isVisible())
+        self.assertFalse(overlay_row.apply_btn.isEnabled())
+        self.assertFalse(overlay_row.revert_btn.isEnabled())
 
     def test_viewer_app_dispatch_hotkey_toggle_share_uses_saved_settings(self) -> None:
         cfg = copy.deepcopy(DEFAULT_CONFIG)

@@ -21,6 +21,7 @@ from cooppeek.core.win32 import canonical_addr
 from cooppeek.viewer.channel import Channel, ChannelSnapshot
 from cooppeek.viewer.hotkeys import (
     DEFAULT_HOTKEY_BINDINGS,
+    HOTKEY_ACTION_LABELS,
     HOTKEY_SPECS,
     parse_hotkey_string,
     resolve_hotkey_specs,
@@ -636,7 +637,8 @@ class ViewerController:
             current_specs = resolve_hotkey_specs(self.hotkey_bindings)
             for _hk_id, other_mods, other_vk, other_label, other_action in current_specs:
                 if other_action != action and (other_mods, other_vk) == (mods, vk):
-                    raise ValueError("快捷键 %s 已被其他动作占用" % other_label)
+                    other_name = HOTKEY_ACTION_LABELS.get(other_action, other_action)
+                    raise ValueError("快捷键 %s 已被「%s」占用" % (other_label, other_name))
 
             if canonical == DEFAULT_HOTKEY_BINDINGS[action]:
                 self.hotkey_bindings.pop(action, None)

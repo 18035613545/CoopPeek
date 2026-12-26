@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMenu,
     QPushButton,
     QScrollArea,
@@ -36,8 +37,8 @@ from cooppeek.ui.widgets import (
     AuthBanner,
     ChannelRailButton,
     EmptyStateCard,
-    HotkeyCaptureEdit,
     HotkeyConflictBanner,
+    HotkeyInputRow,
     IconButton,
     KickBanner,
     MemberRow,
@@ -49,6 +50,7 @@ from cooppeek.ui.widgets import (
     StatusBarMessage,
     TlsTrustBanner,
     ToggleSwitch,
+    ValidationBanner,
     VideoCanvas,
     bind_accessible_label,
     channel_status_label,
@@ -148,10 +150,10 @@ class ViewerPanelWindow(QWidget):
         self._force_close = False
         self._preset_buttons: dict[str, QPushButton] = {}
         self._corner_buttons: dict[str, QPushButton] = {}
-        self._hotkey_inputs: dict[str, HotkeyCaptureEdit] = {}
+        self._hotkey_rows: dict[str, HotkeyInputRow] = {}
+        self._hotkey_inputs: dict[str, QLineEdit] = {}
         self._hotkey_conflict_badges: dict[str, PillBadge] = {}
         self._hotkey_values: dict[str, str] = dict(DEFAULT_HOTKEY_BINDINGS)
-        self._recording_hotkey_actions: set[str] = set()
         self._rail_buttons: list[ChannelRailButton] = []
         self._rail_keys: list[tuple[str, str]] = []
         self._source_rows: dict[str, SourceRow] = {}
@@ -173,20 +175,26 @@ class ViewerPanelWindow(QWidget):
         # ==================== 1. 最左频道图标轨 ====================
         rail = QFrame(self)
         rail.setProperty("role", "rail")
-        rail.setFixedWidth(T.ICON_RAIL_W)
+        self._rail = rail
         rail_lay = QVBoxLayout(rail)
         rail_lay.setContentsMargins(0, 12, 0, 12)
         rail_lay.setSpacing(8)
 
-        brand = plain_label("CP", rail)
+        brand = plain_label("CP", rail, role="brand-badge")
         brand.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        brand.setFixedSize(38, 38)
+        brand.ensurePolished()
+        brand_fm = brand.fontMetrics()
+        brand_side = max(38, brand_fm.height() + 10, brand_fm.horizontalAdvance("CP") + 12)
+        brand.setMinimumSize(brand_side, brand_side)
         brand.setStyleSheet(
             f"background-color: {T.ACCENT_MUTED}; color: {T.ACCENT_TEXT}; "
-            f"border: 1px solid {T.BORDER_FOCUS}; border-radius: 12px; "
-            f"font-weight: 800; font-size: {T.FS_HEADING}px;"
+            f"border: 1px solid {T.BORDER_FOCUS}; border-radius: 12px; font-weight: 800;"
         )
         rail_lay.addWidget(brand, alignment=Qt.AlignmentFlag.AlignHCenter)
+
+        self._rail_min_w = max(T.ICON_RAIL_W, brand_side + 22)
+        rail.setMinimumWidth(self._rail_min_w)
+        rail.setMaximumWidth(self._rail_min_w)
 
         div_top = QFrame(rail)
         div_top.setProperty("role", "divider")
@@ -209,9 +217,9 @@ class ViewerPanelWindow(QWidget):
             "+",
             "加入房间 / 添加频道",
             variant="rail-icon",
-            fixed_size=(38, 38),
             parent=rail,
         )
+        self._add_btn.setMinimumSize(brand_side, brand_side)
         self._add_btn.clicked.connect(self.sig_add_channel.emit)
         rail_lay.addWidget(self._add_btn, alignment=Qt.AlignmentFlag.AlignHCenter)
 
@@ -219,8 +227,10 @@ class ViewerPanelWindow(QWidget):
             "?",
             "关于 CoopPeek",
             variant="ghost",
-            fixed_size=(34, 30),
             parent=rail,
+        )
+        self._about_btn.setMinimumSize(
+            max(34, brand_fm.height() + 8), max(30, brand_fm.height() + 8)
         )
         self._about_btn.clicked.connect(self.sig_open_about.emit)
         rail_lay.addWidget(self._about_btn, alignment=Qt.AlignmentFlag.AlignHCenter)
@@ -230,7 +240,8 @@ class ViewerPanelWindow(QWidget):
         # ==================== 2. 中间小队与源侧栏 ====================
         sidebar = QFrame(self)
         sidebar.setProperty("role", "sidebar")
-        sidebar.setFixedWidth(T.SIDEBAR_W)
+        sidebar.setMinimumWidth(T.SIDEBAR_W_COMPACT)
+        sidebar.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
         self._sidebar = sidebar
         sb_lay = QVBoxLayout(sidebar)
         sb_lay.setContentsMargins(0, 0, 0, 0)
@@ -254,7 +265,8 @@ class ViewerPanelWindow(QWidget):
 
         sb_scroll = QScrollArea(sidebar)
         sb_scroll.setWidgetResizable(True)
-        sb_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        sb_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self._sb_scroll = sb_scroll
         sb_inner = QWidget(sb_scroll)
         sb_inner.setProperty("role", "transparent")
         sb_inner_lay = QVBoxLayout(sb_inner)
@@ -359,10 +371,12 @@ class ViewerPanelWindow(QWidget):
         stage_col.addWidget(self._stage_stack, 1)
         body.addLayout(stage_col, 1)
 
-        # 3A: 空态引导页
-        empty_page = QWidget(self)
+        # 3A: 空态引导页（包裹滚动区，保证 200% 字号在紧凑高度下不挤压状态栏或裁剪）
+        empty_scroll = QScrollArea(self)
+        empty_scroll.setWidgetResizable(True)
+        empty_page = QWidget(empty_scroll)
         el = QVBoxLayout(empty_page)
-        el.setContentsMargins(36, 36, 36, 36)
+        el.setContentsMargins(24, 24, 24, 24)
         el.addStretch(1)
         self._empty_card = EmptyStateCard(
             "还没有加入任何开黑频道",
@@ -376,7 +390,8 @@ class ViewerPanelWindow(QWidget):
         self._empty_cta_btn = self._empty_card.cta_btn
         el.addWidget(self._empty_card, alignment=Qt.AlignmentFlag.AlignHCenter)
         el.addStretch(1)
-        self._stage_stack.addWidget(empty_page)
+        empty_scroll.setWidget(empty_page)
+        self._stage_stack.addWidget(empty_scroll)
 
         # 3B: 活跃频道主舞台
         stage_page = QWidget(self)
@@ -506,6 +521,7 @@ class ViewerPanelWindow(QWidget):
             placeholder="连接成功后此处实时预览队友画面",
             keep_aspect=True,
             rounded=True,
+            accessible_name="实时画面预览",
             parent=preview_card,
         )
         self.preview_canvas.setMinimumHeight(210)
@@ -701,40 +717,20 @@ class ViewerPanelWindow(QWidget):
         # 全局热键自定义卡片
         hk_card = SectionCard(
             "全局热键",
-            "点击快捷键框后直接按下组合键即可录制，按 Esc 取消、Backspace 清除；冲突时会自动标红",
+            "输入组合键（如 Ctrl+Alt+X）后按回车或点击「应用」保存，按 Esc 或「还原」撤销，留空并应用可清除绑定",
             parent=content_inner,
         )
+        self.hotkey_validation_banner = ValidationBanner(hk_card)
+        hk_card.body.addWidget(self.hotkey_validation_banner)
         for _hk_id, _mods, _vk, default_label, action in HOTKEY_SPECS:
-            row_lay = QHBoxLayout()
-            row_lay.setSpacing(8)
             action_title = HOTKEY_ACTION_LABELS.get(action, action)
-            edit = HotkeyCaptureEdit(default_label, hk_card)
-            edit.setMinimumWidth(140)
-            edit.hotkey_recorded.connect(
-                lambda key_str, act=action: self._on_hotkey_recorded(act, key_str)
-            )
-            edit.recording_changed.connect(
-                lambda active, act=action: self._on_hotkey_recording_changed(act, active)
-            )
-            edit.invalid_input.connect(
-                lambda msg: self.set_status("热键录制提示：%s" % msg, error=True)
-            )
-            lbl = bind_accessible_label(
-                action_title,
-                edit,
-                description="全局热键：%s，点击或按回车/空格后按下组合键录制，按 Esc 取消，Backspace 清除"
-                % action_title,
-                parent=hk_card,
-            )
-            lbl.setMinimumWidth(96)
-            conflict_badge = PillBadge("冲突", tone="error", show_tone_marker=True, parent=hk_card)
-            conflict_badge.setVisible(False)
-            row_lay.addWidget(lbl)
-            row_lay.addWidget(edit, 1)
-            row_lay.addWidget(conflict_badge)
-            hk_card.body.addLayout(row_lay)
-            self._hotkey_inputs[action] = edit
-            self._hotkey_conflict_badges[action] = conflict_badge
+            row = HotkeyInputRow(action, action_title, default_label, parent=hk_card)
+            row.sig_apply_requested.connect(self._on_hotkey_apply_requested)
+            row.sig_reverted.connect(self._on_hotkey_reverted)
+            hk_card.body.addWidget(row)
+            self._hotkey_rows[action] = row
+            self._hotkey_inputs[action] = row.edit
+            self._hotkey_conflict_badges[action] = row.conflict_badge
 
         hk_foot = QHBoxLayout()
         hk_foot.addStretch(1)
@@ -754,11 +750,14 @@ class ViewerPanelWindow(QWidget):
         # ==================== 底部状态栏 ====================
         sbar = QFrame(self)
         sbar.setProperty("role", "statusbar")
-        sbar.setFixedHeight(30)
+        sbar.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
         sb_foot = QHBoxLayout(sbar)
-        sb_foot.setContentsMargins(14, 0, 14, 0)
+        sb_foot.setContentsMargins(14, 4, 14, 4)
         self._status_bar_label = StatusBarMessage("就绪", parent=sbar)
         sb_foot.addWidget(self._status_bar_label, 1)
+        self._status_bar_label.ensurePolished()
+        sbar.ensurePolished()
+        sbar.setMinimumHeight(max(30, sbar.sizeHint().height()))
         root.addWidget(sbar)
 
         self.set_channels([], 0)
@@ -766,20 +765,58 @@ class ViewerPanelWindow(QWidget):
 
     # ------------------------- 响应式布局与关闭行为 -------------------------
 
+    def _effective_text_scale(self) -> float:
+        pt = self.font().pointSizeF()
+        if pt > 0.0:
+            return max(T.TEXT_SCALE_MIN, min(T.TEXT_SCALE_MAX, pt / T.FS_BODY_PT))
+        return T.TEXT_SCALE_MIN
+
+    def _sync_rail_width(self) -> None:
+        rail_w = self._rail_min_w
+        if self._rail_buttons:
+            if self.isVisible():
+                rail_w = max(rail_w, *(btn.sizeHint().width() + 4 for btn in self._rail_buttons))
+            else:
+                rail_w = max(
+                    rail_w,
+                    *(
+                        max(btn.minimumWidth(), btn._btn.minimumWidth() + 14) + 4
+                        for btn in self._rail_buttons
+                    ),
+                )
+        if self._rail.minimumWidth() != rail_w or self._rail.maximumWidth() != rail_w:
+            self._rail.setMinimumWidth(rail_w)
+            self._rail.setMaximumWidth(rail_w)
+
     def _sync_responsive_layout(self, width: int) -> None:
         """在紧凑窗口宽度下平滑收窄中间侧栏并切换单列卡片/双行顶栏，保证 640px 宽度不溢出、控件可读。"""
+        self._sync_rail_width()
+        text_scale = self._effective_text_scale()
+        if text_scale <= 1.01:
+            min_sb_w = T.SIDEBAR_W_COMPACT
+            max_sb_w = T.SIDEBAR_W
+        else:
+            avail_compact = max(T.SIDEBAR_W_COMPACT, width - self._rail.minimumWidth() - 320)
+            min_sb_w = min(int(round(T.SIDEBAR_W_COMPACT * text_scale)), avail_compact)
+            max_sb_w = min(
+                int(round(T.SIDEBAR_W * text_scale)),
+                max(min_sb_w, int(width * 0.42)),
+            )
+
         if width >= T.VIEWER_COMPACT_BREAKPOINT:
-            target_sb_w = T.SIDEBAR_W
+            target_sb_w = max_sb_w
         elif width <= T.VIEWER_PANEL_MIN_W:
-            target_sb_w = T.SIDEBAR_W_COMPACT
+            target_sb_w = min_sb_w
         else:
             span = max(1, T.VIEWER_COMPACT_BREAKPOINT - T.VIEWER_PANEL_MIN_W)
             ratio = (width - T.VIEWER_PANEL_MIN_W) / float(span)
-            target_sb_w = int(
-                round(T.SIDEBAR_W_COMPACT + (T.SIDEBAR_W - T.SIDEBAR_W_COMPACT) * ratio)
-            )
-        if self._sidebar.width() != target_sb_w:
-            self._sidebar.setFixedWidth(target_sb_w)
+            target_sb_w = int(round(min_sb_w + (max_sb_w - min_sb_w) * ratio))
+        if (
+            self._sidebar.minimumWidth() != target_sb_w
+            or self._sidebar.maximumWidth() != target_sb_w
+        ):
+            self._sidebar.setMinimumWidth(target_sb_w)
+            self._sidebar.setMaximumWidth(target_sb_w)
 
         dock_dir = (
             QBoxLayout.Direction.TopToBottom
@@ -1035,26 +1072,61 @@ class ViewerPanelWindow(QWidget):
         self._volume_val.setText("%d%%" % value)
         self.sig_audio_volume_changed.emit(value / 100.0)
 
-    def _on_hotkey_recording_changed(self, action: str, recording: bool) -> None:
-        was_any = bool(self._recording_hotkey_actions)
-        if recording:
-            for other_act in list(self._recording_hotkey_actions):
-                if other_act != action:
-                    other_edit = self._hotkey_inputs.get(other_act)
-                    if other_edit is not None and other_edit.is_recording():
-                        other_edit.cancel_recording()
-            self._recording_hotkey_actions.add(action)
-        else:
-            self._recording_hotkey_actions.discard(action)
-        is_any = bool(self._recording_hotkey_actions)
-        if is_any != was_any:
-            self.sig_hotkey_capture_changed.emit(is_any)
-
-    def _on_hotkey_recorded(self, action: str, key_str: str) -> None:
+    def _on_hotkey_apply_requested(self, action: str, key_str: str) -> None:
         text = (key_str or "").strip()
         if text == self._hotkey_values.get(action, ""):
+            row = self._hotkey_rows.get(action)
+            if row is not None:
+                if self.hotkey_validation_banner.target_widget() is row.edit:
+                    self.hotkey_validation_banner.clear_message()
+                row.set_saved_value(text)
             return
         self.sig_hotkey_changed.emit(action, text)
+
+    def _on_hotkey_reverted(self, action: str) -> None:
+        row = self._hotkey_rows.get(action)
+        if row is not None and self.hotkey_validation_banner.target_widget() is row.edit:
+            self.hotkey_validation_banner.clear_message()
+            # clear_message() 会恢复 show_error 前的旧描述，此处重新合成三层描述以保留最新冲突态
+            row.set_validation_error("")
+
+    def show_hotkey_error(
+        self,
+        action: str,
+        message: str,
+        *,
+        focus_target: bool = True,
+    ) -> None:
+        """在热键卡片内联展示校验错误，保留用户输入并同步三层无障碍描述。"""
+        row = self._hotkey_rows.get(action)
+        target = row.edit if row is not None else None
+        self.hotkey_validation_banner.show_error(
+            message,
+            target=target,
+            focus_target=focus_target,
+            announce=True,
+        )
+        if row is not None:
+            # 复用 ValidationBanner 格式化后的文本重新合成三层 accessibleDescription，
+            # 防止基础用法提示与系统热键冲突层被单层错误文本覆盖。
+            row.set_validation_error(self.hotkey_validation_banner.text())
+
+    def show_hotkey_success(self, action: str, message: str) -> None:
+        """在热键卡片内联展示保存确认提示并清除该行错误态。"""
+        row = self._hotkey_rows.get(action)
+        self.hotkey_validation_banner.show_success(
+            message,
+            target=row.edit if row is not None else None,
+            announce=True,
+        )
+        if row is not None:
+            row.set_validation_error("")
+
+    def clear_hotkey_validation(self) -> None:
+        """清空热键校验横幅与所有行的校验错误态。"""
+        self.hotkey_validation_banner.clear_message()
+        for row in self._hotkey_rows.values():
+            row.set_validation_error("")
 
     def _on_preset_button_clicked(self, key: str) -> None:
         # 重复点击当前已选预设时保持其选中态，避免非互斥按钮组本地反选
@@ -1260,6 +1332,7 @@ class ViewerPanelWindow(QWidget):
             self._rail_buttons = new_buttons
             self._rail_keys = keys
             self._sync_rail_tab_order()
+            self._sync_rail_width()
 
         self._stage_stack.setCurrentIndex(1)
         self._remove_btn.setEnabled(True)
@@ -1940,18 +2013,28 @@ class ViewerPanelWindow(QWidget):
         self._chk_top.setChecked(bool(enabled))
         self._chk_top.blockSignals(False)
 
-    def set_hotkey_bindings(self, bindings: dict[str, str]) -> None:
-        """更新全局热键录制框与交互卡片中的快捷键文案。"""
+    def set_hotkey_bindings(
+        self,
+        bindings: dict[str, str],
+        *,
+        preserve_dirty_except: str | None = None,
+    ) -> None:
+        """更新全局热键输入行与交互卡片中的快捷键文案。"""
         merged = dict(DEFAULT_HOTKEY_BINDINGS)
         for act, val in bindings.items():
             if act in merged and isinstance(val, str):
                 merged[act] = val.strip()
         self._hotkey_values = merged
-        for act, edit in self._hotkey_inputs.items():
+        for act, row in self._hotkey_rows.items():
             val = merged.get(act, "")
-            edit.blockSignals(True)
-            edit.set_hotkey(val)
-            edit.blockSignals(False)
+            if (
+                preserve_dirty_except is not None
+                and act != preserve_dirty_except
+                and row.is_dirty()
+            ):
+                row.update_saved_reference(val)
+            else:
+                row.set_saved_value(val)
 
         def _fmt(act: str) -> str:
             return merged.get(act) or "未绑定"
@@ -1985,20 +2068,17 @@ class ViewerPanelWindow(QWidget):
         self._act_export_diag.setEnabled(not in_flight)
         self._act_export_diag.setText("正在导出诊断包…" if in_flight else "导出诊断包 (.zip)…")
 
-    def set_status(self, msg: str, *, error: bool = False) -> None:
-        self._status_bar_label.set_message(msg, error=error)
+    def set_status(self, msg: str, *, error: bool = False, announce: bool = True) -> None:
+        self._status_bar_label.set_message(msg, error=error, announce=announce)
 
     def set_hotkey_conflicts(self, failed: list[str]) -> None:
-        """设置或清除全局热键冲突常驻内联提示与输入框冲突高亮（不受状态栏后续消息影响）。"""
+        """设置或清除全局热键冲突常驻内联提示与每行徽章/无障碍描述同步。"""
         self.hotkey_banner.set_conflicts(failed)
         failed_set = {item.strip() for item in failed if item and item.strip()}
-        for act, badge in self._hotkey_conflict_badges.items():
+        for act, row in self._hotkey_rows.items():
             cur_label = self._hotkey_values.get(act, "")
             has_conflict = bool(cur_label) and cur_label in failed_set
-            badge.setVisible(has_conflict)
-            edit = self._hotkey_inputs.get(act)
-            if edit is not None:
-                edit.set_conflict(has_conflict)
+            row.set_conflict(has_conflict, hotkey_label=cur_label, notify=True)
 
     def set_update_available(self, version: str) -> None:
         raw = version.strip()

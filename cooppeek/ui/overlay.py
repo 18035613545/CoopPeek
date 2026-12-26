@@ -33,7 +33,7 @@ from PySide6.QtWidgets import (
 from cooppeek.core.logging import get_logger
 from cooppeek.media.capture import FrameBGR
 from cooppeek.ui import tokens as T
-from cooppeek.ui.widgets import PillBadge, VideoCanvas
+from cooppeek.ui.widgets import PillBadge, VideoCanvas, get_announcer
 from cooppeek.viewer.controller import WIDTH_MAX, WIDTH_MIN, fit_display_width
 
 #: 贴边余量（px）
@@ -159,6 +159,7 @@ class OverlayWindow(QWidget):
             | Qt.WindowType.WindowDoesNotAcceptFocus
         )
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setAccessibleName("队友画面悬浮窗")
         self.setMouseTracking(True)
         self.setStyleSheet(
             f"OverlayWindow {{ background-color: {T.BG_DEEP}; border: 1px solid {T.BORDER_SUBTLE}; }}"
@@ -205,17 +206,25 @@ class OverlayWindow(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        self.canvas = VideoCanvas(placeholder=title, keep_aspect=False, rounded=False, parent=self)
+        self.canvas = VideoCanvas(
+            placeholder=title,
+            keep_aspect=False,
+            rounded=False,
+            accessible_name="悬浮窗实时画面",
+            parent=self,
+        )
         self.canvas.setMinimumSize(160, 90)
         self.canvas.setMouseTracking(True)
         self.canvas.double_clicked.connect(self._handle_double_click_expand)
         root.addWidget(self.canvas, 1)
 
-        # 底部紧凑 HUD 状态条（1px 顶边框 + 上下各 4px 边距 + 28px 快捷按钮 = 37px，防裁剪）
+        # 底部紧凑 HUD 状态条（随字体缩放自适应高度，保留最小高度防裁剪）
         self.hud_bar = QFrame(self)
         self.hud_bar.setObjectName("overlay-hud")
         self.hud_bar.setMouseTracking(True)
-        self.hud_bar.setFixedHeight(max(37, T.MIN_TARGET_SIZE + 13))
+        min_hud_h = max(37, T.MIN_TARGET_SIZE + 13)
+        self.hud_bar.setMinimumHeight(min_hud_h)
+        self.hud_bar.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
         self.hud_bar.setStyleSheet(
             f"QFrame#overlay-hud {{ background-color: {T.BG_DEEP}; border-top: 1px solid {T.DIVIDER}; "
             "border-left: none; border-right: none; border-bottom: none; }"
@@ -225,9 +234,10 @@ class OverlayWindow(QWidget):
         hud_lay.setSpacing(6)
 
         self.status_label: QLabel = _ElidedPlainLabel("—", self.hud_bar, role="mono")
+        self.status_label.setAccessibleName("悬浮窗状态")
         self.status_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.status_label.setStyleSheet(
-            f"color: {T.FG_PRIMARY}; font-size: {T.FS_SMALL}px; border: none; background: transparent;"
+            f"color: {T.FG_PRIMARY}; border: none; background: transparent;"
         )
         hud_lay.addWidget(self.status_label, 1)
 
@@ -261,18 +271,19 @@ class OverlayWindow(QWidget):
             qb_lay.addWidget(mute_btn)
             self._mute_btn = mute_btn
         self._stage_quick_buttons: list[QPushButton] = []
-        for text, cb, is_stage_btn in (
-            ("弹出", on_open_stage, True),
-            ("全屏", on_toggle_stage_fullscreen, True),
-            ("切源", on_next_source, False),
-            ("面板", on_toggle_panel, False),
-            ("穿透", on_toggle_click_through, False),
-            ("隐藏", on_toggle_visible, False),
+        for text, acc_name, cb, is_stage_btn in (
+            ("弹出", "弹出独立舞台窗口", on_open_stage, True),
+            ("全屏", "全屏观看当前画面", on_toggle_stage_fullscreen, True),
+            ("切源", "切换下一个画面源", on_next_source, False),
+            ("面板", "显示或隐藏观看端控制面板", on_toggle_panel, False),
+            ("穿透", "切换悬浮窗鼠标穿透", on_toggle_click_through, False),
+            ("隐藏", "隐藏悬浮窗", on_toggle_visible, False),
         ):
             if cb is None:
                 continue
             b = QPushButton(text, self._quick_box)
             b.setProperty("variant", "overlay-quick")
+            b.setAccessibleName(acc_name)
             b.setMinimumSize(T.MIN_TARGET_SIZE, T.MIN_TARGET_SIZE)
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             b.clicked.connect(cb)
@@ -288,7 +299,7 @@ class OverlayWindow(QWidget):
         self._overflow_menu.setStyleSheet(
             f"QMenu#overlay-overflow-menu {{ background-color: {T.BG_RAISED}; color: {T.FG_PRIMARY}; "
             f"border: 1px solid {T.BORDER_SUBTLE}; border-radius: {T.RADIUS_SM}px; "
-            f"padding: 4px 0px; font-size: {T.FS_BODY}px; }}"
+            f"padding: 4px 0px; }}"
             f"QMenu#overlay-overflow-menu::item {{ background-color: transparent; color: {T.FG_PRIMARY}; "
             f"padding: 6px 12px; min-height: {T.MIN_TARGET_SIZE}px; }}"
             f"QMenu#overlay-overflow-menu::item:selected {{ background-color: {T.ACCENT_MUTED}; "
@@ -318,6 +329,11 @@ class OverlayWindow(QWidget):
         hud_lay.addWidget(self._overflow_btn)
 
         root.addWidget(self.hud_bar)
+        self.status_label.ensurePolished()
+        self.hud_bar.ensurePolished()
+        hud_min_h = max(min_hud_h, self.hud_bar.sizeHint().height())
+        self.hud_bar.setMinimumHeight(hud_min_h)
+        self.hud_bar.resize(self.hud_bar.width(), hud_min_h)
 
         self.set_display_width(self._display_width)
         self.set_alpha(self._alpha)
@@ -609,7 +625,11 @@ class OverlayWindow(QWidget):
             if w <= 0 or h <= 0:
                 return False
 
-            hud_h = self.hud_bar.height()
+            hud_h = max(
+                self.hud_bar.height(),
+                self.hud_bar.sizeHint().height(),
+                self.hud_bar.minimumHeight(),
+            )
             cur_pos = self.pos()
             if self._cached_screen_pos is not None and self._cached_screen_pos != cur_pos:
                 self._invalidate_geometry_cache()
@@ -680,11 +700,13 @@ class OverlayWindow(QWidget):
         self.has_frame = False
         self._last_pos_size = None
         self.canvas.set_placeholder(text)
+        get_announcer().announce(self, text, urgency="polite")
 
     def update_status(self, text: str, codec: str = "—", *, warn: bool = False) -> None:
         if text != self._last_status_text:
             self._last_status_text = text
             self.status_label.setText(text)
+            get_announcer().announce(self.status_label, text, urgency="polite")
         self.codec_badge.setText(codec or "—")
         if warn:
             self.codec_badge.set_tone("busy")

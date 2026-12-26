@@ -178,6 +178,42 @@ class TestPreCommitConfigContracts(unittest.TestCase):
             r'(?m)^\s*-\s*id:\s*ruff-format\s*\n\s+args:\s*\[[^\]]*"--check"[^\]]*\]\s*$',
         )
 
+    def test_actionlint_hook_is_pinned_and_targets_workflows(self) -> None:
+        cfg = self._read_config()
+        ruff_idx = cfg.index("repo: https://github.com/astral-sh/ruff-pre-commit")
+        actionlint_idx = cfg.index("repo: https://github.com/Mateusz-Grzelinski/actionlint-py")
+        local_idx = cfg.index("repo: local")
+        self.assertLess(ruff_idx, actionlint_idx)
+        self.assertLess(actionlint_idx, local_idx)
+        actionlint_block = cfg[actionlint_idx:local_idx]
+
+        self.assertRegex(
+            actionlint_block,
+            r"(?m)^\s+rev:\s*[0-9a-f]{40}\b",
+        )
+        self.assertRegex(actionlint_block, r"(?m)^\s*-\s*id:\s*actionlint\s*$")
+        files_match = re.search(
+            r"(?m)^\s+files:\s*(\S+)\s*(?:#.*)?$",
+            actionlint_block,
+        )
+        self.assertIsNotNone(files_match, "actionlint 钩子必须显式声明 files 匹配工作流路径")
+        assert files_match is not None
+        pattern = re.compile(files_match.group(1))
+        for workflow_path in (
+            ".github/workflows/test.yml",
+            ".github/workflows/release.yml",
+            ".github/workflows/extra.yaml",
+        ):
+            with self.subTest(workflow_path=workflow_path):
+                self.assertRegex(workflow_path, pattern)
+        for non_workflow_path in (
+            ".pre-commit-config.yaml",
+            "docs/example.yml",
+            ".github/dependabot.yml",
+        ):
+            with self.subTest(non_workflow_path=non_workflow_path):
+                self.assertNotRegex(non_workflow_path, pattern)
+
     def test_local_hooks_are_preserved(self) -> None:
         cfg = self._read_config()
         local_idx = cfg.index("repo: local")

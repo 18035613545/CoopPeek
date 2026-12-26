@@ -110,7 +110,6 @@ class ClientInfo:
         self._ping_warn_at = 0.0
         self._watch_rej_tokens = 0.0
         self._watch_rej_at: float | None = None
-        self._watch_rej_dropped = 0
 
     @property
     def member_id(self) -> str:
@@ -288,7 +287,6 @@ class ClientInfo:
                 self._watch_rej_tokens = min(cap, self._watch_rej_tokens + elapsed * rate_s)
             self._watch_rej_at = cur
             if self._watch_rej_tokens < 1.0:
-                self._watch_rej_dropped += 1
                 return False
             self._watch_rej_tokens -= 1.0
             return True
