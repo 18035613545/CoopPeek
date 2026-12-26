@@ -48,11 +48,17 @@ from cooppeek.core.diag import build_report_text, build_report_zip
 from cooppeek.core.logging import BoundedLogQueueHandler, get_logger
 from cooppeek.core.paths import logs_dir
 from cooppeek.core.update import (
+    FAQ_URL,
     RELEASES_URL,
+    ReleaseInfo,
+    check_release,
     extract_url,
     hint_headline,
     open_url,
     start_background_check,
+)
+from cooppeek.core.update import (
+    enabled as update_check_enabled,
 )
 from cooppeek.core.win32 import format_addr, parse_addr
 from cooppeek.host.frp import sanitize_secret
@@ -195,6 +201,7 @@ class HostConsoleWindow(QWidget):
     sig_diag_export_done = Signal(bool, str, str)
     sig_kick_done = Signal(str, str, bool, str)
     sig_kick_all_done = Signal(int, str)
+    sig_manual_update_done = Signal(object, object)
     sig_hidden_to_tray = Signal()
 
     def __init__(
@@ -248,6 +255,7 @@ class HostConsoleWindow(QWidget):
         self._local_paused = bool(is_paused_fn()) if callable(is_paused_fn) else False
         self._frp_toggle_in_flight = False
         self._diag_export_in_flight = False
+        self._update_check_in_flight = False
         self._lan_probe_in_flight = False
         self._pending_fill_lan = False
         self._pending_fill_lan_and_save = False
@@ -278,6 +286,9 @@ class HostConsoleWindow(QWidget):
         )
         self.sig_kick_done.connect(self._on_kick_done, Qt.ConnectionType.QueuedConnection)
         self.sig_kick_all_done.connect(self._on_kick_all_done, Qt.ConnectionType.QueuedConnection)
+        self.sig_manual_update_done.connect(
+            self._on_manual_update_done, Qt.ConnectionType.QueuedConnection
+        )
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -889,6 +900,11 @@ class HostConsoleWindow(QWidget):
         )
         card.body.addWidget(hint)
 
+        self._audio_en_chk = ToggleSwitch("共享系统音频（WASAPI 环回 · Opus 48kHz 立体声）", card)
+        self._audio_en_chk.setChecked(False)
+        self._audio_en_chk.toggled.connect(self._on_audio_enabled_toggled)
+        card.body.addWidget(self._audio_en_chk)
+
         btn_row = QHBoxLayout()
         apply_btn = QPushButton("立即热切换采集源", card)
         apply_btn.setProperty("variant", "primary")
@@ -1162,6 +1178,7 @@ class HostConsoleWindow(QWidget):
             host = cfg_section(self.runtime.cfg, "host")
             frp = cfg_section(host, "frp")
             cap = cfg_section(host, "capture")
+            audio_cfg = cfg_section(host, "audio")
             codec = cfg_section(host, "codec")
             perf = cfg_section(host, "perf")
             auth = cfg_section(host, "auth")
@@ -1219,6 +1236,7 @@ class HostConsoleWindow(QWidget):
             if cm_idx >= 0:
                 self._capture_mode_combo.setCurrentIndex(cm_idx)
             self._sync_capture_mode_controls()
+            self._audio_en_chk.setChecked(bool(audio_cfg.get("enabled", False)))
 
             self._frp_token_in.setText(decrypt_frp_token(frp))
             self._frp_tunnels_in.setText(str(frp.get("tunnel_ids", "") or ""))
@@ -1515,6 +1533,7 @@ class HostConsoleWindow(QWidget):
         ok_msg: str,
         err_msg: str,
         *,
+        section: str = "host",
         after_save: Callable[[], None] | None = None,
     ) -> concurrent.futures.Future[bool] | None:
         """在主线程深拷贝配置快照并投递至单线程串行写盘执行器，避免竞态丢更新。"""
@@ -1527,7 +1546,7 @@ class HostConsoleWindow(QWidget):
         def _work() -> bool:
             ok = False
             try:
-                ok = bool(save_config(cfg_snapshot, "host"))
+                ok = bool(save_config(cfg_snapshot, section))
                 if after_save is not None:
                     after_save()
             except Exception as exc:
@@ -2180,6 +2199,9 @@ class HostConsoleWindow(QWidget):
         )
         self._capture_warn_frame.setVisible(False)
         self._last_capture_window_status = ""
+        set_audio = getattr(self.runtime, "set_audio_enabled", None)
+        if callable(set_audio):
+            set_audio(bool(self._audio_en_chk.isChecked()), persist=False)
         if window_hwnd is not None:
             self._submit_config_save(
                 "已热切换至窗口采集：%s" % window_title,
@@ -2187,6 +2209,24 @@ class HostConsoleWindow(QWidget):
             )
         else:
             self._submit_config_save("采集源已热切换", "采集源已生效但配置未能写盘")
+
+    def _on_audio_enabled_toggled(self, enabled: bool) -> None:
+        if self._loading_forms or self.runtime is None:
+            return
+        flag = bool(enabled)
+        set_audio = getattr(self.runtime, "set_audio_enabled", None)
+        if callable(set_audio):
+            set_audio(flag, persist=False)
+        else:
+            host = cfg_section(self.runtime.cfg, "host")
+            audio_cfg = cfg_section(host, "audio")
+            audio_cfg["enabled"] = flag
+            host["audio"] = audio_cfg
+            self.runtime.cfg["host"] = host
+        self._submit_config_save(
+            "系统音频共享已%s" % ("开启" if flag else "关闭"),
+            "音频共享设置已生效但配置未能写盘",
+        )
 
     def _on_reset_region(self) -> None:
         midx = self._capture_mode_combo.findData("monitor")
@@ -2557,11 +2597,68 @@ class HostConsoleWindow(QWidget):
                 cb.setText(fallback_text)
         self.set_status(msg, error=not ok)
 
+    def _on_toggle_auto_update(self, enabled: bool) -> None:
+        if self.runtime is None:
+            return
+        sec = cfg_section(self.runtime.cfg, "update_check")
+        if self.runtime.cfg.get("update_check") is not sec:
+            self.runtime.cfg["update_check"] = sec
+        sec["enabled"] = bool(enabled)
+        self._submit_config_save(
+            "已开启启动自动检查更新" if enabled else "已关闭启动自动检查更新",
+            "更新检查设置写盘失败",
+            section="update_check",
+        )
+
+    def _start_manual_update_check(self, on_result: Callable[[ReleaseInfo], None]) -> bool:
+        if self._update_check_in_flight or self._shutting_down:
+            return False
+        self._update_check_in_flight = True
+
+        def _work() -> None:
+            try:
+                info = check_release("host", current=APP_VERSION, force=True)
+            except Exception as exc:
+                get_logger().info("手动检查更新异常（不影响使用）：%s", exc)
+                info = {"update": False, "source": "none"}
+            if not self._shutting_down:
+                try:
+                    self.sig_manual_update_done.emit(info, on_result)
+                except RuntimeError:
+                    pass
+
+        try:
+            self._worker_pool.submit(_work)
+        except RuntimeError:
+            self._update_check_in_flight = False
+            return False
+        return True
+
+    def _on_manual_update_done(self, info: object, on_result: object) -> None:
+        self._update_check_in_flight = False
+        if self._shutting_down:
+            return
+        data: ReleaseInfo = (
+            cast(ReleaseInfo, info)
+            if isinstance(info, dict)
+            else {"update": False, "source": "none"}
+        )
+        if data.get("update"):
+            tag = str(data.get("tag") or data.get("version") or "")
+            url = str(data.get("url") or RELEASES_URL)
+            self._on_update_hint("有新版 %s 可下载（GitHub Releases） - %s" % (tag, url))
+        if callable(on_result):
+            on_result(data)
+
     def _on_open_about(self) -> None:
+        auto_update = update_check_enabled(self.runtime.cfg) if self.runtime is not None else False
         dlg = AboutDialog(
             version=APP_VERSION,
-            links=[("GitHub 发布页", RELEASES_URL)],
+            links=[("GitHub 发布页", RELEASES_URL), ("常见问题 (FAQ)", FAQ_URL)],
             parent=self,
+            auto_update_enabled=auto_update,
+            on_auto_update_toggled=self._on_toggle_auto_update,
+            on_check_update=self._start_manual_update_check,
         )
         dlg.exec()
 

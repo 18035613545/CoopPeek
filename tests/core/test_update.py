@@ -181,3 +181,63 @@ class UpdateTests(unittest.TestCase):
                 self.assertFalse(update.open_url(url))
             self.assertTrue(update.open_url("https://example.test/release"))
         browser.assert_called_once_with("https://example.test/release")
+
+    def test_faq_url_and_force_refresh_bypass_cache(self) -> None:
+        self.assertEqual(
+            update.FAQ_URL,
+            "https://github.com/%s/blob/main/docs/faq.md" % update.REPO,
+        )
+        Path(self.cache).write_text(
+            json.dumps(
+                {
+                    "checked_at": 100,
+                    "releases": [{"tag_name": "v4.0.0", "html_url": "https://example.test/v4"}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        fresh_opener = self.opener([{"tag_name": "v5.0.0", "html_url": "https://example.test/v5"}])
+        # 未开启 force 时命中 24h 缓存，不发网络请求
+        cached_res = update.check_release(
+            "viewer", current="3.0.0", now=101, opener=fresh_opener, cache_path=self.cache
+        )
+        self.assertEqual(cached_res.get("tag"), "v4.0.0")
+        fresh_opener.assert_not_called()
+
+        # force=True 跳过缓存直接拉取最新列表并刷新缓存
+        forced_res = update.check_release(
+            "viewer",
+            current="3.0.0",
+            now=101,
+            opener=fresh_opener,
+            cache_path=self.cache,
+            force=True,
+        )
+        self.assertEqual(forced_res.get("tag"), "v5.0.0")
+        fresh_opener.assert_called_once_with(
+            update.RELEASES_LIST_URL, timeout=update.HTTP_TIMEOUT_S
+        )
+
+        # force=True 但离线时：有缓存回退缓存，无缓存返回 source=none
+        offline = Mock(side_effect=OSError("offline"))
+        fallback_res = update.check_release(
+            "viewer",
+            current="3.0.0",
+            now=102,
+            opener=offline,
+            cache_path=self.cache,
+            force=True,
+        )
+        self.assertEqual(fallback_res.get("tag"), "v5.0.0")
+        offline.assert_called_once()
+
+        Path(self.cache).unlink()
+        offline_none = update.check_release(
+            "viewer",
+            current="3.0.0",
+            now=103,
+            opener=offline,
+            cache_path=self.cache,
+            force=True,
+        )
+        self.assertEqual(offline_none, {"update": False, "source": "none"})

@@ -8,11 +8,12 @@ from collections.abc import Callable
 from typing import Literal
 
 import numpy as np
-from PySide6.QtCore import QPoint, QRect, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import (
     QAccessible,
     QAccessibleEvent,
     QColor,
+    QFocusEvent,
     QImage,
     QKeyEvent,
     QMouseEvent,
@@ -26,6 +27,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QPushButton,
     QSizePolicy,
     QStyle,
@@ -36,6 +38,7 @@ from PySide6.QtWidgets import (
 
 from cooppeek.media.capture import FrameBGR
 from cooppeek.ui import tokens as T
+from cooppeek.viewer.hotkeys import parse_hotkey_string
 
 Urgency = Literal["polite", "assertive"]
 
@@ -1408,6 +1411,90 @@ class KickBanner(QFrame):
         return self._body_lbl.text()
 
 
+class ReconnectBanner(QFrame):
+    """当前频道内联断线重连横幅：展示具体断线原因、下次自动重连倒计时与「立即重连」按钮。"""
+
+    reconnect_clicked = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setProperty("role", "warning-banner")
+        self.setAccessibleName("频道重连提示")
+        self._announced_key: tuple[bool, str, str] = (False, "", "")
+        self._render_key: tuple[bool, str, str, int] = (False, "", "", -1)
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(14, 10, 14, 10)
+        lay.setSpacing(10)
+
+        self._badge = PillBadge("连接断开", tone="busy", show_tone_marker=True, parent=self)
+        lay.addWidget(self._badge)
+
+        text_col = QVBoxLayout()
+        text_col.setSpacing(2)
+        self._title_lbl = plain_label("频道连接已断开", self, role="heading")
+        self._body_lbl = plain_label("", self, role="muted", word_wrap=True)
+        text_col.addWidget(self._title_lbl)
+        text_col.addWidget(self._body_lbl)
+        lay.addLayout(text_col, 1)
+
+        self.reconnect_btn = QPushButton("立即重连", self)
+        self.reconnect_btn.setProperty("variant", "primary")
+        self.reconnect_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.reconnect_btn.setAutoDefault(True)
+        self.reconnect_btn.setAccessibleName("立即重连当前频道")
+        self.reconnect_btn.clicked.connect(self.reconnect_clicked.emit)
+        lay.addWidget(self.reconnect_btn)
+
+        self.setVisible(False)
+
+    def show_disconnect(
+        self,
+        channel_name: str,
+        reason: str,
+        remaining_s: int = 0,
+    ) -> None:
+        clean_name = channel_name.strip() or "当前频道"
+        clean_reason = reason.strip() or "网络连接已断开"
+        secs = max(0, int(remaining_s))
+        render_key = (True, clean_name, clean_reason, secs)
+        if render_key == self._render_key:
+            return
+        self._render_key = render_key
+
+        self._title_lbl.setText("「%s」连接已断开" % clean_name)
+        countdown = "%d 秒后自动重连" % secs if secs > 0 else "即将自动重连"
+        self._body_lbl.setText("%s · %s" % (clean_reason, countdown))
+        self.setAccessibleName("%s 连接已断开：%s" % (clean_name, clean_reason))
+        self.setVisible(True)
+
+        # 仅在断线原因或频道变更时向读屏播报，避免每 500ms 倒计时刷新重复打扰。
+        announce_key = (True, clean_name, clean_reason)
+        if announce_key != self._announced_key:
+            self._announced_key = announce_key
+            get_announcer().announce(
+                self,
+                "%s 连接已断开：%s" % (clean_name, clean_reason),
+                urgency="polite",
+            )
+
+    def hide_banner(self) -> None:
+        if not self._render_key[0]:
+            return
+        prev_name = self._announced_key[1]
+        self._announced_key = (False, "", "")
+        self._render_key = (False, "", "", -1)
+        self.setVisible(False)
+        get_announcer().announce(
+            self,
+            "频道「%s」重连提示已关闭" % prev_name if prev_name else "频道重连提示已关闭",
+            urgency="polite",
+        )
+
+    def message_text(self) -> str:
+        return self._body_lbl.text()
+
+
 class HotkeyConflictBanner(QFrame):
     """全局热键冲突常驻内联提示条：不被状态栏后续消息覆盖，并引导用户使用系统托盘。"""
 
@@ -1741,3 +1828,281 @@ class VideoCanvas(QWidget):
             event.accept()
             return
         super().mouseDoubleClickEvent(event)
+
+
+_HOTKEY_MODIFIER_KEYS: frozenset[int] = frozenset(
+    {
+        int(Qt.Key.Key_Control),
+        int(Qt.Key.Key_Shift),
+        int(Qt.Key.Key_Alt),
+        int(Qt.Key.Key_AltGr),
+        int(Qt.Key.Key_Meta),
+        int(Qt.Key.Key_Super_L),
+        int(Qt.Key.Key_Super_R),
+        int(Qt.Key.Key_Hyper_L),
+        int(Qt.Key.Key_Hyper_R),
+    }
+)
+
+_QT_KEY_TO_TOKEN: dict[int, str] = {
+    int(Qt.Key.Key_Left): "Left",
+    int(Qt.Key.Key_Up): "Up",
+    int(Qt.Key.Key_Right): "Right",
+    int(Qt.Key.Key_Down): "Down",
+    int(Qt.Key.Key_Home): "Home",
+    int(Qt.Key.Key_End): "End",
+    int(Qt.Key.Key_PageUp): "PgUp",
+    int(Qt.Key.Key_PageDown): "PgDn",
+    int(Qt.Key.Key_Insert): "Ins",
+    int(Qt.Key.Key_Delete): "Del",
+    int(Qt.Key.Key_Space): "Space",
+    int(Qt.Key.Key_Tab): "Tab",
+    int(Qt.Key.Key_Backtab): "Tab",
+    int(Qt.Key.Key_Escape): "Esc",
+    int(Qt.Key.Key_QuoteLeft): "`",
+    int(Qt.Key.Key_AsciiTilde): "`",
+    int(Qt.Key.Key_Minus): "-",
+    int(Qt.Key.Key_Underscore): "-",
+    int(Qt.Key.Key_Equal): "=",
+    int(Qt.Key.Key_Plus): "=",
+    int(Qt.Key.Key_BracketLeft): "[",
+    int(Qt.Key.Key_BraceLeft): "[",
+    int(Qt.Key.Key_BracketRight): "]",
+    int(Qt.Key.Key_BraceRight): "]",
+    # Shift+数字键在部分键盘布局下会映射为符号键码，归回主数字键以保证组合键可录制
+    int(Qt.Key.Key_Exclam): "1",
+    int(Qt.Key.Key_At): "2",
+    int(Qt.Key.Key_NumberSign): "3",
+    int(Qt.Key.Key_Dollar): "4",
+    int(Qt.Key.Key_Percent): "5",
+    int(Qt.Key.Key_AsciiCircum): "6",
+    int(Qt.Key.Key_Ampersand): "7",
+    int(Qt.Key.Key_Asterisk): "8",
+    int(Qt.Key.Key_ParenLeft): "9",
+    int(Qt.Key.Key_ParenRight): "0",
+}
+
+
+def _qt_key_to_token(key: int) -> str | None:
+    """将 Qt 按键枚举映射为 parse_hotkey_string 可识别的主键名称；不支持时返回 None。"""
+    if int(Qt.Key.Key_A) <= key <= int(Qt.Key.Key_Z):
+        return chr(ord("A") + (key - int(Qt.Key.Key_A)))
+    if int(Qt.Key.Key_0) <= key <= int(Qt.Key.Key_9):
+        return chr(ord("0") + (key - int(Qt.Key.Key_0)))
+    if int(Qt.Key.Key_F1) <= key <= int(Qt.Key.Key_F12):
+        return "F%d" % (key - int(Qt.Key.Key_F1) + 1)
+    return _QT_KEY_TO_TOKEN.get(key)
+
+
+class HotkeyCaptureEdit(QLineEdit):
+    """点击或键盘激活后直接录制全局快捷键的只读输入框。
+
+    支持：
+    - 点击或聚焦后按 Enter/Space 进入录制态；
+    - 录制态下按 Esc 取消并恢复原热键；
+    - 按 Backspace/Delete（无修饰键）清除绑定并发出空字符串；
+    - 仅按修饰键或不受支持按键时保持录制态且不发出损坏绑定；
+    - 通过动态属性 ``recording`` 与 ``conflict`` 驱动主题高亮样式。
+    """
+
+    hotkey_recorded = Signal(str)
+    recording_changed = Signal(bool)
+    invalid_input = Signal(str)
+
+    _RECORDING_PROMPT = "请按下快捷键…"
+    _UNBOUND_PLACEHOLDER = "未绑定（点击录制）"
+
+    def __init__(self, initial_hotkey: str = "", parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._hotkey: str = (initial_hotkey or "").strip()
+        self._recording: bool = False
+        self._conflict: bool = False
+
+        self.setReadOnly(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setPlaceholderText(self._UNBOUND_PLACEHOLDER)
+        self.setProperty("recording", False)
+        self.setProperty("conflict", False)
+        self.setText(self._hotkey)
+
+    def _repolish(self) -> None:
+        style = self.style()
+        if style is not None:
+            style.unpolish(self)
+            style.polish(self)
+        self.update()
+
+    def hotkey(self) -> str:
+        return self._hotkey
+
+    def set_hotkey(self, text: str) -> None:
+        """同步外部热键文本（不触发 hotkey_recorded 信号）。"""
+        self._hotkey = (text or "").strip()
+        if not self._recording:
+            self.setText(self._hotkey)
+
+    def is_recording(self) -> bool:
+        return self._recording
+
+    def set_conflict(self, conflict: bool) -> None:
+        """切换热键冲突高亮动态属性。"""
+        val = bool(conflict)
+        if self._conflict == val:
+            return
+        self._conflict = val
+        self.setProperty("conflict", val)
+        self._repolish()
+
+    def start_recording(self) -> None:
+        """进入快捷键录制态，暂停全局热键钩子并提示用户按键。"""
+        if self._recording:
+            return
+        self._recording = True
+        self.setProperty("recording", True)
+        self.setText(self._RECORDING_PROMPT)
+        self._repolish()
+        self.recording_changed.emit(True)
+
+    def cancel_recording(self) -> None:
+        """退出录制态并恢复先前已绑定的快捷键文案。"""
+        if not self._recording:
+            return
+        self._recording = False
+        self.setProperty("recording", False)
+        self.setText(self._hotkey)
+        self._repolish()
+        self.recording_changed.emit(False)
+
+    def clear_hotkey(self) -> None:
+        """清除当前热键绑定；若处于录制态则先提交空绑定再退出录制态。"""
+        was_recording = self._recording
+        changed = bool(self._hotkey)
+        self._hotkey = ""
+        if was_recording:
+            self._recording = False
+            self.setProperty("recording", False)
+        self.setText("")
+        if was_recording:
+            self._repolish()
+        if changed or was_recording:
+            self.hotkey_recorded.emit("")
+        if was_recording:
+            self.recording_changed.emit(False)
+
+    @staticmethod
+    def _extract_modifier_names(mods: Qt.KeyboardModifier) -> list[str]:
+        names: list[str] = []
+        if mods & Qt.KeyboardModifier.ControlModifier:
+            names.append("Ctrl")
+        if mods & Qt.KeyboardModifier.AltModifier:
+            names.append("Alt")
+        if mods & Qt.KeyboardModifier.ShiftModifier:
+            names.append("Shift")
+        if mods & Qt.KeyboardModifier.MetaModifier:
+            names.append("Win")
+        return names
+
+    def event(self, event: QEvent) -> bool:
+        # 录制态下允许带 Ctrl/Alt/Win 的 Tab 组合被捕获；无修饰键 Tab 保持 Qt 焦点切换
+        if (
+            self._recording
+            and event.type() == QEvent.Type.KeyPress
+            and isinstance(event, QKeyEvent)
+        ):
+            if event.key() in (int(Qt.Key.Key_Tab), int(Qt.Key.Key_Backtab)):
+                mods = event.modifiers()
+                if mods & (
+                    Qt.KeyboardModifier.ControlModifier
+                    | Qt.KeyboardModifier.AltModifier
+                    | Qt.KeyboardModifier.MetaModifier
+                ):
+                    self.keyPressEvent(event)
+                    return True
+        return super().event(event)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.setFocus(Qt.FocusReason.MouseFocusReason)
+            self.start_recording()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def focusOutEvent(self, event: QFocusEvent) -> None:
+        if self._recording:
+            self.cancel_recording()
+        super().focusOutEvent(event)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        key = int(event.key())
+        mod_names = self._extract_modifier_names(event.modifiers())
+
+        if not self._recording:
+            if not mod_names and key in (
+                int(Qt.Key.Key_Return),
+                int(Qt.Key.Key_Enter),
+                int(Qt.Key.Key_Space),
+            ):
+                self.start_recording()
+                event.accept()
+                return
+            if not mod_names and key in (int(Qt.Key.Key_Backspace), int(Qt.Key.Key_Delete)):
+                if self._hotkey:
+                    self.clear_hotkey()
+                event.accept()
+                return
+            super().keyPressEvent(event)
+            return
+
+        if event.isAutoRepeat():
+            event.accept()
+            return
+
+        # 录制态下无修饰键 Esc -> 取消录制并恢复原值
+        if not mod_names and key == int(Qt.Key.Key_Escape):
+            self.cancel_recording()
+            event.accept()
+            return
+
+        # 录制态下无修饰键 Backspace / Delete -> 清除绑定
+        if not mod_names and key in (int(Qt.Key.Key_Backspace), int(Qt.Key.Key_Delete)):
+            self.clear_hotkey()
+            event.accept()
+            return
+
+        # 仅按下修饰键时保持录制态并实时预览当前修饰键
+        if key in _HOTKEY_MODIFIER_KEYS:
+            if mod_names:
+                self.setText("+".join(mod_names) + "+…")
+            event.accept()
+            return
+
+        token = _qt_key_to_token(key)
+        if token is None:
+            self.invalid_input.emit("不支持该按键，请使用字母、数字、方向键或 F1-F12")
+            event.accept()
+            return
+
+        if not mod_names:
+            self.invalid_input.emit("快捷键必须包含至少一个修饰键（Ctrl/Alt/Shift/Win）")
+            event.accept()
+            return
+
+        raw_combo = "+".join([*mod_names, token])
+        try:
+            _mods, _vk, canonical = parse_hotkey_string(raw_combo)
+        except ValueError as exc:
+            self.invalid_input.emit(str(exc))
+            event.accept()
+            return
+
+        self._recording = False
+        self._hotkey = canonical
+        self.setProperty("recording", False)
+        self.setText(canonical)
+        self._repolish()
+        # 先发出录制结果再发出录制结束，便于宿主合并热键重载
+        self.hotkey_recorded.emit(canonical)
+        self.recording_changed.emit(False)
+        event.accept()

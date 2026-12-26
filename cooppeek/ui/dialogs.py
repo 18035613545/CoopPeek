@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
 
 from cooppeek.core.constants import APP_NAME, APP_VERSION, PROTOCOL_VERSION
 from cooppeek.core.logging import get_logger
-from cooppeek.core.update import open_url
+from cooppeek.core.update import ReleaseInfo, open_url
 from cooppeek.core.win32 import canonical_addr
 from cooppeek.protocol.auth import AccountStore
 from cooppeek.protocol.invite import INVITE_PREFIX, InviteError, _clean, parse_invite
@@ -38,6 +38,7 @@ from cooppeek.ui.share_picker import (
 from cooppeek.ui.widgets import (
     LabeledField,
     PillBadge,
+    ToggleSwitch,
     ValidationBanner,
     bind_accessible_label,
     get_announcer,
@@ -56,12 +57,24 @@ class LoginDialog(QDialog):
         initial_user: str = "",
         error_text: str = "",
         initial_mode: str = "login",
+        allow_register: bool = True,
+        register_reason: str = "",
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("频道认证 · %s" % channel_name)
         self.setMinimumWidth(380)
         self.result_creds: tuple[str, str, str] | None = None
+        self._allow_register = bool(allow_register)
+        self._register_reason = (
+            "".join(
+                ch
+                for ch in register_reason.replace("\r", " ").replace("\n", " ")
+                if ch.isprintable()
+            ).strip()
+            if isinstance(register_reason, str)
+            else ""
+        )
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(20, 18, 20, 18)
@@ -152,7 +165,19 @@ class LoginDialog(QDialog):
         self._tabs.addTab(reg_tab, "注册新账号")
         lay.addWidget(self._tabs)
 
-        active_tab_idx = 1 if initial_mode == "register" else 0
+        self._register_note = plain_label("", self, role="muted", word_wrap=True)
+        self._register_note.setVisible(False)
+        lay.addWidget(self._register_note)
+
+        if not self._allow_register:
+            note = self._register_reason or "服务端已关闭自助注册，请联系共享端添加账户"
+            self._tabs.setTabEnabled(1, False)
+            self._tabs.setTabToolTip(1, note)
+            self._register_note.setText(note)
+            self._register_note.setVisible(True)
+            active_tab_idx = 0
+        else:
+            active_tab_idx = 1 if initial_mode == "register" else 0
         self._tabs.setCurrentIndex(active_tab_idx)
 
         if error_text:
@@ -187,6 +212,14 @@ class LoginDialog(QDialog):
             self._err.clear_message()
             self.result_creds = ("login", user, pwd)
             self.accept()
+            return
+
+        if not self._allow_register:
+            self._tabs.setCurrentIndex(0)
+            self._show_error(
+                self._register_reason or "服务端已关闭自助注册，请联系共享端添加账户",
+                target=self._login_user,
+            )
             return
 
         user = self._reg_user.text().strip()
@@ -634,17 +667,34 @@ class AccountsDialog(QDialog):
 
 
 class AboutDialog(QDialog):
-    """关于对话框：展示 v3.0 版本、协议号与受控外链。"""
+    """关于对话框：展示 v3.0 版本、协议号、更新设置与受控外链。"""
+
+    sig_update_check_done = Signal(object)
 
     def __init__(
         self,
         version: str = APP_VERSION,
         links: list[tuple[str, str]] | None = None,
         parent: QWidget | None = None,
+        *,
+        auto_update_enabled: bool | None = None,
+        on_auto_update_toggled: Callable[[bool], None] | None = None,
+        on_check_update: Callable[[Callable[[ReleaseInfo], None]], bool] | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("关于 %s" % APP_NAME)
-        self.setMinimumWidth(400)
+        self.setMinimumWidth(420)
+        self._version = version
+        self._closed = False
+        self._check_in_flight = False
+        self._on_check_update = on_check_update
+        self._auto_update_switch: ToggleSwitch | None = None
+        self._check_update_btn: QPushButton | None = None
+        self._update_status_lbl = plain_label("", self, role="muted", word_wrap=True)
+        self._update_status_lbl.setVisible(False)
+        self.sig_update_check_done.connect(
+            self._on_update_check_done, Qt.ConnectionType.QueuedConnection
+        )
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(24, 22, 24, 20)
@@ -675,6 +725,35 @@ class AboutDialog(QDialog):
         )
         lay.addWidget(proto)
 
+        if auto_update_enabled is not None or on_check_update is not None:
+            div = QFrame(self)
+            div.setProperty("role", "divider")
+            lay.addWidget(div)
+
+            upd_row = QHBoxLayout()
+            upd_row.setSpacing(10)
+            if auto_update_enabled is not None:
+                sw = ToggleSwitch("启动时自动检查 GitHub 新版本", self)
+                sw.setChecked(bool(auto_update_enabled))
+                sw.setAccessibleName("启动时自动检查 GitHub 新版本")
+                if on_auto_update_toggled is not None:
+                    sw.toggled.connect(on_auto_update_toggled)
+                self._auto_update_switch = sw
+                upd_row.addWidget(sw, 1)
+            else:
+                upd_row.addStretch(1)
+
+            if on_check_update is not None:
+                chk_btn = QPushButton("立即检查更新", self)
+                chk_btn.setProperty("variant", "ghost")
+                chk_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                chk_btn.clicked.connect(self._on_check_update_clicked)
+                self._check_update_btn = chk_btn
+                upd_row.addWidget(chk_btn)
+
+            lay.addLayout(upd_row)
+            lay.addWidget(self._update_status_lbl)
+
         link_row = QHBoxLayout()
         link_row.setSpacing(8)
         for label, url in links or []:
@@ -693,6 +772,62 @@ class AboutDialog(QDialog):
         close_btn.clicked.connect(self.accept)
         foot.addWidget(close_btn)
         lay.addLayout(foot)
+
+    def _on_check_update_clicked(self) -> None:
+        if self._check_in_flight or self._closed or self._on_check_update is None:
+            return
+        self._check_in_flight = True
+        if self._check_update_btn is not None:
+            self._check_update_btn.setEnabled(False)
+            self._check_update_btn.setText("正在检查…")
+        self._update_status_lbl.setText("正在检查 GitHub Releases…")
+        self._update_status_lbl.setVisible(True)
+
+        def _deliver(info: ReleaseInfo) -> None:
+            if self._closed:
+                return
+            try:
+                self.sig_update_check_done.emit(info)
+            except RuntimeError:
+                pass
+
+        try:
+            submitted = bool(self._on_check_update(_deliver))
+        except Exception:
+            submitted = False
+        if not submitted:
+            self._check_in_flight = False
+            if self._check_update_btn is not None:
+                self._check_update_btn.setEnabled(True)
+                self._check_update_btn.setText("立即检查更新")
+            self._update_status_lbl.setText("已有更新检查正在进行或暂不可用，请稍后重试")
+            self._update_status_lbl.setVisible(True)
+
+    def _on_update_check_done(self, info: object) -> None:
+        self._check_in_flight = False
+        if self._closed:
+            return
+        if self._check_update_btn is not None:
+            self._check_update_btn.setEnabled(True)
+            self._check_update_btn.setText("立即检查更新")
+        data = info if isinstance(info, dict) else {}
+        if data.get("update"):
+            tag = str(data.get("tag") or data.get("version") or "")
+            self._update_status_lbl.setText("发现新版本 %s，可点击下方「GitHub 发布页」下载" % tag)
+        elif data.get("source") == "releases":
+            cur = str(data.get("current") or self._version)
+            self._update_status_lbl.setText("当前已是最新版本（v%s）" % cur)
+        else:
+            self._update_status_lbl.setText("无法连接 GitHub Releases，请检查网络或稍后重试")
+        self._update_status_lbl.setVisible(True)
+
+    def done(self, r: int) -> None:
+        self._closed = True
+        super().done(r)
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        self._closed = True
+        super().closeEvent(event)
 
 
 class ShareInviteToast(QWidget):
