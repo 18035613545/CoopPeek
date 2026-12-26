@@ -662,9 +662,186 @@ class TestHostConsoleLanAndFrp(unittest.TestCase):
         QApplication.processEvents()
         _assert_active(3)
 
+        self.assertEqual(win._nav_buttons[3].isChecked(), True)
         win._nav_buttons[3].click()
         QApplication.processEvents()
         _assert_active(3)
+
+    def test_host_console_kick_row_and_kick_all_non_blocking_with_confirmation(self) -> None:
+        import socket as _socket
+
+        from PySide6.QtWidgets import QMessageBox
+
+        from cooppeek.host.client import ClientInfo
+
+        rt, win = self._make_console()
+        s1, c1 = _socket.socketpair()
+        s2, c2 = _socket.socketpair()
+        for sk in (s1, c1, s2, c2):
+            self.addCleanup(sk.close)
+        i1 = ClientInfo(("127.0.0.1", 5601), username="小明")
+        i1.viewer_id = "viewer:1"
+        i2 = ClientInfo(("127.0.0.1", 5602), username="小红")
+        i2.viewer_id = "viewer:2"
+        with rt.clients_lock:
+            rt.clients[s1] = i1
+            rt.clients[s2] = i2
+
+        win._on_poll()
+        self.assertTrue(win._kick_all_btn.isEnabled())
+        self.assertEqual(len([r for r in win._client_rows if not r.isHidden()]), 2)
+        self.assertFalse(win._client_rows[0].kick_btn.isHidden())
+
+        ui_tid = threading.get_ident()
+        kick_tids: list[int] = []
+        orig_kick = rt.kick_client
+
+        def _spy_kick(member_id: str, reason: str = "你已被房主移出房间", **kw: object) -> bool:
+            kick_tids.append(threading.get_ident())
+            return orig_kick(member_id, reason)
+
+        with patch.object(rt, "kick_client", side_effect=_spy_kick):
+            win._client_rows[0].kick_btn.click()
+            self.assertTrue(_pump_until(lambda: not win._kicking_members))
+        self.assertEqual(len(kick_tids), 1)
+        self.assertNotEqual(kick_tids[0], ui_tid)
+        with rt.clients_lock:
+            self.assertEqual(len(rt.clients), 1)
+        self.assertIn("移出房间", win._status_lbl.text())
+
+        # 点击「全部踢出」但点取消：剩余观看者不受影响
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No):
+            win._kick_all_btn.click()
+        with rt.clients_lock:
+            self.assertEqual(len(rt.clients), 1)
+
+        # 点击「全部踢出」并确认：异步断开所有观看者且按钮恢复禁用
+        kick_all_tids: list[int] = []
+        orig_kick_all = rt.kick_all
+
+        def _spy_kick_all(reason: str = "房主已清空房间", **kw: object) -> int:
+            kick_all_tids.append(threading.get_ident())
+            return orig_kick_all(reason)
+
+        with (
+            patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes),
+            patch.object(rt, "kick_all", side_effect=_spy_kick_all),
+        ):
+            win._kick_all_btn.click()
+            self.assertTrue(_pump_until(lambda: not win._kick_all_in_flight))
+        self.assertEqual(len(kick_all_tids), 1)
+        self.assertNotEqual(kick_all_tids[0], ui_tid)
+        with rt.clients_lock:
+            self.assertEqual(len(rt.clients), 0)
+        self.assertFalse(win._kick_all_btn.isEnabled())
+
+    def test_accounts_dialog_delete_revokes_active_sessions(self) -> None:
+        import socket as _socket
+        import tempfile
+
+        from PySide6.QtWidgets import QMessageBox
+
+        from cooppeek.host.client import ClientInfo
+        from cooppeek.protocol.auth import AccountStore
+        from cooppeek.ui.dialogs import AccountsDialog
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = AccountStore(str(Path(tmp.name) / "accounts.json"))
+        ok, _ = store.register("alice", "secret123")
+        self.assertTrue(ok)
+
+        rt, _win = self._make_console()
+        rt.accounts = store
+        s1, c1 = _socket.socketpair()
+        self.addCleanup(s1.close)
+        self.addCleanup(c1.close)
+        info = ClientInfo(("127.0.0.1", 5701), username="alice")
+        info.viewer_id = "viewer:1"
+        with rt.clients_lock:
+            rt.clients[s1] = info
+
+        dlg = AccountsDialog(
+            store,
+            on_account_deleted=lambda username: rt.drop_user_sessions(username),
+        )
+        self.addCleanup(dlg.close)
+        dlg._list.setCurrentRow(0)
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+            dlg._on_delete()
+            self.assertTrue(_pump_until(lambda: not dlg._busy))
+
+        self.assertEqual(store.list_users(), [])
+        with rt.clients_lock:
+            self.assertEqual(len(rt.clients), 0)
+        self.assertIn("已断开 1 个在线连接", dlg._msg.text())
+
+    def test_viewer_panel_kick_banner_and_manual_reconnect(self) -> None:
+        from cooppeek.ui.viewer_panel import ViewerPanelWindow
+        from cooppeek.viewer.channel import ChannelSnapshot
+
+        panel = ViewerPanelWindow()
+        panel.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        self.addCleanup(panel.close)
+
+        reconnect_hits: list[bool] = []
+        switch_hits: list[bool] = []
+        panel.sig_reconnect_channel.connect(lambda: reconnect_hits.append(True))
+        panel.sig_switch_account.connect(lambda: switch_hits.append(True))
+
+        kicked_snap = ChannelSnapshot(
+            name="开黑房",
+            addr="127.0.0.1:5700",
+            status="kicked",
+            auth_msg="",
+            fps=0.0,
+            latency_ms=0.0,
+            latency_p50=0.0,
+            latency_p95=0.0,
+            video_mode=False,
+            codec_name="—",
+            watch_source="local",
+            sharing=False,
+            backlog_ms=0.0,
+            drop_pct=0.0,
+            room_name="",
+            kicked=True,
+            kick_code="kicked",
+            kick_reason="房主暂时结束了本次观看",
+        )
+        panel.set_channels([kicked_snap], 0)
+        self.assertFalse(panel.kick_banner.isHidden())
+        self.assertTrue(panel.auth_banner.isHidden())
+        self.assertTrue(panel.kick_banner.switch_btn.isHidden())
+        self.assertEqual(panel.kick_banner.message_text(), "房主暂时结束了本次观看")
+        panel.kick_banner.reconnect_btn.click()
+        self.assertEqual(reconnect_hits, [True])
+
+        revoked_snap = ChannelSnapshot(
+            name="开黑房",
+            addr="127.0.0.1:5700",
+            status="kicked",
+            auth_msg="",
+            fps=0.0,
+            latency_ms=0.0,
+            latency_p50=0.0,
+            latency_p95=0.0,
+            video_mode=False,
+            codec_name="—",
+            watch_source="local",
+            sharing=False,
+            backlog_ms=0.0,
+            drop_pct=0.0,
+            room_name="",
+            kicked=True,
+            kick_code="account_revoked",
+            kick_reason="你的账号已被房主移除",
+        )
+        panel.set_channels([revoked_snap], 0)
+        self.assertFalse(panel.kick_banner.isHidden())
+        self.assertFalse(panel.kick_banner.switch_btn.isHidden())
+        panel.kick_banner.switch_btn.click()
+        self.assertEqual(switch_hits, [True])
 
     def test_auto_update_toggle_persists_update_check_section(self) -> None:
         rt, win = self._make_console()

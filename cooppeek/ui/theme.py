@@ -582,7 +582,7 @@ QFrame[role="invite-banner"] {{
     border-radius: {T.RADIUS_MD}px;
 }}
 
-QFrame[role="auth-banner"] {{
+QFrame[role="auth-banner"], QFrame[role="kick-banner"] {{
     background-color: {T.TONE_ERROR_BG};
     border: 1px solid {T.STATUS_ERROR};
     border-radius: {T.RADIUS_MD}px;
@@ -909,6 +909,32 @@ QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QComboBox:disabl
     color: {T.FG_DISABLED};
     background-color: {T.BG_DEEP};
     border-color: {T.DIVIDER};
+}}
+
+QLineEdit[recording="true"] {{
+    background-color: {T.ACCENT_MUTED};
+    color: {T.ACCENT_TEXT};
+    border: {T.FOCUS_RING_WIDTH}px solid {T.BORDER_FOCUS};
+    padding: 5px 9px;
+    font-weight: 600;
+}}
+
+QLineEdit[conflict="true"] {{
+    background-color: {T.TONE_ERROR_BG};
+    border: 1px solid {T.STATUS_ERROR};
+}}
+
+QLineEdit[conflict="true"]:focus {{
+    border: {T.FOCUS_RING_WIDTH}px solid {T.STATUS_ERROR};
+    padding: 5px 9px;
+}}
+
+QLineEdit[recording="true"][conflict="true"] {{
+    background-color: {T.ACCENT_MUTED};
+    color: {T.ACCENT_TEXT};
+    border: {T.FOCUS_RING_WIDTH}px solid {T.BORDER_FOCUS};
+    padding: 5px 9px;
+    font-weight: 600;
 }}
 
 QPlainTextEdit[role="log"] {{
