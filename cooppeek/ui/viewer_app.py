@@ -267,6 +267,8 @@ class ViewerApp(QObject):
         self.panel.sig_reconnect_channel.connect(self._on_reconnect_channel)
         self.panel.sig_switch_account.connect(self._on_switch_account)
         self.panel.sig_reconnect.connect(self._on_reconnect)
+        self.panel.sig_reverify_tls.connect(self._on_reverify_tls)
+        self.panel.sig_update_tls_pin.connect(self._on_update_tls_pin)
         self.panel.sig_hidden_to_tray.connect(self._on_panel_hidden_to_tray)
         self.panel.sig_closing.connect(self._on_panel_closing)
 
@@ -1083,6 +1085,10 @@ class ViewerApp(QObject):
         if ch.status == "kicked" or ch.kick_reason:
             reason = ch.kick_reason or "你已被房主移出房间"
             return "%s\n%s\n点击控制台「重新连接」可手动重连" % (ch.name, reason)
+        if ch.status == "tls_blocked":
+            if ch.tls_reason == "pin_mismatch":
+                return "%s\n主机 TLS 证书已变更，等待核对指纹后恢复画面传输" % ch.name
+            return "%s\n等待 TLS 证书信任确认后恢复画面传输" % ch.name
         if ch.auth_msg:
             return "%s\n%s" % (ch.name, ch.auth_msg)
         if ch.status == "connecting":
@@ -1145,8 +1151,17 @@ class ViewerApp(QObject):
                 self.stage.update_status(status_str, snap.codec_name, warn=warn)
         else:
             is_kicked = snap.kicked or snap.status == "kicked"
+            is_tls_blocked = (not is_kicked) and snap.status == "tls_blocked"
             if is_kicked:
                 status_text = snap.kick_reason or channel_status_label("kicked")
+            elif is_tls_blocked:
+                status_text = (
+                    "证书已变更"
+                    if snap.tls_reason == "pin_mismatch"
+                    else "证书未信任"
+                    if snap.tls_reason == "tofu_rejected"
+                    else channel_status_label("tls_blocked")
+                )
             else:
                 status_text = (
                     snap.auth_msg
@@ -1156,6 +1171,7 @@ class ViewerApp(QObject):
             status_str = "%s · %s" % (snap.name, status_text)
             warn = (
                 is_kicked
+                or is_tls_blocked
                 or bool(snap.auth_msg)
                 or snap.auth_pending
                 or snap.status == "auth"
@@ -1723,6 +1739,51 @@ class ViewerApp(QObject):
         self.panel.set_status("已清除频道「%s」登录凭据，请重新登录" % active.name)
         if had_saved:
             self._persist_channels_async("清除频道「%s」凭据写盘失败" % active.name)
+
+    def _on_reverify_tls(self) -> None:
+        active = self.controller.active_channel
+        if active is None:
+            return
+        had_pin = bool(active.cert_fp)
+        active.reverify_certificate(persist=False)
+        self._last_drawn_serial = (-1, -1)
+        self._refresh_all_views()
+        self.panel.set_status("正在重新验证频道「%s」的主机 TLS 证书…" % active.name)
+        if had_pin:
+            self._persist_channels_async("清除频道「%s」旧证书指纹写盘失败" % active.name)
+
+    def _on_update_tls_pin(self) -> None:
+        active = self.controller.active_channel
+        if active is None or self._cert_modal_open or self._cred_modal_open:
+            return
+        snap = active.snapshot()
+        if not snap.observed_peer_fp:
+            self._on_reverify_tls()
+            return
+        self._cert_modal_open = True
+        try:
+            dlg = CertConfirmDialog(
+                snap.name,
+                snap.addr,
+                snap.observed_peer_fp,
+                previous_fingerprint=snap.pinned_fp,
+                parent=self.panel if self.panel.isVisible() else None,
+            )
+            accepted = dlg.exec() == CertConfirmDialog.DialogCode.Accepted
+        finally:
+            self._cert_modal_open = False
+        if not accepted:
+            self.panel.set_status("已拒绝更新频道「%s」证书，连接保持暂停" % active.name)
+            return
+        try:
+            active.update_cert_pin(snap.observed_peer_fp, persist=False)
+        except ValueError as exc:
+            self.panel.set_status("无法更新证书指纹：%s" % exc, error=True)
+            return
+        self._last_drawn_serial = (-1, -1)
+        self._refresh_all_views()
+        self.panel.set_status("已更新频道「%s」的固定 TLS 证书指纹，正在重新连接…" % active.name)
+        self._persist_channels_async("保存频道「%s」新证书指纹写盘失败" % active.name)
 
     # ------------------------- 全局热键动作 -------------------------
 
