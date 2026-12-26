@@ -429,6 +429,45 @@ class TestHostRuntime(unittest.TestCase):
         _perf_tick(rt, params)
         self.assertEqual(len(enc.calls), calls_before)
 
+    def test_update_video_propagates_target_width_encoder_sel_and_jpeg_switch(self) -> None:
+        rt = self._make_runtime()
+        self.assertEqual(rt.slot["target_width"], 1280)
+        self.assertEqual(rt.slot["encoder_sel"], "auto")
+
+        class _DummyEnc:
+            available = True
+
+            def __init__(self) -> None:
+                self.calls: list[int] = []
+
+            def set_bitrate(self, bps: int) -> bool:
+                self.calls.append(bps)
+                return True
+
+        enc = _DummyEnc()
+        with rt.codec_lock:
+            rt.video_encoder = enc  # type: ignore[assignment]
+
+        with patch("cooppeek.host.runtime.save_config", return_value=True):
+            rt.update_video(target_width=1920, encoder="hevc_qsv")
+        self.assertEqual(rt.cfg["host"]["codec"]["target_width"], 1920)
+        self.assertEqual(rt.cfg["host"]["codec"]["encoder"], "qsv")
+        self.assertEqual(rt.slot["target_width"], 1920)
+        self.assertEqual(rt.slot["encoder_sel"], "qsv")
+        self.assertTrue(rt.force_key)
+
+        # 切到原始分辨率（0）与 jpeg 模式：清空 video_encoder、更新 telemetry 且不向旧编码器下发码率
+        rt.force_key = False
+        with patch("cooppeek.host.runtime.save_config", return_value=True):
+            rt.update_video(target_width=0, encoder="jpeg", bitrate_kbps=3200)
+        self.assertEqual(rt.cfg["host"]["codec"]["target_width"], 0)
+        self.assertEqual(rt.slot["target_width"], 0)
+        self.assertEqual(rt.slot["encoder_sel"], "jpeg")
+        self.assertTrue(rt.force_key)
+        self.assertIsNone(rt.video_encoder)
+        self.assertEqual(rt.stats["codec_name"], "jpeg")
+        self.assertEqual(enc.calls, [])
+
     def test_tunnel_selfcheck_structured_rejections_wake_and_reread_public_addr(self) -> None:
         rt = self._make_runtime()
 

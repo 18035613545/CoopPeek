@@ -27,10 +27,14 @@ except Exception:
 FrameBGR = NDArray[np.uint8]
 
 _NVENC_PRESET = "p5"
+_QSV_PRESET = "veryfast"
+_AMF_PRESET = "speed"
 _X264_PRESET = "veryfast"
 _X265_PRESET = "veryfast"
 
 _NVENC_PRESETS = frozenset({"p1", "p2", "p3", "p4", "p5", "p6", "p7"})
+_QSV_PRESETS = frozenset({"veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow"})
+_AMF_PRESETS = frozenset({"speed", "balanced", "quality"})
 _SW_PRESETS = frozenset(
     {
         "ultrafast",
@@ -47,16 +51,42 @@ _SW_PRESETS = frozenset(
 )
 
 _ENCODER_CHAIN: dict[str, list[str]] = {
-    "auto": ["hevc_nvenc", "h264_nvenc", "libx265", "libx264"],
+    "auto": [
+        "hevc_nvenc",
+        "hevc_qsv",
+        "hevc_amf",
+        "h264_nvenc",
+        "h264_qsv",
+        "h264_amf",
+        "libx265",
+        "libx264",
+    ],
     "nvenc": ["h264_nvenc", "libx264"],
+    "qsv": ["h264_qsv", "libx264"],
+    "amf": ["h264_amf", "libx264"],
     "x264": ["libx264"],
-    "hevc": ["hevc_nvenc", "libx265", "h264_nvenc", "libx264"],
+    "hevc": [
+        "hevc_nvenc",
+        "hevc_qsv",
+        "hevc_amf",
+        "libx265",
+        "h264_nvenc",
+        "h264_qsv",
+        "h264_amf",
+        "libx264",
+    ],
 }
-CANONICAL_ENCODERS: tuple[str, ...] = ("auto", "nvenc", "hevc", "x264", "jpeg")
+CANONICAL_ENCODERS: tuple[str, ...] = ("auto", "nvenc", "qsv", "amf", "hevc", "x264", "jpeg")
 _LEGACY_ENCODER_MAP: dict[str, str] = {
     "auto": "auto",
     "nvenc": "nvenc",
     "h264_nvenc": "nvenc",
+    "qsv": "qsv",
+    "h264_qsv": "qsv",
+    "hevc_qsv": "qsv",
+    "amf": "amf",
+    "h264_amf": "amf",
+    "hevc_amf": "amf",
     "hevc": "hevc",
     "hevc_nvenc": "hevc",
     "libx265": "hevc",
@@ -74,14 +104,20 @@ def normalize_encoder_sel(value: Any) -> str:
 
 _CODEC_BY_NAME: dict[str, int] = {
     "hevc_nvenc": CODEC_HEVC,
+    "hevc_qsv": CODEC_HEVC,
+    "hevc_amf": CODEC_HEVC,
     "libx265": CODEC_HEVC,
     "h264_nvenc": CODEC_H264,
+    "h264_qsv": CODEC_H264,
+    "h264_amf": CODEC_H264,
     "libx264": CODEC_H264,
 }
 
 _ENCODE_FAIL_LIMIT = 10
 _BITRATE_HYSTERESIS = 0.15
-_HW_ENCODERS: frozenset[str] = frozenset({"hevc_nvenc", "h264_nvenc"})
+_HW_ENCODERS: frozenset[str] = frozenset(
+    {"hevc_nvenc", "hevc_qsv", "hevc_amf", "h264_nvenc", "h264_qsv", "h264_amf"}
+)
 _FAILED_HW_ENCODERS: set[str] = set()
 _FAILED_HW_LOCK = threading.Lock()
 _WARNED_ONCE: set[str] = set()
@@ -202,6 +238,38 @@ class VideoEncoder:
                 "repeat_headers": "1",
                 "forced-idr": "1",
                 "rc": "vbr",
+                "b": str(b),
+                "maxrate": str(int(b * 1.5)),
+                "bufsize": str(b),
+            }
+        if name in ("h264_qsv", "hevc_qsv"):
+            preset = self._resolve_preset(
+                _QSV_PRESETS,
+                _QSV_PRESET,
+                "preset-mismatch-qsv",
+                "codec.preset=%r 不是 QSV 预设，已改用默认 %s",
+            )
+            return {
+                "preset": preset,
+                "async_depth": "1",
+                "look_ahead": "0",
+                "bf": "0",
+                "b": str(b),
+                "maxrate": str(int(b * 1.5)),
+                "bufsize": str(b),
+            }
+        if name in ("h264_amf", "hevc_amf"):
+            quality = self._resolve_preset(
+                _AMF_PRESETS,
+                _AMF_PRESET,
+                "preset-mismatch-amf",
+                "codec.preset=%r 不是 AMF 预设，已改用默认 %s",
+            )
+            return {
+                "usage": "ultralowlatency",
+                "quality": quality,
+                "rc": "vbr_latency",
+                "header_insertion_mode": "idr",
                 "b": str(b),
                 "maxrate": str(int(b * 1.5)),
                 "bufsize": str(b),
