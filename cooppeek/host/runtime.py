@@ -411,6 +411,7 @@ class HostRuntime:
         self.enc_evt = threading.Event()
         self.local_demand_evt = threading.Event()
         self._local_demand_active = False
+        self._local_paused = False
         self.force_key = False
 
         self.video_encoder: VideoEncoder | None = None
@@ -611,10 +612,28 @@ class HostRuntime:
                     return sock, info
         return None, None
 
-    def sync_local_demand(self) -> bool:
-        """同步本地媒体流订阅需求：无 local 观众时暂停流水线，0→1 上升沿立即请求关键帧并唤醒。"""
+    def is_local_paused(self) -> bool:
+        """返回房主是否已手动暂停本地画面采集与推流。"""
         with self.clients_lock:
-            active = any(info.watch_source == "local" for info in self.clients.values())
+            return self._local_paused
+
+    def set_local_paused(self, paused: bool) -> bool:
+        """切换房主手动暂停状态并同步本地流水线需求，不断开队友连接或影响队友中继。"""
+        want = bool(paused)
+        with self.clients_lock:
+            changed = self._local_paused != want
+            self._local_paused = want
+        if changed:
+            get_logger().info("房主已%s本地画面共享", "暂停" if want else "恢复")
+        self.sync_local_demand()
+        return want
+
+    def sync_local_demand(self) -> bool:
+        """同步本地媒体流订阅需求：房主暂停或无 local 观众时暂停流水线，0→1 上升沿立即请求关键帧并唤醒。"""
+        with self.clients_lock:
+            active = (not self._local_paused) and any(
+                info.watch_source == "local" for info in self.clients.values()
+            )
             if not active:
                 self._local_demand_active = False
                 if not self.stop_event.is_set():
@@ -923,6 +942,7 @@ class HostRuntime:
         """线程安全地导出供 Host 控制台渲染的状态快照（统计计算在锁外完成）。"""
         with self.clients_lock:
             infos = list(self.clients.values())
+            local_paused = self._local_paused
         now_mono = time.monotonic()
         client_rows: list[dict[str, Any]] = []
         for info in infos:
@@ -983,6 +1003,7 @@ class HostRuntime:
             "startup_error": self.startup_error,
             "net_status": net_status,
             "cert_fingerprint": self._cert_fp,
+            "local_paused": local_paused,
         }
 
     def shutdown(self) -> None:
