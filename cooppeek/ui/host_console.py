@@ -212,6 +212,7 @@ class HostConsoleWindow(QWidget):
     sig_diag_export_done = Signal(bool, str, str)
     sig_kick_done = Signal(str, str, bool, str)
     sig_kick_all_done = Signal(int, str)
+    sig_server_lifecycle_done = Signal(str, bool, str, object)
     sig_manual_update_done = Signal(object, object)
     sig_hidden_to_tray = Signal()
 
@@ -262,9 +263,18 @@ class HostConsoleWindow(QWidget):
         self._tray_menu: QMenu | None = None
         self._act_toggle_window: QAction | None = None
         self._act_toggle_pause: QAction | None = None
+        self._act_toggle_server: QAction | None = None
+        self._act_restart_server: QAction | None = None
         self._act_quit: QAction | None = None
         is_paused_fn = getattr(runtime, "is_local_paused", None)
         self._local_paused = bool(is_paused_fn()) if callable(is_paused_fn) else False
+        self._server_running = bool(
+            runtime is not None and getattr(runtime, "_server", None) is not None
+        )
+        self._server_has_error = bool(
+            runtime is not None and getattr(runtime, "startup_error", None)
+        )
+        self._srv_lifecycle_in_flight = False
         self._frp_toggle_in_flight = False
         self._diag_export_in_flight = False
         self._update_check_in_flight = False
@@ -298,6 +308,9 @@ class HostConsoleWindow(QWidget):
         )
         self.sig_kick_done.connect(self._on_kick_done, Qt.ConnectionType.QueuedConnection)
         self.sig_kick_all_done.connect(self._on_kick_all_done, Qt.ConnectionType.QueuedConnection)
+        self.sig_server_lifecycle_done.connect(
+            self._on_server_lifecycle_done, Qt.ConnectionType.QueuedConnection
+        )
         self.sig_manual_update_done.connect(
             self._on_manual_update_done, Qt.ConnectionType.QueuedConnection
         )
@@ -321,9 +334,13 @@ class HostConsoleWindow(QWidget):
         self._perf_pill = PillBadge("0 fps · 0 KB/s", tone="neutral", parent=topbar)
         self._net_pill = PillBadge("未自检", tone="neutral", show_tone_marker=True, parent=topbar)
         self._frp_pill = PillBadge("隧道未启动", tone="neutral", parent=topbar)
+        self._tray_pill = PillBadge("托盘保护已开启", tone="online", parent=topbar)
+        self._tray_pill.setToolTip("关闭窗口将最小化至系统托盘，保持房间与队友连接在线")
+        self._tray_pill.setVisible(False)
         tb_lay.addWidget(self._perf_pill)
         tb_lay.addWidget(self._net_pill)
         tb_lay.addWidget(self._frp_pill)
+        tb_lay.addWidget(self._tray_pill)
         tb_lay.addStretch(1)
 
         self._update_btn = QPushButton("新版本", topbar)
@@ -331,6 +348,20 @@ class HostConsoleWindow(QWidget):
         self._update_btn.setVisible(False)
         self._update_btn.clicked.connect(self._on_open_update)
         tb_lay.addWidget(self._update_btn)
+
+        self._srv_toggle_btn = QPushButton("停止服务", topbar)
+        self._srv_toggle_btn.setMinimumHeight(T.MIN_TARGET_SIZE)
+        self._srv_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._srv_toggle_btn.setToolTip("停止或启动共享监听服务")
+        self._srv_toggle_btn.clicked.connect(self._on_toggle_server)
+        tb_lay.addWidget(self._srv_toggle_btn)
+
+        self._srv_restart_btn = QPushButton("重启服务", topbar)
+        self._srv_restart_btn.setMinimumHeight(T.MIN_TARGET_SIZE)
+        self._srv_restart_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._srv_restart_btn.setToolTip("进程内重启共享服务并重载配置与编码器偏好")
+        self._srv_restart_btn.clicked.connect(self._on_restart_server)
+        tb_lay.addWidget(self._srv_restart_btn)
 
         self._pause_btn = QPushButton("暂停画面", topbar)
         self._pause_btn.setCheckable(True)
@@ -469,6 +500,7 @@ class HostConsoleWindow(QWidget):
             self.setWindowIcon(app_icon)
         if enable_tray:
             self._setup_tray(app_icon)
+        self._sync_server_controls()
 
         self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(500)
@@ -1477,6 +1509,7 @@ class HostConsoleWindow(QWidget):
             tuple[str, str, str, str, str, str, bool]
             | tuple[str, str, str, str, str, str, bool, str, str]
             | tuple[str, str, str, str, str, str, bool, str, str, str]
+            | tuple[str, str, str, str, str, str, bool, str, str, str, bool, str]
         ],
     ) -> None:
         self._clients_count_pill.setText("%d 人在线" % len(rows))
@@ -1493,7 +1526,29 @@ class HostConsoleWindow(QWidget):
         for idx, widget in enumerate(self._client_rows):
             if idx < len(rows):
                 item = rows[idx]
-                if len(item) == 10:
+                if len(item) == 12:
+                    ext12 = cast(
+                        tuple[str, str, str, str, str, str, bool, str, str, str, bool, str], item
+                    )
+                    mid = ext12[9]
+                    if mid:
+                        self._client_labels[mid] = ext12[0] or ext12[1] or mid
+                    widget.update_data(
+                        ext12[0],
+                        ext12[1],
+                        ext12[2],
+                        ext12[3],
+                        ext12[4],
+                        ext12[5],
+                        ext12[6],
+                        tone=ext12[7],
+                        tooltip=ext12[8],
+                        member_id=mid,
+                        kick_pending=(mid in self._kicking_members),
+                        sharing=ext12[10],
+                        watch_source=ext12[11],
+                    )
+                elif len(item) == 10:
                     ext10 = cast(tuple[str, str, str, str, str, str, bool, str, str, str], item)
                     mid = ext10[9]
                     if mid:
@@ -1553,6 +1608,8 @@ class HostConsoleWindow(QWidget):
         if err:
             return "启动失败 · %s" % err, "error"
         if not snap.get("server_up"):
+            if snap.get("server_stopped"):
+                return "服务已停止", "offline"
             return "正在启动监听…", "busy"
         bound_addr = str(snap.get("bound_addr") or "127.0.0.1")
         port = snap.get("port", 5700)
@@ -1575,6 +1632,7 @@ class HostConsoleWindow(QWidget):
         snap = self.runtime.get_snapshot()
         srv_text, srv_state = self._format_server_status(snap)
         self.set_server_status(srv_text, srv_state)
+        self._sync_server_controls(snap)
 
         local_paused = bool(snap.get("local_paused", False))
         if local_paused != self._local_paused:
@@ -1624,7 +1682,7 @@ class HostConsoleWindow(QWidget):
             elif prev_cap_status:
                 self.set_status("目标窗口已恢复，采集继续运行")
 
-        rows: list[tuple[str, str, str, str, str, str, bool, str, str, str]] = []
+        rows: list[tuple[str, str, str, str, str, str, bool, str, str, str, bool, str]] = []
         for cli in snap.get("clients", []):
             name = str(cli.get("username") or "匿名")
             addr = str(cli.get("addr") or "")
@@ -1636,7 +1694,24 @@ class HostConsoleWindow(QWidget):
             fb = raw_fb if isinstance(raw_fb, QualityFeedback) else None
             qual, ok, tone, tooltip = _format_viewer_health(drops, fb)
             member_id = str(cli.get("member_id") or "")
-            rows.append((name, addr, up, rate, total, qual, ok, tone, tooltip, member_id))
+            sharing = bool(cli.get("sharing", False))
+            watch_source = str(cli.get("watch_source") or "local")
+            rows.append(
+                (
+                    name,
+                    addr,
+                    up,
+                    rate,
+                    total,
+                    qual,
+                    ok,
+                    tone,
+                    tooltip,
+                    member_id,
+                    sharing,
+                    watch_source,
+                )
+            )
         self.set_clients(rows)
 
     # ------------------------- 表单交互动作 -------------------------
@@ -1928,6 +2003,7 @@ class HostConsoleWindow(QWidget):
             return
         self._sync_listen_controls()
         snap = snap_obj if isinstance(snap_obj, dict) else {}
+        self._sync_server_controls(snap if snap else None)
         err = snap.get("startup_error")
         if err:
             self.set_server_status("启动失败 · %s" % err, "error")
@@ -2622,7 +2698,7 @@ class HostConsoleWindow(QWidget):
         for row in self._client_rows:
             if row.isVisible() and row._member_id == member_id:
                 row.kick_btn.setEnabled(False)
-                row.kick_btn.setText("踢出中…")
+                row.kick_btn.setText("断开中…")
         self.set_status("正在将「%s」移出房间…" % label)
 
         def _work() -> None:
@@ -2878,7 +2954,110 @@ class HostConsoleWindow(QWidget):
         self._update_btn.setVisible(True)
         self.set_status(head or msg)
 
-    # ------------------------- 画面暂停与系统托盘生命周期 -------------------------
+    # ------------------------- 服务启停/重启与系统托盘生命周期 -------------------------
+
+    def _sync_server_controls(self, snap: dict[str, Any] | None = None) -> None:
+        """同步顶栏与托盘菜单中的服务启停/重启按钮状态。"""
+        if snap is not None:
+            server_up = bool(snap.get("server_up", False))
+            has_err = bool(snap.get("startup_error"))
+        elif self.runtime is not None:
+            server_up = getattr(self.runtime, "_server", None) is not None
+            has_err = bool(getattr(self.runtime, "startup_error", None))
+        else:
+            server_up = self._server_running
+            has_err = self._server_has_error
+
+        self._server_running = server_up
+        self._server_has_error = has_err
+        busy = self._srv_lifecycle_in_flight
+
+        self._srv_toggle_btn.setText("停止服务" if server_up else "启动服务")
+        self._srv_toggle_btn.setToolTip(
+            "停止共享监听服务并断开当前在线观看者" if server_up else "启动共享监听服务"
+        )
+        self._srv_toggle_btn.setEnabled(not busy)
+
+        restart_text = "重试启动" if has_err else "重启服务"
+        restart_variant = "primary" if has_err else ""
+        if self._srv_restart_btn.text() != restart_text:
+            self._srv_restart_btn.setText(restart_text)
+        if self._srv_restart_btn.property("variant") != restart_variant:
+            self._srv_restart_btn.setProperty("variant", restart_variant)
+            self._srv_restart_btn.style().unpolish(self._srv_restart_btn)
+            self._srv_restart_btn.style().polish(self._srv_restart_btn)
+        self._srv_restart_btn.setToolTip(
+            "清除启动错误并重试绑定监听端口"
+            if has_err
+            else "进程内重启共享服务并重载配置与编码器偏好"
+        )
+        self._srv_restart_btn.setEnabled(not busy)
+        self._sync_tray_menu()
+
+    def _run_server_lifecycle(self, action: str) -> None:
+        if self.runtime is None or self._srv_lifecycle_in_flight or self._shutting_down:
+            return
+        runtime = self.runtime
+        self._srv_lifecycle_in_flight = True
+        self._sync_server_controls()
+        pending_msg = {
+            "stop": "正在停止共享服务…",
+            "start": "正在启动共享服务…",
+            "restart": "正在重启共享服务…",
+        }.get(action, "正在更新服务状态…")
+        self.set_status(pending_msg)
+
+        def _work() -> None:
+            ok = False
+            msg = ""
+            snap: dict[str, Any] = {}
+            try:
+                if action == "stop":
+                    ok = runtime.stop_server(drop_clients=True, stop_frp=False)
+                    msg = "共享服务已停止" if ok else "停止共享服务超时，请稍后重试"
+                else:
+                    ok, msg = runtime.restart_server()
+                    if action == "start" and ok:
+                        msg = msg.replace("服务已重启", "共享服务已启动", 1)
+                snap = runtime.get_snapshot()
+            except Exception as exc:
+                ok = False
+                msg = "服务操作失败：%s" % exc
+                try:
+                    snap = runtime.get_snapshot()
+                except Exception:
+                    snap = {}
+            if not self._shutting_down:
+                try:
+                    self.sig_server_lifecycle_done.emit(action, ok, msg, snap)
+                except RuntimeError:
+                    pass
+
+        try:
+            self._worker_pool.submit(_work)
+        except RuntimeError:
+            self._srv_lifecycle_in_flight = False
+            self._sync_server_controls()
+
+    def _on_toggle_server(self) -> None:
+        self._run_server_lifecycle("stop" if self._server_running else "start")
+
+    def _on_restart_server(self) -> None:
+        self._run_server_lifecycle("restart")
+
+    def _on_server_lifecycle_done(self, action: str, ok: bool, msg: str, snap_obj: object) -> None:
+        self._srv_lifecycle_in_flight = False
+        if self._shutting_down:
+            return
+        snap = snap_obj if isinstance(snap_obj, dict) else {}
+        if snap:
+            srv_text, srv_state = self._format_server_status(snap)
+            self.set_server_status(srv_text, srv_state)
+            self._sync_server_controls(snap)
+        else:
+            self._sync_server_controls()
+        self.set_status(msg, error=not ok)
+        self._on_poll()
 
     def _apply_pause_ui_state(self, paused: bool, *, announce: bool = True) -> None:
         """同步顶栏暂停按钮、托盘菜单勾选状态与无障碍播报。"""
@@ -2923,13 +3102,40 @@ class HostConsoleWindow(QWidget):
     def set_hide_to_tray(self, enabled: bool) -> None:
         """设置关闭窗口时是否拦截并隐藏至系统托盘。"""
         self._hide_to_tray_enabled = bool(enabled)
+        self._tray_pill.setVisible(self._hide_to_tray_enabled and self.is_tray_available())
 
     def allow_close(self) -> None:
         """放行窗口直接关闭（用于托盘菜单「退出」或应用关停）。"""
         self._force_close = True
 
+    def _active_viewer_count(self) -> int:
+        if self.runtime is not None:
+            lock = getattr(self.runtime, "clients_lock", None)
+            clients = getattr(self.runtime, "clients", None)
+            if lock is not None and clients is not None:
+                with lock:
+                    return len(clients)
+            if isinstance(clients, dict):
+                return len(clients)
+        return len(self._client_labels)
+
+    def _confirm_quit_with_viewers(self) -> bool:
+        """若有观看者在线，弹窗确认后才允许真正退出或关闭服务。"""
+        count = self._active_viewer_count()
+        if count <= 0:
+            return True
+        reply = QMessageBox.question(
+            self,
+            "确认退出共享端",
+            "当前仍有 %d 名观看者在线，退出将立即停止共享服务并断开所有连接。\n确定要退出吗？"
+            % count,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return reply == QMessageBox.StandardButton.Yes
+
     def _setup_tray(self, icon: QIcon) -> None:
-        """在系统托盘可用时创建共享端托盘图标与右键菜单，支持后台常驻与快捷暂停。"""
+        """在系统托盘可用时创建共享端托盘图标与右键菜单，支持后台常驻、服务启停与快捷暂停。"""
         if not QSystemTrayIcon.isSystemTrayAvailable():
             self.set_hide_to_tray(False)
             return
@@ -2949,6 +3155,14 @@ class HostConsoleWindow(QWidget):
 
         menu.addSeparator()
 
+        act_toggle_srv = menu.addAction("停止服务")
+        act_toggle_srv.triggered.connect(self._on_toggle_server)
+
+        act_restart_srv = menu.addAction("重启服务")
+        act_restart_srv.triggered.connect(self._on_restart_server)
+
+        menu.addSeparator()
+
         act_quit = menu.addAction("退出 %s 共享端" % APP_NAME)
         act_quit.triggered.connect(self.quit_app)
 
@@ -2959,6 +3173,8 @@ class HostConsoleWindow(QWidget):
         self._tray_menu = menu
         self._act_toggle_window = act_toggle
         self._act_toggle_pause = act_pause
+        self._act_toggle_server = act_toggle_srv
+        self._act_restart_server = act_restart_srv
         self._act_quit = act_quit
         self.set_hide_to_tray(True)
         self._sync_tray_menu()
@@ -2970,6 +3186,7 @@ class HostConsoleWindow(QWidget):
             self._tray.show()
 
     def _sync_tray_menu(self) -> None:
+        self._tray_pill.setVisible(self._hide_to_tray_enabled and self.is_tray_available())
         if self._act_toggle_window is not None:
             shown = self.isVisible() and not self.isMinimized()
             self._act_toggle_window.setText("隐藏共享控制台" if shown else "显示共享控制台")
@@ -2978,6 +3195,12 @@ class HostConsoleWindow(QWidget):
             self._act_toggle_pause.setChecked(self._local_paused)
             self._act_toggle_pause.setText("恢复画面共享" if self._local_paused else "暂停画面共享")
             self._act_toggle_pause.blockSignals(False)
+        if self._act_toggle_server is not None:
+            self._act_toggle_server.setText("停止服务" if self._server_running else "启动服务")
+            self._act_toggle_server.setEnabled(not self._srv_lifecycle_in_flight)
+        if self._act_restart_server is not None:
+            self._act_restart_server.setText("重试启动" if self._server_has_error else "重启服务")
+            self._act_restart_server.setEnabled(not self._srv_lifecycle_in_flight)
 
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason in (
@@ -3023,8 +3246,10 @@ class HostConsoleWindow(QWidget):
         )
 
     def quit_app(self) -> None:
-        """显式退出共享端：放行窗口关闭、隐藏托盘图标并退出 Qt 事件循环。"""
+        """显式退出共享端：存在在线观看者时先确认，再放行窗口关闭、隐藏托盘并退出事件循环。"""
         if self._quitting:
+            return
+        if not self._confirm_quit_with_viewers():
             return
         self._quitting = True
         self.allow_close()
@@ -3046,6 +3271,10 @@ class HostConsoleWindow(QWidget):
             self._sync_tray_menu()
             self.sig_hidden_to_tray.emit()
             return
+        if not self._force_close and not self._quitting:
+            if not self._confirm_quit_with_viewers():
+                event.ignore()
+                return
         if self._tray is not None:
             try:
                 self._tray.hide()
