@@ -114,7 +114,8 @@ class ViewerPanelWindow(QWidget):
         self._active_idx = 0
         self._share_enabled = False
         self._share_pending = False
-        self._last_share_state: tuple[bool, bool, bool, str, str, bool] | None = None
+        self._share_channel_connected = True
+        self._last_share_state: tuple[bool, bool, bool, str, str, bool, bool] | None = None
         self._member_request_cooldown_s = self.MEMBER_REQUEST_COOLDOWN_S
         self._member_request_cooldowns: dict[tuple[int, str], float] = {}
         self._member_request_buttons: dict[str, QPushButton] = {}
@@ -1049,6 +1050,7 @@ class ViewerPanelWindow(QWidget):
             self._share_btn.setEnabled(False)
             self._switch_share_btn.setEnabled(False)
             self._switch_share_btn.setVisible(False)
+            self._last_share_state = None
             self._room_title.setText("未加入房间")
             self._last_announced_status_key = None
             self.auth_banner.hide_banner()
@@ -1140,8 +1142,6 @@ class ViewerPanelWindow(QWidget):
 
         self._stage_stack.setCurrentIndex(1)
         self._remove_btn.setEnabled(True)
-        self._share_btn.setEnabled(not self._share_pending)
-        self._switch_share_btn.setEnabled(not self._share_pending and self._share_enabled)
 
         cur = snapshots[self._active_idx]
         self._chan_title.setText(cur.name)
@@ -1286,13 +1286,19 @@ class ViewerPanelWindow(QWidget):
         self._badge_codec.set_tone(
             "accent" if cur.codec_name and cur.codec_name != "—" else "neutral"
         )
+        can_share = cur.status == "receiving"
         if not self._share_pending:
             self.set_share_state(
                 cur.sharing,
                 source_label=cur.share_source_label,
                 quality_label=cur.share_quality_label,
                 demand_active=cur.share_demand_active,
+                connected=can_share,
             )
+        else:
+            self._share_channel_connected = can_share
+            self._share_btn.setEnabled(False)
+            self._switch_share_btn.setEnabled(False)
 
     def set_room(
         self,
@@ -1606,8 +1612,10 @@ class ViewerPanelWindow(QWidget):
                 [self._share_btn, self._switch_share_btn],
                 self._sidebar_fallback_candidates(exclude_share=True),
             )
-        self._share_btn.setEnabled(not self._share_pending)
-        self._switch_share_btn.setEnabled(not self._share_pending and self._share_enabled)
+        self._share_btn.setEnabled(not self._share_pending and self._share_channel_connected)
+        self._switch_share_btn.setEnabled(
+            not self._share_pending and self._share_enabled and self._share_channel_connected
+        )
 
     def set_share_state(
         self,
@@ -1618,6 +1626,7 @@ class ViewerPanelWindow(QWidget):
         quality_label: str = "",
         demand_active: bool = True,
         switching: bool = False,
+        connected: bool | None = None,
     ) -> None:
         enabled_flag = bool(enabled)
         pending_flag = bool(pending)
@@ -1625,11 +1634,23 @@ class ViewerPanelWindow(QWidget):
         src_text = str(source_label or "").strip()
         qual_text = str(quality_label or "").strip()
         demand_flag = bool(demand_active)
-        state_key = (enabled_flag, pending_flag, switching_flag, src_text, qual_text, demand_flag)
+        connected_flag = self._share_channel_connected if connected is None else bool(connected)
+        state_key = (
+            enabled_flag,
+            pending_flag,
+            switching_flag,
+            src_text,
+            qual_text,
+            demand_flag,
+            connected_flag,
+        )
         if state_key == self._last_share_state:
             return
+        first_apply = self._last_share_state is None
+        prev_variant = self._share_btn.property("variant")
         self._last_share_state = state_key
         self._share_pending = pending_flag
+        self._share_channel_connected = connected_flag
         if pending_flag:
             self._relocate_focus_if_within(
                 [self._share_btn, self._switch_share_btn],
@@ -1648,14 +1669,16 @@ class ViewerPanelWindow(QWidget):
             else:
                 self._share_btn.setText("正在停止共享…")
                 self._share_hint.setText("正在停止本机屏幕共享…")
+            self._share_btn.setToolTip("")
             self._share_hint.setToolTip("")
             self._share_btn.setProperty("variant", "ghost")
         else:
             self._share_enabled = enabled_flag
-            self._share_btn.setEnabled(True)
             if self._share_enabled:
+                self._share_btn.setEnabled(True)
                 self._share_btn.setText("停止共享我的屏幕")
                 self._share_btn.setProperty("variant", "danger")
+                self._share_btn.setToolTip("")
                 self._switch_share_btn.setVisible(True)
                 self._switch_share_btn.setEnabled(True)
                 demand_text = "队友观看中" if demand_flag else "无人观看（已暂停上传）"
@@ -1675,19 +1698,31 @@ class ViewerPanelWindow(QWidget):
                 self._share_hint.setText(hint_text)
                 self._share_hint.setToolTip(tip_text)
             else:
-                if not self._switch_share_btn.isHidden():
+                if not connected_flag:
+                    self._relocate_focus_if_within(
+                        [self._share_btn, self._switch_share_btn],
+                        self._sidebar_fallback_candidates(exclude_share=True),
+                    )
+                elif not self._switch_share_btn.isHidden():
                     self._relocate_focus_if_within(
                         self._switch_share_btn,
                         [self._share_btn, *self._sidebar_fallback_candidates(exclude_share=True)],
                     )
                 self._switch_share_btn.setVisible(False)
                 self._switch_share_btn.setEnabled(False)
+                self._share_btn.setEnabled(connected_flag)
                 self._share_btn.setText("共享我的屏幕")
                 self._share_btn.setProperty("variant", "primary")
-                self._share_hint.setText("开启后房间内队友可直接切到你的视角")
+                if connected_flag:
+                    self._share_btn.setToolTip("")
+                    self._share_hint.setText("开启后房间内队友可直接切到你的视角")
+                else:
+                    self._share_btn.setToolTip("频道连接成功后可开启共享")
+                    self._share_hint.setText("频道连接成功后可开启共享")
                 self._share_hint.setToolTip("")
-        self._share_btn.style().unpolish(self._share_btn)
-        self._share_btn.style().polish(self._share_btn)
+        if first_apply or self._share_btn.property("variant") != prev_variant:
+            self._share_btn.style().unpolish(self._share_btn)
+            self._share_btn.style().polish(self._share_btn)
 
     def set_preview_frame(self, frame_bgr: FrameBGR | None, placeholder: str = "") -> None:
         if frame_bgr is not None:
