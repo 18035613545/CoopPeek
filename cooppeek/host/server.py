@@ -157,11 +157,6 @@ def _sharer_sock(runtime: HostRuntime, share_id: str) -> socket.socket | None:
     return sock
 
 
-def _live_share_ids(runtime: HostRuntime) -> set[str]:
-    with runtime.clients_lock:
-        return {info.share_id for info in runtime.clients.values() if info.share_id}
-
-
 def _subscriber_count(runtime: HostRuntime, source: str = "local") -> int:
     with runtime.clients_lock:
         return sum(1 for info in runtime.clients.values() if info.watch_source == source)

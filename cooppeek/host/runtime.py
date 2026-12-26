@@ -94,7 +94,6 @@ class _RateBucket:
     failures: deque[float] = field(default_factory=deque)
     blocked_until: float = 0.0
     strikes: int = 0
-    last_seen: float = 0.0
 
 
 class AuthRateLimiter:
@@ -155,12 +154,9 @@ class AuthRateLimiter:
                 while len(table) >= self.max_keys:
                     oldest_key = next(iter(table))
                     table.pop(oldest_key, None)
-            bucket = _RateBucket(last_seen=now)
-        else:
-            if self._prune_bucket(bucket, now):
-                bucket = _RateBucket(last_seen=now)
-            else:
-                bucket.last_seen = now
+            bucket = _RateBucket()
+        elif self._prune_bucket(bucket, now):
+            bucket = _RateBucket()
         table[key] = bucket
         return bucket
 
