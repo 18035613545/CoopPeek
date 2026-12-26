@@ -125,6 +125,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "click_through": True,
         "overlay_pos": None,
         "overlay_visible": True,
+        "stage_geometry": None,
         "channels": [],
         "wizard_done": False,
         "panel_topmost": True,

@@ -12,19 +12,23 @@ from collections.abc import Callable, Sequence
 from typing import Any, cast
 
 from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QCloseEvent, QGuiApplication
+from PySide6.QtGui import QAction, QCloseEvent, QGuiApplication, QIcon
 from PySide6.QtWidgets import (
+    QApplication,
+    QButtonGroup,
     QComboBox,
     QDoubleSpinBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
     QLineEdit,
+    QMenu,
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QSpinBox,
     QStackedWidget,
+    QSystemTrayIcon,
     QVBoxLayout,
     QWidget,
 )
@@ -69,7 +73,7 @@ from cooppeek.protocol.messages import QualityFeedback, feedback_is_stuck
 from cooppeek.ui import tokens as T
 from cooppeek.ui.dialogs import AboutDialog, AccountsDialog
 from cooppeek.ui.splash import SplashWindow
-from cooppeek.ui.viewer_app import ensure_qt_app
+from cooppeek.ui.viewer_app import ensure_qt_app, load_app_icon
 from cooppeek.ui.widgets import (
     ClientMetricRow,
     LabeledField,
@@ -191,6 +195,7 @@ class HostConsoleWindow(QWidget):
     sig_lan_ip_detected = Signal(object)
     sig_rebind_done = Signal(str, int, bool, str, object)
     sig_diag_export_done = Signal(bool, str, str)
+    sig_hidden_to_tray = Signal()
 
     def __init__(
         self,
@@ -198,6 +203,7 @@ class HostConsoleWindow(QWidget):
         *,
         monitors: list[str] | None = None,
         windows: list[WindowInfo] | None = None,
+        enable_tray: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -208,6 +214,8 @@ class HostConsoleWindow(QWidget):
 
         self._update_url = ""
         self._nav_buttons: list[QPushButton] = []
+        self._nav_group = QButtonGroup(self)
+        self._nav_group.setExclusive(True)
         self._client_rows: list[ClientMetricRow] = []
         self._log_handler: BoundedLogQueueHandler | None = None
         self._monitors = monitors if monitors is not None else self._probe_monitors()
@@ -227,6 +235,17 @@ class HostConsoleWindow(QWidget):
         self._warn_banner_source = ""
         self._pending_frp_local_port: int | None = None
         self._shutting_down = False
+        self._quitting = False
+        self._hide_to_tray_enabled = False
+        self._force_close = False
+        self._tray_notice_shown = False
+        self._tray: QSystemTrayIcon | None = None
+        self._tray_menu: QMenu | None = None
+        self._act_toggle_window: QAction | None = None
+        self._act_toggle_pause: QAction | None = None
+        self._act_quit: QAction | None = None
+        is_paused_fn = getattr(runtime, "is_local_paused", None)
+        self._local_paused = bool(is_paused_fn()) if callable(is_paused_fn) else False
         self._frp_toggle_in_flight = False
         self._diag_export_in_flight = False
         self._lan_probe_in_flight = False
@@ -288,6 +307,13 @@ class HostConsoleWindow(QWidget):
         self._update_btn.clicked.connect(self._on_open_update)
         tb_lay.addWidget(self._update_btn)
 
+        self._pause_btn = QPushButton("暂停画面", topbar)
+        self._pause_btn.setCheckable(True)
+        self._pause_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._pause_btn.setToolTip("暂停或恢复本机画面采集与推流（不断开已连接队友）")
+        self._pause_btn.clicked.connect(self._on_toggle_pause)
+        tb_lay.addWidget(self._pause_btn)
+
         copy_inv_btn = QPushButton("复制 CP3 邀请码", topbar)
         copy_inv_btn.setProperty("variant", "primary")
         copy_inv_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -315,8 +341,10 @@ class HostConsoleWindow(QWidget):
         for idx, label in enumerate(("概览与房间", "画质与编码", "采集源", "内网穿透", "账户准入")):
             btn = QPushButton(label, nav)
             btn.setProperty("variant", "nav")
+            btn.setCheckable(True)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.clicked.connect(self._make_nav_handler(idx))
+            self._nav_group.addButton(btn, idx)
             self._nav_buttons.append(btn)
             nav_lay.addWidget(btn)
 
@@ -393,6 +421,13 @@ class HostConsoleWindow(QWidget):
 
         self._select_page(0)
         self._load_config_into_forms()
+        self._apply_pause_ui_state(self._local_paused, announce=False)
+
+        app_icon = load_app_icon()
+        if not app_icon.isNull():
+            self.setWindowIcon(app_icon)
+        if enable_tray:
+            self._setup_tray(app_icon)
 
         self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(500)
@@ -1098,9 +1133,8 @@ class HostConsoleWindow(QWidget):
     def _select_page(self, index: int) -> None:
         self._stack.setCurrentIndex(index)
         for i, btn in enumerate(self._nav_buttons):
-            btn.setProperty("active", "true" if i == index else "false")
-            btn.style().unpolish(btn)
-            btn.style().polish(btn)
+            if i == index and not btn.isChecked():
+                btn.setChecked(True)
 
     def _load_config_into_forms(self) -> None:
         if self.runtime is None:
@@ -1372,14 +1406,21 @@ class HostConsoleWindow(QWidget):
         srv_text, srv_state = self._format_server_status(snap)
         self.set_server_status(srv_text, srv_state)
 
+        local_paused = bool(snap.get("local_paused", False))
+        if local_paused != self._local_paused:
+            self._apply_pause_ui_state(local_paused, announce=True)
+
         perf: dict[str, Any] = snap.get("perf", {})
-        fps = float(perf.get("send_fps", 0.0))
-        kbps = float(perf.get("egress_bps", 0)) / 8192.0
-        codec_name = str(perf.get("codec_name") or "待机")
-        self.set_perf_text(
-            "%.0ffps · %s · %s" % (fps, _format_rate(kbps), codec_name),
-            "online" if fps > 0 else "neutral",
-        )
+        if local_paused:
+            self.set_perf_text("已暂停共享", "busy")
+        else:
+            fps = float(perf.get("send_fps", 0.0))
+            kbps = float(perf.get("egress_bps", 0)) / 8192.0
+            codec_name = str(perf.get("codec_name") or "待机")
+            self.set_perf_text(
+                "%.0ffps · %s · %s" % (fps, _format_rate(kbps), codec_name),
+                "online" if fps > 0 else "neutral",
+            )
 
         net = snap.get("net_status", {})
         net_state = str(net.get("state", "unknown") or "unknown")
@@ -2407,7 +2448,179 @@ class HostConsoleWindow(QWidget):
         self._update_btn.setVisible(True)
         self.set_status(head or msg)
 
+    # ------------------------- 画面暂停与系统托盘生命周期 -------------------------
+
+    def _apply_pause_ui_state(self, paused: bool, *, announce: bool = True) -> None:
+        """同步顶栏暂停按钮、托盘菜单勾选状态与无障碍播报。"""
+        flag = bool(paused)
+        changed = flag != self._local_paused
+        self._local_paused = flag
+        self._pause_btn.blockSignals(True)
+        self._pause_btn.setChecked(flag)
+        self._pause_btn.blockSignals(False)
+        self._pause_btn.setText("恢复画面" if flag else "暂停画面")
+        self._pause_btn.setProperty("variant", "danger" if flag else "")
+        self._pause_btn.style().unpolish(self._pause_btn)
+        self._pause_btn.style().polish(self._pause_btn)
+        self._sync_tray_menu()
+        if announce and changed:
+            get_announcer().announce(
+                self._pause_btn,
+                "已暂停本机画面共享" if flag else "已恢复本机画面共享",
+                urgency="polite",
+            )
+
+    def _on_toggle_pause(self, checked: bool | None = None) -> None:
+        """切换房主本机画面采集与推流暂停状态，不断开房间或队友中继。"""
+        target = (not self._local_paused) if checked is None else bool(checked)
+        set_paused_fn = getattr(self.runtime, "set_local_paused", None)
+        if callable(set_paused_fn):
+            actual = bool(set_paused_fn(target))
+        else:
+            actual = target
+        self._apply_pause_ui_state(actual, announce=True)
+        if actual:
+            self.set_perf_text("已暂停共享", "busy")
+            self.set_status("已暂停本机画面共享（房间与队友连接保持在线）")
+        else:
+            self.set_perf_text("恢复中…", "neutral")
+            self.set_status("已恢复本机画面共享")
+
+    def is_tray_available(self) -> bool:
+        """返回共享端系统托盘图标是否已创建且系统托盘可用。"""
+        return self._tray is not None and QSystemTrayIcon.isSystemTrayAvailable()
+
+    def set_hide_to_tray(self, enabled: bool) -> None:
+        """设置关闭窗口时是否拦截并隐藏至系统托盘。"""
+        self._hide_to_tray_enabled = bool(enabled)
+
+    def allow_close(self) -> None:
+        """放行窗口直接关闭（用于托盘菜单「退出」或应用关停）。"""
+        self._force_close = True
+
+    def _setup_tray(self, icon: QIcon) -> None:
+        """在系统托盘可用时创建共享端托盘图标与右键菜单，支持后台常驻与快捷暂停。"""
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            self.set_hide_to_tray(False)
+            return
+
+        tray = QSystemTrayIcon(icon, self)
+        tray.setToolTip("%s 共享端" % APP_NAME)
+        menu = QMenu()
+        menu.aboutToShow.connect(self._sync_tray_menu)
+
+        act_toggle = menu.addAction("隐藏共享控制台")
+        act_toggle.triggered.connect(self.toggle_console)
+
+        act_pause = menu.addAction("暂停画面共享")
+        act_pause.setCheckable(True)
+        act_pause.setChecked(self._local_paused)
+        act_pause.triggered.connect(self._on_toggle_pause)
+
+        menu.addSeparator()
+
+        act_quit = menu.addAction("退出 %s 共享端" % APP_NAME)
+        act_quit.triggered.connect(self.quit_app)
+
+        tray.setContextMenu(menu)
+        tray.activated.connect(self._on_tray_activated)
+
+        self._tray = tray
+        self._tray_menu = menu
+        self._act_toggle_window = act_toggle
+        self._act_toggle_pause = act_pause
+        self._act_quit = act_quit
+        self.set_hide_to_tray(True)
+        self._sync_tray_menu()
+
+    def show_tray_icon(self) -> None:
+        """显示共享端系统托盘图标（仅在托盘可用时生效）。"""
+        if self.is_tray_available():
+            assert self._tray is not None
+            self._tray.show()
+
+    def _sync_tray_menu(self) -> None:
+        if self._act_toggle_window is not None:
+            shown = self.isVisible() and not self.isMinimized()
+            self._act_toggle_window.setText("隐藏共享控制台" if shown else "显示共享控制台")
+        if self._act_toggle_pause is not None:
+            self._act_toggle_pause.blockSignals(True)
+            self._act_toggle_pause.setChecked(self._local_paused)
+            self._act_toggle_pause.setText("恢复画面共享" if self._local_paused else "暂停画面共享")
+            self._act_toggle_pause.blockSignals(False)
+
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason in (
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
+            self.show_console()
+
+    def show_console(self) -> None:
+        """恢复并激活共享端控制台窗口（兼容隐藏与最小化状态）。"""
+        if self.isMinimized():
+            self.showNormal()
+        else:
+            self.show()
+        self.raise_()
+        self.activateWindow()
+        self._sync_tray_menu()
+
+    def toggle_console(self) -> None:
+        """在显示与隐藏到托盘之间切换共享端控制台窗口。"""
+        if self.isVisible() and not self.isMinimized():
+            if self.is_tray_available():
+                self.hide()
+                self._notify_hidden_to_tray()
+                self.sig_hidden_to_tray.emit()
+            else:
+                self.showMinimized()
+            self._sync_tray_menu()
+        else:
+            self.show_console()
+
+    def _notify_hidden_to_tray(self) -> None:
+        """首次隐藏至系统托盘时弹出一次性气泡提示，说明共享服务仍在后台运行。"""
+        if self._tray_notice_shown or not self.is_tray_available():
+            return
+        assert self._tray is not None
+        self._tray_notice_shown = True
+        self._tray.showMessage(
+            "%s 共享端" % APP_NAME,
+            "共享端已隐藏到系统托盘，房间与队友连接仍在后台运行；点击托盘图标可重新打开控制台。",
+            QSystemTrayIcon.MessageIcon.Information,
+            4000,
+        )
+
+    def quit_app(self) -> None:
+        """显式退出共享端：放行窗口关闭、隐藏托盘图标并退出 Qt 事件循环。"""
+        if self._quitting:
+            return
+        self._quitting = True
+        self.allow_close()
+        if self._tray is not None:
+            try:
+                self._tray.hide()
+            except Exception:
+                pass
+        self.close()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
+
     def closeEvent(self, event: QCloseEvent) -> None:
+        if self._hide_to_tray_enabled and not self._force_close and self.is_tray_available():
+            event.ignore()
+            self.hide()
+            self._notify_hidden_to_tray()
+            self._sync_tray_menu()
+            self.sig_hidden_to_tray.emit()
+            return
+        if self._tray is not None:
+            try:
+                self._tray.hide()
+            except Exception:
+                pass
         self._shutting_down = True
         self._poll_timer.stop()
         if self._log_handler is not None:
@@ -2419,11 +2632,28 @@ class HostConsoleWindow(QWidget):
 
 
 def run_host_gui(runtime: HostRuntime, splash: SplashWindow | None = None) -> int:
-    """启动共享端 Qt 主循环并在退出时优雅关闭服务与 frpc。"""
+    """启动共享端 Qt 主循环；系统托盘可用时关闭窗口最小化到托盘，显式退出时关闭服务与 frpc。"""
     app = ensure_qt_app()
-    win = HostConsoleWindow(runtime)
-    app.aboutToQuit.connect(runtime.shutdown)
+    win = HostConsoleWindow(runtime, enable_tray=True)
+    tray_active = win.is_tray_available()
+    app.setQuitOnLastWindowClosed(not tray_active)
+    if tray_active:
+        win.show_tray_icon()
+
+    def _on_about_to_quit() -> None:
+        win.allow_close()
+        if win._tray is not None:
+            try:
+                win._tray.hide()
+            except Exception:
+                pass
+        if not win._shutting_down:
+            win.close()
+        runtime.shutdown()
+
+    app.aboutToQuit.connect(_on_about_to_quit)
     win.show()
+    win._sync_tray_menu()
     if splash is not None:
         splash.finish()
 

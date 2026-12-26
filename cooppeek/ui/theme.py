@@ -3,10 +3,438 @@
 
 from __future__ import annotations
 
-from PySide6.QtGui import QFont, QFontDatabase
-from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import QPointF, QRect, QRectF, QSize, Qt
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QPainter, QPalette, QPen
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QProxyStyle,
+    QStyle,
+    QStyleFactory,
+    QStyleOption,
+    QStyleOptionComplex,
+    QStyleOptionSlider,
+    QStyleOptionSpinBox,
+    QWidget,
+)
 
 from cooppeek.ui import tokens as T
+
+_SCROLLBAR_THUMB_THICKNESS = 8
+_SCROLLBAR_THUMB_MARGIN = 2
+
+
+def build_palette() -> QPalette:
+    """从设计令牌构造全暗色 QPalette（覆盖 Active / Inactive / Disabled 组）。"""
+    pal = QPalette()
+
+    active_roles: tuple[tuple[QPalette.ColorRole, str], ...] = (
+        (QPalette.ColorRole.Window, T.BG_BASE),
+        (QPalette.ColorRole.WindowText, T.FG_PRIMARY),
+        (QPalette.ColorRole.Base, T.BG_INPUT),
+        (QPalette.ColorRole.AlternateBase, T.BG_RAISED),
+        (QPalette.ColorRole.ToolTipBase, T.BG_DEEP),
+        (QPalette.ColorRole.ToolTipText, T.FG_PRIMARY),
+        (QPalette.ColorRole.Text, T.FG_PRIMARY),
+        (QPalette.ColorRole.PlaceholderText, T.FG_TERTIARY),
+        (QPalette.ColorRole.Button, T.BG_HOVER),
+        (QPalette.ColorRole.ButtonText, T.FG_PRIMARY),
+        (QPalette.ColorRole.BrightText, T.FG_ON_ACCENT),
+        (QPalette.ColorRole.Link, T.ACCENT_TEXT),
+        (QPalette.ColorRole.LinkVisited, T.ACCENT_TEXT),
+        (QPalette.ColorRole.Highlight, T.ACCENT),
+        (QPalette.ColorRole.HighlightedText, T.FG_ON_ACCENT),
+        (QPalette.ColorRole.Light, T.BG_ACTIVE),
+        (QPalette.ColorRole.Midlight, T.BG_HOVER),
+        (QPalette.ColorRole.Mid, T.BORDER_SUBTLE),
+        (QPalette.ColorRole.Dark, T.BG_DEEP),
+        (QPalette.ColorRole.Shadow, T.BG_DEEP),
+    )
+    for group in (QPalette.ColorGroup.Active, QPalette.ColorGroup.Inactive):
+        for role, hex_color in active_roles:
+            pal.setColor(group, role, QColor(hex_color))
+
+    disabled_roles: tuple[tuple[QPalette.ColorRole, str], ...] = (
+        (QPalette.ColorRole.WindowText, T.FG_DISABLED),
+        (QPalette.ColorRole.Text, T.FG_DISABLED),
+        (QPalette.ColorRole.PlaceholderText, T.FG_DISABLED),
+        (QPalette.ColorRole.ButtonText, T.FG_DISABLED),
+        (QPalette.ColorRole.Base, T.BG_DEEP),
+        (QPalette.ColorRole.Button, T.BG_RAISED),
+        (QPalette.ColorRole.Highlight, T.BG_HOVER),
+        (QPalette.ColorRole.HighlightedText, T.FG_DISABLED),
+    )
+    for role, hex_color in disabled_roles:
+        pal.setColor(QPalette.ColorGroup.Disabled, role, QColor(hex_color))
+
+    return pal
+
+
+def _paint_chevron(painter: QPainter, rect: QRect, *, up: bool, color: str) -> None:
+    """在指定矩形居中绘制矢量折线箭头（任意 DPI 清晰锐利，无需 QtSvg）。"""
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    cx = rect.center().x() + 0.5
+    cy = rect.center().y() + 0.5
+    dx = min(4.0, max(2.5, rect.width() * 0.20))
+    dy = min(2.4, max(1.6, rect.height() * 0.13))
+
+    pen = QPen(QColor(color), 1.8)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    painter.setPen(pen)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+
+    if up:
+        p1 = QPointF(cx - dx, cy + dy)
+        p2 = QPointF(cx, cy - dy)
+        p3 = QPointF(cx + dx, cy + dy)
+    else:
+        p1 = QPointF(cx - dx, cy - dy)
+        p2 = QPointF(cx, cy + dy)
+        p3 = QPointF(cx + dx, cy - dy)
+    painter.drawPolyline([p1, p2, p3])
+    painter.restore()
+
+
+class CoopPeekStyle(QProxyStyle):
+    """基于 Fusion 的令牌驱动 QProxyStyle：矢量勾选、箭头、24px 步进器与滚动条命中区。"""
+
+    def __init__(self, base_style: QStyle | None = None) -> None:
+        resolved = base_style if base_style is not None else QStyleFactory.create("Fusion")
+        super().__init__(resolved)
+        self.setObjectName("CoopPeekStyle")
+
+    def pixelMetric(
+        self,
+        metric: QStyle.PixelMetric,
+        option: QStyleOption | None = None,
+        widget: QWidget | None = None,
+    ) -> int:
+        if metric in (
+            QStyle.PixelMetric.PM_ScrollBarExtent,
+            QStyle.PixelMetric.PM_ScrollBarSliderMin,
+        ):
+            return T.MIN_TARGET_SIZE
+        return super().pixelMetric(metric, option, widget)
+
+    def sizeFromContents(
+        self,
+        ct: QStyle.ContentsType,
+        option: QStyleOption,
+        contentsSize: QSize,
+        widget: QWidget | None = None,
+    ) -> QSize:
+        size = super().sizeFromContents(ct, option, contentsSize, widget)  # type: ignore[arg-type]
+        if ct == QStyle.ContentsType.CT_SpinBox:
+            # 并排放置两个 >=24px 步进按钮：补足水平宽度并保证内部高度 >=24px
+            min_w = contentsSize.width() + 2 * T.MIN_TARGET_SIZE + 12
+            min_h = max(size.height(), T.MIN_TARGET_SIZE + 4)
+            return QSize(max(size.width(), min_w), min_h)
+        return size
+
+    def _spinbox_rects(self, option: QStyleOptionSpinBox) -> tuple[QRect, QRect, QRect]:
+        rect = option.rect
+        frame = 1 if rect.height() >= T.MIN_TARGET_SIZE + 2 else 0
+        inner = rect.adjusted(frame, frame, -frame, -frame)
+        btn_w = T.MIN_TARGET_SIZE
+        btn_h = max(T.MIN_TARGET_SIZE, inner.height())
+        if btn_h > rect.height():
+            btn_h = rect.height()
+        btn_y = rect.top() + max(0, (rect.height() - btn_h) // 2)
+
+        if option.direction == Qt.LayoutDirection.RightToLeft:
+            up_rect = QRect(inner.left(), btn_y, btn_w, btn_h)
+            down_rect = QRect(up_rect.right() + 1, btn_y, btn_w, btn_h)
+            edit_left = down_rect.right() + 3
+            edit_rect = QRect(
+                edit_left,
+                inner.top(),
+                max(0, inner.right() - edit_left + 1),
+                inner.height(),
+            )
+        else:
+            up_rect = QRect(inner.right() - btn_w + 1, btn_y, btn_w, btn_h)
+            down_rect = QRect(up_rect.left() - btn_w, btn_y, btn_w, btn_h)
+            edit_w = max(0, down_rect.left() - inner.left() - 2)
+            edit_rect = QRect(inner.left(), inner.top(), edit_w, inner.height())
+        return edit_rect, down_rect, up_rect
+
+    def _scrollbar_slider_rect(self, option: QStyleOptionSlider) -> QRect:
+        groove = option.rect
+        vertical = option.orientation == Qt.Orientation.Vertical
+        groove_len = groove.height() if vertical else groove.width()
+        if groove_len <= 0:
+            return QRect()
+
+        span = max(0, option.maximum - option.minimum)
+        if span == 0:
+            slider_len = groove_len
+            slider_pos = 0
+        else:
+            page = max(1, option.pageStep)
+            raw_len = int(round(groove_len * (page / float(span + page))))
+            slider_len = min(groove_len, max(T.MIN_TARGET_SIZE, raw_len))
+            avail = max(0, groove_len - slider_len)
+            ratio = (option.sliderPosition - option.minimum) / float(span)
+            ratio = min(1.0, max(0.0, ratio))
+            slider_pos = int(round(avail * ratio))
+
+        if vertical:
+            return QRect(groove.left(), groove.top() + slider_pos, groove.width(), slider_len)
+        return QRect(groove.left() + slider_pos, groove.top(), slider_len, groove.height())
+
+    def subControlRect(
+        self,
+        cc: QStyle.ComplexControl,
+        opt: QStyleOptionComplex,
+        sc: QStyle.SubControl,
+        widget: QWidget | None = None,
+    ) -> QRect:
+        if cc == QStyle.ComplexControl.CC_SpinBox and isinstance(opt, QStyleOptionSpinBox):
+            edit_rect, down_rect, up_rect = self._spinbox_rects(opt)
+            if sc == QStyle.SubControl.SC_SpinBoxUp:
+                return up_rect
+            if sc == QStyle.SubControl.SC_SpinBoxDown:
+                return down_rect
+            if sc == QStyle.SubControl.SC_SpinBoxEditField:
+                return edit_rect
+            if sc == QStyle.SubControl.SC_SpinBoxFrame:
+                return opt.rect
+
+        if cc == QStyle.ComplexControl.CC_ScrollBar and isinstance(opt, QStyleOptionSlider):
+            if sc in (
+                QStyle.SubControl.SC_ScrollBarAddLine,
+                QStyle.SubControl.SC_ScrollBarSubLine,
+            ):
+                return QRect()
+            if sc == QStyle.SubControl.SC_ScrollBarGroove:
+                return opt.rect
+            slider_rect = self._scrollbar_slider_rect(opt)
+            if sc == QStyle.SubControl.SC_ScrollBarSlider:
+                return slider_rect
+            vertical = opt.orientation == Qt.Orientation.Vertical
+            if sc == QStyle.SubControl.SC_ScrollBarSubPage:
+                if vertical:
+                    return QRect(
+                        opt.rect.left(),
+                        opt.rect.top(),
+                        opt.rect.width(),
+                        max(0, slider_rect.top() - opt.rect.top()),
+                    )
+                return QRect(
+                    opt.rect.left(),
+                    opt.rect.top(),
+                    max(0, slider_rect.left() - opt.rect.left()),
+                    opt.rect.height(),
+                )
+            if sc == QStyle.SubControl.SC_ScrollBarAddPage:
+                if vertical:
+                    top = slider_rect.bottom() + 1
+                    return QRect(
+                        opt.rect.left(),
+                        top,
+                        opt.rect.width(),
+                        max(0, opt.rect.bottom() - top + 1),
+                    )
+                left = slider_rect.right() + 1
+                return QRect(
+                    left,
+                    opt.rect.top(),
+                    max(0, opt.rect.right() - left + 1),
+                    opt.rect.height(),
+                )
+
+        return super().subControlRect(cc, opt, sc, widget)  # type: ignore[arg-type]
+
+    def drawPrimitive(
+        self,
+        element: QStyle.PrimitiveElement,
+        option: QStyleOption,
+        painter: QPainter,
+        widget: QWidget | None = None,
+    ) -> None:
+        if element == QStyle.PrimitiveElement.PE_FrameFocusRect and isinstance(widget, QCheckBox):
+            # QCheckBox 焦点环已在 PE_IndicatorCheckBox 中以高对比度绘制，避免重叠虚线框
+            return
+
+        if element == QStyle.PrimitiveElement.PE_IndicatorCheckBox:
+            if widget is not None and widget.metaObject().className() == "ToggleSwitch":
+                super().drawPrimitive(element, option, painter, widget)
+                return
+            self._draw_checkbox_indicator(option, painter)
+            return
+
+        if element in (
+            QStyle.PrimitiveElement.PE_IndicatorArrowDown,
+            QStyle.PrimitiveElement.PE_IndicatorArrowUp,
+            QStyle.PrimitiveElement.PE_IndicatorSpinUp,
+            QStyle.PrimitiveElement.PE_IndicatorSpinDown,
+        ):
+            enabled = bool(option.state & QStyle.StateFlag.State_Enabled)
+            is_spin = element in (
+                QStyle.PrimitiveElement.PE_IndicatorSpinUp,
+                QStyle.PrimitiveElement.PE_IndicatorSpinDown,
+            )
+            if is_spin:
+                painter.save()
+                if enabled and (option.state & QStyle.StateFlag.State_Sunken):
+                    painter.fillRect(option.rect, QColor(T.BG_ACTIVE))
+                elif enabled and (option.state & QStyle.StateFlag.State_MouseOver):
+                    painter.fillRect(option.rect, QColor(T.BG_HOVER))
+                painter.setPen(QPen(QColor(T.DIVIDER), 1.0))
+                x_div = option.rect.left()
+                painter.drawLine(x_div, option.rect.top() + 3, x_div, option.rect.bottom() - 3)
+                painter.restore()
+
+            arrow_color = T.FG_SECONDARY if enabled else T.FG_DISABLED
+            up = element in (
+                QStyle.PrimitiveElement.PE_IndicatorArrowUp,
+                QStyle.PrimitiveElement.PE_IndicatorSpinUp,
+            )
+            _paint_chevron(painter, option.rect, up=up, color=arrow_color)
+            return
+
+        super().drawPrimitive(element, option, painter, widget)
+
+    def _draw_checkbox_indicator(self, option: QStyleOption, painter: QPainter) -> None:
+        enabled = bool(option.state & QStyle.StateFlag.State_Enabled)
+        checked = bool(option.state & QStyle.StateFlag.State_On)
+        tristate = bool(option.state & QStyle.StateFlag.State_NoChange)
+        hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
+        focused = bool(option.state & QStyle.StateFlag.State_HasFocus)
+
+        if not enabled:
+            bg_hex = T.BG_RAISED if (checked or tristate) else T.BG_DEEP
+            border_hex = T.DIVIDER
+            border_w = 1.0
+        elif checked or tristate:
+            bg_hex = T.ACCENT_HOVER if hovered else T.ACCENT
+            if focused:
+                border_hex = T.FOCUS_RING_ON_FILL
+                border_w = float(T.FOCUS_RING_WIDTH)
+            else:
+                border_hex = T.ACCENT
+                border_w = 1.0
+        else:
+            bg_hex = T.BG_INPUT
+            if focused:
+                border_hex = T.FOCUS_RING_COLOR
+                border_w = float(T.FOCUS_RING_WIDTH)
+            elif hovered:
+                border_hex = T.ACCENT_TEXT
+                border_w = 1.0
+            else:
+                border_hex = T.BORDER_INPUT
+                border_w = 1.0
+
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        inset = border_w / 2.0
+        box = QRectF(option.rect).adjusted(inset, inset, -inset, -inset)
+        painter.setPen(QPen(QColor(border_hex), border_w))
+        painter.setBrush(QColor(bg_hex))
+        painter.drawRoundedRect(box, float(T.RADIUS_XS), float(T.RADIUS_XS))
+
+        if checked or tristate:
+            glyph_color = T.FG_ON_ACCENT if enabled else T.FG_DISABLED
+            pen = QPen(QColor(glyph_color), max(2.0, box.width() * 0.13))
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            if checked:
+                p1 = QPointF(box.left() + box.width() * 0.24, box.top() + box.height() * 0.53)
+                p2 = QPointF(box.left() + box.width() * 0.43, box.top() + box.height() * 0.72)
+                p3 = QPointF(box.left() + box.width() * 0.77, box.top() + box.height() * 0.30)
+                painter.drawPolyline([p1, p2, p3])
+            else:
+                cy = box.center().y()
+                painter.drawLine(
+                    QPointF(box.left() + box.width() * 0.25, cy),
+                    QPointF(box.right() - box.width() * 0.25, cy),
+                )
+        painter.restore()
+
+    def drawComplexControl(
+        self,
+        control: QStyle.ComplexControl,
+        option: QStyleOptionComplex,
+        painter: QPainter,
+        widget: QWidget | None = None,
+    ) -> None:
+        if control == QStyle.ComplexControl.CC_ScrollBar and isinstance(option, QStyleOptionSlider):
+            slider_rect = self.subControlRect(
+                QStyle.ComplexControl.CC_ScrollBar,
+                option,
+                QStyle.SubControl.SC_ScrollBarSlider,
+                widget,
+            )
+            if not slider_rect.isValid() or slider_rect.isEmpty():
+                return
+
+            enabled = bool(option.state & QStyle.StateFlag.State_Enabled)
+            over_slider = bool(
+                option.activeSubControls & QStyle.SubControl.SC_ScrollBarSlider
+            ) and bool(
+                option.state & (QStyle.StateFlag.State_MouseOver | QStyle.StateFlag.State_Sunken)
+            )
+            if not enabled:
+                thumb_hex = T.FG_DISABLED
+            elif over_slider:
+                thumb_hex = T.FG_TERTIARY
+            else:
+                thumb_hex = T.BORDER_INPUT
+
+            painter.save()
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(thumb_hex))
+
+            vertical = option.orientation == Qt.Orientation.Vertical
+            if vertical:
+                thumb_w = min(_SCROLLBAR_THUMB_THICKNESS, slider_rect.width())
+                x = slider_rect.left() + (slider_rect.width() - thumb_w) / 2.0
+                y = float(slider_rect.top() + _SCROLLBAR_THUMB_MARGIN)
+                h = max(float(thumb_w), float(slider_rect.height() - 2 * _SCROLLBAR_THUMB_MARGIN))
+                thumb_rect = QRectF(x, y, float(thumb_w), h)
+            else:
+                thumb_h = min(_SCROLLBAR_THUMB_THICKNESS, slider_rect.height())
+                x = float(slider_rect.left() + _SCROLLBAR_THUMB_MARGIN)
+                y = slider_rect.top() + (slider_rect.height() - thumb_h) / 2.0
+                w = max(float(thumb_h), float(slider_rect.width() - 2 * _SCROLLBAR_THUMB_MARGIN))
+                thumb_rect = QRectF(x, y, w, float(thumb_h))
+
+            radius = _SCROLLBAR_THUMB_THICKNESS / 2.0
+            painter.drawRoundedRect(thumb_rect, radius, radius)
+            painter.restore()
+            return
+
+        super().drawComplexControl(control, option, painter, widget)
+
+        if (
+            control == QStyle.ComplexControl.CC_Slider
+            and isinstance(option, QStyleOptionSlider)
+            and bool(option.state & QStyle.StateFlag.State_HasFocus)
+            and bool(option.state & QStyle.StateFlag.State_Enabled)
+        ):
+            handle = self.subControlRect(
+                QStyle.ComplexControl.CC_Slider,
+                option,
+                QStyle.SubControl.SC_SliderHandle,
+                widget,
+            )
+            if handle.isValid() and not handle.isEmpty():
+                painter.save()
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                outer = QRectF(handle).adjusted(-1.0, -1.0, 1.0, 1.0)
+                painter.setPen(QPen(QColor(T.FOCUS_RING_COLOR), float(T.FOCUS_RING_WIDTH)))
+                painter.drawEllipse(outer)
+                inner = QRectF(handle).adjusted(1.0, 1.0, -1.0, -1.0)
+                painter.setPen(QPen(QColor(T.FOCUS_RING_ON_FILL), float(T.FOCUS_RING_WIDTH)))
+                painter.drawEllipse(inner)
+                painter.restore()
 
 
 def pick_ui_font_family() -> str:
@@ -356,7 +784,7 @@ QPushButton[variant="pill"]:hover {{
     color: {T.FG_PRIMARY};
 }}
 
-QPushButton[variant="pill"][active="true"] {{
+QPushButton[variant="pill"]:checked {{
     background-color: {T.ACCENT_MUTED};
     color: {T.ACCENT_TEXT};
     border: 1px solid {T.BORDER_FOCUS};
@@ -368,7 +796,7 @@ QPushButton[variant="pill"]:focus {{
     padding: 4px 9px;
 }}
 
-QPushButton[variant="pill"][active="true"]:focus {{
+QPushButton[variant="pill"]:checked:focus {{
     border: {T.FOCUS_RING_WIDTH}px solid {T.FOCUS_RING_ON_FILL};
     padding: 4px 9px;
 }}
@@ -388,7 +816,7 @@ QPushButton[variant="nav"]:hover {{
     color: {T.FG_PRIMARY};
 }}
 
-QPushButton[variant="nav"][active="true"] {{
+QPushButton[variant="nav"]:checked {{
     background-color: {T.ACCENT_MUTED};
     color: {T.ACCENT_TEXT};
     border: 1px solid {T.BORDER_FOCUS};
@@ -400,7 +828,7 @@ QPushButton[variant="nav"]:focus {{
     padding: 7px 11px;
 }}
 
-QPushButton[variant="nav"][active="true"]:focus {{
+QPushButton[variant="nav"]:checked:focus {{
     border: {T.FOCUS_RING_WIDTH}px solid {T.FOCUS_RING_ON_FILL};
     padding: 7px 11px;
 }}
@@ -421,7 +849,7 @@ QPushButton[variant="rail-icon"]:hover {{
     border-radius: 12px;
 }}
 
-QPushButton[variant="rail-icon"][active="true"] {{
+QPushButton[variant="rail-icon"]:checked {{
     background-color: {T.ACCENT};
     color: {T.FG_ON_ACCENT};
     border: 1px solid {T.ACCENT_TEXT};
@@ -432,7 +860,7 @@ QPushButton[variant="rail-icon"]:focus {{
     border: {T.FOCUS_RING_WIDTH}px solid {T.FOCUS_RING_COLOR};
 }}
 
-QPushButton[variant="rail-icon"][active="true"]:focus {{
+QPushButton[variant="rail-icon"]:checked:focus {{
     border: {T.FOCUS_RING_WIDTH}px solid {T.FOCUS_RING_ON_FILL};
 }}
 
@@ -444,6 +872,28 @@ QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox, QPlainTextEdit {{
     padding: 6px 10px;
     selection-background-color: {T.ACCENT};
     selection-color: {T.FG_ON_ACCENT};
+    placeholder-text-color: {T.FG_TERTIARY};
+}}
+
+QSpinBox, QDoubleSpinBox {{
+    min-height: {T.MIN_TARGET_SIZE}px;
+    padding: 2px 4px 2px 8px;
+}}
+
+QSpinBox::up-button, QDoubleSpinBox::up-button {{
+    subcontrol-origin: border;
+    subcontrol-position: center right;
+    width: {T.MIN_TARGET_SIZE}px;
+    height: {T.MIN_TARGET_SIZE}px;
+    right: 1px;
+}}
+
+QSpinBox::down-button, QDoubleSpinBox::down-button {{
+    subcontrol-origin: border;
+    subcontrol-position: center right;
+    width: {T.MIN_TARGET_SIZE}px;
+    height: {T.MIN_TARGET_SIZE}px;
+    right: {T.MIN_TARGET_SIZE + 1}px;
 }}
 
 QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus, QPlainTextEdit:focus {{
@@ -451,7 +901,11 @@ QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus, QPlainTe
     padding: 5px 9px;
 }}
 
-QLineEdit:disabled, QSpinBox:disabled, QComboBox:disabled {{
+QSpinBox:focus, QDoubleSpinBox:focus {{
+    padding: 1px 3px 1px 7px;
+}}
+
+QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QComboBox:disabled, QPlainTextEdit:disabled {{
     color: {T.FG_DISABLED};
     background-color: {T.BG_DEEP};
     border-color: {T.DIVIDER};
@@ -473,8 +927,7 @@ QPlainTextEdit[role="log"]:focus {{
 }}
 
 QComboBox::drop-down {{
-    border: none;
-    width: 24px;
+    width: {T.MIN_TARGET_SIZE}px;
 }}
 
 QComboBox QAbstractItemView {{
@@ -539,26 +992,16 @@ ToggleSwitch {{
 QCheckBox::indicator {{
     width: 18px;
     height: 18px;
-    border-radius: 4px;
-    border: 1px solid {T.BORDER_INPUT};
-    background-color: {T.BG_INPUT};
-}}
-
-QCheckBox::indicator:hover {{
-    border-color: {T.ACCENT_TEXT};
-}}
-
-QCheckBox::indicator:checked {{
-    background-color: {T.ACCENT};
-    border-color: {T.ACCENT};
 }}
 
 QCheckBox::indicator:focus {{
-    border: {T.FOCUS_RING_WIDTH}px solid {T.FOCUS_RING_COLOR};
+    width: 18px;
+    height: 18px;
 }}
 
 QCheckBox::indicator:checked:focus {{
-    border: {T.FOCUS_RING_WIDTH}px solid {T.FOCUS_RING_ON_FILL};
+    width: 18px;
+    height: 18px;
 }}
 
 QSlider:horizontal {{
@@ -591,8 +1034,8 @@ QSlider::handle:horizontal:hover {{
 }}
 
 QSlider::handle:horizontal:focus {{
-    background-color: {T.FG_ON_ACCENT};
-    border: {T.FOCUS_RING_WIDTH}px solid {T.FOCUS_RING_COLOR};
+    background-color: {T.ACCENT};
+    border: {T.FOCUS_RING_WIDTH}px solid {T.FOCUS_RING_ON_FILL};
 }}
 
 QScrollArea {{
@@ -602,14 +1045,16 @@ QScrollArea {{
 
 QScrollBar:vertical {{
     background: transparent;
-    width: 7px;
-    margin: 2px 1px;
+    width: {T.MIN_TARGET_SIZE}px;
+    margin: 0px;
 }}
 
 QScrollBar::handle:vertical {{
     background-color: {T.BORDER_INPUT};
-    border-radius: 3px;
-    min-height: 24px;
+    background-clip: content;
+    padding: 2px 8px;
+    border-radius: 4px;
+    min-height: {T.MIN_TARGET_SIZE}px;
 }}
 
 QScrollBar::handle:vertical:hover {{
@@ -624,13 +1069,26 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
 
 QScrollBar:horizontal {{
     background: transparent;
-    height: 7px;
+    height: {T.MIN_TARGET_SIZE}px;
+    margin: 0px;
 }}
 
 QScrollBar::handle:horizontal {{
     background-color: {T.BORDER_INPUT};
-    border-radius: 3px;
-    min-width: 24px;
+    background-clip: content;
+    padding: 8px 2px;
+    border-radius: 4px;
+    min-width: {T.MIN_TARGET_SIZE}px;
+}}
+
+QScrollBar::handle:horizontal:hover {{
+    background-color: {T.FG_TERTIARY};
+}}
+
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal,
+QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{
+    background: transparent;
+    width: 0px;
 }}
 
 QTabWidget::pane {{
@@ -679,7 +1137,11 @@ QToolTip {{
 
 
 def apply_theme(app: QApplication) -> None:
-    """为 QApplication 应用字体回退链与完整 QSS。"""
+    """为 QApplication 应用共享 QProxyStyle、暗色 QPalette、字体回退链与完整 QSS。"""
+    style = CoopPeekStyle()
+    app.setStyle(style)
+    app.setProperty("_cooppeek_style_name", style.objectName())
+    app.setPalette(build_palette())
     fam = pick_ui_font_family()
     font = QFont(fam)
     font.setPixelSize(T.FS_BODY)

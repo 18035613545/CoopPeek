@@ -15,6 +15,7 @@ from PySide6.QtGui import (
     QColor,
     QImage,
     QKeyEvent,
+    QMouseEvent,
     QPainter,
     QPaintEvent,
     QPen,
@@ -738,12 +739,13 @@ class ChannelRailButton(QWidget):
         monogram = (label.strip()[:2] or "?").upper()
         self._btn = QPushButton(monogram, self)
         self._btn.setProperty("variant", "rail-icon")
-        self._btn.setProperty("active", "true" if self._active else "false")
+        self._btn.setCheckable(True)
+        self._btn.setChecked(self._active)
         self._btn.setFixedSize(38, 38)
         self._btn.move(10, 4)
         self._btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn.setToolTip(tooltip)
-        self._btn.clicked.connect(self.clicked.emit)
+        self._btn.clicked.connect(self._on_btn_clicked)
 
         self._dot = StatusDot(status, size=8, parent=self)
         self._dot.move(39, 32)
@@ -762,6 +764,12 @@ class ChannelRailButton(QWidget):
         self._auth_badge.setVisible(self._auth_required)
         self._auth_badge.raise_()
         self._refresh_accessible_name()
+
+    def _on_btn_clicked(self) -> None:
+        # 重复点击当前活跃频道按钮时保持原生选中态，避免脱离互斥组时被本地反选
+        if self._active and not self._btn.isChecked():
+            self._btn.setChecked(True)
+        self.clicked.emit()
 
     def _refresh_accessible_name(self) -> None:
         status_text = channel_status_label(self._status, auth_required=self._auth_required)
@@ -789,9 +797,8 @@ class ChannelRailButton(QWidget):
         if active_changed:
             self._active = active_flag
             self._indicator.setFixedHeight(24 if active_flag else 0)
-            self._btn.setProperty("active", "true" if active_flag else "false")
-            self._btn.style().unpolish(self._btn)
-            self._btn.style().polish(self._btn)
+        if self._btn.isChecked() != active_flag:
+            self._btn.setChecked(active_flag)
 
         if status_changed:
             self._status = status
@@ -1551,6 +1558,8 @@ class VideoCanvas(QWidget):
     4. 帧尺寸未变时原地复用 `self._image`，60fps 零堆分配抖动。
     """
 
+    double_clicked = Signal()
+
     def __init__(
         self,
         placeholder: str = "",
@@ -1683,3 +1692,10 @@ class VideoCanvas(QWidget):
             p.setPen(QPen(QColor(T.BORDER_SUBTLE), 1))
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawRoundedRect(rect.adjusted(0, 0, -1, -1), T.RADIUS_SM, T.RADIUS_SM)
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.double_clicked.emit()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)

@@ -41,8 +41,8 @@ class AsyncShareController(QObject):
         self._in_flight: dict[int, int] = {}
         # ch_id -> 最新发出的 request_id（用于识别滞后结果）
         self._latest_req_id: dict[int, int] = {}
-        # request_id -> (ch_id, target_enabled, requester)
-        self._req_meta: dict[int, tuple[int, bool, str]] = {}
+        # request_id -> (ch_id, target_enabled, requester, switching)
+        self._req_meta: dict[int, tuple[int, bool, str, bool]] = {}
 
     def request_share(
         self,
@@ -62,7 +62,7 @@ class AsyncShareController(QObject):
             req_id = self._next_req_id
             self._in_flight[ch_id] = req_id
             self._latest_req_id[ch_id] = req_id
-            self._req_meta[req_id] = (ch_id, want, requester)
+            self._req_meta[req_id] = (ch_id, want, requester, False)
 
         cfg_copy = dict(share_config) if isinstance(share_config, dict) else None
 
@@ -91,6 +91,47 @@ class AsyncShareController(QObject):
             return None
         return req_id
 
+    def request_switch_share(
+        self,
+        ch: Channel,
+        share_config: dict[str, Any] | None,
+    ) -> int | None:
+        """提交异步热切换共享源请求；与启停共享共用按频道在途防重入保护。"""
+        ch_id = id(ch)
+        with self._lock:
+            if self._shutting_down or ch_id in self._in_flight:
+                return None
+            self._next_req_id += 1
+            req_id = self._next_req_id
+            self._in_flight[ch_id] = req_id
+            self._latest_req_id[ch_id] = req_id
+            self._req_meta[req_id] = (ch_id, True, "", True)
+
+        cfg_copy = dict(share_config) if isinstance(share_config, dict) else None
+
+        def _work() -> None:
+            ok = False
+            msg = ""
+            try:
+                res: Any = ch.switch_share_source(cfg_copy)
+                if isinstance(res, tuple) and len(res) == 2:
+                    ok, msg = bool(res[0]), str(res[1])
+                else:
+                    ok, msg = True, "已切换共享源"
+            except Exception as exc:
+                ok, msg = False, "切换共享源失败：%s" % exc
+            self._emit_result(ch, req_id, ok, msg)
+
+        try:
+            self._pool.submit(_work)
+        except RuntimeError:
+            with self._lock:
+                if self._in_flight.get(ch_id) == req_id:
+                    self._in_flight.pop(ch_id, None)
+                self._req_meta.pop(req_id, None)
+            return None
+        return req_id
+
     def _emit_result(self, ch: Channel, req_id: int, ok: bool, msg: str) -> None:
         with self._lock:
             if self._shutting_down:
@@ -100,8 +141,8 @@ class AsyncShareController(QObject):
         except RuntimeError:
             pass
 
-    def consume_result(self, ch_obj: object, req_id: int) -> tuple[bool, bool, str]:
-        """在主线程消费一次共享结果，返回 `(is_current, target_enabled, requester)`。"""
+    def consume_result_detail(self, ch_obj: object, req_id: int) -> tuple[bool, bool, str, bool]:
+        """在主线程消费一次共享结果，返回 `(is_current, target_enabled, requester, switching)`。"""
         ch_id = id(ch_obj)
         with self._lock:
             meta = self._req_meta.pop(req_id, None)
@@ -109,8 +150,15 @@ class AsyncShareController(QObject):
                 self._in_flight.pop(ch_id, None)
             is_current = meta is not None and self._latest_req_id.get(ch_id) == req_id
             if meta is None:
-                return False, False, ""
-            return is_current, meta[1], meta[2]
+                return False, False, "", False
+            return is_current, meta[1], meta[2], meta[3]
+
+    def consume_result(self, ch_obj: object, req_id: int) -> tuple[bool, bool, str]:
+        """在主线程消费一次共享结果，返回 `(is_current, target_enabled, requester)`。"""
+        is_current, target_enabled, requester, _switching = self.consume_result_detail(
+            ch_obj, req_id
+        )
+        return is_current, target_enabled, requester
 
     def is_in_flight(self, ch: object) -> bool:
         with self._lock:
@@ -128,6 +176,15 @@ class AsyncShareController(QObject):
                 return None
             meta = self._req_meta.get(req_id)
             return meta[1] if meta is not None else None
+
+    def pending_switching(self, ch: object) -> bool:
+        """若指定频道当前在途请求为热切换共享源，返回 True。"""
+        with self._lock:
+            req_id = self._in_flight.get(id(ch))
+            if req_id is None:
+                return False
+            meta = self._req_meta.get(req_id)
+            return meta[3] if meta is not None else False
 
     def invalidate_channel(self, ch: object) -> None:
         """作废已移除频道的在途共享请求，防止滞后结果回写界面。"""

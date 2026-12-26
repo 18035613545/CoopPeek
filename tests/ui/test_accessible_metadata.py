@@ -265,6 +265,8 @@ class TestAccessibleMetadata(unittest.TestCase):
             on_next_source=lambda: None,
             on_toggle_click_through=lambda: None,
             on_toggle_visible=lambda: None,
+            on_open_stage=lambda: None,
+            on_toggle_stage_fullscreen=lambda: None,
         )
         ov.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
         self.addCleanup(ov.close)
@@ -274,7 +276,7 @@ class TestAccessibleMetadata(unittest.TestCase):
         self.assertTrue(bool(ov.status_label.accessibleName()))
 
         btns = ov._quick_box.findChildren(QPushButton)
-        self.assertEqual(len(btns), 4)
+        self.assertEqual(len(btns), 6)
         for btn in btns:
             self.assertLessEqual(len(btn.text()), 2)
             self.assertTrue(bool(btn.accessibleName()))

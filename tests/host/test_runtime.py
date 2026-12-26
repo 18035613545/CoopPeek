@@ -482,6 +482,61 @@ class TestHostRuntime(unittest.TestCase):
                 self.assertLess(time.monotonic() - t0, 2.0)
                 self.assertEqual(probed[-1], ("new.example.test", 20002))
 
+    def test_local_pause_gates_local_demand_without_dropping_clients_or_peers(self) -> None:
+        rt = self._make_runtime()
+        s_viewer, c_viewer = socket.socketpair()
+        s_peer, c_peer = socket.socketpair()
+        for s in (s_viewer, c_viewer, s_peer, c_peer):
+            self.addCleanup(s.close)
+
+        viewer = ClientInfo(("127.0.0.1", 5301), username="alice")
+        viewer.viewer_id = "viewer:1"
+        viewer.watch_source = "local"
+        peer = ClientInfo(("127.0.0.1", 5302), username="bob")
+        peer.viewer_id = "viewer:2"
+        peer.watch_source = "peer:1"
+
+        with rt.clients_lock:
+            rt.clients[s_viewer] = viewer
+            rt.clients[s_peer] = peer
+
+        self.assertFalse(rt.is_local_paused())
+        self.assertFalse(rt.get_snapshot()["local_paused"])
+        self.assertTrue(rt.sync_local_demand())
+        self.assertTrue(rt.local_demand_evt.is_set())
+
+        # 暂停本机画面：清空 local_demand_evt，但保留所有已连接客户端与快照标记
+        rt.force_key = False
+        self.assertTrue(rt.set_local_paused(True))
+        self.assertTrue(rt.is_local_paused())
+        self.assertTrue(rt.get_snapshot()["local_paused"])
+        self.assertFalse(rt.local_demand_evt.is_set())
+        self.assertFalse(rt.sync_local_demand())
+        self.assertEqual(len(rt.clients), 2)
+
+        # 恢复本机画面：有 local 观众时立即置位 force_key 并唤醒 local_demand_evt
+        rt.force_key = False
+        self.assertFalse(rt.set_local_paused(False))
+        self.assertFalse(rt.is_local_paused())
+        self.assertFalse(rt.get_snapshot()["local_paused"])
+        self.assertTrue(rt.local_demand_evt.is_set())
+        self.assertTrue(rt.force_key)
+
+        # 无 local 观众时，取消暂停不应错误拉起 local_demand_evt
+        viewer.watch_source = "peer:1"
+        self.assertFalse(rt.sync_local_demand())
+        self.assertFalse(rt.local_demand_evt.is_set())
+        self.assertTrue(rt.set_local_paused(True))
+        self.assertFalse(rt.set_local_paused(False))
+        self.assertFalse(rt.local_demand_evt.is_set())
+
+        # 暂停期间执行 shutdown 仍应唤醒 local_demand_evt 以便工作线程干净退出
+        self.assertTrue(rt.set_local_paused(True))
+        self.assertFalse(rt.local_demand_evt.is_set())
+        rt.shutdown()
+        self.assertTrue(rt.stop_event.is_set())
+        self.assertTrue(rt.local_demand_evt.is_set())
+
 
 class TestAuthRateLimiter(unittest.TestCase):
     def test_sliding_window_progressive_backoff_and_recovery(self) -> None:
