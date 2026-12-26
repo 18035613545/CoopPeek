@@ -1319,6 +1319,90 @@ class AuthBanner(QFrame):
         return self._body_lbl.text()
 
 
+class ReconnectBanner(QFrame):
+    """当前频道内联断线重连横幅：展示具体断线原因、下次自动重连倒计时与「立即重连」按钮。"""
+
+    reconnect_clicked = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setProperty("role", "warning-banner")
+        self.setAccessibleName("频道重连提示")
+        self._announced_key: tuple[bool, str, str] = (False, "", "")
+        self._render_key: tuple[bool, str, str, int] = (False, "", "", -1)
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(14, 10, 14, 10)
+        lay.setSpacing(10)
+
+        self._badge = PillBadge("连接断开", tone="busy", show_tone_marker=True, parent=self)
+        lay.addWidget(self._badge)
+
+        text_col = QVBoxLayout()
+        text_col.setSpacing(2)
+        self._title_lbl = plain_label("频道连接已断开", self, role="heading")
+        self._body_lbl = plain_label("", self, role="muted", word_wrap=True)
+        text_col.addWidget(self._title_lbl)
+        text_col.addWidget(self._body_lbl)
+        lay.addLayout(text_col, 1)
+
+        self.reconnect_btn = QPushButton("立即重连", self)
+        self.reconnect_btn.setProperty("variant", "primary")
+        self.reconnect_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.reconnect_btn.setAutoDefault(True)
+        self.reconnect_btn.setAccessibleName("立即重连当前频道")
+        self.reconnect_btn.clicked.connect(self.reconnect_clicked.emit)
+        lay.addWidget(self.reconnect_btn)
+
+        self.setVisible(False)
+
+    def show_disconnect(
+        self,
+        channel_name: str,
+        reason: str,
+        remaining_s: int = 0,
+    ) -> None:
+        clean_name = channel_name.strip() or "当前频道"
+        clean_reason = reason.strip() or "网络连接已断开"
+        secs = max(0, int(remaining_s))
+        render_key = (True, clean_name, clean_reason, secs)
+        if render_key == self._render_key:
+            return
+        self._render_key = render_key
+
+        self._title_lbl.setText("「%s」连接已断开" % clean_name)
+        countdown = "%d 秒后自动重连" % secs if secs > 0 else "即将自动重连"
+        self._body_lbl.setText("%s · %s" % (clean_reason, countdown))
+        self.setAccessibleName("%s 连接已断开：%s" % (clean_name, clean_reason))
+        self.setVisible(True)
+
+        # 仅在断线原因或频道变更时向读屏播报，避免每 500ms 倒计时刷新重复打扰。
+        announce_key = (True, clean_name, clean_reason)
+        if announce_key != self._announced_key:
+            self._announced_key = announce_key
+            get_announcer().announce(
+                self,
+                "%s 连接已断开：%s" % (clean_name, clean_reason),
+                urgency="polite",
+            )
+
+    def hide_banner(self) -> None:
+        if not self._render_key[0]:
+            return
+        prev_name = self._announced_key[1]
+        self._announced_key = (False, "", "")
+        self._render_key = (False, "", "", -1)
+        self.setVisible(False)
+        get_announcer().announce(
+            self,
+            "频道「%s」重连提示已关闭" % prev_name if prev_name else "频道重连提示已关闭",
+            urgency="polite",
+        )
+
+    def message_text(self) -> str:
+        return self._body_lbl.text()
+
+
 class HotkeyConflictBanner(QFrame):
     """全局热键冲突常驻内联提示条：不被状态栏后续消息覆盖，并引导用户使用系统托盘。"""
 

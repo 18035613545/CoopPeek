@@ -219,6 +219,7 @@ class ViewerApp(QObject):
         self.panel.sig_open_update.connect(self._on_open_update)
         self.panel.sig_retry_auth.connect(self._on_retry_auth)
         self.panel.sig_switch_account.connect(self._on_switch_account)
+        self.panel.sig_reconnect.connect(self._on_reconnect)
         self.panel.sig_hidden_to_tray.connect(self._on_panel_hidden_to_tray)
         self.panel.sig_closing.connect(self._on_panel_closing)
 
@@ -882,6 +883,8 @@ class ViewerApp(QObject):
             return "正在连接 %s (%s)…" % (ch.name, ch.addr)
         if ch.status == "receiving":
             return "已连接 %s，等待首个画面帧…" % ch.name
+        if ch.disconnect_reason:
+            return "%s\n%s" % (ch.name, ch.disconnect_reason)
         return "频道 %s 未连接，自动重连中…" % ch.name
 
     @staticmethod
@@ -932,13 +935,20 @@ class ViewerApp(QObject):
                 warn=(snap.backlog_ms >= 200.0),
             )
         else:
-            status_text = snap.auth_msg or channel_status_label(
-                snap.status, auth_required=snap.auth_pending
+            status_text = (
+                snap.auth_msg
+                or (snap.disconnect_reason if snap.status == "disconnected" else "")
+                or channel_status_label(snap.status, auth_required=snap.auth_pending)
             )
             self.overlay.update_status(
                 "%s · %s" % (snap.name, status_text),
                 "—",
-                warn=bool(snap.auth_msg) or snap.auth_pending or snap.status == "auth",
+                warn=(
+                    bool(snap.auth_msg)
+                    or snap.auth_pending
+                    or snap.status == "auth"
+                    or (snap.status == "disconnected" and bool(snap.disconnect_reason))
+                ),
             )
 
     def _refresh_room(self, ch: Channel) -> None:
@@ -1012,6 +1022,8 @@ class ViewerApp(QObject):
                     initial_user=ch.username or ch._last_auth_user,
                     error_text=ch._auth_error_text or ch.auth_msg,
                     initial_mode=ch._last_auth_mode,
+                    allow_register=ch.allow_register,
+                    register_reason=ch.register_reason,
                     parent=self.panel if self.panel.isVisible() else None,
                 )
                 if dlg.exec() == LoginDialog.DialogCode.Accepted and dlg.result_creds is not None:
@@ -1321,6 +1333,14 @@ class ViewerApp(QObject):
         active.retry_auth()
         self._refresh_all_views()
         self.panel.set_status("正在为频道「%s」重新发起登录…" % active.name)
+
+    def _on_reconnect(self) -> None:
+        active = self.controller.active_channel
+        if active is None:
+            return
+        active.wake_reconnect()
+        self._refresh_all_views()
+        self.panel.set_status("正在立即重连频道「%s」…" % active.name)
 
     def _on_switch_account(self) -> None:
         active = self.controller.active_channel

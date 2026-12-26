@@ -55,12 +55,24 @@ class LoginDialog(QDialog):
         initial_user: str = "",
         error_text: str = "",
         initial_mode: str = "login",
+        allow_register: bool = True,
+        register_reason: str = "",
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("频道认证 · %s" % channel_name)
         self.setMinimumWidth(380)
         self.result_creds: tuple[str, str, str] | None = None
+        self._allow_register = bool(allow_register)
+        self._register_reason = (
+            "".join(
+                ch
+                for ch in register_reason.replace("\r", " ").replace("\n", " ")
+                if ch.isprintable()
+            ).strip()
+            if isinstance(register_reason, str)
+            else ""
+        )
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(20, 18, 20, 18)
@@ -151,7 +163,19 @@ class LoginDialog(QDialog):
         self._tabs.addTab(reg_tab, "注册新账号")
         lay.addWidget(self._tabs)
 
-        active_tab_idx = 1 if initial_mode == "register" else 0
+        self._register_note = plain_label("", self, role="muted", word_wrap=True)
+        self._register_note.setVisible(False)
+        lay.addWidget(self._register_note)
+
+        if not self._allow_register:
+            note = self._register_reason or "服务端已关闭自助注册，请联系共享端添加账户"
+            self._tabs.setTabEnabled(1, False)
+            self._tabs.setTabToolTip(1, note)
+            self._register_note.setText(note)
+            self._register_note.setVisible(True)
+            active_tab_idx = 0
+        else:
+            active_tab_idx = 1 if initial_mode == "register" else 0
         self._tabs.setCurrentIndex(active_tab_idx)
 
         if error_text:
@@ -186,6 +210,14 @@ class LoginDialog(QDialog):
             self._err.clear_message()
             self.result_creds = ("login", user, pwd)
             self.accept()
+            return
+
+        if not self._allow_register:
+            self._tabs.setCurrentIndex(0)
+            self._show_error(
+                self._register_reason or "服务端已关闭自助注册，请联系共享端添加账户",
+                target=self._login_user,
+            )
             return
 
         user = self._reg_user.text().strip()

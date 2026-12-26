@@ -229,10 +229,16 @@ def _register_allowed(runtime: HostRuntime, auth_cfg: dict[str, Any]) -> tuple[b
     return False, "服务端已关闭自助注册，请联系共享端添加账户"
 
 
-def _send_auth_result(sock: socket.socket, ok: bool, text: str) -> bool:
+def _send_auth_result(
+    sock: socket.socket,
+    ok: bool,
+    text: str,
+    *,
+    extra: dict[str, Any] | None = None,
+) -> bool:
     """发送 AUTH_RESULT 响应；套接字写入失败时吞掉 OSError 并返回 False。"""
     try:
-        send_msg(sock, auth_result_body(ok, text))
+        send_msg(sock, auth_result_body(ok, text, extra=extra))
         return True
     except OSError:
         return False
@@ -276,7 +282,13 @@ def _auth_required_phase(
 
         action = msg.get("action")
         if action == Act.PROBE:
-            if not _send_auth_result(sock, False, "需要登录"):
+            allow_reg, reg_reason = _register_allowed(runtime, auth_cfg)
+            if not _send_auth_result(
+                sock,
+                False,
+                "需要登录",
+                extra={"allow_register": allow_reg, "register_reason": reg_reason},
+            ):
                 return False, None
             continue
 
