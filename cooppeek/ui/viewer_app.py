@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (
 from cooppeek.core.constants import APP_NAME, APP_VERSION
 from cooppeek.core.diag import build_report_text, build_report_zip
 from cooppeek.core.logging import get_logger
-from cooppeek.core.paths import exe_dir, logs_dir
+from cooppeek.core.paths import find_bundled_asset, logs_dir
 from cooppeek.core.update import (
     FAQ_URL,
     RELEASES_URL,
@@ -72,17 +72,7 @@ def ensure_qt_app(argv: list[str] | None = None) -> QApplication:
 
 def find_app_icon() -> str | None:
     """按 _MEIPASS -> exe_dir -> 仓库根顺序查找 assets/app.ico。"""
-    candidates: list[str] = []
-    meipass = getattr(sys, "_MEIPASS", None)
-    if isinstance(meipass, str) and meipass:
-        candidates.append(os.path.join(meipass, "assets", "app.ico"))
-    candidates.append(os.path.join(exe_dir(), "assets", "app.ico"))
-    pkg_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    candidates.append(os.path.join(pkg_root, "assets", "app.ico"))
-    for path in candidates:
-        if os.path.isfile(path):
-            return path
-    return None
+    return find_bundled_asset("app.ico")
 
 
 def load_app_icon(app: QApplication | None = None) -> QIcon:

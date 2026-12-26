@@ -3,31 +3,18 @@
 
 from __future__ import annotations
 
-import os
-import sys
-
 from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QGuiApplication, QPainter, QPaintEvent, QPen
 from PySide6.QtWidgets import QApplication, QLabel, QVBoxLayout, QWidget
 
 from cooppeek.core.constants import APP_NAME, APP_NAME_EN, APP_VERSION
-from cooppeek.core.paths import exe_dir
+from cooppeek.core.paths import find_bundled_asset
 from cooppeek.ui import tokens as T
 
 
 def find_splash_image() -> str | None:
     """按 _MEIPASS -> exe_dir -> 仓库根顺序查找 assets/splash.png。"""
-    candidates: list[str] = []
-    meipass = getattr(sys, "_MEIPASS", None)
-    if isinstance(meipass, str) and meipass:
-        candidates.append(os.path.join(meipass, "assets", "splash.png"))
-    candidates.append(os.path.join(exe_dir(), "assets", "splash.png"))
-    pkg_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    candidates.append(os.path.join(pkg_root, "assets", "splash.png"))
-    for path in candidates:
-        if os.path.isfile(path):
-            return path
-    return None
+    return find_bundled_asset("splash.png")
 
 
 class _SplashBrandCard(QWidget):
