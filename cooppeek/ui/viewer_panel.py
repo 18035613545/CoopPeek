@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -85,6 +86,8 @@ class ViewerPanelWindow(QWidget):
     sig_hotkeys_reset = Signal()
     sig_open_about = Signal()
     sig_copy_diag = Signal()
+    sig_export_diag = Signal()
+    sig_open_logs_dir = Signal()
     sig_open_update = Signal()
     sig_retry_auth = Signal()
     sig_switch_account = Signal()
@@ -336,11 +339,20 @@ class ViewerPanelWindow(QWidget):
         self._switch_account_btn.clicked.connect(self.sig_switch_account.emit)
         tb_head_row.addWidget(self._switch_account_btn)
 
-        diag_btn = QPushButton("复制诊断", topbar)
-        diag_btn.setProperty("variant", "ghost")
-        diag_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        diag_btn.clicked.connect(self.sig_copy_diag.emit)
-        tb_head_row.addWidget(diag_btn)
+        self._diag_btn = QPushButton("诊断", topbar)
+        self._diag_btn.setProperty("variant", "ghost")
+        self._diag_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._diag_btn.setAccessibleName("诊断与日志操作")
+        self._diag_menu = QMenu(self._diag_btn)
+        self._act_copy_diag = self._diag_menu.addAction("复制诊断摘要")
+        self._act_copy_diag.triggered.connect(self.sig_copy_diag.emit)
+        self._act_export_diag = self._diag_menu.addAction("导出诊断包 (.zip)…")
+        self._act_export_diag.triggered.connect(self.sig_export_diag.emit)
+        self._diag_menu.addSeparator()
+        self._act_open_logs_dir = self._diag_menu.addAction("打开日志目录")
+        self._act_open_logs_dir.triggered.connect(self.sig_open_logs_dir.emit)
+        self._diag_btn.setMenu(self._diag_menu)
+        tb_head_row.addWidget(self._diag_btn)
 
         tb_badges_row = QHBoxLayout()
         tb_badges_row.setContentsMargins(0, 0, 0, 0)
@@ -1522,6 +1534,12 @@ class ViewerPanelWindow(QWidget):
                 ov_key,
             )
         )
+
+    def set_diag_export_busy(self, busy: bool) -> None:
+        """在诊断包导出期间禁用导出菜单项，防止重复触发。"""
+        in_flight = bool(busy)
+        self._act_export_diag.setEnabled(not in_flight)
+        self._act_export_diag.setText("正在导出诊断包…" if in_flight else "导出诊断包 (.zip)…")
 
     def set_status(self, msg: str, *, error: bool = False) -> None:
         self._status_bar_label.set_message(msg, error=error)

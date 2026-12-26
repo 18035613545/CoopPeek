@@ -257,14 +257,16 @@ def shot_cred_dialog(out_dir: str) -> bool:
 
 def shot_about_dialog(out_dir: str) -> bool:
     from cooppeek.core.constants import APP_VERSION
-    from cooppeek.core.update import RELEASES_URL
+    from cooppeek.core.update import FAQ_URL, RELEASES_URL
     from cooppeek.ui.dialogs import AboutDialog
     from cooppeek.ui.viewer_app import ensure_qt_app
 
     ensure_qt_app(["ui_shots"])
     d = AboutDialog(
         version=APP_VERSION,
-        links=[("GitHub 发布页", RELEASES_URL)],
+        links=[("GitHub 发布页", RELEASES_URL), ("常见问题 (FAQ)", FAQ_URL)],
+        auto_update_enabled=False,
+        on_check_update=lambda _cb: False,
     )
     d.adjustSize()
     return _save(d, os.path.join(out_dir, "about-dialog.png"))
