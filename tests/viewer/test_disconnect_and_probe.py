@@ -447,10 +447,13 @@ class TestDisconnectClassificationAndRecovery(unittest.TestCase):
             ),
             panel=MagicMock(),
             overlay=MagicMock(),
+            stage=MagicMock(),
             _resolve_source_name=ViewerApp._resolve_source_name,
         )
         dummy_app.panel.isVisible.return_value = False
         dummy_app.panel.isMinimized.return_value = False
+        dummy_app.stage.isVisible.return_value = True
+        dummy_app.stage.isMinimized.return_value = False
 
         placeholder = ViewerApp._placeholder_for_channel(dummy_app, ch)  # type: ignore[arg-type]
         self.assertIn("连接超时", placeholder)
@@ -460,6 +463,7 @@ class TestDisconnectClassificationAndRecovery(unittest.TestCase):
         status_arg = dummy_app.overlay.update_status.call_args.args[0]
         self.assertIn("连接超时", status_arg)
         self.assertTrue(dummy_app.overlay.update_status.call_args.kwargs["warn"])
+        dummy_app.stage.update_status.assert_called_once_with(status_arg, "—", warn=True)
 
         ch.wake_reconnect = MagicMock()  # type: ignore[method-assign]
         dummy_app._refresh_all_views = MagicMock()
