@@ -638,7 +638,7 @@ class TestViewerAppOverlayVisibility(unittest.TestCase):
 
             # 移除最后一个频道后悬浮窗自动隐藏，控制台回到空态引导页
             with patch(
-                "cooppeek.ui.viewer_app.QMessageBox.question",
+                "cooppeek.ui.viewer_app.confirm_plain_question",
                 return_value=QMessageBox.StandardButton.Yes,
             ):
                 vapp._on_remove_channel(0)

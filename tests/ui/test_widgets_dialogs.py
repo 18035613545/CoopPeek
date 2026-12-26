@@ -118,7 +118,7 @@ class TestDialogsAndPanels(unittest.TestCase):
         self.assertEqual(store.count(), 1)
         dlg._list.setCurrentRow(0)
         with patch(
-            "cooppeek.ui.dialogs.QMessageBox.question",
+            "cooppeek.ui.dialogs.confirm_plain_question",
             return_value=QMessageBox.StandardButton.Yes,
         ):
             dlg._on_delete()
@@ -604,7 +604,7 @@ class TestAccessibilityWidgetsAndDialogs(unittest.TestCase):
         with (
             ctx,  # type: ignore[attr-defined]
             patch(
-                "cooppeek.ui.dialogs.QMessageBox.question",
+                "cooppeek.ui.dialogs.confirm_plain_question",
                 return_value=QMessageBox.StandardButton.Yes,
             ),
         ):
@@ -796,9 +796,11 @@ class TestAccessibilityLabeling(unittest.TestCase):
         btn = IconButton(
             "+", "加入房间 / 添加频道", variant="rail-icon", fixed_size=(38, 38), parent=host
         )
+        from cooppeek.ui.widgets import plain_tooltip
+
         self.assertEqual(btn.text(), "+")
         self.assertEqual(btn.accessibleName(), "加入房间 / 添加频道")
-        self.assertEqual(btn.toolTip(), "加入房间 / 添加频道")
+        self.assertEqual(btn.toolTip(), plain_tooltip("加入房间 / 添加频道"))
         with self.assertRaises(ValueError):
             IconButton("+", "   ", parent=host)
 
@@ -1200,7 +1202,7 @@ class TestVideoCanvasSharingAndPainting(unittest.TestCase):
         self.addCleanup(dlg.close)
         dlg._list.setCurrentRow(0)
         with patch(
-            "cooppeek.ui.dialogs.QMessageBox.question",
+            "cooppeek.ui.dialogs.confirm_plain_question",
             return_value=QMessageBox.StandardButton.No,
         ) as mock_q:
             dlg._on_delete()
@@ -1277,7 +1279,7 @@ class TestVideoCanvasSharingAndPainting(unittest.TestCase):
 
         # 取消移除频道确认框：保留频道不动
         with patch(
-            "cooppeek.ui.viewer_app.QMessageBox.question",
+            "cooppeek.ui.viewer_app.confirm_plain_question",
             return_value=QMessageBox.StandardButton.No,
         ) as mock_q:
             vapp._on_remove_channel(0)
@@ -1288,7 +1290,7 @@ class TestVideoCanvasSharingAndPainting(unittest.TestCase):
         # 确认移除频道：正常摘除
         with (
             patch(
-                "cooppeek.ui.viewer_app.QMessageBox.question",
+                "cooppeek.ui.viewer_app.confirm_plain_question",
                 return_value=QMessageBox.StandardButton.Yes,
             ),
             patch.object(vapp.controller, "save_channels"),

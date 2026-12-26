@@ -21,6 +21,7 @@ from PySide6.QtGui import (
     QPaintEvent,
     QPen,
 )
+from PySide6.QtGui import Qt as QtGuiQt
 from PySide6.QtWidgets import (
     QAbstractButton,
     QCheckBox,
@@ -28,6 +29,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPushButton,
     QSizePolicy,
     QStyle,
@@ -164,6 +166,33 @@ def plain_label(
     return lbl
 
 
+def plain_tooltip(text: str) -> str:
+    """将纯文本转为 Qt 安全富文本片段，防止 tooltip 触发未转义 HTML 解析或外部资源加载。"""
+    if not text:
+        return ""
+    return QtGuiQt.convertFromPlainText(text)
+
+
+def confirm_plain_question(
+    parent: QWidget | None,
+    title: str,
+    text: str,
+    buttons: QMessageBox.StandardButton = (
+        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+    ),
+    default_button: QMessageBox.StandardButton = QMessageBox.StandardButton.No,
+) -> QMessageBox.StandardButton:
+    """弹出强制 `Qt.TextFormat.PlainText` 的确认对话框，防止不可信文案触发富文本解析。"""
+    box = QMessageBox(parent)
+    box.setIcon(QMessageBox.Icon.Question)
+    box.setWindowTitle(title)
+    box.setTextFormat(Qt.TextFormat.PlainText)
+    box.setText(text)
+    box.setStandardButtons(buttons)
+    box.setDefaultButton(default_button)
+    return QMessageBox.StandardButton(box.exec())
+
+
 def bind_accessible_label(
     label_text: str,
     widget: QWidget,
@@ -240,7 +269,7 @@ class IconButton(QPushButton):
         self.setAccessibleName(name)
         if description:
             self.setAccessibleDescription(description)
-        self.setToolTip(tooltip or name)
+        self.setToolTip(plain_tooltip(tooltip or name))
         if variant:
             self.setProperty("variant", variant)
         if fixed_size is not None:
@@ -789,7 +818,8 @@ class ChannelRailButton(QWidget):
         super().__init__(parent)
         self.setFixedSize(T.ICON_RAIL_W - 2, 46)
         self._tooltip = tooltip
-        self.setToolTip(tooltip)
+        safe_tip = plain_tooltip(tooltip)
+        self.setToolTip(safe_tip)
 
         self._label = label.strip() or "未命名频道"
         self._status = status
@@ -808,7 +838,7 @@ class ChannelRailButton(QWidget):
         self._btn.setFixedSize(38, 38)
         self._btn.move(10, 4)
         self._btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._btn.setToolTip(tooltip)
+        self._btn.setToolTip(safe_tip)
         self._btn.clicked.connect(self._on_btn_clicked)
 
         self._dot = StatusDot(status, size=8, parent=self)
@@ -876,8 +906,9 @@ class ChannelRailButton(QWidget):
 
         if tooltip and tooltip != self._tooltip:
             self._tooltip = tooltip
-            self.setToolTip(tooltip)
-            self._btn.setToolTip(tooltip)
+            safe_tip = plain_tooltip(tooltip)
+            self.setToolTip(safe_tip)
+            self._btn.setToolTip(safe_tip)
 
         if active_changed or status_changed or auth_changed:
             self._refresh_accessible_name()
@@ -1881,8 +1912,9 @@ class ClientMetricRow(QFrame):
         )
         self._dot.set_state(dot_state)
         self._badge.set_tone(resolved_tone)
-        self.setToolTip(tooltip)
-        self._badge.setToolTip(tooltip)
+        safe_tip = plain_tooltip(tooltip)
+        self.setToolTip(safe_tip)
+        self._badge.setToolTip(safe_tip)
         clean_id = member_id.strip() if isinstance(member_id, str) else ""
         self._member_id = clean_id
         has_target = bool(clean_id)
@@ -1892,7 +1924,7 @@ class ClientMetricRow(QFrame):
         target_label = name or addr or clean_id
         if target_label:
             self.kick_btn.setAccessibleName("踢出观看者 %s" % target_label)
-            self.kick_btn.setToolTip("断开 %s 的连接" % target_label)
+            self.kick_btn.setToolTip(plain_tooltip("断开 %s 的连接" % target_label))
 
 
 class VideoCanvas(QWidget):
