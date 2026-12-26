@@ -8,7 +8,7 @@ from collections.abc import Callable
 from typing import Literal
 
 import numpy as np
-from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import (
     QAccessible,
     QAccessibleEvent,
@@ -2439,3 +2439,212 @@ class HotkeyCaptureEdit(QLineEdit):
         self.hotkey_recorded.emit(canonical)
         self.recording_changed.emit(False)
         event.accept()
+
+
+class HotkeyInputRow(QWidget):
+    """共享全局热键输入行：可见伙伴标签 + 标准 QLineEdit + 未保存提示 + 应用/还原按钮 + 冲突徽章。
+
+    无障碍与交互约定：
+    - 保留标准 `QLineEdit` 文本输入，避免键盘陷阱（WCAG 2.2 SC 2.1.2）并兼容读屏、听写与粘贴；
+    - 仅在 `returnPressed` 或显式点击「应用」时触发提交，失焦/Tab 绝不覆盖输入或抢占焦点；
+    - 支持行内「还原」按钮及输入框内按 `Esc` 撤销未保存修改并清除行错误态；
+    - `accessibleDescription` 由三层动态合成：基础用法提示 + 实时系统热键冲突态 + 当前校验错误文本。
+    """
+
+    sig_apply_requested = Signal(str, str)
+    sig_reverted = Signal(str)
+
+    def __init__(
+        self,
+        action: str,
+        action_title: str,
+        initial_hotkey: str = "",
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setProperty("role", "transparent")
+        self.action = action
+        self.action_title = action_title
+        self._saved_value = (initial_hotkey or "").strip()
+        self._base_description = (
+            "全局热键：%s；输入组合键（如 Ctrl+Alt+X）后按回车或点应用保存，按 Esc 还原，留空并应用可清除"
+            % action_title
+        )
+        self._conflict_text = ""
+        self._error_text = ""
+        self._has_conflict = False
+        self._dirty = False
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(6)
+
+        self.edit = QLineEdit(self._saved_value, self)
+        self.edit.setMinimumWidth(120)
+        self.edit.setPlaceholderText("未绑定（例如 Ctrl+Alt+X）")
+        self.edit.setProperty("conflict", False)
+        self.edit.returnPressed.connect(self._on_submit)
+        self.edit.textChanged.connect(self._on_text_changed)
+        self.edit.installEventFilter(self)
+
+        self.label = bind_accessible_label(
+            action_title,
+            self.edit,
+            description=self._base_description,
+            parent=self,
+        )
+        self.label.setMinimumWidth(92)
+
+        self.unsaved_badge = PillBadge("未保存", tone="busy", show_tone_marker=True, parent=self)
+        self.unsaved_badge.setVisible(False)
+
+        self.apply_btn = QPushButton("应用", self)
+        self.apply_btn.setProperty("variant", "pill")
+        self.apply_btn.setAutoDefault(True)
+        self.apply_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.apply_btn.setAccessibleName("应用%s热键" % action_title)
+        self.apply_btn.setToolTip("应用「%s」热键修改" % action_title)
+        self.apply_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.apply_btn.setEnabled(False)
+        self.apply_btn.clicked.connect(self._on_submit)
+
+        self.revert_btn = QPushButton("还原", self)
+        self.revert_btn.setProperty("variant", "ghost")
+        self.revert_btn.setAutoDefault(True)
+        self.revert_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.revert_btn.setAccessibleName("还原%s热键" % action_title)
+        self.revert_btn.setToolTip("还原「%s」为已保存热键（Esc）" % action_title)
+        self.revert_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.revert_btn.setEnabled(False)
+        self.revert_btn.clicked.connect(self.revert)
+
+        self.conflict_badge = PillBadge("冲突", tone="error", show_tone_marker=True, parent=self)
+        self.conflict_badge.setVisible(False)
+
+        lay.addWidget(self.label)
+        lay.addWidget(self.edit, 1)
+        lay.addWidget(self.unsaved_badge)
+        lay.addWidget(self.apply_btn)
+        lay.addWidget(self.revert_btn)
+        lay.addWidget(self.conflict_badge)
+
+    def _repolish_edit(self) -> None:
+        style = self.edit.style()
+        if style is not None:
+            style.unpolish(self.edit)
+            style.polish(self.edit)
+        self.edit.update()
+
+    def _compose_accessible_description(self) -> str:
+        parts = [self._base_description]
+        if self._conflict_text:
+            parts.append(self._conflict_text)
+        if self._error_text:
+            parts.append(self._error_text)
+        return "；".join(parts)
+
+    def _sync_accessible_description(self, *, notify: bool = False) -> None:
+        desc = self._compose_accessible_description()
+        changed = desc != self.edit.accessibleDescription()
+        if changed:
+            self.edit.setAccessibleDescription(desc)
+        if notify and changed:
+            get_announcer().announce(self.edit, desc, urgency="polite")
+
+    def _sync_action_controls(self) -> None:
+        self.unsaved_badge.setVisible(self._dirty)
+        can_act = self._dirty or bool(self._error_text)
+        self.apply_btn.setEnabled(can_act)
+        self.revert_btn.setEnabled(can_act)
+
+    def _on_text_changed(self, _text: str) -> None:
+        self._dirty = self.edit.text().strip() != self._saved_value
+        self._sync_action_controls()
+
+    def _on_submit(self) -> None:
+        self.sig_apply_requested.emit(self.action, self.edit.text())
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if (
+            watched is self.edit
+            and event.type() == QEvent.Type.KeyPress
+            and isinstance(event, QKeyEvent)
+        ):
+            if (
+                event.key() == int(Qt.Key.Key_Escape)
+                and event.modifiers() == Qt.KeyboardModifier.NoModifier
+            ):
+                if self._dirty or self._error_text:
+                    self.revert()
+                    return True
+        return super().eventFilter(watched, event)
+
+    def saved_value(self) -> str:
+        return self._saved_value
+
+    def is_dirty(self) -> bool:
+        return self._dirty
+
+    def has_conflict(self) -> bool:
+        return self._has_conflict
+
+    def validation_error(self) -> str:
+        return self._error_text
+
+    def set_saved_value(self, value: str) -> None:
+        """同步外部已保存热键并清除未保存/错误态（不触发提交信号）。"""
+        self._saved_value = (value or "").strip()
+        self.edit.blockSignals(True)
+        self.edit.setText(self._saved_value)
+        self.edit.blockSignals(False)
+        self._dirty = False
+        self._error_text = ""
+        self._sync_action_controls()
+        self._sync_accessible_description(notify=False)
+
+    def update_saved_reference(self, value: str) -> None:
+        """仅更新底层已保存参照值，保留用户当前未保存草稿。"""
+        self._saved_value = (value or "").strip()
+        self._dirty = self.edit.text().strip() != self._saved_value
+        self._sync_action_controls()
+
+    def set_conflict(
+        self,
+        has_conflict: bool,
+        *,
+        hotkey_label: str = "",
+        notify: bool = True,
+    ) -> None:
+        """同步系统热键冲突徽章、输入框冲突态属性与三层无障碍描述。"""
+        val = bool(has_conflict)
+        label = (hotkey_label or self._saved_value).strip()
+        new_conflict_text = (
+            "系统热键冲突：当前快捷键 %s 已被其他软件占用，请修改后应用" % label
+            if val and label
+            else ("系统热键冲突：当前快捷键已被其他软件占用，请修改后应用" if val else "")
+        )
+        prop_changed = val != self._has_conflict
+        self._has_conflict = val
+        self._conflict_text = new_conflict_text
+        self.conflict_badge.setVisible(val)
+        if prop_changed:
+            self.edit.setProperty("conflict", val)
+            self._repolish_edit()
+        self._sync_accessible_description(notify=notify)
+
+    def set_validation_error(self, error_text: str) -> None:
+        """更新行内校验错误层描述（播报由共享 ValidationBanner 统一负责，避免重复朗读）。"""
+        self._error_text = (error_text or "").strip()
+        self._sync_action_controls()
+        self._sync_accessible_description(notify=False)
+
+    def revert(self) -> None:
+        """恢复为最近一次已保存绑定并清除行错误态，通知宿主清理关联校验横幅。"""
+        self.edit.blockSignals(True)
+        self.edit.setText(self._saved_value)
+        self.edit.blockSignals(False)
+        self._dirty = False
+        self._error_text = ""
+        self._sync_action_controls()
+        self._sync_accessible_description(notify=False)
+        self.sig_reverted.emit(self.action)
