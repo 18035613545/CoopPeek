@@ -50,5 +50,5 @@
 ## 安全与提交
 
 - 敏感与本地产物（`config.json*`、`accounts.json*`、`certs/`、`logs/`、`vendor/`、`dist/`、`frpc.exe`、`image-request*.json`、`*.e2e_bak`、`.mypy_cache/` 等）已被 `.gitignore` 与 `.pre-commit-config.yaml` 双重拦截，任何情况下不入库。
-- 首次克隆后务必执行 `pre-commit install`，提交时自动校验 `ruff`、私钥、合并冲突标记、大文件、`.bat` GBK（`cp936`）+ `chcp 936`、`.py` UTF-8 无 BOM + 编码头与敏感文件名；手工全量复核可运行 `pre-commit run --all-files`（与 CI 门禁口径一致）。
+- 首次克隆后务必执行 `pre-commit install`，提交时自动校验 `ruff-check`、`ruff-format --check`、`check-yaml`、`check-toml`、私钥、合并冲突标记、大文件、`.bat` GBK（`cp936`）+ `chcp 936`、`.py` UTF-8 无 BOM + 编码头与敏感文件名；手工全量复核可运行 `pre-commit run --all-files`（与 CI 门禁口径一致）。
 - 推送前运行 `ruff format --check host.py viewer.py gen_assets.py cooppeek scripts tests`（如需自动格式化请先执行 `ruff format host.py viewer.py gen_assets.py cooppeek scripts tests`）、`ruff check host.py viewer.py gen_assets.py cooppeek scripts tests`、`python -m mypy` 与 `run_tests.bat`；提交信息沿用 conventional commits。
