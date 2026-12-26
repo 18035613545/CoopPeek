@@ -14,7 +14,6 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
-    QLineEdit,
     QMenu,
     QPushButton,
     QScrollArea,
@@ -35,6 +34,7 @@ from cooppeek.ui.widgets import (
     AuthBanner,
     ChannelRailButton,
     EmptyStateCard,
+    HotkeyCaptureEdit,
     HotkeyConflictBanner,
     IconButton,
     MemberRow,
@@ -90,6 +90,7 @@ class ViewerPanelWindow(QWidget):
     sig_nudge_overlay_pos = Signal(int, int)
     sig_reset_overlay_pos = Signal()
     sig_hotkey_changed = Signal(str, str)
+    sig_hotkey_capture_changed = Signal(bool)
     sig_hotkeys_reset = Signal()
     sig_open_about = Signal()
     sig_copy_diag = Signal()
@@ -122,9 +123,10 @@ class ViewerPanelWindow(QWidget):
         self._force_close = False
         self._preset_buttons: dict[str, QPushButton] = {}
         self._corner_buttons: dict[str, QPushButton] = {}
-        self._hotkey_inputs: dict[str, QLineEdit] = {}
+        self._hotkey_inputs: dict[str, HotkeyCaptureEdit] = {}
         self._hotkey_conflict_badges: dict[str, PillBadge] = {}
         self._hotkey_values: dict[str, str] = dict(DEFAULT_HOTKEY_BINDINGS)
+        self._recording_hotkey_actions: set[str] = set()
         self._rail_buttons: list[ChannelRailButton] = []
         self._rail_keys: list[tuple[str, str]] = []
         self._source_rows: dict[str, SourceRow] = {}
@@ -612,7 +614,7 @@ class ViewerPanelWindow(QWidget):
         inter_card.body.addLayout(pos_row)
 
         self._hk_hint = plain_label(
-            "全局热键：Ctrl+Alt+←/→ 切频道 · ↑/↓ 切视角 · X 切换穿透 · P 显隐面板 · O 显隐悬浮窗 · F 独立舞台全屏",
+            "全局热键：Ctrl+Alt+←/→ 切频道 · ↑/↓ 切视角 · X 切换穿透 · P 显隐面板 · O 显隐悬浮窗 · F 独立舞台全屏 · S 启停共享",
             inter_card,
             role="hint",
             word_wrap=True,
@@ -626,21 +628,29 @@ class ViewerPanelWindow(QWidget):
         # 全局热键自定义卡片
         hk_card = SectionCard(
             "全局热键",
-            "输入修饰键与按键（如 Ctrl+Shift+F9）后回车生效，与其他软件冲突时会自动标红",
+            "点击快捷键框后直接按下组合键即可录制，按 Esc 取消、Backspace 清除；冲突时会自动标红",
             parent=content_inner,
         )
         for _hk_id, _mods, _vk, default_label, action in HOTKEY_SPECS:
             row_lay = QHBoxLayout()
             row_lay.setSpacing(8)
             action_title = HOTKEY_ACTION_LABELS.get(action, action)
-            edit = QLineEdit(default_label, hk_card)
-            edit.setPlaceholderText(default_label)
+            edit = HotkeyCaptureEdit(default_label, hk_card)
             edit.setMinimumWidth(140)
-            edit.editingFinished.connect(lambda act=action: self._on_hotkey_edit_finished(act))
+            edit.hotkey_recorded.connect(
+                lambda key_str, act=action: self._on_hotkey_recorded(act, key_str)
+            )
+            edit.recording_changed.connect(
+                lambda active, act=action: self._on_hotkey_recording_changed(act, active)
+            )
+            edit.invalid_input.connect(
+                lambda msg: self.set_status("热键录制提示：%s" % msg, error=True)
+            )
             lbl = bind_accessible_label(
                 action_title,
                 edit,
-                description="全局热键：%s，输入如 Ctrl+Alt+X 后按回车应用" % action_title,
+                description="全局热键：%s，点击或按回车/空格后按下组合键录制，按 Esc 取消，Backspace 清除"
+                % action_title,
                 parent=hk_card,
             )
             lbl.setMinimumWidth(96)
@@ -935,11 +945,23 @@ class ViewerPanelWindow(QWidget):
         self._volume_val.setText("%d%%" % value)
         self.sig_audio_volume_changed.emit(value / 100.0)
 
-    def _on_hotkey_edit_finished(self, action: str) -> None:
-        edit = self._hotkey_inputs.get(action)
-        if edit is None:
-            return
-        text = edit.text().strip()
+    def _on_hotkey_recording_changed(self, action: str, recording: bool) -> None:
+        was_any = bool(self._recording_hotkey_actions)
+        if recording:
+            for other_act in list(self._recording_hotkey_actions):
+                if other_act != action:
+                    other_edit = self._hotkey_inputs.get(other_act)
+                    if other_edit is not None and other_edit.is_recording():
+                        other_edit.cancel_recording()
+            self._recording_hotkey_actions.add(action)
+        else:
+            self._recording_hotkey_actions.discard(action)
+        is_any = bool(self._recording_hotkey_actions)
+        if is_any != was_any:
+            self.sig_hotkey_capture_changed.emit(is_any)
+
+    def _on_hotkey_recorded(self, action: str, key_str: str) -> None:
+        text = (key_str or "").strip()
         if text == self._hotkey_values.get(action, ""):
             return
         self.sig_hotkey_changed.emit(action, text)
@@ -1675,33 +1697,41 @@ class ViewerPanelWindow(QWidget):
         self._chk_top.blockSignals(False)
 
     def set_hotkey_bindings(self, bindings: dict[str, str]) -> None:
-        """更新全局热键输入框与交互卡片中的快捷键文案。"""
+        """更新全局热键录制框与交互卡片中的快捷键文案。"""
         merged = dict(DEFAULT_HOTKEY_BINDINGS)
         for act, val in bindings.items():
-            if act in merged and isinstance(val, str) and val.strip():
+            if act in merged and isinstance(val, str):
                 merged[act] = val.strip()
         self._hotkey_values = merged
         for act, edit in self._hotkey_inputs.items():
-            val = merged.get(act, DEFAULT_HOTKEY_BINDINGS.get(act, ""))
+            val = merged.get(act, "")
             edit.blockSignals(True)
-            edit.setText(val)
+            edit.set_hotkey(val)
             edit.blockSignals(False)
-        ct_key = merged.get("toggle_click_through", "Ctrl+Alt+X")
-        ov_key = merged.get("toggle_overlay", "Ctrl+Alt+O")
-        panel_key = merged.get("toggle_panel", "Ctrl+Alt+P")
+
+        def _fmt(act: str) -> str:
+            return merged.get(act) or "未绑定"
+
+        ct_key = _fmt("toggle_click_through")
+        ov_key = _fmt("toggle_overlay")
+        panel_key = _fmt("toggle_panel")
+        stage_key = _fmt("toggle_stage_fullscreen")
+        share_key = _fmt("toggle_share")
         self._chk_ct.setText("悬浮窗鼠标穿透（%s）" % ct_key)
         self._chk_overlay_vis.setText("显示悬浮窗（%s）" % ov_key)
         self._toggle_panel_btn.setToolTip("隐藏控制面板（对应悬浮窗「面板」按钮 / %s）" % panel_key)
         self._hk_hint.setText(
-            "全局热键：%s / %s 切频道 · %s / %s 切视角 · %s 切换穿透 · %s 显隐面板 · %s 显隐悬浮窗"
+            "全局热键：%s / %s 切频道 · %s / %s 切视角 · %s 切换穿透 · %s 显隐面板 · %s 显隐悬浮窗 · %s 独立舞台全屏 · %s 启停共享"
             % (
-                merged.get("prev_channel", "Ctrl+Alt+←"),
-                merged.get("next_channel", "Ctrl+Alt+→"),
-                merged.get("prev_source", "Ctrl+Alt+↑"),
-                merged.get("next_source", "Ctrl+Alt+↓"),
+                _fmt("prev_channel"),
+                _fmt("next_channel"),
+                _fmt("prev_source"),
+                _fmt("next_source"),
                 ct_key,
                 panel_key,
                 ov_key,
+                stage_key,
+                share_key,
             )
         )
 
@@ -1715,12 +1745,16 @@ class ViewerPanelWindow(QWidget):
         self._status_bar_label.set_message(msg, error=error)
 
     def set_hotkey_conflicts(self, failed: list[str]) -> None:
-        """设置或清除全局热键冲突常驻内联提示（不受状态栏后续消息影响）。"""
+        """设置或清除全局热键冲突常驻内联提示与输入框冲突高亮（不受状态栏后续消息影响）。"""
         self.hotkey_banner.set_conflicts(failed)
         failed_set = {item.strip() for item in failed if item and item.strip()}
         for act, badge in self._hotkey_conflict_badges.items():
-            cur_label = self._hotkey_values.get(act, DEFAULT_HOTKEY_BINDINGS.get(act, ""))
-            badge.setVisible(cur_label in failed_set)
+            cur_label = self._hotkey_values.get(act, "")
+            has_conflict = bool(cur_label) and cur_label in failed_set
+            badge.setVisible(has_conflict)
+            edit = self._hotkey_inputs.get(act)
+            if edit is not None:
+                edit.set_conflict(has_conflict)
 
     def set_update_available(self, version: str) -> None:
         if version:

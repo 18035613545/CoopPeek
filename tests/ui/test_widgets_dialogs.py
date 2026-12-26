@@ -886,7 +886,7 @@ class TestAccessibilityLabeling(unittest.TestCase):
         )
         panel.set_channels([snap], 0)
         n_forms, n_icons = self._assert_container_accessible(panel)
-        self.assertEqual(n_forms, 11)
+        self.assertEqual(n_forms, 12)
         self.assertEqual(n_icons, 3)
         self.assertEqual(panel._width_slider.accessibleName(), "显示宽度")
         self.assertEqual(panel._alpha_slider.accessibleName(), "不透明度")
@@ -896,6 +896,7 @@ class TestAccessibilityLabeling(unittest.TestCase):
             panel._hotkey_inputs["toggle_stage_fullscreen"].accessibleName(),
             "独立舞台全屏",
         )
+        self.assertEqual(panel._hotkey_inputs["toggle_share"].accessibleName(), "启停屏幕共享")
 
         icon_names = {
             btn.text().strip(): btn.accessibleName()
