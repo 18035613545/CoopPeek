@@ -592,7 +592,7 @@ QFrame[role="invite-banner"] {{
     border-radius: {T.RADIUS_MD}px;
 }}
 
-QFrame[role="auth-banner"] {{
+QFrame[role="auth-banner"], QFrame[role="kick-banner"] {{
     background-color: {T.TONE_ERROR_BG};
     border: 1px solid {T.STATUS_ERROR};
     border-radius: {T.RADIUS_MD}px;
