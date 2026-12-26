@@ -277,6 +277,7 @@ class TestAsyncUiIo(unittest.TestCase):
         vapp = self._make_viewer_app([{"name": "主房", "addr": "127.0.0.1:5701"}])
         active = vapp.controller.active_channel
         assert active is not None
+        active.status = "receiving"
 
         entered = threading.Event()
         gate = threading.Event()

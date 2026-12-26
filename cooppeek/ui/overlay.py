@@ -9,10 +9,21 @@ import time
 from collections.abc import Callable
 
 from PySide6.QtCore import QPoint, QRect, Qt
-from PySide6.QtGui import QEnterEvent, QGuiApplication, QMouseEvent, QMoveEvent, QShowEvent
+from PySide6.QtGui import (
+    QEnterEvent,
+    QFontMetrics,
+    QGuiApplication,
+    QMouseEvent,
+    QMoveEvent,
+    QPainter,
+    QPaintEvent,
+    QShowEvent,
+)
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
+    QLabel,
+    QMenu,
     QPushButton,
     QSizePolicy,
     QVBoxLayout,
@@ -22,7 +33,7 @@ from PySide6.QtWidgets import (
 from cooppeek.core.logging import get_logger
 from cooppeek.media.capture import FrameBGR
 from cooppeek.ui import tokens as T
-from cooppeek.ui.widgets import PillBadge, VideoCanvas, plain_label
+from cooppeek.ui.widgets import PillBadge, VideoCanvas
 from cooppeek.viewer.controller import WIDTH_MAX, WIDTH_MIN, fit_display_width
 
 #: 贴边余量（px）
@@ -97,6 +108,31 @@ def _apply_win32_overlay_exstyle(hwnd: int, click_through: bool) -> None:
         get_logger().debug("同步 Win32 悬浮窗扩展样式失败", exc_info=True)
 
 
+class _ElidedPlainLabel(QLabel):
+    """纯文本单行标签：保持 text() 完整，同时在绘制时按可用宽度右侧省略。"""
+
+    def __init__(self, text: str = "", parent: QWidget | None = None, *, role: str = "") -> None:
+        super().__init__(text, parent)
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        if role:
+            self.setProperty("role", role)
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        painter = QPainter(self)
+        rect = self.contentsRect()
+        if rect.width() > 0 and rect.height() > 0:
+            fm = QFontMetrics(self.font())
+            elided = fm.elidedText(self.text(), Qt.TextElideMode.ElideRight, rect.width())
+            painter.setPen(self.palette().color(self.foregroundRole()))
+            painter.setFont(self.font())
+            painter.drawText(
+                rect,
+                int(self.alignment() | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextSingleLine),
+                elided,
+            )
+        painter.end()
+
+
 class OverlayWindow(QWidget):
     """无边框置顶实时画面悬浮窗：使用复用 QImage 的 VideoCanvas 避免每帧 QPixmap 拷贝。"""
 
@@ -148,6 +184,8 @@ class OverlayWindow(QWidget):
         self._resize_start_width = 480
         self._resize_start_right = 0
         self._resize_start_height = 0
+        self._resize_start_pos: QPoint | None = None
+        self._hovered = False
 
         self._draw_fails = 0
         self._draw_fail_warn_at = 0.0
@@ -189,7 +227,7 @@ class OverlayWindow(QWidget):
         hud_lay.setContentsMargins(8, 4, 8, 4)
         hud_lay.setSpacing(6)
 
-        self.status_label = plain_label("—", self.hud_bar, role="mono")
+        self.status_label: QLabel = _ElidedPlainLabel("—", self.hud_bar, role="mono")
         self.status_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.status_label.setStyleSheet(
             f"color: {T.FG_PRIMARY}; border: none; background: transparent;"
@@ -247,6 +285,41 @@ class OverlayWindow(QWidget):
         self._quick_box.setVisible(False)
         hud_lay.addWidget(self._quick_box)
 
+        # 窄悬浮窗（<240px）悬停时的紧凑溢出菜单按钮（保持 HUD 37px 单行高度并给状态文本留出空间）
+        self._overflow_menu = QMenu(self)
+        self._overflow_menu.setObjectName("overlay-overflow-menu")
+        self._overflow_menu.setStyleSheet(
+            f"QMenu#overlay-overflow-menu {{ background-color: {T.BG_RAISED}; color: {T.FG_PRIMARY}; "
+            f"border: 1px solid {T.BORDER_SUBTLE}; border-radius: {T.RADIUS_SM}px; "
+            f"padding: 4px 0px; }}"
+            f"QMenu#overlay-overflow-menu::item {{ background-color: transparent; color: {T.FG_PRIMARY}; "
+            f"padding: 6px 12px; min-height: {T.MIN_TARGET_SIZE}px; }}"
+            f"QMenu#overlay-overflow-menu::item:selected {{ background-color: {T.ACCENT_MUTED}; "
+            f"color: {T.ACCENT_TEXT}; }}"
+        )
+        for text, cb in (
+            ("切源", on_next_source),
+            ("面板", on_toggle_panel),
+            ("穿透", on_toggle_click_through),
+            ("隐藏", on_toggle_visible),
+        ):
+            if cb is None:
+                continue
+            act = self._overflow_menu.addAction(text)
+            act.triggered.connect(cb)
+        self._overflow_menu.aboutToHide.connect(self._on_overflow_menu_hidden)
+
+        self._overflow_btn = QPushButton("更多", self.hud_bar)
+        self._overflow_btn.setObjectName("overlay-overflow-btn")
+        self._overflow_btn.setProperty("variant", "overlay-quick")
+        self._overflow_btn.setMinimumSize(T.MIN_TARGET_SIZE, T.MIN_TARGET_SIZE)
+        self._overflow_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._overflow_btn.setAccessibleName("更多快捷操作")
+        self._overflow_btn.setToolTip("更多快捷操作")
+        self._overflow_btn.setVisible(False)
+        self._overflow_btn.clicked.connect(self._open_overflow_menu)
+        hud_lay.addWidget(self._overflow_btn)
+
         root.addWidget(self.hud_bar)
         self.status_label.ensurePolished()
         self.hud_bar.ensurePolished()
@@ -297,12 +370,16 @@ class OverlayWindow(QWidget):
         self._click_through = flag
         self.lock_badge.setVisible(flag)
         if flag:
+            self._hovered = False
             self._quick_box.setVisible(False)
+            self._overflow_btn.setVisible(False)
+            self._overflow_menu.hide()
             self._drag_origin = None
             self._drag_win_pos = None
             self._drag_moved = False
             self._resize_edge = ""
             self._resize_origin = None
+            self._resize_start_pos = None
             self.unsetCursor()
             self._sync_hud_compact_visibility()
         was_visible = self.isVisible()
@@ -452,6 +529,44 @@ class OverlayWindow(QWidget):
         screen = QGuiApplication.screenAt(self.pos()) or QGuiApplication.primaryScreen()
         return screen.availableGeometry() if screen is not None else None
 
+    def active_screen_width(self) -> int | None:
+        """返回悬浮窗当前所在显示器的可用宽度；无可用屏时返回 None。"""
+        geo = self._screen_geometry()
+        return geo.width() if geo is not None and geo.width() > 0 else None
+
+    def _clamp_to_active_screen(
+        self,
+        *,
+        width: int | None = None,
+        height: int | None = None,
+        geo: QRect | None = None,
+        emit_if_moved: bool = False,
+    ) -> bool:
+        """将悬浮窗坐标钳制到当前所在显示器的 availableGeometry() 内，返回是否发生位移。"""
+        target_geo = geo if geo is not None else self._cached_screen_geometry()
+        if target_geo is None:
+            return False
+        w = max(1, int(self.width() if width is None else width))
+        h = max(1, int(self.height() if height is None else height))
+        cur = self.pos()
+        min_x = target_geo.left()
+        max_x = max(min_x, target_geo.right() - w + 1)
+        min_y = target_geo.top()
+        max_y = max(min_y, target_geo.bottom() - h + 1)
+        nx = max(min_x, min(cur.x(), max_x))
+        ny = max(min_y, min(cur.y(), max_y))
+        if nx == cur.x() and ny == cur.y():
+            return False
+        self._internal_positioning = True
+        try:
+            self.move(nx, ny)
+        finally:
+            self._internal_positioning = False
+        self._cached_screen_pos = self.pos()
+        if emit_if_moved:
+            self._emit_position_changed(nx, ny)
+        return True
+
     def _cached_screen_geometry(self) -> QRect | None:
         cur_pos = self.pos()
         if not self._screen_geo_valid or self._cached_screen_pos != cur_pos:
@@ -537,7 +652,8 @@ class OverlayWindow(QWidget):
 
             self.has_frame = True
             self._last_text = None
-            if (want_w, want_h) != (self.width(), self.height()):
+            resized = (want_w, want_h) != (self.width(), self.height())
+            if resized:
                 self.setMinimumWidth(want_w)
                 self.resize(want_w, want_h)
 
@@ -546,6 +662,8 @@ class OverlayWindow(QWidget):
                 if size_key != self._last_pos_size:
                     self.position_top_right()
                     self._last_pos_size = size_key
+            elif resized:
+                self._clamp_to_active_screen(width=want_w, height=want_h, emit_if_moved=True)
             return True
         except Exception as exc:
             self._note_draw_failure(exc)
@@ -589,11 +707,60 @@ class OverlayWindow(QWidget):
 
     # ------------------------- 悬停与拖拽 -------------------------
 
+    def _open_overflow_menu(self) -> None:
+        if self._click_through or not self._overflow_menu.actions():
+            return
+        hint = self._overflow_menu.sizeHint()
+        btn_top_right = self._overflow_btn.mapToGlobal(QPoint(self._overflow_btn.width(), 0))
+        popup_x = btn_top_right.x() - hint.width()
+        popup_y = btn_top_right.y() - hint.height() - 4
+        geo = self._cached_screen_geometry()
+        if geo is not None:
+            popup_x = max(geo.left(), min(popup_x, geo.right() - hint.width() + 1))
+            if popup_y < geo.top():
+                popup_y = (
+                    self._overflow_btn.mapToGlobal(QPoint(0, self._overflow_btn.height())).y() + 4
+                )
+            popup_y = max(geo.top(), min(popup_y, geo.bottom() - hint.height() + 1))
+        self._overflow_menu.popup(QPoint(popup_x, popup_y))
+
+    def _on_overflow_menu_hidden(self) -> None:
+        if not self.underMouse():
+            self._hovered = False
+            self._quick_box.setVisible(False)
+            self._overflow_btn.setVisible(False)
+            self._sync_hud_compact_visibility()
+
     def _sync_hud_compact_visibility(self) -> None:
-        """窄悬浮窗悬停展示快捷按钮时隐藏编码徽章与次级舞台按钮，避免按钮挤压重叠。"""
-        narrow_hover = (not self._quick_box.isHidden()) and self.width() < 240
-        self.codec_badge.setVisible(not narrow_hover)
-        hide_stage_btns = (not self._quick_box.isHidden()) and self.width() < 280
+        """窄悬浮窗悬停时折叠快捷按钮为「更多」溢出菜单并隐藏编码徽章，避免挤压状态文本。"""
+        hovering = (not self._click_through) and (
+            self._hovered
+            or not self._quick_box.isHidden()
+            or not self._overflow_btn.isHidden()
+            or self._overflow_menu.isVisible()
+        )
+        if not hovering:
+            self._quick_box.setVisible(False)
+            self._overflow_btn.setVisible(False)
+            self.codec_badge.setVisible(True)
+            return
+
+        narrow = self.width() < 240
+        has_overflow = bool(self._overflow_menu.actions())
+        if narrow:
+            self._quick_box.setVisible(False)
+            self._overflow_btn.setVisible(has_overflow)
+            self.codec_badge.setVisible(not has_overflow)
+            for btn in self._stage_quick_buttons:
+                btn.setVisible(False)
+            return
+
+        self._overflow_btn.setVisible(False)
+        if self._overflow_menu.isVisible():
+            self._overflow_menu.hide()
+        self._quick_box.setVisible(True)
+        self.codec_badge.setVisible(True)
+        hide_stage_btns = self.width() < 280
         for btn in self._stage_quick_buttons:
             btn.setVisible(not hide_stage_btns)
 
@@ -611,7 +778,9 @@ class OverlayWindow(QWidget):
         if not self._click_through and event.button() == Qt.MouseButton.LeftButton:
             child = self.childAt(event.position().toPoint())
             if child is None or (
-                child is not self._quick_box and not self._quick_box.isAncestorOf(child)
+                child is not self._quick_box
+                and not self._quick_box.isAncestorOf(child)
+                and child is not self._overflow_btn
             ):
                 self._handle_double_click_expand()
                 event.accept()
@@ -634,7 +803,7 @@ class OverlayWindow(QWidget):
 
     def enterEvent(self, event: QEnterEvent) -> None:
         if not self._click_through:
-            self._quick_box.setVisible(True)
+            self._hovered = True
             self._sync_hud_compact_visibility()
         super().enterEvent(event)
 
@@ -667,11 +836,27 @@ class OverlayWindow(QWidget):
         self.resize(clamped_w, target_h)
         if edge == "left":
             new_x = self._resize_start_right - self.width()
-            self.move(int(new_x), self.y())
+            self._internal_positioning = True
+            try:
+                self.move(int(new_x), self.y())
+            finally:
+                self._internal_positioning = False
+            self._user_moved = True
+        if self._clamp_to_active_screen(
+            width=clamped_w,
+            height=target_h,
+            geo=geo,
+            emit_if_moved=False,
+        ):
             self._user_moved = True
 
     def leaveEvent(self, event: object) -> None:
+        if self._overflow_menu.isVisible():
+            super().leaveEvent(event)  # type: ignore[arg-type]
+            return
+        self._hovered = False
         self._quick_box.setVisible(False)
+        self._overflow_btn.setVisible(False)
         self._sync_hud_compact_visibility()
         if not self._resize_edge:
             self.unsetCursor()
@@ -686,6 +871,7 @@ class OverlayWindow(QWidget):
                 self._resize_start_width = self._display_width
                 self._resize_start_right = self.x() + self.width()
                 self._resize_start_height = max(self.height(), self.hud_bar.height() + 90)
+                self._resize_start_pos = self.pos()
                 self._drag_origin = None
                 self._drag_win_pos = None
                 self._drag_moved = False
@@ -725,9 +911,11 @@ class OverlayWindow(QWidget):
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
         was_resizing = bool(self._resize_edge)
         resize_edge = self._resize_edge
+        resize_start_pos = self._resize_start_pos
         was_dragged = self._drag_moved
         self._resize_edge = ""
         self._resize_origin = None
+        self._resize_start_pos = None
         self._drag_origin = None
         self._drag_win_pos = None
         self._drag_moved = False
@@ -735,7 +923,9 @@ class OverlayWindow(QWidget):
             self.unsetCursor()
         if was_resizing:
             self._emit_width_resized(self._display_width)
-            if resize_edge == "left":
+            if resize_edge == "left" or (
+                resize_start_pos is not None and self.pos() != resize_start_pos
+            ):
                 self._emit_position_changed(self.x(), self.y())
         elif was_dragged:
             self._emit_position_changed(self.x(), self.y())

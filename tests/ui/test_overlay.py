@@ -10,7 +10,7 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, Qt
-from PySide6.QtGui import QGuiApplication, QMouseEvent
+from PySide6.QtGui import QEnterEvent, QGuiApplication, QMouseEvent
 from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton, QSystemTrayIcon
 
 from cooppeek.core.config import load_config
@@ -108,15 +108,17 @@ class TestOverlayWindow(unittest.TestCase):
         assert qb_lay is not None
         self.assertGreaterEqual(qb_lay.spacing(), 6)
 
-        # 窄悬浮窗（160px 最小宽度）悬停展示快捷按钮时不得裁剪或水平重叠
-        ov.set_display_width(160)
-        ov.show_frame(np.zeros((90, 160, 3), dtype=np.uint8))
+        # 240px 及以上悬停展示内联快捷按钮时不得裁剪或水平重叠
+        ov.set_display_width(240)
+        ov.show_frame(np.zeros((135, 240, 3), dtype=np.uint8))
         ov.update_status("很长的状态栏文本 · 60fps · 16ms P95:24", "H.264")
         ov._quick_box.setVisible(True)
         ov._sync_hud_compact_visibility()
         ov.show()
         QApplication.processEvents()
 
+        self.assertFalse(ov._quick_box.isHidden())
+        self.assertTrue(ov._overflow_btn.isHidden())
         btns = ov._quick_box.findChildren(QPushButton)
         self.assertEqual(len(btns), 3)
         prev_right = -1
@@ -126,10 +128,25 @@ class TestOverlayWindow(unittest.TestCase):
             self.assertGreaterEqual(btn.width(), T.MIN_TARGET_SIZE)
             self.assertGreaterEqual(btn.height(), T.MIN_TARGET_SIZE)
             geo = btn.geometry()
-            self.assertGreater(geo.left(), prev_right, "窄悬浮窗下快捷按钮水平重叠: %r" % (geo,))
+            self.assertGreater(geo.left(), prev_right, "快捷按钮水平重叠: %r" % (geo,))
             self.assertLessEqual(geo.bottom() + 1, ov._quick_box.height())
             prev_right = geo.right()
         self.assertLessEqual(ov._quick_box.geometry().right() + 1, ov.hud_bar.width())
+
+        # 窄悬浮窗（160px 最小宽度）悬停时折叠为单个「更多」按钮且保留状态文本可读宽度
+        ov.set_display_width(160)
+        ov.show_frame(np.zeros((90, 160, 3), dtype=np.uint8))
+        ov._sync_hud_compact_visibility()
+        QApplication.processEvents()
+
+        self.assertEqual(ov.hud_bar.height(), 37)
+        self.assertTrue(ov._quick_box.isHidden())
+        self.assertTrue(ov.codec_badge.isHidden())
+        self.assertFalse(ov._overflow_btn.isHidden())
+        self.assertGreaterEqual(ov._overflow_btn.width(), T.MIN_TARGET_SIZE)
+        self.assertGreaterEqual(ov._overflow_btn.height(), T.MIN_TARGET_SIZE)
+        self.assertLessEqual(ov._overflow_btn.geometry().right() + 1, ov.hud_bar.width())
+        self.assertGreater(ov.status_label.width(), 0)
 
     def test_screen_at_cached_in_steady_state_and_invalidated_on_move_and_width_change(
         self,
@@ -297,6 +314,225 @@ class TestOverlayWindow(unittest.TestCase):
             ov.mouseReleaseEvent(release)
             self.assertEqual(ov.display_width(), WIDTH_MIN)
             self.assertEqual(width_events[-1], WIDTH_MIN)
+
+    def test_pre_frame_bottom_corner_snap_and_restore_clamp_after_show_frame(self) -> None:
+        pos_events: list[tuple[int, int]] = []
+        ov = OverlayWindow(
+            "底角贴靠测试",
+            on_position_changed=lambda x, y: pos_events.append((x, y)),
+        )
+        ov.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        self.addCleanup(ov.close)
+        # 1920x1040 可用区（模拟底部 40px 任务栏）
+        fake_geo = QRect(0, 0, 1920, 1040)
+        fake_screen = _FakeScreen(fake_geo)
+        frame_16_9 = np.zeros((720, 1280, 3), dtype=np.uint8)
+
+        with (
+            patch.object(ov, "_screen_geometry", return_value=fake_geo),
+            patch("cooppeek.ui.overlay.QGuiApplication.screens", return_value=[fake_screen]),
+            patch("cooppeek.ui.overlay.QGuiApplication.primaryScreen", return_value=fake_screen),
+        ):
+            ov.set_display_width(480)
+            ov.resize(480, ov.hud_bar.height() + 90)
+            ov.show()
+            QApplication.processEvents()
+
+            for corner in ("bottom_left", "bottom_right"):
+                ov.resize(480, ov.hud_bar.height() + 90)
+                snapped = ov.position_corner(corner)
+                self.assertIsNotNone(snapped)
+                assert snapped is not None
+                pos_events.clear()
+
+                self.assertTrue(ov.show_frame(frame_16_9))
+                self.assertGreaterEqual(ov.x(), fake_geo.left())
+                self.assertGreaterEqual(ov.y(), fake_geo.top())
+                self.assertLessEqual(ov.x() + ov.width() - 1, fake_geo.right())
+                self.assertLessEqual(ov.y() + ov.height() - 1, fake_geo.bottom())
+                self.assertLess(ov.y(), snapped.y())
+                self.assertEqual(pos_events[-1], (ov.x(), ov.y()))
+
+            # 恢复保存的贴底坐标后收到首帧，同样应上移保持完整可见并更新保存坐标
+            ov.resize(480, ov.hud_bar.height() + 90)
+            restored = ov.restore_position(1420, 900)
+            self.assertIsNotNone(restored)
+            pos_events.clear()
+            self.assertTrue(ov.show_frame(frame_16_9))
+            self.assertLessEqual(ov.x() + ov.width() - 1, fake_geo.right())
+            self.assertLessEqual(ov.y() + ov.height() - 1, fake_geo.bottom())
+            self.assertEqual(pos_events[-1], (ov.x(), ov.y()))
+
+    def test_edge_drag_resize_clamps_vertical_and_horizontal_bounds(self) -> None:
+        pos_events: list[tuple[int, int]] = []
+        ov = OverlayWindow(
+            "边缘缩放钳制测试",
+            on_position_changed=lambda x, y: pos_events.append((x, y)),
+        )
+        ov.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        self.addCleanup(ov.close)
+        fake_geo = QRect(0, 0, 1280, 720)
+        frame_16_9 = np.zeros((720, 1280, 3), dtype=np.uint8)
+
+        with patch.object(ov, "_screen_geometry", return_value=fake_geo):
+            ov.set_display_width(320)
+            ov.show()
+            QApplication.processEvents()
+            self.assertTrue(ov.show_frame(frame_16_9))
+            ov.position_corner("bottom_right")
+            pos_events.clear()
+
+            # 拖拽右边缘放大：窗口向右与向下均不得越过 hosting monitor 边界，松手同步保存坐标
+            press_r = QMouseEvent(
+                QEvent.Type.MouseButtonPress,
+                QPointF(ov.width() - 2, 40),
+                QPointF(ov.x() + ov.width() - 2, ov.y() + 40),
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            ov.mousePressEvent(press_r)
+            move_r = QMouseEvent(
+                QEvent.Type.MouseMove,
+                QPointF(ov.width() + 400, 40),
+                QPointF(ov.x() + ov.width() + 400, ov.y() + 40),
+                Qt.MouseButton.NoButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            ov.mouseMoveEvent(move_r)
+            release_r = QMouseEvent(
+                QEvent.Type.MouseButtonRelease,
+                QPointF(ov.width(), 40),
+                QPointF(ov.x() + ov.width() + 400, ov.y() + 40),
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            ov.mouseReleaseEvent(release_r)
+
+            self.assertGreaterEqual(ov.x(), fake_geo.left())
+            self.assertGreaterEqual(ov.y(), fake_geo.top())
+            self.assertLessEqual(ov.x() + ov.width() - 1, fake_geo.right())
+            self.assertLessEqual(ov.y() + ov.height() - 1, fake_geo.bottom())
+            self.assertEqual(pos_events[-1], (ov.x(), ov.y()))
+
+            # 贴靠左下角后拖拽左边缘放大：左边界与底边界均应钳制在屏幕内
+            ov.set_display_width(320)
+            self.assertTrue(ov.show_frame(frame_16_9))
+            ov.position_corner("bottom_left")
+            pos_events.clear()
+
+            press_l = QMouseEvent(
+                QEvent.Type.MouseButtonPress,
+                QPointF(2, 40),
+                QPointF(ov.x() + 2, ov.y() + 40),
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            ov.mousePressEvent(press_l)
+            move_l = QMouseEvent(
+                QEvent.Type.MouseMove,
+                QPointF(-300, 40),
+                QPointF(ov.x() - 300, ov.y() + 40),
+                Qt.MouseButton.NoButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            ov.mouseMoveEvent(move_l)
+            release_l = QMouseEvent(
+                QEvent.Type.MouseButtonRelease,
+                QPointF(0, 40),
+                QPointF(ov.x() - 300, ov.y() + 40),
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            ov.mouseReleaseEvent(release_l)
+
+            self.assertGreaterEqual(ov.x(), fake_geo.left())
+            self.assertGreaterEqual(ov.y(), fake_geo.top())
+            self.assertLessEqual(ov.x() + ov.width() - 1, fake_geo.right())
+            self.assertLessEqual(ov.y() + ov.height() - 1, fake_geo.bottom())
+            self.assertEqual(pos_events[-1], (ov.x(), ov.y()))
+
+    def test_narrow_hover_overflow_menu_actions_and_click_through_guard(self) -> None:
+        triggered: list[str] = []
+        ov = OverlayWindow(
+            "窄悬停测试",
+            on_next_source=lambda: triggered.append("切源"),
+            on_toggle_panel=lambda: triggered.append("面板"),
+            on_toggle_click_through=lambda: triggered.append("穿透"),
+            on_toggle_visible=lambda: triggered.append("隐藏"),
+        )
+        ov.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        ov.setStyleSheet(build_qss())
+        self.addCleanup(ov.close)
+
+        ov.update_status("Alex · 60fps · 12ms P95:18", "HEVC")
+        ov.set_display_width(200)
+        ov.show_frame(np.zeros((112, 200, 3), dtype=np.uint8))
+        ov.show()
+        QApplication.processEvents()
+
+        # 非悬停态：编码徽章可见，快捷区与「更多」均隐藏
+        self.assertFalse(ov.codec_badge.isHidden())
+        self.assertTrue(ov._quick_box.isHidden())
+        self.assertTrue(ov._overflow_btn.isHidden())
+
+        # 悬停在 160..239px：隐藏 codec_badge 与 _quick_box，显示「更多」且 status_label 保持可读宽度
+        for w in (160, 200, 239):
+            ov.set_display_width(w)
+            ov.show_frame(np.zeros((int(round(w * 9 / 16)), w, 3), dtype=np.uint8))
+            ov.enterEvent(QEnterEvent(QPointF(20, 20), QPointF(20, 20), QPointF(20, 20)))
+            QApplication.processEvents()
+            self.assertEqual(ov.hud_bar.height(), 37)
+            self.assertTrue(ov.codec_badge.isHidden())
+            self.assertTrue(ov._quick_box.isHidden())
+            self.assertFalse(ov._overflow_btn.isHidden())
+            self.assertEqual(ov._overflow_btn.text(), "更多")
+            self.assertGreaterEqual(ov._overflow_btn.width(), T.MIN_TARGET_SIZE)
+            self.assertGreaterEqual(ov._overflow_btn.height(), T.MIN_TARGET_SIZE)
+            self.assertFalse(ov.status_label.isHidden())
+            self.assertGreater(ov.status_label.width(), 40)
+
+        # 菜单包含全部四项操作，每项高度 >= MIN_TARGET_SIZE 且可触发回调
+        actions = ov._overflow_menu.actions()
+        self.assertEqual([a.text() for a in actions], ["切源", "面板", "穿透", "隐藏"])
+        ov._open_overflow_menu()
+        QApplication.processEvents()
+        for act in actions:
+            self.assertGreaterEqual(
+                ov._overflow_menu.actionGeometry(act).height(), T.MIN_TARGET_SIZE
+            )
+            act.trigger()
+        self.assertEqual(triggered, ["切源", "面板", "穿透", "隐藏"])
+        ov._overflow_menu.hide()
+
+        # 宽度 >= 240px 悬停时保持四个内联快捷按钮并隐藏「更多」
+        ov.set_display_width(240)
+        ov.show_frame(np.zeros((135, 240, 3), dtype=np.uint8))
+        ov.enterEvent(QEnterEvent(QPointF(20, 20), QPointF(20, 20), QPointF(20, 20)))
+        QApplication.processEvents()
+        self.assertTrue(ov._overflow_btn.isHidden())
+        self.assertFalse(ov._quick_box.isHidden())
+        self.assertFalse(ov.codec_badge.isHidden())
+        self.assertEqual(
+            [b.text() for b in ov._quick_box.findChildren(QPushButton)],
+            ["切源", "面板", "穿透", "隐藏"],
+        )
+
+        # 鼠标穿透开启时不得展示悬停按钮或溢出菜单
+        ov.set_display_width(200)
+        ov.show_frame(np.zeros((112, 200, 3), dtype=np.uint8))
+        ov.set_click_through(True)
+        ov.enterEvent(QEnterEvent(QPointF(20, 20), QPointF(20, 20), QPointF(20, 20)))
+        ov._open_overflow_menu()
+        QApplication.processEvents()
+        self.assertTrue(ov._quick_box.isHidden())
+        self.assertTrue(ov._overflow_btn.isHidden())
+        self.assertFalse(ov._overflow_menu.isVisible())
 
 
 class _FakeScreen:
@@ -584,6 +820,48 @@ class TestViewerAppOverlayVisibility(unittest.TestCase):
         vapp._on_hotkeys_reset()
         self.assertEqual(vapp.panel._hotkey_inputs["toggle_overlay"].text(), "Ctrl+Alt+O")
         self.assertEqual(vapp.controller.hotkey_bindings, {})
+
+    def test_multi_monitor_width_controls_clamp_to_active_screen(self) -> None:
+        vapp = self._make_viewer_app(addr_override="127.0.0.1:5799")
+        primary_narrow = _FakeScreen(QRect(0, 0, 640, 480))
+        secondary_wide = QRect(640, 0, 1920, 1080)
+        secondary_narrow = QRect(1920, 0, 500, 900)
+
+        # 悬浮窗位于更宽的副屏（1920px）而主屏仅 640px：滑块、预设、边缘拖拽同步均应按副屏宽度钳制
+        with (
+            patch(
+                "cooppeek.ui.viewer_app.QGuiApplication.primaryScreen",
+                return_value=primary_narrow,
+            ),
+            patch.object(vapp.overlay, "_screen_geometry", return_value=secondary_wide),
+        ):
+            vapp._on_width_changed(800)
+            self.assertEqual(vapp.overlay.display_width(), 800)
+
+            vapp._on_preset_clicked("wide")
+            self.assertEqual(vapp.overlay.display_width(), 720)
+
+            vapp.overlay.set_display_width(880)
+            vapp._on_overlay_width_resized(880)
+            self.assertEqual(vapp.overlay.display_width(), 880)
+
+        # 悬浮窗位于更窄的副屏（500px，可用上限 500 - 24 = 476）而主屏为 1920px
+        primary_wide = _FakeScreen(QRect(0, 0, 1920, 1080))
+        with (
+            patch(
+                "cooppeek.ui.viewer_app.QGuiApplication.primaryScreen",
+                return_value=primary_wide,
+            ),
+            patch.object(vapp.overlay, "_screen_geometry", return_value=secondary_narrow),
+        ):
+            vapp._on_width_changed(800)
+            self.assertEqual(vapp.overlay.display_width(), 476)
+
+            vapp._on_preset_clicked("wide")
+            self.assertEqual(vapp.overlay.display_width(), 476)
+
+            vapp._on_overlay_width_resized(600)
+            self.assertEqual(vapp.overlay.display_width(), 476)
 
 
 if __name__ == "__main__":
