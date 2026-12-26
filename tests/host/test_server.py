@@ -318,6 +318,68 @@ class TestListenTarget(unittest.TestCase):
             self.assertIn(s_srv, rt.clients)
         self.assertGreaterEqual(s_srv.fileno(), 0)
 
+    def test_ip_helpers_handle_ipv4_mapped_zone_ids_and_loopback_names(self) -> None:
+        self.assertTrue(is_loopback_host("[::ffff:127.0.0.1]"))
+        self.assertFalse(is_loopback_host("::ffff:0.0.0.0"))
+        self.assertTrue(is_loopback_addr("[::ffff:0.0.0.0]:5700"))
+        self.assertFalse(is_private_lan_addr("[::ffff:0.0.0.0]:5700"))
+        self.assertTrue(is_private_lan_addr("[::ffff:192.168.1.20]:5700"))
+        self.assertFalse(is_loopback_addr("[::ffff:192.168.1.20]:5700"))
+        self.assertFalse(is_private_lan_addr("[::ffff:8.8.8.8]:5700"))
+
+        self.assertTrue(is_loopback_host("[::1%lo0]"))
+        self.assertTrue(is_loopback_addr("[::1%lo0]:5700"))
+        self.assertFalse(is_private_lan_addr("[::1%lo0]:5700"))
+        self.assertTrue(is_private_lan_addr("[fe80::1%eth0]:5700"))
+        self.assertFalse(is_loopback_addr("[fe80::1%eth0]:5700"))
+
+        for host in ("", "   ", "localhost", "app.localhost"):
+            with self.subTest(loopback_host=host):
+                self.assertTrue(is_loopback_host(host))
+        self.assertTrue(is_loopback_addr("app.localhost:5700"))
+
+        with patch(
+            "cooppeek.host.server._parse_host_ip",
+            wraps=__import__("cooppeek.host.server", fromlist=["_parse_host_ip"])._parse_host_ip,
+        ) as spy_parse:
+            self.assertTrue(is_loopback_addr("0.0.0.0:5700"))
+        self.assertEqual(spy_parse.call_count, 1)
+
+    def test_rebind_listener_config_writes_both_branches_and_save_failure(self) -> None:
+        p1 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        p1.bind(("127.0.0.1", 0))
+        port1 = p1.getsockname()[1]
+        p2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        p2.bind(("127.0.0.1", 0))
+        port2 = p2.getsockname()[1]
+        p1.close()
+        p2.close()
+
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["host"]["listen_host"] = "127.0.0.1"
+        cfg["host"]["port"] = port1
+        rt = HostRuntime(cfg, accounts=None)
+        self.addCleanup(rt.shutdown)
+        self.assertIsNotNone(bind_listener(rt))
+
+        # 目标未变分支：写回配置并调用 save_config(..., "host")
+        with patch("cooppeek.host.server.save_config", return_value=True) as mock_save:
+            ok, msg = rebind_listener(rt, "127.0.0.1", port1, connection_mode="local")
+        self.assertTrue(ok, msg)
+        mock_save.assert_called_once_with(rt.cfg, "host")
+        self.assertEqual(rt.cfg["host"]["listen_host"], "127.0.0.1")
+        self.assertEqual(rt.cfg["host"]["port"], port1)
+        self.assertEqual(rt.cfg["host"]["connection_mode"], "local")
+
+        # 重绑分支落盘失败：仍切换监听并返回未落盘提示
+        with patch("cooppeek.host.server.save_config", return_value=False) as mock_save:
+            ok, msg = rebind_listener(rt, "127.0.0.1", port2, connection_mode="lan")
+        self.assertTrue(ok, msg)
+        self.assertIn("配置未落盘", msg)
+        mock_save.assert_called_once_with(rt.cfg, "host")
+        self.assertEqual(rt.cfg["host"]["port"], port2)
+        self.assertEqual(rt.cfg["host"]["connection_mode"], "lan")
+
 
 class TestServerAuthAndRouting(unittest.TestCase):
     def _start_single_handler(
@@ -1757,6 +1819,42 @@ class TestAcceptLoopQuotas(unittest.TestCase):
         self.assertEqual(rt.conn_count(), 0)
         self.assertEqual(rt._pending_count, 0)
         self.assertEqual(accepted_socks[0].fileno(), -1)
+
+    def test_handle_client_quota_rejection_logs_rolls_back_and_closes_socket(self) -> None:
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["host"]["net"]["max_clients"] = 1
+        rt = HostRuntime(cfg, accounts=None)
+        self.addCleanup(rt.shutdown)
+
+        # 1) 总连接配额已满且 _pending_acquired=True：记录告警、回退 pending 并静默关闭套接字
+        self.assertTrue(rt.acquire_conn())
+        addr1 = ("198.51.100.1", 51001)
+        self.assertTrue(rt.acquire_pending(addr1))
+        s_srv1, s_cli1 = socket.socketpair()
+        self.addCleanup(s_srv1.close)
+        self.addCleanup(s_cli1.close)
+        with self.assertLogs("cooppeek", level="WARNING") as cm1:
+            handle_client(s_srv1, addr1, rt, _conn_acquired=False, _pending_acquired=True)
+        self.assertTrue(any("连接数已达上限" in line for line in cm1.output))
+        self.assertEqual(rt._pending_count, 0)
+        self.assertEqual(rt.conn_count(), 1)
+        self.assertEqual(s_srv1.fileno(), -1)
+        rt.release_conn()
+
+        # 2) 未认证连接配额已满：记录告警、回退总连接配额并静默关闭套接字
+        rt.max_pending_auth = 1
+        holder_addr = ("198.51.100.2", 51002)
+        self.assertTrue(rt.acquire_pending(holder_addr))
+        s_srv2, s_cli2 = socket.socketpair()
+        self.addCleanup(s_srv2.close)
+        self.addCleanup(s_cli2.close)
+        with self.assertLogs("cooppeek", level="WARNING") as cm2:
+            handle_client(s_srv2, ("198.51.100.3", 51003), rt)
+        self.assertTrue(any("未认证连接数已达上限" in line for line in cm2.output))
+        self.assertEqual(rt.conn_count(), 0)
+        self.assertEqual(rt._pending_count, 1)
+        self.assertEqual(s_srv2.fileno(), -1)
+        rt.release_pending(holder_addr)
 
     def test_rapid_brute_force_across_six_tcp_connections_is_throttled(self) -> None:
         tmp = tempfile.TemporaryDirectory()

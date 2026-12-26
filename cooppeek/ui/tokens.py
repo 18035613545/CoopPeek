@@ -77,12 +77,23 @@ SP_L = 16
 SP_XL = 24
 
 # ------------------------------- 字号阶梯 -------------------------------
+# 96 DPI 基准下 1pt = 4/3 px（pt = px * 0.75）；保留旧 FS_* 常量以兼容既有测试。
 FS_DISPLAY = 18
 FS_TITLE = 15
 FS_HEADING = 13
 FS_BODY = 12
 FS_SMALL = 11
 FS_TINY = 10
+
+FS_DISPLAY_PT = 13.5
+FS_TITLE_PT = 11.25
+FS_HEADING_PT = 9.75
+FS_BODY_PT = 9.0
+FS_SMALL_PT = 8.25
+FS_TINY_PT = 7.5
+
+TEXT_SCALE_MIN = 1.0
+TEXT_SCALE_MAX = 2.0
 
 FONT_FAMILIES: tuple[str, ...] = (
     "Microsoft YaHei UI",
@@ -106,6 +117,9 @@ VIEWER_PANEL_MIN_W = 640
 VIEWER_PANEL_MIN_H = 420
 VIEWER_COMPACT_BREAKPOINT = 780
 HOST_SIDEBAR_W = 184
+HOST_CONSOLE_MIN_W = 640
+HOST_CONSOLE_MIN_H = 480
+HOST_COMPACT_BREAKPOINT = 780
 MIN_TARGET_SIZE = 24  # WCAG 2.2 SC 2.5.8 最小指针目标尺寸（逻辑像素）
 STATUS_DOT = 7
 

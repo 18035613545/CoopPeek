@@ -97,7 +97,7 @@ class TestHostRuntime(unittest.TestCase):
             self.assertEqual(info2.watch_source, "local")
             self.assertTrue(info2.need_key)
 
-    def test_get_sharer_index_lifecycle_and_fallback(self) -> None:
+    def test_get_sharer_index_lifecycle(self) -> None:
         rt = self._make_runtime()
         s1, c1 = socket.socketpair()
         s2, c2 = socket.socketpair()
@@ -130,9 +130,17 @@ class TestHostRuntime(unittest.TestCase):
             self.assertEqual(rt.get_sharer(sid2), (None, None))
             self.assertNotIn(sid2, rt._sharers_by_id)
 
-        # 兼容测试直接赋值 info.share_id（未走 register_sharer）的回退扫描
-        info1.share_id = "peer:99"
-        self.assertEqual(rt.get_sharer("peer:99"), (s1, info1))
+        # 未知 share_id 返回 (None, None)
+        self.assertEqual(rt.get_sharer("peer:999"), (None, None))
+
+        # 索引项与客户端记录不一致时自动驱逐陈旧索引并返回 (None, None)
+        with rt.clients_lock:
+            rt._sharers_by_id["peer:stale-mismatch"] = (s1, info1)
+            rt._sharers_by_id["peer:stale-missing"] = (s2, info2)
+        self.assertEqual(rt.get_sharer("peer:stale-mismatch"), (None, None))
+        self.assertNotIn("peer:stale-mismatch", rt._sharers_by_id)
+        self.assertEqual(rt.get_sharer("peer:stale-missing"), (None, None))
+        self.assertNotIn("peer:stale-missing", rt._sharers_by_id)
 
     def test_broadcast_room_state_coalesces_concurrent_calls(self) -> None:
         rt = self._make_runtime()

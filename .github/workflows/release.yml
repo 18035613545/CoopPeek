@@ -33,7 +33,7 @@ jobs:
         with:
           python-version: "3.10"
           cache: pip
-          cache-dependency-path: requirements.txt
+          cache-dependency-path: requirements.lock
       - name: Verify tag matches APP_VERSION
         # 保留版本真源契约（constants.py / version_info.txt / installer.iss）：
         # 每次运行都读取并导出 APP_VERSION，供下游精确绑定安装包文件名；
@@ -60,7 +60,7 @@ jobs:
           }
           "app_version=$appVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
       - name: Install deps
-        run: pip install -r requirements.txt
+        run: pip install --require-hashes --no-deps -r requirements.lock
       - name: Unit tests (run_tests.bat，口径单一来源)
         # 在打包前运行完整单元测试（含 tests/dist/test_packaging.py 对 constants.py /
         # version_info.txt / installer.iss 的版本一致性校验），避免未测代码进入发布产物。
@@ -133,14 +133,15 @@ jobs:
             throw "安装包体积 $($exe.Length) 字节低于完整产物下限 94371840 字节（90 MiB），疑似 _internal 缺 DLL 或依赖漏装: $installerPath"
           }
           "安装包: $($exe.Name) $($exe.Length) 字节 ($([math]::Round($exe.Length/1MB,1)) MB)" | Write-Output
-      - name: Smoke test (装到临时目录 → 跑一次 cooppeek-host.exe --console → 写出 config.json)
+      - name: Smoke test (装到临时目录 → 校验 cooppeek-host.exe 与 cooppeek-viewer.exe)
         # 设计文档 §4.2：把"能编出来"变成"能用"。
         # 这一步验的是**上一道门验不到的东西**：产物能不能被真正装起来、
-        # 启动起来、并在隔离的数据目录里写出 config.json。
+        # 启动起来、在隔离的数据目录里写出 config.json，以及主控端能否加载
+        # PySide6/OpenCV/PyAV 并完成非阻塞启动自检。
         #
-        # 为什么必须隔离 LOCALAPPDATA：共享端启动会写 %LOCALAPPDATA%\CoopPeek
+        # 为什么必须隔离 LOCALAPPDATA：共享端/观看端启动会写 %LOCALAPPDATA%\CoopPeek
         # （配置/账户/日志）。不隔离的话它会写到 runner 的真实数据目录——
-        # 那既是污染，也让"写出了 config.json"这条断言失去意义（可能是上一轮留下的）。
+        # 那既是污染，也让"写出了 config.json / app_*.log"的断言失去意义。
         # 为什么用 /NOICONS 与不建快捷方式：CI runner 上建桌面快捷方式没意义。
         shell: pwsh
         env:
@@ -185,6 +186,33 @@ jobs:
             $null = Get-Content $cfg -Raw | ConvertFrom-Json
           } finally {
             if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
+          }
+
+          # 校验安装后的观看端可执行文件并运行非阻塞启动自检（独立隔离 LOCALAPPDATA）
+          $viewerExe = Join-Path $installDir "cooppeek-viewer\cooppeek-viewer.exe"
+          if (-not (Test-Path -LiteralPath $viewerExe -PathType Leaf)) {
+            throw "安装后找不到 $viewerExe"
+          }
+          $viewerDataDir = Join-Path $env:RUNNER_TEMP "tv-viewer-data"
+          New-Item -ItemType Directory -Force -Path $viewerDataDir | Out-Null
+          $env:LOCALAPPDATA = $viewerDataDir
+          $viewerProc = Start-Process -FilePath $viewerExe -ArgumentList "--smoke-test" -PassThru
+          try {
+            if (-not $viewerProc.WaitForExit(60000)) {
+              throw "cooppeek-viewer.exe --smoke-test 60 秒内未退出"
+            }
+            $viewerProc.WaitForExit()
+            if ($viewerProc.ExitCode -ne 0) {
+              throw "cooppeek-viewer.exe --smoke-test 启动自检失败，退出码 $($viewerProc.ExitCode)"
+            }
+            $viewerLogsDir = Join-Path $viewerDataDir "CoopPeek\logs"
+            $viewerLogs = Get-ChildItem -Path $viewerLogsDir -Filter "app_*.log" -File -ErrorAction SilentlyContinue
+            if (-not $viewerLogs) {
+              throw "cooppeek-viewer.exe --smoke-test 未在 $viewerLogsDir 生成 app_*.log"
+            }
+            "cooppeek-viewer.exe --smoke-test 通过，日志: $($viewerLogs[0].FullName)"
+          } finally {
+            if (-not $viewerProc.HasExited) { Stop-Process -Id $viewerProc.Id -Force -ErrorAction SilentlyContinue }
           }
       - name: Generate SHA256SUMS.txt
         # 输出标准 sha256sum 格式（小写十六进制 + 两个空格 + 仅文件名，UTF-8 无 BOM + LF），
