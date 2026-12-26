@@ -43,6 +43,7 @@ from cooppeek.ui.widgets import (
     ToggleSwitch,
     ValidationBanner,
     bind_accessible_label,
+    confirm_plain_question,
     get_announcer,
     plain_label,
 )
@@ -724,7 +725,7 @@ class AccountsDialog(QDialog):
             self._msg.show_error("账号列表未选中账号，请先选择要删除的账号", target=self._list)
             return
         user = str(item.data(Qt.ItemDataRole.UserRole) or "")
-        reply = QMessageBox.question(
+        reply = confirm_plain_question(
             self,
             "确认删除账号",
             "确定要永久删除已授权账号「%s」吗？删除后将立即断开该账号的在线连接，且无法继续登录。"

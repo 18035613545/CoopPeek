@@ -15,15 +15,20 @@ import pathlib
 import tempfile
 import unittest
 from typing import Any
+from unittest.mock import patch
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QApplication, QLabel, QWidget
+from PySide6.QtGui import Qt as QtGuiQt
+from PySide6.QtGui import QTextDocument
+from PySide6.QtWidgets import QApplication, QLabel, QMessageBox, QWidget
 
 from cooppeek.core.constants import DEFAULT_CONFIG
 from cooppeek.host.runtime import HostRuntime
+from cooppeek.media.windows import WindowInfo
 from cooppeek.protocol.auth import AccountStore
-from cooppeek.protocol.invite import make_invite
+from cooppeek.protocol.invite import make_invite, parse_invite
 from cooppeek.protocol.messages import Act, RoomMember
+from cooppeek.ui.bootstrap import notify_gui_crash
 from cooppeek.ui.dialogs import (
     AboutDialog,
     AccountsDialog,
@@ -33,17 +38,23 @@ from cooppeek.ui.dialogs import (
 )
 from cooppeek.ui.host_console import HostConsoleWindow
 from cooppeek.ui.overlay import OverlayWindow
+from cooppeek.ui.share_picker import SharePickerDialog
 from cooppeek.ui.splash import SplashWindow
+from cooppeek.ui.viewer_app import ViewerApp
 from cooppeek.ui.viewer_panel import ViewerPanelWindow
 from cooppeek.ui.widgets import (
+    ChannelRailButton,
     ClientMetricRow,
+    IconButton,
     MemberRow,
     PillBadge,
     ShareInviteBanner,
     SourceRow,
     StatusBarMessage,
     ValidationBanner,
+    confirm_plain_question,
     plain_label,
+    plain_tooltip,
 )
 from cooppeek.viewer.channel import (
     _MAX_AUTH_MSG_LEN,
@@ -152,6 +163,29 @@ class TestPlainTextAstGuard(unittest.TestCase):
                         )
 
         self.assertGreaterEqual(subclasses_checked, 1, "应至少检测到 PillBadge 子类")
+        self.assertEqual(violations, [], "\n".join(violations))
+
+    def test_no_raw_qmessagebox_static_helpers_in_ui_package(self) -> None:
+        """禁止直接调用 QMessageBox.question/critical/information/warning/about（默认 AutoText）。"""
+        ui_dir = pathlib.Path(__file__).resolve().parents[2] / "cooppeek" / "ui"
+        forbidden = {"question", "critical", "information", "warning", "about"}
+        violations: list[str] = []
+
+        for py_file in sorted(ui_dir.glob("*.py")):
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and node.func.attr in forbidden
+                    and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id == "QMessageBox"
+                ):
+                    violations.append(
+                        f"{py_file.name}:{node.lineno} 禁止直接调用 QMessageBox.{node.func.attr}(...)，"
+                        "请改用 confirm_plain_question 或显式 setTextFormat(Qt.TextFormat.PlainText)"
+                    )
+
         self.assertEqual(violations, [], "\n".join(violations))
 
 
@@ -379,6 +413,233 @@ class TestChannelUiTextClamping(unittest.TestCase):
         self.assertEqual(received[0], MARKER)
         self.assertEqual(len(received[1]), _MAX_INVITE_FROM_LEN)
         self.assertTrue(received[1].endswith("…"))
+
+
+def _html_tags_interpreted(text: str, raw_marker: str) -> bool:
+    """检查文本是否会触发 Qt 富文本解析并吞掉原始 HTML 标记。"""
+    if not QtGuiQt.mightBeRichText(text):
+        return False
+    doc = QTextDocument()
+    doc.setHtml(text)
+    return raw_marker not in doc.toPlainText()
+
+
+def _tooltip_plain_text(tip: str) -> str:
+    """将 Qt tooltip 文本还原为实际展示的纯文本，用于校验字面量保留且无双重转义。"""
+    if not QtGuiQt.mightBeRichText(tip):
+        return tip
+    doc = QTextDocument()
+    doc.setHtml(tip)
+    return doc.toPlainText()
+
+
+class TestPlainTextTooltipsAndDialogs(unittest.TestCase):
+    """回归验证所有动态 tooltip 与 QMessageBox 均以纯文本语义渲染，不解释 HTML 标记。"""
+
+    def test_plain_tooltip_and_confirm_plain_question_helpers(self) -> None:
+        self.assertEqual(plain_tooltip(""), "")
+        tip = plain_tooltip("<b>INERT</b>\nline2")
+        self.assertFalse(_html_tags_interpreted(tip, "<b>INERT</b>"))
+        rendered = _tooltip_plain_text(tip)
+        self.assertEqual(rendered, "<b>INERT</b>\nline2")
+        self.assertNotIn("&lt;", rendered)
+
+        captured: list[QMessageBox] = []
+
+        def _fake_exec(box: QMessageBox) -> int:
+            captured.append(box)
+            return int(QMessageBox.StandardButton.No)
+
+        with patch.object(QMessageBox, "exec", new=_fake_exec):
+            reply = confirm_plain_question(None, "确认操作", "<b>INERT</b>\n" + UNC_MARKER)
+
+        self.assertEqual(reply, QMessageBox.StandardButton.No)
+        self.assertEqual(len(captured), 1)
+        box = captured[0]
+        self.assertEqual(box.icon(), QMessageBox.Icon.Question)
+        self.assertEqual(box.textFormat(), Qt.TextFormat.PlainText)
+        self.assertEqual(box.text(), "<b>INERT</b>\n" + UNC_MARKER)
+        self.assertEqual(box.standardButton(box.defaultButton()), QMessageBox.StandardButton.No)
+
+    def test_all_five_sinks_and_audited_helpers_render_inert_html_literally(self) -> None:
+        room_marker = "<b>INERT_ROOM</b>"
+        user_marker = "<b>INERT_USER</b>"
+        win_marker = "<b>INERT_WINDOW</b>"
+
+        # 1. parse_invite 不剥离合法可打印尖括号，且 ViewerPanelWindow / ChannelRailButton 按纯文本展示
+        invite_code = make_invite("127.0.0.1:5700", room_name=room_marker)
+        parsed = parse_invite(invite_code)
+        self.assertEqual(parsed.room_name, room_marker)
+
+        panel = ViewerPanelWindow()
+        self.addCleanup(panel.close)
+        snap = ChannelSnapshot(
+            name=parsed.room_name,
+            addr=parsed.addr,
+            status="receiving",
+            auth_msg="",
+            fps=30.0,
+            latency_ms=12.0,
+            latency_p50=10.0,
+            latency_p95=15.0,
+            video_mode=True,
+            codec_name="H.264",
+            watch_source="local",
+            sharing=False,
+            backlog_ms=0.0,
+            drop_pct=0.0,
+            room_name=parsed.room_name,
+            username=user_marker,
+        )
+        panel.set_channels([snap], 0)
+        rail_btn = panel._rail_buttons[0]
+        for tip in (rail_btn.toolTip(), rail_btn._btn.toolTip()):
+            self.assertFalse(_html_tags_interpreted(tip, room_marker))
+            self.assertIn(room_marker, _tooltip_plain_text(tip))
+            self.assertNotIn("&lt;", _tooltip_plain_text(tip))
+
+        # 更新路径（set_state）同样不能触发富文本解析或双重转义
+        rail_btn.set_state("connecting", True, tooltip="%s\n%s" % (room_marker, UNC_MARKER))
+        for tip in (rail_btn.toolTip(), rail_btn._btn.toolTip()):
+            self.assertFalse(_html_tags_interpreted(tip, room_marker))
+            self.assertFalse(_html_tags_interpreted(tip, UNC_MARKER))
+            self.assertIn(room_marker, _tooltip_plain_text(tip))
+            self.assertIn(UNC_MARKER, _tooltip_plain_text(tip))
+
+        # 独立构造 ChannelRailButton 同样安全
+        standalone_btn = ChannelRailButton(room_marker, tooltip=room_marker)
+        self.addCleanup(standalone_btn.close)
+        self.assertFalse(_html_tags_interpreted(standalone_btn.toolTip(), room_marker))
+        self.assertFalse(_html_tags_interpreted(standalone_btn._btn.toolTip(), room_marker))
+
+        # 2. 切换账号按钮 tooltip 按纯文本展示用户名
+        switch_tip = panel._switch_account_btn.toolTip()
+        self.assertFalse(_html_tags_interpreted(switch_tip, user_marker))
+        self.assertIn(user_marker, _tooltip_plain_text(switch_tip))
+
+        # 共享源提示 tooltip 按纯文本展示窗口标题
+        panel.set_share_state(True, source_label=win_marker, quality_label="1080p 30fps")
+        share_tip = panel._share_hint.toolTip()
+        self.assertFalse(_html_tags_interpreted(share_tip, win_marker))
+        self.assertIn(win_marker, _tooltip_plain_text(share_tip))
+
+        # 3. ViewerApp._on_remove_channel 确认框强制 PlainText 且默认选中 No
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["viewer"]["channels"] = [{"name": room_marker, "addr": "127.0.0.1:5700"}]
+        vapp = ViewerApp(cfg, auto_start_channels=False, enable_hotkeys=False)
+        self.addCleanup(vapp.shutdown)
+        self.addCleanup(vapp.panel.close)
+        self.addCleanup(vapp.overlay.close)
+
+        remove_boxes: list[QMessageBox] = []
+
+        def _capture_remove_box(box: QMessageBox) -> int:
+            remove_boxes.append(box)
+            return int(QMessageBox.StandardButton.No)
+
+        with patch.object(QMessageBox, "exec", new=_capture_remove_box):
+            vapp._on_remove_channel(0)
+        self.assertEqual(len(remove_boxes), 1)
+        self.assertEqual(remove_boxes[0].textFormat(), Qt.TextFormat.PlainText)
+        self.assertIn(room_marker, remove_boxes[0].text())
+        self.assertEqual(
+            remove_boxes[0].standardButton(remove_boxes[0].defaultButton()),
+            QMessageBox.StandardButton.No,
+        )
+
+        # 4. AccountsDialog._on_delete 确认框强制 PlainText 且保留合法尖括号用户名
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = AccountStore(os.path.join(tmp.name, "accounts.json"))
+        ok, reg_msg = store.register(user_marker, "secret123")
+        self.assertTrue(ok, reg_msg)
+        accounts_dlg = AccountsDialog(store)
+        self.addCleanup(accounts_dlg.close)
+        accounts_dlg._list.setCurrentRow(0)
+
+        delete_boxes: list[QMessageBox] = []
+
+        def _capture_delete_box(box: QMessageBox) -> int:
+            delete_boxes.append(box)
+            return int(QMessageBox.StandardButton.No)
+
+        with patch.object(QMessageBox, "exec", new=_capture_delete_box):
+            accounts_dlg._on_delete()
+        self.assertEqual(len(delete_boxes), 1)
+        self.assertEqual(delete_boxes[0].textFormat(), Qt.TextFormat.PlainText)
+        self.assertIn(user_marker, delete_boxes[0].text())
+        self.assertEqual(
+            delete_boxes[0].standardButton(delete_boxes[0].defaultButton()),
+            QMessageBox.StandardButton.No,
+        )
+
+        # 5. SharePickerDialog._populate_windows / _populate_monitors 按纯文本展示窗口标题
+        fake_win = WindowInfo(
+            hwnd=12345,
+            pid=100,
+            title=win_marker,
+            process_name=UNC_MARKER,
+            rect={"left": 0, "top": 0, "width": 1280, "height": 720},
+        )
+        picker = SharePickerDialog(
+            windows_provider=lambda: [fake_win],
+            monitors_provider=lambda: [{"left": 0, "top": 0, "width": 1920, "height": 1080}],
+            window_thumb_provider=lambda _w: None,
+            monitor_thumb_provider=lambda _r: None,
+        )
+        self.addCleanup(picker.close)
+        win_item = picker._win_list.item(0)
+        assert win_item is not None
+        win_tip = win_item.toolTip()
+        self.assertFalse(_html_tags_interpreted(win_tip, win_marker))
+        self.assertFalse(_html_tags_interpreted(win_tip, UNC_MARKER))
+        self.assertIn(win_marker, _tooltip_plain_text(win_tip))
+        self.assertIn(UNC_MARKER, _tooltip_plain_text(win_tip))
+
+        # 6. 审计覆盖：IconButton / ClientMetricRow / HostConsoleWindow._net_pill / notify_gui_crash
+        icon_btn = IconButton("+", user_marker, tooltip=room_marker)
+        self.addCleanup(icon_btn.close)
+        self.assertFalse(_html_tags_interpreted(icon_btn.toolTip(), room_marker))
+        self.assertIn(room_marker, _tooltip_plain_text(icon_btn.toolTip()))
+
+        crow = ClientMetricRow()
+        self.addCleanup(crow.close)
+        crow.update_data(
+            user_marker,
+            "127.0.0.1:5700",
+            "1m",
+            "500 KB/s",
+            "10 MB",
+            "正常",
+            True,
+            tooltip=UNC_MARKER,
+            member_id="viewer:1",
+        )
+        self.assertFalse(_html_tags_interpreted(crow.toolTip(), UNC_MARKER))
+        self.assertFalse(_html_tags_interpreted(crow._badge.toolTip(), UNC_MARKER))
+        self.assertFalse(_html_tags_interpreted(crow.kick_btn.toolTip(), user_marker))
+
+        host_cfg = copy.deepcopy(DEFAULT_CONFIG)
+        host_cfg["host"]["auth"]["enabled"] = False
+        rt = HostRuntime(host_cfg, accounts=None)
+        self.addCleanup(rt.shutdown)
+        console = HostConsoleWindow(rt, monitors=["0: 全部屏幕 (1920x1080)"])
+        self.addCleanup(console.close)
+        console.set_net_status("异常", "error", tooltip=UNC_MARKER)
+        self.assertFalse(_html_tags_interpreted(console._net_pill.toolTip(), UNC_MARKER))
+        self.assertIn(UNC_MARKER, _tooltip_plain_text(console._net_pill.toolTip()))
+
+        crash_boxes: list[QMessageBox] = []
+
+        def _capture_crash_box(box: QMessageBox) -> int:
+            crash_boxes.append(box)
+            return int(QMessageBox.StandardButton.Ok)
+
+        with patch.object(QMessageBox, "exec", new=_capture_crash_box):
+            notify_gui_crash("崩溃", UNC_MARKER)
+        self.assertEqual(len(crash_boxes), 1)
+        self.assertEqual(crash_boxes[0].textFormat(), Qt.TextFormat.PlainText)
+        self.assertEqual(crash_boxes[0].text(), UNC_MARKER)
 
 
 if __name__ == "__main__":
