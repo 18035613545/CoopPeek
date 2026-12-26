@@ -6,8 +6,8 @@
 
 - 安装依赖: `setup.bat`（建 conda 环境 `fps-screen` / Python 3.10 + `pip install -r requirements.txt`）；国内镜像用 `setup.bat --mirror`；开发与 CI 质量门禁工具链（`pre-commit`/`ruff`/`mypy`）执行 `pip install -r requirements-dev.txt`
 - 发布锁文件: 重新生成 Windows Python 3.10 带 SHA-256 哈希锁文件执行 `uv pip compile requirements.txt --python-platform x86_64-pc-windows-msvc --python-version 3.10 --generate-hashes -o requirements.lock`；发布构建安装命令为 `pip install --require-hashes --no-deps -r requirements.lock`（`requirements.lock` 与 `requirements.txt` 均不包含 `dxcam`/`comtypes`，二者继续由发布流水线以 `--no-deps` 单独 vendor 到 `vendor/`）
-- 提交前钩子: 在 `fps-screen` 环境中执行 `pip install -r requirements-dev.txt && pre-commit install` 注册本地 Git 钩子；手工全量校验执行 `pre-commit run --all-files`
-- 运行: `python host.py`（共享端，默认监听 127.0.0.1:5700；加 `--console` 无界面运行）/ `python viewer.py`（主控端；可带 `--addr host:port`）
+- 提交前钩子: 在 `fps-screen` 环境中执行 `pip install -r requirements-dev.txt && pre-commit install` 注册本地 Git 钩子；手工全量校验执行 `pre-commit run --all-files`（含 `ruff` 与 `actionlint` 对 `.github/workflows/*.yml`/`.yaml` 工作流的静态校验）
+- 运行: `python host.py`（共享端，默认监听 127.0.0.1:5700；加 `--console` 无界面运行）/ `python viewer.py`（主控端；可带 `--addr host:port`，加 `--smoke-test` 运行非阻塞启动自检）
 - 打包: `build_exe.bat` → `build_installer.bat` → `sign_exe.ps1`（可选；仅当配置 `TEAMVIEW_PFX` 时签名，否则跳过）
 - 测试: `run_tests.bat`
 - Lint: `ruff check host.py viewer.py gen_assets.py cooppeek scripts tests`（与 CI 保持一致，无历史 `per-file-ignores` 豁免）
@@ -51,5 +51,5 @@
 ## 安全与提交
 
 - 敏感与本地产物（`config.json*`、`accounts.json*`、`certs/`、`logs/`、`vendor/`、`dist/`、`frpc.exe`、`image-request*.json`、`*.e2e_bak`、`.mypy_cache/` 等）已被 `.gitignore` 与 `.pre-commit-config.yaml` 双重拦截，任何情况下不入库。
-- 首次克隆后务必在 `fps-screen` 环境中执行 `pip install -r requirements-dev.txt && pre-commit install`，提交时自动校验 `ruff-check`、`ruff-format --check`、`check-yaml`、`check-toml`、私钥、合并冲突标记、大文件、`.bat` GBK（`cp936`）+ `chcp 936`、`.py` UTF-8 无 BOM + 编码头与敏感文件名；手工全量复核可运行 `pre-commit run --all-files`（与 CI 门禁口径一致）。
+- 首次克隆后务必在 `fps-screen` 环境中执行 `pip install -r requirements-dev.txt && pre-commit install`，提交时自动校验 `ruff-check`、`ruff-format --check`、`check-yaml`、`check-toml`、`actionlint`（`.github/workflows/*.yml`/`.yaml` 工作流静态校验）、私钥、合并冲突标记、大文件、`.bat` GBK（`cp936`）+ `chcp 936`、`.py` UTF-8 无 BOM + 编码头与敏感文件名；手工全量复核可运行 `pre-commit run --all-files`（与 CI 门禁口径一致）。
 - 推送前运行 `ruff format --check host.py viewer.py gen_assets.py cooppeek scripts tests`（如需自动格式化请先执行 `ruff format host.py viewer.py gen_assets.py cooppeek scripts tests`）、`ruff check host.py viewer.py gen_assets.py cooppeek scripts tests`、`python -m mypy` 与 `run_tests.bat`；提交信息沿用 conventional commits。

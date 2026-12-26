@@ -24,6 +24,12 @@ repos:
         # 仅校验 Python 源码（与 CI 口径一致），避免 ruff-pre-commit v0.16.8 默认扫描 docs/ 下历史 Markdown 代码块
         types_or: [python, pyi]
 
+  - repo: https://github.com/Mateusz-Grzelinski/actionlint-py
+    rev: 805f85e558841bf4d852335e036b33d2b26be1cc  # v1.7.12.25（actionlint v1.7.12，Windows 原生二进制，无需 Go/Docker）
+    hooks:
+      - id: actionlint
+        files: ^\.github/workflows/[^/]+\.ya?ml$
+
   - repo: local
     hooks:
       - id: check-bat-encoding

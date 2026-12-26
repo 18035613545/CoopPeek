@@ -10,7 +10,7 @@ from typing import Any
 
 from cooppeek.core.config import (
     DebouncedConfigSaver,
-    cfg_section,
+    ensure_cfg_section,
     safe_float,
     safe_int,
     save_config,
@@ -118,9 +118,7 @@ class ViewerController:
     ) -> None:
         self.cfg = cfg
         self._config_path = config_path
-        viewer_cfg = cfg_section(cfg, "viewer")
-        if cfg.get("viewer") is not viewer_cfg:
-            cfg["viewer"] = viewer_cfg
+        viewer_cfg = ensure_cfg_section(cfg, "viewer")
 
         self.display_width = safe_int(
             viewer_cfg.get("display_width", 480),
@@ -140,16 +138,12 @@ class ViewerController:
         self.stage_geometry: tuple[int, int, int, int] | None = self._parse_stage_geometry(
             viewer_cfg.get("stage_geometry")
         )
-        hotkeys_cfg = cfg_section(viewer_cfg, "hotkeys")
-        if viewer_cfg.get("hotkeys") is not hotkeys_cfg:
-            viewer_cfg["hotkeys"] = hotkeys_cfg
+        hotkeys_cfg = ensure_cfg_section(viewer_cfg, "hotkeys")
         self.hotkey_bindings: dict[str, str] = self._normalize_hotkey_bindings(
             hotkeys_cfg.get("bindings")
         )
         hotkeys_cfg["bindings"] = dict(self.hotkey_bindings)
-        share_cfg = cfg_section(viewer_cfg, "share")
-        if viewer_cfg.get("share") is not share_cfg:
-            viewer_cfg["share"] = share_cfg
+        share_cfg = ensure_cfg_section(viewer_cfg, "share")
         self.share_settings: dict[str, Any] = self._normalize_share_settings(share_cfg)
         viewer_cfg["share"] = dict(self.share_settings)
 
@@ -649,9 +643,7 @@ class ViewerController:
             else:
                 self.hotkey_bindings[action] = canonical
 
-        hotkeys_cfg = cfg_section(self.cfg["viewer"], "hotkeys")
-        if self.cfg["viewer"].get("hotkeys") is not hotkeys_cfg:
-            self.cfg["viewer"]["hotkeys"] = hotkeys_cfg
+        hotkeys_cfg = ensure_cfg_section(self.cfg["viewer"], "hotkeys")
         hotkeys_cfg["bindings"] = dict(self.hotkey_bindings)
         self._saver.schedule(self.cfg, "viewer")
         return canonical
@@ -659,9 +651,7 @@ class ViewerController:
     def reset_hotkey_bindings(self) -> dict[str, str]:
         """重置全部自定义热键为默认组合并计划落盘。"""
         self.hotkey_bindings.clear()
-        hotkeys_cfg = cfg_section(self.cfg["viewer"], "hotkeys")
-        if self.cfg["viewer"].get("hotkeys") is not hotkeys_cfg:
-            self.cfg["viewer"]["hotkeys"] = hotkeys_cfg
+        hotkeys_cfg = ensure_cfg_section(self.cfg["viewer"], "hotkeys")
         hotkeys_cfg["bindings"] = {}
         self._saver.schedule(self.cfg, "viewer")
         return {action: label for _hk_id, _mods, _vk, label, action in HOTKEY_SPECS}
@@ -702,9 +692,7 @@ class ViewerController:
     def set_update_check_enabled(self, enabled: bool) -> bool:
         """切换启动自动检查更新开关并仅落盘 update_check 节。"""
         val = bool(enabled)
-        sec = cfg_section(self.cfg, "update_check")
-        if self.cfg.get("update_check") is not sec:
-            self.cfg["update_check"] = sec
+        sec = ensure_cfg_section(self.cfg, "update_check")
         sec["enabled"] = val
         self._saver.schedule(self.cfg, "update_check")
         return val

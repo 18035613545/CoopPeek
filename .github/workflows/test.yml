@@ -55,7 +55,7 @@ jobs:
         with:
           path: ${{ runner.temp }}/pre-commit-cache
           key: pre-commit-${{ runner.os }}-py3.10-${{ hashFiles('.pre-commit-config.yaml') }}
-      - name: Pre-commit guardrails (编码、敏感文件、私钥、合并冲突与 ruff 门禁)
+      - name: Pre-commit guardrails (编码、敏感文件、私钥、合并冲突、ruff 与 actionlint 门禁)
         env:
           PRE_COMMIT_HOME: ${{ runner.temp }}/pre-commit-cache
         run: |

@@ -25,6 +25,21 @@ def app_dirs() -> list[str]:
     return [base, parent] if getattr(sys, "frozen", False) and parent != base else [base]
 
 
+def find_bundled_asset(filename: str) -> str | None:
+    """按 _MEIPASS -> exe_dir -> 仓库根顺序查找 assets/<filename>。"""
+    candidates: list[str] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if isinstance(meipass, str) and meipass:
+        candidates.append(os.path.join(meipass, "assets", filename))
+    candidates.append(os.path.join(exe_dir(), "assets", filename))
+    pkg_root = str(Path(__file__).resolve().parents[2])
+    candidates.append(os.path.join(pkg_root, "assets", filename))
+    for path in candidates:
+        if os.path.isfile(path):
+            return path
+    return None
+
+
 def probe_writable(directory: str) -> bool:
     probe = os.path.join(directory, ".wprobe_%d_%d" % (os.getpid(), threading.get_ident()))
     try:
@@ -87,14 +102,6 @@ def accounts_path() -> str:
 def certs_dir() -> str:
     """主机 TLS 证书与私钥存储目录（位于共享数据目录下，已被 .gitignore 排除）。"""
     return os.path.join(data_dir() or exe_dir(), "certs")
-
-
-def host_cert_path() -> str:
-    return os.path.join(certs_dir(), "host.crt")
-
-
-def host_key_path() -> str:
-    return os.path.join(certs_dir(), "host.key")
 
 
 def logs_dir() -> str | None:

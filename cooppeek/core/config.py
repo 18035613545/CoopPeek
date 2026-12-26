@@ -73,6 +73,16 @@ def cfg_section(cfg: Any, key: str, default: dict[str, Any] | None = None) -> di
     return copy.deepcopy(default) if default is not None else {}
 
 
+def ensure_cfg_section(
+    cfg: dict[str, Any], key: str, default: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """读取并确保嵌套配置节挂载在父字典中（供写路径使用）。"""
+    section = cfg_section(cfg, key, default)
+    if isinstance(cfg, dict) and cfg.get(key) is not section:
+        cfg[key] = section
+    return section
+
+
 def safe_int(
     value: Any,
     default: int,

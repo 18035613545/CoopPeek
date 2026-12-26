@@ -226,7 +226,6 @@ class Channel:
         self._password: str | None = None
         self._prompt_blocked_until = 0.0
         self._auth_pending = False
-        self._anon_ok = False
         self._cred_timeout = False
         self._cred_evicted = False
         self._cred_deferred = False
@@ -244,9 +243,10 @@ class Channel:
         self._backoff_factor = safe_float(rc_cfg.get("factor", 2.0), 2.0, 1.0, 10.0)
         self._retry_delay = 0.0
 
-        self._decoder = VideoDecoder()
+        # 解码器延迟到后台接收线程首次解码时打开，避免 UI 线程新增频道阻塞在 FFmpeg 上下文创建上
+        self._decoder = VideoDecoder(lazy=True)
         self._dec_lock = threading.Lock()
-        self._audio_decoder = OpusDecoder()
+        self._audio_decoder = OpusDecoder(lazy=True)
         self._audio_lock = threading.Lock()
         audio_muted = bool(viewer_cfg.get("audio_muted", False))
         audio_volume = safe_float(viewer_cfg.get("audio_volume", 1.0), 1.0, 0.0, 1.0)
@@ -543,7 +543,6 @@ class Channel:
         self._auth_error_text = ""
         self.auth_msg = "需要登录"
         self._auth_pending = True
-        self._anon_ok = False
         self._prompt_blocked_until = 0.0
         self._clear_disconnect_state()
         self.auth = {}
@@ -1499,7 +1498,6 @@ class Channel:
                 self.auth_msg = "认证通信失败: %s" % exc
                 return None
             if reply.get("ok"):
-                self._anon_ok = True
                 self.auth_msg = ""
                 self._auth_error_text = ""
                 self._last_auth_mode = "login"
@@ -1527,7 +1525,6 @@ class Channel:
                 return None
 
             # 释放探测连接后再弹出凭据对话框，避免用户输入期间占用服务端未认证槽位
-            self._anon_ok = False
             if self._auth_error_text:
                 self.auth_msg = self._auth_error_text
             elif not (time.monotonic() < self._prompt_blocked_until and self.auth_msg):

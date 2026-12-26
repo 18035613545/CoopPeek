@@ -17,7 +17,14 @@ from collections import deque
 from collections.abc import Callable
 from typing import Any, TypeVar, overload
 
-from cooppeek.core.config import cfg_section, register_policy, safe_float, safe_int, save_config
+from cooppeek.core.config import (
+    cfg_section,
+    ensure_cfg_section,
+    register_policy,
+    safe_float,
+    safe_int,
+    save_config,
+)
 from cooppeek.core.constants import (
     AUTH_TIMEOUT_DEFAULT_S,
     AUTH_TIMEOUT_MIN_S,
@@ -155,11 +162,6 @@ def _find_member_sock(
 def _sharer_sock(runtime: HostRuntime, share_id: str) -> socket.socket | None:
     sock, _info = runtime.get_sharer(share_id)
     return sock
-
-
-def _live_share_ids(runtime: HostRuntime) -> set[str]:
-    with runtime.clients_lock:
-        return {info.share_id for info in runtime.clients.values() if info.share_id}
 
 
 def _subscriber_count(runtime: HostRuntime, source: str = "local") -> int:
@@ -995,6 +997,46 @@ def _client_recv_loop(
         return "异常: %s" % exc
 
 
+def _close_quietly(sock: socket.socket | None) -> None:
+    """静默关闭套接字，忽略已关闭或底层 OSError。"""
+    if sock is not None:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+def _acquire_conn_or_reject(
+    sock: socket.socket, addr: Any, runtime: HostRuntime, *, release_pending: bool = False
+) -> bool:
+    """扣减总连接配额；超限时记录告警、按需回退未认证配额并静默关闭套接字。"""
+    if runtime.acquire_conn():
+        return True
+    get_logger().warning("连接数已达上限 %d，拒绝来自 %s 的新连接", runtime.max_clients, addr)
+    if release_pending:
+        runtime.release_pending(addr)
+    _close_quietly(sock)
+    return False
+
+
+def _acquire_pending_or_reject(
+    sock: socket.socket, addr: Any, runtime: HostRuntime, *, release_conn: bool = False
+) -> bool:
+    """扣减未认证连接配额；超限时按需回退总连接配额、记录告警并静默关闭套接字。"""
+    if runtime.acquire_pending(addr):
+        return True
+    if release_conn:
+        runtime.release_conn()
+    get_logger().warning(
+        "未认证连接数已达上限（全局 %d / 单 IP %d），拒绝 %s",
+        runtime.max_pending_auth,
+        runtime.max_pending_auth_per_ip,
+        addr,
+    )
+    _close_quietly(sock)
+    return False
+
+
 def handle_client(
     sock: socket.socket,
     addr: Any,
@@ -1004,15 +1046,9 @@ def handle_client(
     _pending_acquired: bool = False,
 ) -> None:
     """单个客户端连接完整生命周期（含总连接数与未认证连接双重配额）。"""
-    log = get_logger()
-    if not _conn_acquired and not runtime.acquire_conn():
-        log.warning("连接数已达上限 %d，拒绝来自 %s 的新连接", runtime.max_clients, addr)
-        if _pending_acquired:
-            runtime.release_pending(addr)
-        try:
-            sock.close()
-        except OSError:
-            pass
+    if not _conn_acquired and not _acquire_conn_or_reject(
+        sock, addr, runtime, release_pending=_pending_acquired
+    ):
         return
     try:
         _handle_client_inner(sock, addr, runtime, _pending_acquired=_pending_acquired)
@@ -1028,17 +1064,7 @@ def _handle_client_inner(
     _pending_acquired: bool = False,
 ) -> None:
     log = get_logger()
-    if not _pending_acquired and not runtime.acquire_pending(addr):
-        log.warning(
-            "未认证连接数已达上限（全局 %d / 单 IP %d），拒绝 %s",
-            runtime.max_pending_auth,
-            runtime.max_pending_auth_per_ip,
-            addr,
-        )
-        try:
-            sock.close()
-        except OSError:
-            pass
+    if not _pending_acquired and not _acquire_pending_or_reject(sock, addr, runtime):
         return
     tls_sock: ssl.SSLSocket | None = None
     try:
@@ -1048,10 +1074,7 @@ def _handle_client_inner(
             ssl_ctx, _fp = runtime.ensure_tls()
         except Exception as exc:
             log.error("主机 TLS 上下文初始化失败，拒绝客户端 %s: %s", addr, exc)
-            try:
-                sock.close()
-            except OSError:
-                pass
+            _close_quietly(sock)
             return
         tls_sock = _do_handshake(sock, addr, net_cfg, ssl_ctx)
         if tls_sock is None:
@@ -1060,11 +1083,7 @@ def _handle_client_inner(
     finally:
         runtime.release_pending(addr)
     if not ok or tls_sock is None:
-        if tls_sock is not None:
-            try:
-                tls_sock.close()
-            except OSError:
-                pass
+        _close_quietly(tls_sock)
         return
 
     sock = tls_sock
@@ -1102,21 +1121,29 @@ def _handle_client_inner(
         runtime.drop_client(sock, reason)
 
 
-def is_loopback_host(host: str) -> bool:
-    """判断主机名或 IP 字面量是否为本机回环地址（127.0.0.0/8、localhost、::1）。"""
+def _parse_host_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """规范化主机字面量（去空白、IPv6 方括号与 % 区域 ID）并解析为 IP 对象（展开 IPv4-mapped）。"""
     clean = host.strip()
     if clean.startswith("[") and clean.endswith("]"):
         clean = clean[1:-1]
-    lower = clean.lower()
-    if not lower or lower == "localhost" or lower.endswith(".localhost"):
-        return True
     try:
-        ip = ipaddress.ip_address(lower.split("%", 1)[0])
+        ip = ipaddress.ip_address(clean.split("%", 1)[0])
     except ValueError:
-        return False
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        return bool(ip.ipv4_mapped.is_loopback)
-    return bool(ip.is_loopback)
+        return None
+    return ip.ipv4_mapped if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped else ip
+
+
+def _is_loopback_name(host: str) -> bool:
+    lower = host.strip().strip("[]").lower()
+    return not lower or lower == "localhost" or lower.endswith(".localhost")
+
+
+def is_loopback_host(host: str) -> bool:
+    """判断主机名或 IP 字面量是否为本机回环地址（127.0.0.0/8、localhost、::1）。"""
+    ip = _parse_host_ip(host)
+    if ip is not None:
+        return bool(ip.is_loopback)
+    return _is_loopback_name(host)
 
 
 def is_loopback_addr(addr: str) -> bool:
@@ -1125,18 +1152,10 @@ def is_loopback_addr(addr: str) -> bool:
         host, _ = parse_addr(addr)
     except ValueError:
         return False
-    if is_loopback_host(host):
-        return True
-    clean = host.strip()
-    if clean.startswith("[") and clean.endswith("]"):
-        clean = clean[1:-1]
-    try:
-        ip = ipaddress.ip_address(clean.split("%", 1)[0])
-    except ValueError:
-        return False
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        return bool(ip.ipv4_mapped.is_unspecified)
-    return bool(ip.is_unspecified)
+    ip = _parse_host_ip(host)
+    if ip is not None:
+        return bool(ip.is_loopback or ip.is_unspecified)
+    return _is_loopback_name(host)
 
 
 def is_private_lan_addr(addr: str) -> bool:
@@ -1145,16 +1164,8 @@ def is_private_lan_addr(addr: str) -> bool:
         host, _ = parse_addr(addr)
     except ValueError:
         return False
-    clean = host.strip()
-    if clean.startswith("[") and clean.endswith("]"):
-        clean = clean[1:-1]
-    try:
-        ip = ipaddress.ip_address(clean.split("%", 1)[0])
-    except ValueError:
-        return False
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
-    if ip.is_loopback or ip.is_unspecified:
+    ip = _parse_host_ip(host)
+    if ip is None or ip.is_loopback or ip.is_unspecified:
         return False
     return bool(ip.is_private or ip.is_link_local)
 
@@ -1375,6 +1386,18 @@ def bind_listener(runtime: HostRuntime) -> list[socket.socket] | None:
     return servers
 
 
+def _persist_listener_config(
+    runtime: HostRuntime, target_host: str, port: int, connection_mode: str | None
+) -> bool:
+    """将监听地址、端口与可选连接模式写回 runtime.cfg['host'] 并落盘。"""
+    host_cfg = ensure_cfg_section(runtime.cfg, "host")
+    host_cfg["listen_host"] = target_host
+    host_cfg["port"] = port
+    if connection_mode is not None:
+        host_cfg["connection_mode"] = connection_mode
+    return bool(save_config(runtime.cfg, "host"))
+
+
 def rebind_listener(
     runtime: HostRuntime,
     listen_host: str,
@@ -1407,13 +1430,7 @@ def rebind_listener(
             and prev_host == target_host
             and prev_port == port
         ):
-            host_cfg = cfg_section(runtime.cfg, "host")
-            host_cfg["listen_host"] = target_host
-            host_cfg["port"] = port
-            if valid_mode is not None:
-                host_cfg["connection_mode"] = valid_mode
-            runtime.cfg["host"] = host_cfg
-            save_config(runtime.cfg, "host")
+            _persist_listener_config(runtime, target_host, port, valid_mode)
             return True, "当前已监听 %s:%d" % (runtime.bound_addr or target_display, port)
 
         old_servers = list(runtime._servers)
@@ -1453,13 +1470,7 @@ def rebind_listener(
             runtime._rebind_event.set()
             return False, bind_err
 
-        host_cfg = cfg_section(runtime.cfg, "host")
-        host_cfg["listen_host"] = target_host
-        host_cfg["port"] = port
-        if valid_mode is not None:
-            host_cfg["connection_mode"] = valid_mode
-        runtime.cfg["host"] = host_cfg
-        saved = save_config(runtime.cfg, "host")
+        saved = _persist_listener_config(runtime, target_host, port, valid_mode)
         runtime._servers = new_servers
         runtime._server = new_servers[0]
         runtime.bound_addr = bound_addr
@@ -1546,35 +1557,16 @@ def _accept_loop(
                 time.sleep(0.05)
                 continue
             # 在创建处理线程前同步扣减总连接与未认证配额，防止超限连接耗尽 OS 线程资源
-            if not runtime.acquire_conn():
-                log.warning("连接数已达上限 %d，拒绝来自 %s 的新连接", runtime.max_clients, addr)
-                try:
-                    sock.close()
-                except OSError:
-                    pass
+            if not _acquire_conn_or_reject(sock, addr, runtime):
                 continue
-            if not runtime.acquire_pending(addr):
-                runtime.release_conn()
-                log.warning(
-                    "未认证连接数已达上限（全局 %d / 单 IP %d），拒绝 %s",
-                    runtime.max_pending_auth,
-                    runtime.max_pending_auth_per_ip,
-                    addr,
-                )
-                try:
-                    sock.close()
-                except OSError:
-                    pass
+            if not _acquire_pending_or_reject(sock, addr, runtime, release_conn=True):
                 continue
             try:
                 launcher(sock, addr, runtime)
             except Exception as exc:
                 runtime.release_pending(addr)
                 runtime.release_conn()
-                try:
-                    sock.close()
-                except OSError:
-                    pass
+                _close_quietly(sock)
                 log.warning("启动客户端处理线程失败（%s）: %s", addr, exc)
                 runtime.stop_event.wait(0.05)
 
