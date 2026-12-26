@@ -26,13 +26,19 @@ class TestViewerSmokeTestEntry(unittest.TestCase):
             {"id": "ch1", "name": "队友1", "addr": "127.0.0.1:5700", "enabled": True}
         ]
         created_apps: list[ViewerApp] = []
+        shutdown_apps: list[ViewerApp] = []
         init_kwargs: list[dict[str, object]] = []
         orig_init = ViewerApp.__init__
+        orig_shutdown = ViewerApp.shutdown
 
         def spy_init(self_app: ViewerApp, *args: object, **kwargs: object) -> None:
             init_kwargs.append(dict(kwargs))
             orig_init(self_app, *args, **kwargs)  # type: ignore[arg-type]
             created_apps.append(self_app)
+
+        def spy_shutdown(self_app: ViewerApp) -> None:
+            shutdown_apps.append(self_app)
+            orig_shutdown(self_app)
 
         with (
             patch("viewer.load_config", return_value=cfg),
@@ -41,7 +47,7 @@ class TestViewerSmokeTestEntry(unittest.TestCase):
             patch("viewer.hand_over_to_qt", return_value=True) as mock_dpi,
             patch("PySide6.QtWidgets.QApplication.exec") as mock_exec,
             patch.object(ViewerApp, "__init__", spy_init),
-            patch.object(ViewerApp, "shutdown", autospec=True, wraps=ViewerApp.shutdown) as mock_sd,
+            patch.object(ViewerApp, "shutdown", spy_shutdown),
         ):
             rc = viewer.main(["--smoke-test"])
 
@@ -60,7 +66,7 @@ class TestViewerSmokeTestEntry(unittest.TestCase):
         # auto_start_channels=False 时不会为已配置频道启动工作线程
         for ch in app.controller.channels:
             self.assertFalse(ch._running)
-        mock_sd.assert_called_once()
+        self.assertEqual(shutdown_apps, [app])
 
     def test_main_smoke_test_raises_when_pyav_unavailable(self) -> None:
         cfg = copy.deepcopy(DEFAULT_CONFIG)
