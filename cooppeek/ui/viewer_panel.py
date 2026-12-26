@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Callable, Sequence
 
@@ -14,6 +15,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -37,6 +39,7 @@ from cooppeek.ui.widgets import (
     IconButton,
     MemberRow,
     PillBadge,
+    ReconnectBanner,
     SectionCard,
     ShareInviteBanner,
     SourceRow,
@@ -71,13 +74,18 @@ class ViewerPanelWindow(QWidget):
     sig_next_source = Signal()
     sig_request_member_share = Signal(str)
     sig_toggle_share = Signal(bool)
+    sig_switch_share_source = Signal()
     sig_width_changed = Signal(int)
     sig_alpha_changed = Signal(float)
+    sig_audio_muted_toggled = Signal(bool)
+    sig_audio_volume_changed = Signal(float)
     sig_preset_clicked = Signal(str)
     sig_click_through_toggled = Signal(bool)
     sig_panel_topmost_toggled = Signal(bool)
     sig_toggle_panel = Signal()
     sig_overlay_visible_toggled = Signal(bool)
+    sig_open_stage = Signal()
+    sig_toggle_stage_fullscreen = Signal()
     sig_snap_overlay_corner = Signal(str)
     sig_nudge_overlay_pos = Signal(int, int)
     sig_reset_overlay_pos = Signal()
@@ -85,9 +93,12 @@ class ViewerPanelWindow(QWidget):
     sig_hotkeys_reset = Signal()
     sig_open_about = Signal()
     sig_copy_diag = Signal()
+    sig_export_diag = Signal()
+    sig_open_logs_dir = Signal()
     sig_open_update = Signal()
     sig_retry_auth = Signal()
     sig_switch_account = Signal()
+    sig_reconnect = Signal()
     sig_hidden_to_tray = Signal()
     sig_closing = Signal()
 
@@ -100,7 +111,7 @@ class ViewerPanelWindow(QWidget):
         self._active_idx = 0
         self._share_enabled = False
         self._share_pending = False
-        self._last_share_state: tuple[bool, bool] | None = None
+        self._last_share_state: tuple[bool, bool, bool, str, str, bool] | None = None
         self._member_request_cooldown_s = self.MEMBER_REQUEST_COOLDOWN_S
         self._member_request_cooldowns: dict[tuple[int, str], float] = {}
         self._member_request_buttons: dict[str, QPushButton] = {}
@@ -250,6 +261,13 @@ class ViewerPanelWindow(QWidget):
         self._share_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._share_btn.clicked.connect(self._on_share_clicked)
         dock_lay.addWidget(self._share_btn)
+        self._switch_share_btn = QPushButton("切换共享源", dock)
+        self._switch_share_btn.setProperty("variant", "ghost")
+        self._switch_share_btn.setMinimumHeight(30)
+        self._switch_share_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._switch_share_btn.clicked.connect(self._on_switch_share_clicked)
+        self._switch_share_btn.setVisible(False)
+        dock_lay.addWidget(self._switch_share_btn)
         self._share_hint = plain_label(
             "开启后房间内队友可直接切到你的视角",
             dock,
@@ -336,11 +354,20 @@ class ViewerPanelWindow(QWidget):
         self._switch_account_btn.clicked.connect(self.sig_switch_account.emit)
         tb_head_row.addWidget(self._switch_account_btn)
 
-        diag_btn = QPushButton("复制诊断", topbar)
-        diag_btn.setProperty("variant", "ghost")
-        diag_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        diag_btn.clicked.connect(self.sig_copy_diag.emit)
-        tb_head_row.addWidget(diag_btn)
+        self._diag_btn = QPushButton("诊断", topbar)
+        self._diag_btn.setProperty("variant", "ghost")
+        self._diag_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._diag_btn.setAccessibleName("诊断与日志操作")
+        self._diag_menu = QMenu(self._diag_btn)
+        self._act_copy_diag = self._diag_menu.addAction("复制诊断摘要")
+        self._act_copy_diag.triggered.connect(self.sig_copy_diag.emit)
+        self._act_export_diag = self._diag_menu.addAction("导出诊断包 (.zip)…")
+        self._act_export_diag.triggered.connect(self.sig_export_diag.emit)
+        self._diag_menu.addSeparator()
+        self._act_open_logs_dir = self._diag_menu.addAction("打开日志目录")
+        self._act_open_logs_dir.triggered.connect(self.sig_open_logs_dir.emit)
+        self._diag_btn.setMenu(self._diag_menu)
+        tb_head_row.addWidget(self._diag_btn)
 
         tb_badges_row = QHBoxLayout()
         tb_badges_row.setContentsMargins(0, 0, 0, 0)
@@ -364,6 +391,10 @@ class ViewerPanelWindow(QWidget):
         self.auth_banner.switch_account_clicked.connect(self.sig_switch_account.emit)
         st_lay.addWidget(self.auth_banner)
 
+        self.reconnect_banner = ReconnectBanner(stage_page)
+        self.reconnect_banner.reconnect_clicked.connect(self.sig_reconnect.emit)
+        st_lay.addWidget(self.reconnect_banner)
+
         content_scroll = QScrollArea(stage_page)
         content_scroll.setWidgetResizable(True)
         content_inner = QWidget(content_scroll)
@@ -375,6 +406,27 @@ class ViewerPanelWindow(QWidget):
         preview_card = SectionCard(
             "当前视角预览", "与右上角悬浮窗保持实时同步", parent=content_inner
         )
+        preview_actions = QHBoxLayout()
+        preview_actions.setSpacing(6)
+        self._popout_stage_btn = QPushButton("弹出窗口", preview_card)
+        self._popout_stage_btn.setProperty("variant", "row-action")
+        self._popout_stage_btn.setMinimumSize(T.MIN_TARGET_SIZE, T.MIN_TARGET_SIZE)
+        self._popout_stage_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._popout_stage_btn.setToolTip("在独立可缩放窗口中观看当前画面")
+        self._popout_stage_btn.setAccessibleName("弹出独立舞台窗口")
+        self._popout_stage_btn.clicked.connect(self.sig_open_stage.emit)
+        preview_actions.addWidget(self._popout_stage_btn)
+
+        self._fullscreen_stage_btn = QPushButton("全屏", preview_card)
+        self._fullscreen_stage_btn.setProperty("variant", "row-action")
+        self._fullscreen_stage_btn.setMinimumSize(T.MIN_TARGET_SIZE, T.MIN_TARGET_SIZE)
+        self._fullscreen_stage_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._fullscreen_stage_btn.setToolTip("全屏观看当前画面（双击预览画面或按快捷键切换）")
+        self._fullscreen_stage_btn.setAccessibleName("全屏观看当前画面")
+        self._fullscreen_stage_btn.clicked.connect(self.sig_toggle_stage_fullscreen.emit)
+        preview_actions.addWidget(self._fullscreen_stage_btn)
+        preview_card.header_row.addLayout(preview_actions)
+
         self.preview_canvas = VideoCanvas(
             placeholder="连接成功后此处实时预览队友画面",
             keep_aspect=True,
@@ -383,6 +435,7 @@ class ViewerPanelWindow(QWidget):
         )
         self.preview_canvas.setMinimumHeight(210)
         self.preview_canvas.setMaximumHeight(280)
+        self.preview_canvas.double_clicked.connect(self.sig_toggle_stage_fullscreen.emit)
         preview_card.body.addWidget(self.preview_canvas)
         ci_lay.addWidget(preview_card)
 
@@ -398,8 +451,9 @@ class ViewerPanelWindow(QWidget):
         for key, (label, width, _alpha) in LAYOUT_PRESETS.items():
             btn = QPushButton("%s %d" % (label, width), layout_card)
             btn.setProperty("variant", "pill")
+            btn.setCheckable(True)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.clicked.connect(lambda _c=False, k=key: self.sig_preset_clicked.emit(k))
+            btn.clicked.connect(lambda _c=False, k=key: self._on_preset_button_clicked(k))
             self._preset_buttons[key] = btn
             preset_row.addWidget(btn, 1)
         layout_card.body.addLayout(preset_row)
@@ -443,6 +497,31 @@ class ViewerPanelWindow(QWidget):
         a_row.addWidget(self._alpha_val)
         layout_card.body.addLayout(a_row)
         layout_card.body.addWidget(self._alpha_slider)
+
+        self._chk_mute = ToggleSwitch("静音伴音", layout_card)
+        self._chk_mute.setChecked(False)
+        self._chk_mute.toggled.connect(self.sig_audio_muted_toggled.emit)
+        layout_card.body.addWidget(self._chk_mute)
+
+        self._volume_slider = QSlider(Qt.Orientation.Horizontal, layout_card)
+        self._volume_slider.setRange(0, 100)
+        self._volume_slider.setValue(100)
+        self._volume_slider.valueChanged.connect(self._on_volume_slider)
+
+        v_row = QHBoxLayout()
+        v_row.addWidget(
+            bind_accessible_label(
+                "伴音音量",
+                self._volume_slider,
+                description="调节伴音播放音量（百分比）",
+                parent=layout_card,
+            )
+        )
+        self._volume_val = plain_label("100%", layout_card, role="mono")
+        v_row.addStretch(1)
+        v_row.addWidget(self._volume_val)
+        layout_card.body.addLayout(v_row)
+        layout_card.body.addWidget(self._volume_slider)
         layout_card.body.addStretch(1)
         grid.addWidget(layout_card, 1)
 
@@ -533,7 +612,7 @@ class ViewerPanelWindow(QWidget):
         inter_card.body.addLayout(pos_row)
 
         self._hk_hint = plain_label(
-            "全局热键：Ctrl+Alt+←/→ 切频道 · ↑/↓ 切视角 · X 切换穿透 · P 显隐面板 · O 显隐悬浮窗",
+            "全局热键：Ctrl+Alt+←/→ 切频道 · ↑/↓ 切视角 · X 切换穿透 · P 显隐面板 · O 显隐悬浮窗 · F 独立舞台全屏",
             inter_card,
             role="hint",
             word_wrap=True,
@@ -729,6 +808,7 @@ class ViewerPanelWindow(QWidget):
         cands: list[QWidget | None] = []
         if not exclude_share:
             cands.append(self._share_btn)
+            cands.append(self._switch_share_btn)
         cands.extend(self._source_rows[k] for k in self._source_order if k in self._source_rows)
         cands.extend(self._member_rows[k] for k in self._member_order if k in self._member_rows)
         cands.extend((self._remove_btn, self._add_btn, self._about_btn))
@@ -755,6 +835,7 @@ class ViewerPanelWindow(QWidget):
             if k in self._member_rows and self._member_rows[k].action_btn is not None
         )
         widgets.append(self._share_btn)
+        widgets.append(self._switch_share_btn)
         self._chain_tab_order(widgets)
 
     def _on_rail_button_clicked(self, btn: ChannelRailButton) -> None:
@@ -762,6 +843,11 @@ class ViewerPanelWindow(QWidget):
             idx = self._rail_buttons.index(btn)
         except ValueError:
             return
+        # 非互斥按钮组下保持与当前活跃频道一致的选中态，避免保留焦点链 Tab 顺序时出现多选
+        for i, rail_btn in enumerate(self._rail_buttons):
+            expected = i == self._active_idx
+            if rail_btn._btn.isChecked() != expected:
+                rail_btn._btn.setChecked(expected)
         self.sig_select_channel.emit(idx)
 
     # ------------------------- 内部控件事件 -------------------------
@@ -770,6 +856,11 @@ class ViewerPanelWindow(QWidget):
         if self._share_pending:
             return
         self.sig_toggle_share.emit(not self._share_enabled)
+
+    def _on_switch_share_clicked(self) -> None:
+        if self._share_pending or not self._share_enabled:
+            return
+        self.sig_switch_share_source.emit()
 
     def _on_member_share_requested(self, member_id: str) -> None:
         """为单个成员的「请他共享」按钮施加短冷却，防止连续点击触发邀请刷屏。"""
@@ -840,6 +931,10 @@ class ViewerPanelWindow(QWidget):
         self._alpha_val.setText("%d%%" % value)
         self.sig_alpha_changed.emit(value / 100.0)
 
+    def _on_volume_slider(self, value: int) -> None:
+        self._volume_val.setText("%d%%" % value)
+        self.sig_audio_volume_changed.emit(value / 100.0)
+
     def _on_hotkey_edit_finished(self, action: str) -> None:
         edit = self._hotkey_inputs.get(action)
         if edit is None:
@@ -849,13 +944,20 @@ class ViewerPanelWindow(QWidget):
             return
         self.sig_hotkey_changed.emit(action, text)
 
+    def _on_preset_button_clicked(self, key: str) -> None:
+        # 重复点击当前已选预设时保持其选中态，避免非互斥按钮组本地反选
+        for preset_key, btn in self._preset_buttons.items():
+            active = preset_key == key
+            if btn.isChecked() != active:
+                btn.setChecked(active)
+        self.sig_preset_clicked.emit(key)
+
     def _highlight_preset(self, width: int) -> None:
         for key, btn in self._preset_buttons.items():
             target_w = LAYOUT_PRESETS[key][1]
             active = abs(width - target_w) <= 6
-            btn.setProperty("active", "true" if active else "false")
-            btn.style().unpolish(btn)
-            btn.style().polish(btn)
+            if btn.isChecked() != active:
+                btn.setChecked(active)
 
     # ------------------------- 外部数据绑定 -------------------------
 
@@ -892,8 +994,10 @@ class ViewerPanelWindow(QWidget):
                 *self._member_rows.values(),
                 self._remove_btn,
                 self._share_btn,
+                self._switch_share_btn,
                 self._switch_account_btn,
                 self.auth_banner,
+                self.reconnect_banner,
                 self._stage_page,
             ]
             had_losing_focus = any(self._is_focus_within(w) for w in losing)
@@ -913,9 +1017,12 @@ class ViewerPanelWindow(QWidget):
             self._sync_rail_tab_order()
             self._remove_btn.setEnabled(False)
             self._share_btn.setEnabled(False)
+            self._switch_share_btn.setEnabled(False)
+            self._switch_share_btn.setVisible(False)
             self._room_title.setText("未加入房间")
             self._last_announced_status_key = None
             self.auth_banner.hide_banner()
+            self.reconnect_banner.hide_banner()
             if not self._switch_account_btn.isHidden():
                 self._switch_account_btn.setVisible(False)
             self._clear_sidebar_rows()
@@ -1003,6 +1110,7 @@ class ViewerPanelWindow(QWidget):
         self._stage_stack.setCurrentIndex(1)
         self._remove_btn.setEnabled(True)
         self._share_btn.setEnabled(not self._share_pending)
+        self._switch_share_btn.setEnabled(not self._share_pending and self._share_enabled)
 
         cur = snapshots[self._active_idx]
         self._chan_title.setText(cur.name)
@@ -1025,6 +1133,12 @@ class ViewerPanelWindow(QWidget):
         if needs_auth:
             banner_msg = cur.auth_error or cur.auth_msg or "该频道需要登录后观看"
             self.auth_banner.show_auth(cur.name, banner_msg)
+            if not self.reconnect_banner.isHidden():
+                self._relocate_focus_if_within(
+                    self.reconnect_banner,
+                    [self.auth_banner.retry_btn, *self._sidebar_fallback_candidates()],
+                )
+            self.reconnect_banner.hide_banner()
             if not self._switch_account_btn.isHidden():
                 self._relocate_focus_if_within(
                     self._switch_account_btn,
@@ -1038,6 +1152,24 @@ class ViewerPanelWindow(QWidget):
                     self._sidebar_fallback_candidates(),
                 )
             self.auth_banner.hide_banner()
+            if cur.status == "disconnected":
+                remaining_s = (
+                    max(0, math.ceil(cur.reconnect_at - time.monotonic()))
+                    if cur.reconnect_at > 0.0
+                    else 0
+                )
+                self.reconnect_banner.show_disconnect(
+                    cur.name,
+                    cur.disconnect_reason,
+                    remaining_s,
+                )
+            else:
+                if not self.reconnect_banner.isHidden():
+                    self._relocate_focus_if_within(
+                        self.reconnect_banner,
+                        self._sidebar_fallback_candidates(),
+                    )
+                self.reconnect_banner.hide_banner()
             can_switch = bool(cur.username) or cur.has_saved_auth or cur.status == "receiving"
             if self._switch_account_btn.isHidden() == can_switch:
                 if not can_switch:
@@ -1085,7 +1217,12 @@ class ViewerPanelWindow(QWidget):
             "accent" if cur.codec_name and cur.codec_name != "—" else "neutral"
         )
         if not self._share_pending:
-            self.set_share_state(cur.sharing)
+            self.set_share_state(
+                cur.sharing,
+                source_label=cur.share_source_label,
+                quality_label=cur.share_quality_label,
+                demand_active=cur.share_demand_active,
+            )
 
     def set_room(
         self,
@@ -1399,31 +1536,52 @@ class ViewerPanelWindow(QWidget):
         self._share_pending = bool(busy)
         if self._share_pending:
             self._relocate_focus_if_within(
-                self._share_btn,
+                [self._share_btn, self._switch_share_btn],
                 self._sidebar_fallback_candidates(exclude_share=True),
             )
         self._share_btn.setEnabled(not self._share_pending)
+        self._switch_share_btn.setEnabled(not self._share_pending and self._share_enabled)
 
-    def set_share_state(self, enabled: bool, *, pending: bool = False) -> None:
+    def set_share_state(
+        self,
+        enabled: bool,
+        *,
+        pending: bool = False,
+        source_label: str = "",
+        quality_label: str = "",
+        demand_active: bool = True,
+        switching: bool = False,
+    ) -> None:
         enabled_flag = bool(enabled)
         pending_flag = bool(pending)
-        state_key = (enabled_flag, pending_flag)
+        switching_flag = bool(switching) and pending_flag
+        src_text = str(source_label or "").strip()
+        qual_text = str(quality_label or "").strip()
+        demand_flag = bool(demand_active)
+        state_key = (enabled_flag, pending_flag, switching_flag, src_text, qual_text, demand_flag)
         if state_key == self._last_share_state:
             return
         self._last_share_state = state_key
         self._share_pending = pending_flag
         if pending_flag:
             self._relocate_focus_if_within(
-                self._share_btn,
+                [self._share_btn, self._switch_share_btn],
                 self._sidebar_fallback_candidates(exclude_share=True),
             )
             self._share_btn.setEnabled(False)
-            if enabled_flag:
+            self._switch_share_btn.setEnabled(False)
+            if switching_flag:
+                self._switch_share_btn.setVisible(True)
+                self._share_btn.setText("正在切换共享源…")
+                self._share_hint.setText("正在切换共享采集源，请稍候…")
+            elif enabled_flag:
+                self._switch_share_btn.setVisible(False)
                 self._share_btn.setText("正在开启共享…")
                 self._share_hint.setText("正在与服务端确认共享能力，请稍候…")
             else:
                 self._share_btn.setText("正在停止共享…")
                 self._share_hint.setText("正在停止本机屏幕共享…")
+            self._share_hint.setToolTip("")
             self._share_btn.setProperty("variant", "ghost")
         else:
             self._share_enabled = enabled_flag
@@ -1431,11 +1589,36 @@ class ViewerPanelWindow(QWidget):
             if self._share_enabled:
                 self._share_btn.setText("停止共享我的屏幕")
                 self._share_btn.setProperty("variant", "danger")
-                self._share_hint.setText("正在向当前房间推送你的桌面画面")
+                self._switch_share_btn.setVisible(True)
+                self._switch_share_btn.setEnabled(True)
+                demand_text = "队友观看中" if demand_flag else "无人观看（已暂停上传）"
+                display_src = (src_text[:39] + "…") if len(src_text) > 40 else src_text
+                if display_src and qual_text:
+                    hint_text = "共享中：%s\n%s · %s" % (display_src, qual_text, demand_text)
+                    tip_text = "共享中：%s\n%s · %s" % (src_text, qual_text, demand_text)
+                elif display_src:
+                    hint_text = "共享中：%s\n%s" % (display_src, demand_text)
+                    tip_text = "共享中：%s\n%s" % (src_text, demand_text)
+                elif qual_text:
+                    hint_text = "正在共享 · %s\n%s" % (qual_text, demand_text)
+                    tip_text = hint_text
+                else:
+                    hint_text = "正在向当前房间推送你的桌面画面\n%s" % demand_text
+                    tip_text = hint_text
+                self._share_hint.setText(hint_text)
+                self._share_hint.setToolTip(tip_text)
             else:
+                if not self._switch_share_btn.isHidden():
+                    self._relocate_focus_if_within(
+                        self._switch_share_btn,
+                        [self._share_btn, *self._sidebar_fallback_candidates(exclude_share=True)],
+                    )
+                self._switch_share_btn.setVisible(False)
+                self._switch_share_btn.setEnabled(False)
                 self._share_btn.setText("共享我的屏幕")
                 self._share_btn.setProperty("variant", "primary")
                 self._share_hint.setText("开启后房间内队友可直接切到你的视角")
+                self._share_hint.setToolTip("")
         self._share_btn.style().unpolish(self._share_btn)
         self._share_btn.style().polish(self._share_btn)
 
@@ -1466,6 +1649,18 @@ class ViewerPanelWindow(QWidget):
         self._alpha_slider.setValue(pct)
         self._alpha_slider.blockSignals(False)
         self._alpha_val.setText("%d%%" % pct)
+
+    def set_audio_muted_value(self, muted: bool) -> None:
+        self._chk_mute.blockSignals(True)
+        self._chk_mute.setChecked(bool(muted))
+        self._chk_mute.blockSignals(False)
+
+    def set_audio_volume_value(self, volume: float) -> None:
+        pct = max(0, min(100, int(round(float(volume) * 100))))
+        self._volume_slider.blockSignals(True)
+        self._volume_slider.setValue(pct)
+        self._volume_slider.blockSignals(False)
+        self._volume_val.setText("%d%%" % pct)
 
     def set_click_through_value(self, enabled: bool) -> None:
         self._chk_ct.blockSignals(True)
@@ -1512,6 +1707,12 @@ class ViewerPanelWindow(QWidget):
                 ov_key,
             )
         )
+
+    def set_diag_export_busy(self, busy: bool) -> None:
+        """在诊断包导出期间禁用导出菜单项，防止重复触发。"""
+        in_flight = bool(busy)
+        self._act_export_diag.setEnabled(not in_flight)
+        self._act_export_diag.setText("正在导出诊断包…" if in_flight else "导出诊断包 (.zip)…")
 
     def set_status(self, msg: str, *, error: bool = False) -> None:
         self._status_bar_label.set_message(msg, error=error)

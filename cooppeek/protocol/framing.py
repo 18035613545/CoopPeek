@@ -16,10 +16,13 @@ from typing import Any, NamedTuple
 from cooppeek.core.constants import (
     CODEC_H264,
     CODEC_HEVC,
+    CODEC_OPUS,
     MAGIC_CLIENT,
     MAGIC_SERVER,
+    MAX_AUDIO_PAYLOAD,
     MAX_CTRL_PAYLOAD,
     MAX_PAYLOAD,
+    MSG_AUDIO,
     MSG_CTRL,
     MSG_FRAME,
     MSG_VIDEO,
@@ -29,7 +32,8 @@ from cooppeek.core.constants import (
 _HEADER = struct.Struct(">BI")
 _TS = struct.Struct(">Q")
 _VIDEO = struct.Struct(">QBBI")
-_KINDS = (MSG_FRAME, MSG_CTRL, MSG_VIDEO)
+_AUDIO = struct.Struct(">QBBI")
+_KINDS = (MSG_FRAME, MSG_CTRL, MSG_VIDEO, MSG_AUDIO)
 _U32 = 0xFFFFFFFF
 _COMPACT_AT = 65536
 BytesLike = bytes | bytearray | memoryview
@@ -48,12 +52,24 @@ class VideoPacket(NamedTuple):
         return bool(self.flags & VIDEO_FLAG_KEY)
 
 
+class AudioPacket(NamedTuple):
+    ts: int
+    codec: int
+    flags: int
+    seq: int
+    data: bytes
+
+
 def _timestamp(ts: int | None) -> int:
     return time.time_ns() // 1000 if ts is None else ts
 
 
 def _max_payload_for(kind: int) -> int:
-    return MAX_CTRL_PAYLOAD if kind == MSG_CTRL else MAX_PAYLOAD
+    if kind == MSG_CTRL:
+        return MAX_CTRL_PAYLOAD
+    if kind == MSG_AUDIO:
+        return MAX_AUDIO_PAYLOAD
+    return MAX_PAYLOAD
 
 
 def _pack(kind: int, prefix: bytes, body: bytes | memoryview) -> bytes:
@@ -98,6 +114,40 @@ def peek_video_header(payload: BytesLike) -> tuple[int, int, int, int]:
 def parse_video(payload: BytesLike) -> VideoPacket:
     ts, codec, flags, seq = peek_video_header(payload)
     return VideoPacket(ts, codec, flags, seq, bytes(memoryview(payload)[_VIDEO.size :]))
+
+
+def _validate_audio_codec(codec: int) -> None:
+    if codec != CODEC_OPUS:
+        raise ValueError("不支持的音频编码：%d" % codec)
+
+
+def pack_audio(
+    audio_bytes: bytes | memoryview,
+    ts: int | None = None,
+    *,
+    codec: int = CODEC_OPUS,
+    flags: int = 0,
+    seq: int = 0,
+) -> bytes:
+    _validate_audio_codec(codec)
+    return _pack(
+        MSG_AUDIO,
+        _AUDIO.pack(_timestamp(ts), codec, flags & 0xFF, seq & _U32),
+        audio_bytes,
+    )
+
+
+def peek_audio_header(payload: BytesLike) -> tuple[int, int, int, int]:
+    if len(payload) < _AUDIO.size:
+        raise ValueError("音频载荷头不足 %d 字节" % _AUDIO.size)
+    ts, codec, flags, seq = _AUDIO.unpack_from(payload)
+    _validate_audio_codec(codec)
+    return ts, codec, flags, seq
+
+
+def parse_audio(payload: BytesLike) -> AudioPacket:
+    ts, codec, flags, seq = peek_audio_header(payload)
+    return AudioPacket(ts, codec, flags, seq, bytes(memoryview(payload)[_AUDIO.size :]))
 
 
 class SeqCounter:

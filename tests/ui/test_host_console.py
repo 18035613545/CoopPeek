@@ -11,18 +11,19 @@ import time
 import unittest
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 
 from cooppeek.core.constants import DEFAULT_CONFIG
 from cooppeek.host.runtime import HostRuntime
 from cooppeek.host.server import bind_listener
 from cooppeek.protocol.invite import parse_invite
-from cooppeek.ui.host_console import HostConsoleWindow
+from cooppeek.ui.host_console import HostConsoleWindow, run_host_gui
 
 
 def setUpModule() -> None:
@@ -433,62 +434,72 @@ class TestHostConsoleLanAndFrp(unittest.TestCase):
                 QApplication.processEvents()
         self.assertTrue(win._shutting_down)
 
-    def test_encoder_dropdown_canonical_keys_legacy_load_and_restart_banner(self) -> None:
+    def test_encoder_dropdown_canonical_keys_legacy_load_and_live_resolution(self) -> None:
         from PySide6.QtWidgets import QLabel
 
         from cooppeek.media.codec import _ENCODER_CHAIN, CANONICAL_ENCODERS
+        from cooppeek.ui.share_picker import SHARE_RESOLUTION_PRESETS
 
         rt, win = self._make_console()
-        # 1. 下拉选项必须全部映射到规范键（非 jpeg 键均在 _ENCODER_CHAIN 中）
+        # 1. 下拉选项必须全部映射到规范键（含 qsv / amf，非 jpeg 键均在 _ENCODER_CHAIN 中）
         keys = [win._enc_combo.itemData(i) for i in range(win._enc_combo.count())]
         self.assertEqual(tuple(keys), CANONICAL_ENCODERS)
         for key in keys:
             if key != "jpeg":
                 self.assertIn(key, _ENCODER_CHAIN)
 
-        # 2. 画质卡片副标题不再声称重连生效，而应明确提示切换编码器需重启共享端
+        # 2. 画质卡片已支持热切换，不再显示重启提示横幅或“需重启共享端”文案
+        self.assertFalse(hasattr(win, "_enc_restart_banner"))
         video_page = win._stack.widget(1)
         labels_text = " ".join(lbl.text() for lbl in video_page.findChildren(QLabel))
-        self.assertIn("重启共享端", labels_text)
-        self.assertNotIn("重连生效", labels_text)
+        self.assertNotIn("需重启共享端", labels_text)
+        self.assertIn("实时生效", labels_text)
 
         # 3. 加载旧版原始 FFmpeg 名称时自动映射为规范键
         for legacy, expected in (
             ("h264_nvenc", "nvenc"),
             ("hevc_nvenc", "hevc"),
+            ("h264_qsv", "qsv"),
+            ("hevc_qsv", "qsv"),
+            ("h264_amf", "amf"),
+            ("hevc_amf", "amf"),
             ("libx264", "x264"),
-            ("h264_qsv", "auto"),
             ("jpeg", "jpeg"),
         ):
             rt.cfg["host"]["codec"]["encoder"] = legacy
             win._load_config_into_forms()
             self.assertEqual(win._enc_combo.currentData(), expected)
 
-        # 4. 切换编码器应展示重启提示横幅，保存并重载后仍保留；切回启动编码器并保存后隐藏
-        rt.cfg["host"]["codec"]["encoder"] = "auto"
-        win._load_config_into_forms()
-        self.assertTrue(win._enc_restart_banner.isHidden())
+        # 4. 分辨率预设加载、保存并热同步到 runtime.slot
+        preset_widths = [win._res_combo.itemData(i) for i in range(win._res_combo.count())]
+        self.assertEqual(preset_widths, [w for _lbl, w in SHARE_RESOLUTION_PRESETS])
+        self.assertEqual(win._res_combo.currentData(), 1280)
 
-        nvenc_idx = win._enc_combo.findData("nvenc")
-        self.assertGreaterEqual(nvenc_idx, 0)
-        win._enc_combo.setCurrentIndex(nvenc_idx)
-        self.assertFalse(win._enc_restart_banner.isHidden())
-        self.assertIn("重启共享端", win._enc_restart_lbl.text())
+        idx_1080 = win._res_combo.findData(1920)
+        self.assertGreaterEqual(idx_1080, 0)
+        win._res_combo.setCurrentIndex(idx_1080)
+        qsv_idx = win._enc_combo.findData("qsv")
+        self.assertGreaterEqual(qsv_idx, 0)
+        win._enc_combo.setCurrentIndex(qsv_idx)
 
         with patch("cooppeek.ui.host_console.save_config", return_value=True):
             win._on_save_video()
             self.assertTrue(_pump_until(lambda: win._pending_config_saves == 0))
-        self.assertEqual(rt.cfg["host"]["codec"]["encoder"], "nvenc")
-        win._load_config_into_forms()
-        self.assertEqual(win._enc_combo.currentData(), "nvenc")
-        self.assertFalse(win._enc_restart_banner.isHidden())
+        self.assertEqual(rt.cfg["host"]["codec"]["target_width"], 1920)
+        self.assertEqual(rt.cfg["host"]["codec"]["encoder"], "qsv")
+        self.assertEqual(rt.slot["target_width"], 1920)
+        self.assertEqual(rt.slot["encoder_sel"], "qsv")
 
-        auto_idx = win._enc_combo.findData("auto")
-        win._enc_combo.setCurrentIndex(auto_idx)
+        # 5. 自定义 target_width 不在预设列表中时应被保留而不被覆盖
+        rt.cfg["host"]["codec"]["target_width"] = 1600
+        win._load_config_into_forms()
+        self.assertEqual(win._res_combo.currentData(), 1600)
+        self.assertIn("1600", win._res_combo.currentText())
         with patch("cooppeek.ui.host_console.save_config", return_value=True):
             win._on_save_video()
             self.assertTrue(_pump_until(lambda: win._pending_config_saves == 0))
-        self.assertTrue(win._enc_restart_banner.isHidden())
+        self.assertEqual(rt.cfg["host"]["codec"]["target_width"], 1600)
+        self.assertEqual(rt.slot["target_width"], 1600)
 
     def test_save_video_applies_live_bitrate_asynchronously(self) -> None:
         applied = threading.Event()
@@ -614,6 +625,309 @@ class TestHostConsoleLanAndFrp(unittest.TestCase):
         self.assertEqual(win._net_pill.toolTip(), full_detail)
         self.assertLessEqual(len(win._net_pill._raw_text), 22)
         self.assertIn((win._net_pill, QAccessible.Event.Alert), recorded)
+
+    def test_sidebar_nav_buttons_expose_native_checkable_and_checked_state(self) -> None:
+        from PySide6.QtGui import QAccessible
+
+        _, win = self._make_console()
+        win.show()
+        QApplication.processEvents()
+
+        self.assertEqual(len(win._nav_buttons), 5)
+
+        def _assert_active(expected_idx: int) -> None:
+            self.assertEqual(win._stack.currentIndex(), expected_idx)
+            for idx, btn in enumerate(win._nav_buttons):
+                expected = idx == expected_idx
+                self.assertTrue(btn.isCheckable())
+                self.assertEqual(btn.isChecked(), expected)
+                iface = QAccessible.queryAccessibleInterface(btn)
+                self.assertIsNotNone(iface)
+                assert iface is not None
+                state = iface.state()
+                self.assertTrue(bool(state.checkable))
+                self.assertEqual(bool(state.checked), expected)
+
+        # 初始默认选中第 0 页「概览与房间」
+        _assert_active(0)
+
+        # 通过 _select_page 切换各页，原生 checked 与无障碍状态同步更新
+        for page_idx in (1, 2, 3, 4, 0):
+            win._select_page(page_idx)
+            QApplication.processEvents()
+            _assert_active(page_idx)
+
+        # 通过点击导航按钮切换与重复点击当前页按钮，均保持互斥且不被反选
+        win._nav_buttons[3].click()
+        QApplication.processEvents()
+        _assert_active(3)
+
+        win._nav_buttons[3].click()
+        QApplication.processEvents()
+        _assert_active(3)
+
+    def test_auto_update_toggle_persists_update_check_section(self) -> None:
+        rt, win = self._make_console()
+        saved_calls: list[tuple[dict[str, Any], str | None]] = []
+
+        def _fake_save(cfg: dict[str, Any], section: str | None = None) -> bool:
+            saved_calls.append((cfg, section))
+            return True
+
+        with patch("cooppeek.ui.host_console.save_config", side_effect=_fake_save):
+            win._on_toggle_auto_update(True)
+            self.assertTrue(_pump_until(lambda: win._pending_config_saves == 0))
+
+        self.assertTrue(rt.cfg["update_check"]["enabled"])
+        self.assertEqual(len(saved_calls), 1)
+        self.assertEqual(saved_calls[0][1], "update_check")
+        self.assertTrue(saved_calls[0][0]["update_check"]["enabled"])
+        self.assertIn("已开启", win._status_lbl.text())
+
+    def test_manual_update_check_runs_on_worker_pool_and_deduplicates(self) -> None:
+        _, win = self._make_console()
+        started = threading.Event()
+        release = threading.Event()
+        worker_threads: list[int] = []
+        results: list[dict[str, Any]] = []
+
+        def _fake_check(role: str, **_kwargs: Any) -> dict[str, Any]:
+            worker_threads.append(threading.get_ident())
+            self.assertEqual(role, "host")
+            self.assertTrue(_kwargs.get("force"))
+            started.set()
+            release.wait(timeout=2.0)
+            return {
+                "update": True,
+                "source": "releases",
+                "current": "3.0.0",
+                "version": "3.1.0",
+                "tag": "v3.1.0",
+                "url": "https://github.com/18035613545/CoopPeek/releases/tag/v3.1.0",
+            }
+
+        with patch("cooppeek.ui.host_console.check_release", side_effect=_fake_check) as mock_chk:
+            self.assertTrue(win._start_manual_update_check(lambda info: results.append(dict(info))))
+            self.assertTrue(started.wait(timeout=2.0))
+            self.assertFalse(win._start_manual_update_check(lambda _info: None))
+            release.set()
+            self.assertTrue(
+                _pump_until(lambda: len(results) == 1 and not win._update_check_in_flight)
+            )
+            mock_chk.assert_called_once()
+
+        self.assertEqual(len(worker_threads), 1)
+        self.assertNotEqual(worker_threads[0], threading.get_ident())
+        self.assertTrue(results[0]["update"])
+        self.assertFalse(win._update_btn.isHidden())
+        self.assertIn("v3.1.0", win._update_btn.text())
+
+    def test_topbar_pause_button_toggles_runtime_and_perf_pill(self) -> None:
+        rt, win = self._make_console()
+        self.assertFalse(rt.is_local_paused())
+        self.assertFalse(win._pause_btn.isChecked())
+        self.assertEqual(win._pause_btn.text(), "暂停画面")
+
+        # 点击顶栏暂停按钮：更新 HostRuntime、按钮状态与性能徽章
+        win._pause_btn.click()
+        QApplication.processEvents()
+        self.assertTrue(rt.is_local_paused())
+        self.assertTrue(win._pause_btn.isChecked())
+        self.assertEqual(win._pause_btn.text(), "恢复画面")
+        self.assertEqual(win._pause_btn.property("variant"), "danger")
+        self.assertEqual(win._perf_pill._raw_text, "已暂停共享")
+        self.assertEqual(win._perf_pill._tone, "busy")
+
+        # _on_poll 持续保持已暂停状态展示
+        win._on_poll()
+        self.assertEqual(win._perf_pill._raw_text, "已暂停共享")
+        self.assertEqual(win._perf_pill._tone, "busy")
+
+        # 外部恢复 runtime 后，_on_poll 自动同步按钮与性能徽章
+        rt.set_local_paused(False)
+        win._on_poll()
+        self.assertFalse(win._pause_btn.isChecked())
+        self.assertEqual(win._pause_btn.text(), "暂停画面")
+        self.assertEqual(win._pause_btn.property("variant"), "")
+        self.assertNotEqual(win._perf_pill._raw_text, "已暂停共享")
+
+    def test_tray_hide_on_close_menu_actions_and_explicit_quit(self) -> None:
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["host"]["port"] = _free_port()
+        rt = HostRuntime(cfg, accounts=None)
+        self.addCleanup(rt.shutdown)
+        self.assertIsNotNone(bind_listener(rt))
+
+        with (
+            patch.object(QSystemTrayIcon, "isSystemTrayAvailable", return_value=True),
+            patch("cooppeek.ui.host_console.detect_lan_ipv4", return_value="192.168.1.25"),
+        ):
+            win = HostConsoleWindow(
+                runtime=rt,
+                monitors=["0: 全部屏幕 (1920x1080)"],
+                enable_tray=True,
+            )
+            self.assertTrue(_pump_until(lambda: not win._lan_probe_in_flight))
+        win.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+
+        def _cleanup_win() -> None:
+            win.allow_close()
+            win.close()
+
+        self.addCleanup(_cleanup_win)
+        self.assertIsNotNone(win._tray)
+        self.assertIsNotNone(win._tray_menu)
+        self.assertIsNotNone(win._act_toggle_window)
+        self.assertIsNotNone(win._act_toggle_pause)
+        self.assertIsNotNone(win._act_quit)
+        assert win._tray is not None
+        assert win._act_toggle_window is not None
+        assert win._act_toggle_pause is not None
+        assert win._act_quit is not None
+
+        with patch.object(QSystemTrayIcon, "isSystemTrayAvailable", return_value=True):
+            win.show()
+            QApplication.processEvents()
+
+            with patch.object(win._tray, "showMessage") as mock_msg:
+                # 1. 关闭窗口时隐藏到托盘，弹出一次性提示，不关闭 HostRuntime
+                win.close()
+                QApplication.processEvents()
+                self.assertFalse(win.isVisible())
+                self.assertFalse(win._shutting_down)
+                self.assertFalse(rt.stop_event.is_set())
+                self.assertEqual(mock_msg.call_count, 1)
+                self.assertEqual(win._act_toggle_window.text(), "显示共享控制台")
+
+                # 2. 单击托盘图标恢复控制台窗口
+                win._on_tray_activated(QSystemTrayIcon.ActivationReason.Trigger)
+                QApplication.processEvents()
+                self.assertTrue(win.isVisible())
+                self.assertEqual(win._act_toggle_window.text(), "隐藏共享控制台")
+
+                # 3. 再次关闭隐藏到托盘，不重复弹出气泡提示
+                win.close()
+                QApplication.processEvents()
+                self.assertFalse(win.isVisible())
+                self.assertEqual(mock_msg.call_count, 1)
+
+                # 4. 双击托盘图标恢复控制台窗口
+                win._on_tray_activated(QSystemTrayIcon.ActivationReason.DoubleClick)
+                QApplication.processEvents()
+                self.assertTrue(win.isVisible())
+
+                # 5. 托盘菜单暂停/恢复与顶栏按钮及 HostRuntime 双向同步
+                win._act_toggle_pause.trigger()
+                QApplication.processEvents()
+                self.assertTrue(rt.is_local_paused())
+                self.assertTrue(win._pause_btn.isChecked())
+                self.assertTrue(win._act_toggle_pause.isChecked())
+                self.assertEqual(win._act_toggle_pause.text(), "恢复画面共享")
+
+                win._act_toggle_pause.trigger()
+                QApplication.processEvents()
+                self.assertFalse(rt.is_local_paused())
+                self.assertFalse(win._pause_btn.isChecked())
+                self.assertFalse(win._act_toggle_pause.isChecked())
+                self.assertEqual(win._act_toggle_pause.text(), "暂停画面共享")
+
+                # 6. 显式点击托盘「退出」放行关闭、隐藏托盘并调用 app.quit()
+                app = QApplication.instance()
+                assert app is not None
+                with (
+                    patch.object(win._tray, "hide") as mock_tray_hide,
+                    patch.object(app, "quit") as mock_quit,
+                ):
+                    win._act_quit.trigger()
+                    QApplication.processEvents()
+                    self.assertTrue(win._force_close)
+                    self.assertTrue(win._shutting_down)
+                    self.assertFalse(win.isVisible())
+                    self.assertGreaterEqual(mock_tray_hide.call_count, 1)
+                    mock_quit.assert_called_once()
+
+    def test_no_tray_environment_closes_normally(self) -> None:
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["host"]["port"] = _free_port()
+        rt = HostRuntime(cfg, accounts=None)
+        self.addCleanup(rt.shutdown)
+        self.assertIsNotNone(bind_listener(rt))
+
+        with (
+            patch.object(QSystemTrayIcon, "isSystemTrayAvailable", return_value=False),
+            patch("cooppeek.ui.host_console.detect_lan_ipv4", return_value="192.168.1.25"),
+        ):
+            win = HostConsoleWindow(
+                runtime=rt,
+                monitors=["0: 全部屏幕 (1920x1080)"],
+                enable_tray=True,
+            )
+            self.assertTrue(_pump_until(lambda: not win._lan_probe_in_flight))
+        win.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        self.assertIsNone(win._tray)
+        self.assertFalse(win.is_tray_available())
+
+        with patch.object(QSystemTrayIcon, "isSystemTrayAvailable", return_value=False):
+            win.show()
+            QApplication.processEvents()
+            win.close()
+            QApplication.processEvents()
+            self.assertTrue(win._shutting_down)
+            self.assertFalse(win.isVisible())
+
+    def test_run_host_gui_configures_quit_on_last_window_closed_for_tray_mode(self) -> None:
+        class _FakeSignal:
+            def __init__(self) -> None:
+                self.callbacks: list[Callable[[], None]] = []
+
+            def connect(self, cb: Callable[[], None]) -> None:
+                self.callbacks.append(cb)
+
+        class _FakeApp:
+            def __init__(self) -> None:
+                self.quit_on_last: bool | None = None
+                self.aboutToQuit = _FakeSignal()
+
+            def setQuitOnLastWindowClosed(self, enabled: bool) -> None:
+                self.quit_on_last = bool(enabled)
+
+            def exec(self) -> int:
+                return 0
+
+        for tray_avail, expected_quit_on_last in ((True, False), (False, True)):
+            with self.subTest(tray_available=tray_avail):
+                cfg = copy.deepcopy(DEFAULT_CONFIG)
+                cfg["host"]["port"] = _free_port()
+                rt = HostRuntime(cfg, accounts=None)
+                self.addCleanup(rt.shutdown)
+                fake_app = _FakeApp()
+                created_wins: list[HostConsoleWindow] = []
+                orig_init = HostConsoleWindow.__init__
+
+                def _capture_win(
+                    self_win: HostConsoleWindow, *args: object, **kwargs: object
+                ) -> None:
+                    orig_init(self_win, *args, **kwargs)  # type: ignore[arg-type]
+                    self_win.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+                    created_wins.append(self_win)
+
+                with (
+                    patch.object(QSystemTrayIcon, "isSystemTrayAvailable", return_value=tray_avail),
+                    patch("cooppeek.ui.host_console.ensure_qt_app", return_value=fake_app),
+                    patch("cooppeek.ui.host_console.detect_lan_ipv4", return_value="192.168.1.25"),
+                    patch("cooppeek.ui.host_console.start_background_check"),
+                    patch.object(HostConsoleWindow, "__init__", _capture_win),
+                ):
+                    rc = run_host_gui(rt)
+                self.assertEqual(rc, 0)
+                self.assertEqual(fake_app.quit_on_last, expected_quit_on_last)
+                self.assertEqual(len(created_wins), 1)
+                self.assertEqual(len(fake_app.aboutToQuit.callbacks), 1)
+
+                # 模拟应用退出信号，确保控制台与 HostRuntime 均被干净关闭
+                fake_app.aboutToQuit.callbacks[0]()
+                self.assertTrue(created_wins[0]._shutting_down)
+                self.assertTrue(rt.stop_event.is_set())
 
 
 if __name__ == "__main__":

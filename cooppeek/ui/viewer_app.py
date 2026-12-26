@@ -4,23 +4,34 @@
 from __future__ import annotations
 
 import concurrent.futures
+import copy
 import os
 import queue
 import sys
 import threading
 from collections.abc import Callable
-from typing import Any
+from typing import Any, cast
 
-from PySide6.QtCore import QObject, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QGuiApplication, QIcon
-from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QStyle, QSystemTrayIcon
+from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QAction, QDesktopServices, QGuiApplication, QIcon
+from PySide6.QtWidgets import (
+    QApplication,
+    QFileDialog,
+    QMenu,
+    QMessageBox,
+    QStyle,
+    QSystemTrayIcon,
+)
 
 from cooppeek.core.constants import APP_NAME, APP_VERSION
-from cooppeek.core.diag import build_report_text
+from cooppeek.core.diag import build_report_text, build_report_zip
 from cooppeek.core.logging import get_logger
-from cooppeek.core.paths import exe_dir
+from cooppeek.core.paths import exe_dir, logs_dir
 from cooppeek.core.update import (
+    FAQ_URL,
     RELEASES_URL,
+    ReleaseInfo,
+    check_release,
     extract_url,
     hint_headline,
     open_url,
@@ -38,6 +49,7 @@ from cooppeek.ui.dialogs import (
 from cooppeek.ui.overlay import OverlayWindow
 from cooppeek.ui.share_controller import AsyncShareController, ShareInviteManager
 from cooppeek.ui.splash import SplashWindow
+from cooppeek.ui.stage_window import StageWindow
 from cooppeek.ui.theme import apply_theme
 from cooppeek.ui.viewer_panel import ViewerPanelWindow
 from cooppeek.ui.widgets import channel_status_label
@@ -96,6 +108,8 @@ class ViewerApp(QObject):
     sig_share_health_result = Signal(object)
     sig_remove_channel_result = Signal(object, str)
     sig_persist_channels_error = Signal(str)
+    sig_diag_export_done = Signal(bool, str, str)
+    sig_manual_update_done = Signal(object, object)
 
     def __init__(
         self,
@@ -119,6 +133,10 @@ class ViewerApp(QObject):
         self.controller.has_cert_confirm_ui = True
         self._shutting_down = False
         self._quitting = False
+        self._diag_export_in_flight = False
+        self._update_check_in_flight = False
+        self._stage_geometry_restored = False
+        self._overlay_suppressed_by_stage = False
         self._tray_notice_shown = False
         self._last_share_window_status = ""
         self._tray: QSystemTrayIcon | None = None
@@ -152,6 +170,16 @@ class ViewerApp(QObject):
             on_position_changed=self._on_overlay_position_changed,
             on_width_resized=self._on_overlay_width_resized,
             on_toggle_visible=self._toggle_overlay_visible,
+            on_toggle_mute=self._toggle_audio_muted,
+            on_open_stage=self.open_stage_window,
+            on_toggle_stage_fullscreen=self.toggle_stage_fullscreen,
+        )
+        self.stage = StageWindow(
+            title="等待连接频道…",
+            on_next_source=lambda: self._step_source(1),
+            on_fullscreen_changed=self._on_stage_fullscreen_changed,
+            on_geometry_changed=self._on_stage_geometry_changed,
+            on_closed=self._on_stage_closed,
         )
         self.panel = ViewerPanelWindow()
         self._share_controller = AsyncShareController(self._worker_pool, parent=self)
@@ -186,6 +214,12 @@ class ViewerApp(QObject):
         self.sig_persist_channels_error.connect(
             self._on_persist_channels_error, Qt.ConnectionType.QueuedConnection
         )
+        self.sig_diag_export_done.connect(
+            self._on_diag_export_done, Qt.ConnectionType.QueuedConnection
+        )
+        self.sig_manual_update_done.connect(
+            self._on_manual_update_done, Qt.ConnectionType.QueuedConnection
+        )
 
         self.controller.on_ui_wake = self.sig_ui_wake.emit
         self.controller.on_frame_hook = lambda ch: self.sig_frame.emit(ch)
@@ -202,11 +236,16 @@ class ViewerApp(QObject):
         self.panel.sig_next_source.connect(lambda: self._step_source(1))
         self.panel.sig_request_member_share.connect(self._on_request_member_share)
         self.panel.sig_toggle_share.connect(self._on_toggle_share)
+        self.panel.sig_switch_share_source.connect(self._on_switch_share_source)
         self.panel.sig_width_changed.connect(self._on_width_changed)
         self.panel.sig_alpha_changed.connect(self._on_alpha_changed)
+        self.panel.sig_audio_muted_toggled.connect(self._on_audio_muted_changed)
+        self.panel.sig_audio_volume_changed.connect(self._on_audio_volume_changed)
         self.panel.sig_preset_clicked.connect(self._on_preset_clicked)
         self.panel.sig_click_through_toggled.connect(self._on_click_through_changed)
         self.panel.sig_overlay_visible_toggled.connect(self._on_overlay_visible_changed)
+        self.panel.sig_open_stage.connect(self.open_stage_window)
+        self.panel.sig_toggle_stage_fullscreen.connect(self.toggle_stage_fullscreen)
         self.panel.sig_panel_topmost_toggled.connect(self._on_panel_topmost_changed)
         self.panel.sig_toggle_panel.connect(self.toggle_panel)
         self.panel.sig_snap_overlay_corner.connect(self._on_snap_overlay_corner)
@@ -216,9 +255,12 @@ class ViewerApp(QObject):
         self.panel.sig_hotkeys_reset.connect(self._on_hotkeys_reset)
         self.panel.sig_open_about.connect(self._on_open_about)
         self.panel.sig_copy_diag.connect(self._on_copy_diag)
+        self.panel.sig_export_diag.connect(self._on_export_diag)
+        self.panel.sig_open_logs_dir.connect(self._on_open_logs_dir)
         self.panel.sig_open_update.connect(self._on_open_update)
         self.panel.sig_retry_auth.connect(self._on_retry_auth)
         self.panel.sig_switch_account.connect(self._on_switch_account)
+        self.panel.sig_reconnect.connect(self._on_reconnect)
         self.panel.sig_hidden_to_tray.connect(self._on_panel_hidden_to_tray)
         self.panel.sig_closing.connect(self._on_panel_closing)
 
@@ -238,6 +280,7 @@ class ViewerApp(QObject):
         app_icon = load_app_icon()
         if not app_icon.isNull():
             self.panel.setWindowIcon(app_icon)
+            self.stage.setWindowIcon(app_icon)
         self._setup_tray(app_icon)
         self._apply_initial_appearance()
 
@@ -250,9 +293,12 @@ class ViewerApp(QObject):
         self.overlay.set_display_width(self.controller.display_width)
         self.overlay.set_alpha(self.controller.alpha)
         self.overlay.set_click_through(self.controller.click_through)
+        self.overlay.set_audio_muted(self.controller.audio_muted)
 
         self.panel.set_width_value(self.controller.display_width)
         self.panel.set_alpha_value(self.controller.alpha)
+        self.panel.set_audio_muted_value(self.controller.audio_muted)
+        self.panel.set_audio_volume_value(self.controller.audio_volume)
         self.panel.set_click_through_value(self.controller.click_through)
         self.panel.set_overlay_visible_value(self.controller.overlay_visible)
         self.panel.set_panel_topmost_value(self.controller.panel_topmost)
@@ -355,12 +401,14 @@ class ViewerApp(QObject):
         self.quit_app()
 
     def quit_app(self) -> None:
-        """干净退出 CoopPeek：放行控制面板关闭、隐藏托盘、关闭悬浮窗并退出事件循环。"""
+        """干净退出 CoopPeek：放行控制面板关闭、隐藏托盘、关闭悬浮窗与独立舞台并退出事件循环。"""
         if self._quitting:
             return
         self._quitting = True
         self.panel.allow_close()
+        self.stage.allow_close()
         self.shutdown()
+        self.stage.close()
         self.overlay.close()
         self.panel.close()
         app = QApplication.instance()
@@ -383,10 +431,14 @@ class ViewerApp(QObject):
             self.overlay.position_top_right()
 
     def _sync_overlay_visibility(self) -> None:
-        """仅在存在活跃频道且用户未隐藏悬浮窗时显示悬浮窗；首次可见时恢复已保存坐标或贴靠右上角。"""
+        """仅在存在活跃频道且用户未隐藏悬浮窗、且未被同屏全屏舞台抑制时显示悬浮窗。"""
         if self._shutting_down or self._quitting:
             return
-        should_show = self.controller.active_channel is not None and self.controller.overlay_visible
+        should_show = (
+            self.controller.active_channel is not None
+            and self.controller.overlay_visible
+            and not self._overlay_suppressed_by_stage
+        )
         if should_show:
             if not self.overlay.isVisible():
                 self.overlay.show()
@@ -395,6 +447,80 @@ class ViewerApp(QObject):
         else:
             if self.overlay.isVisible():
                 self.overlay.hide()
+
+    # ------------------------- 独立舞台窗口与全屏协同 -------------------------
+
+    def _ensure_stage_geometry_restored(self) -> None:
+        if self._stage_geometry_restored:
+            return
+        self._stage_geometry_restored = True
+        saved = self.controller.stage_geometry
+        if saved is not None:
+            self.stage.restore_geometry_clamped(saved)
+
+    def _sync_stage_content(self) -> None:
+        self._refresh_channels_and_overlay_text()
+        active = self.controller.active_channel
+        if active is not None:
+            self._render_active_frame(active)
+
+    def open_stage_window(self) -> None:
+        """打开可自由缩放的独立舞台窗口（恢复上次多屏钳制几何）。"""
+        self._ensure_stage_geometry_restored()
+        if self.stage.is_fullscreen():
+            self.stage.exit_fullscreen()
+        if self.stage.isMinimized():
+            self.stage.showNormal()
+        else:
+            self.stage.show()
+        self.stage.raise_()
+        self.stage.activateWindow()
+        self._sync_stage_content()
+
+    def open_stage_fullscreen(self) -> None:
+        """在独立舞台窗口中进入原生全屏。"""
+        self._ensure_stage_geometry_restored()
+        self.stage.enter_fullscreen()
+        self._sync_stage_content()
+
+    def toggle_stage_fullscreen(self) -> None:
+        """切换独立舞台原生全屏：未打开或窗口态时进入全屏，已全屏时退出并恢复几何。"""
+        if self.stage.isVisible() and self.stage.is_fullscreen():
+            self.stage.exit_fullscreen()
+        else:
+            self.open_stage_fullscreen()
+
+    def _is_overlay_on_stage_screen(self) -> bool:
+        stage_screen = self.stage.screen() or QGuiApplication.screenAt(
+            self.stage.geometry().center()
+        )
+        overlay_screen = self.overlay.screen() or QGuiApplication.screenAt(
+            self.overlay.geometry().center()
+        )
+        if stage_screen is None or overlay_screen is None:
+            return True
+        return (
+            stage_screen is overlay_screen or stage_screen.geometry() == overlay_screen.geometry()
+        )
+
+    def _on_stage_fullscreen_changed(self, is_fullscreen: bool) -> None:
+        if is_fullscreen:
+            if self.overlay.isVisible() and self._is_overlay_on_stage_screen():
+                self._overlay_suppressed_by_stage = True
+                self.overlay.hide()
+        else:
+            if self._overlay_suppressed_by_stage:
+                self._overlay_suppressed_by_stage = False
+                self._sync_overlay_visibility()
+
+    def _on_stage_geometry_changed(self, x: int, y: int, w: int, h: int) -> None:
+        if not self._shutting_down:
+            self.controller.set_stage_geometry((x, y, w, h))
+
+    def _on_stage_closed(self) -> None:
+        if self._overlay_suppressed_by_stage:
+            self._overlay_suppressed_by_stage = False
+            self._sync_overlay_visibility()
 
     def _position_windows(self) -> None:
         overlay_visible = self.overlay.isVisible()
@@ -445,6 +571,7 @@ class ViewerApp(QObject):
 
     def shutdown(self) -> None:
         self.panel.allow_close()
+        self.stage.allow_close()
         if self._tray is not None:
             try:
                 self._tray.hide()
@@ -453,6 +580,10 @@ class ViewerApp(QObject):
         if self._shutting_down:
             return
         self._shutting_down = True
+        stage_geom = self.stage.windowed_geometry()
+        if stage_geom is not None:
+            self.controller.set_stage_geometry(stage_geom)
+        self.stage.close()
         self._telemetry_timer.stop()
         if self._hotkeys is not None:
             self._hotkeys.stop()
@@ -678,9 +809,20 @@ class ViewerApp(QObject):
             return
         pending_target = self._share_controller.pending_target(active)
         if pending_target is not None:
-            self.panel.set_share_state(pending_target, pending=True)
+            self.panel.set_share_state(
+                pending_target,
+                pending=True,
+                switching=self._share_controller.pending_switching(active),
+            )
         else:
-            self.panel.set_share_state(active.snapshot().sharing, pending=False)
+            snap = active.snapshot()
+            self.panel.set_share_state(
+                snap.sharing,
+                pending=False,
+                source_label=snap.share_source_label,
+                quality_label=snap.share_quality_label,
+                demand_active=snap.share_demand_active,
+            )
 
     def _open_share_picker(self, *, title_suffix: str = "") -> ShareSelection | None:
         """弹出统一共享源选择器；用户取消时返回 None，绝不提前上传任何画面。"""
@@ -714,6 +856,20 @@ class ViewerApp(QObject):
         if self.controller.active_channel is ch:
             self.panel.set_share_state(enabled, pending=True)
 
+    def _dispatch_switch_share(
+        self,
+        ch: Channel,
+        *,
+        share_config: dict[str, Any] | None = None,
+    ) -> None:
+        req_id = self._share_controller.request_switch_share(ch, share_config)
+        if req_id is None:
+            return
+        with self._io_lock:
+            self._in_flight_actions.add("share_toggle")
+        if self.controller.active_channel is ch:
+            self.panel.set_share_state(True, pending=True, switching=True)
+
     def _on_share_result(
         self,
         ch_obj: object,
@@ -721,7 +877,9 @@ class ViewerApp(QObject):
         ok: bool,
         msg: str,
     ) -> None:
-        is_current, enabled, requester = self._share_controller.consume_result(ch_obj, req_id)
+        is_current, enabled, requester, switching = self._share_controller.consume_result_detail(
+            ch_obj, req_id
+        )
         if not self._share_controller.has_in_flight():
             with self._io_lock:
                 self._in_flight_actions.discard("share_toggle")
@@ -735,7 +893,7 @@ class ViewerApp(QObject):
             self._invite_manager.dismiss_channel(ch_obj)
 
         active = self.controller.active_channel
-        if active is not ch_obj:
+        if active is None or active is not ch_obj:
             # 目标频道不是当前活跃频道：绝不改动当前频道的共享按钮，仅同步活跃频道快照
             self._sync_active_share_state()
             if requester:
@@ -751,9 +909,21 @@ class ViewerApp(QObject):
                     self.panel.set_status(msg or "屏幕共享操作失败", error=True)
             return
 
+        snap = active.snapshot()
         if ok:
-            self.panel.set_share_state(enabled, pending=False)
-            if requester:
+            self.panel.set_share_state(
+                enabled,
+                pending=False,
+                source_label=snap.share_source_label if enabled else "",
+                quality_label=snap.share_quality_label if enabled else "",
+                demand_active=snap.share_demand_active if enabled else True,
+            )
+            if switching:
+                if snap.share_source_label:
+                    self.panel.set_status("已切换共享源：%s" % snap.share_source_label)
+                else:
+                    self.panel.set_status(msg or "已切换共享源")
+            elif requester:
                 self.panel.set_status("已应 %s 邀请开启屏幕共享" % requester)
             else:
                 self.panel.set_status("已开启本机屏幕共享" if enabled else "已停止本机屏幕共享")
@@ -762,7 +932,13 @@ class ViewerApp(QObject):
                 getattr(ch_obj, "share_enabled", False) is True
                 and getattr(ch_obj, "share_alive", False) is True
             )
-            self.panel.set_share_state(actual, pending=False)
+            self.panel.set_share_state(
+                actual,
+                pending=False,
+                source_label=snap.share_source_label if actual else "",
+                quality_label=snap.share_quality_label if actual else "",
+                demand_active=snap.share_demand_active if actual else True,
+            )
             self.panel.set_status(msg or "屏幕共享操作失败", error=True)
 
     def _on_member_share_result(self, ch_obj: object, ok: bool, err_msg: str) -> None:
@@ -853,27 +1029,46 @@ class ViewerApp(QObject):
         serial, frame = ch.get_frame()
         key = (self.controller.active_idx, serial)
         panel_active = self.panel.isVisible() and not self.panel.isMinimized()
+        stage_active = self.stage.isVisible() and not self.stage.isMinimized()
         if frame is not None and key != self._last_drawn_serial:
             if self.overlay.show_frame(frame):
                 self._last_drawn_serial = key
-                if panel_active:
-                    shared_img = self.overlay.canvas.current_image()
+                shared_img = (
+                    self.overlay.canvas.current_image() if (panel_active or stage_active) else None
+                )
+                if panel_active and shared_img is not None:
+                    self.panel.set_preview_image(shared_img)
+                if stage_active:
                     if shared_img is not None:
-                        self.panel.set_preview_image(shared_img)
-            elif panel_active:
-                self.panel.set_preview_frame(frame)
-        elif frame is not None and panel_active:
+                        self.stage.set_image(shared_img)
+                    else:
+                        self.stage.show_frame(frame)
+            else:
+                if panel_active:
+                    self.panel.set_preview_frame(frame)
+                if stage_active:
+                    self.stage.show_frame(frame)
+        elif frame is not None and (panel_active or stage_active):
             shared_img = self.overlay.canvas.current_image()
             if (
-                shared_img is not None
+                panel_active
+                and shared_img is not None
                 and self.panel.preview_canvas.current_image() is not shared_img
             ):
                 self.panel.set_preview_image(shared_img)
+            if stage_active:
+                if shared_img is not None:
+                    if self.stage.canvas.current_image() is not shared_img:
+                        self.stage.set_image(shared_img)
+                elif not self.stage.has_frame:
+                    self.stage.show_frame(frame)
         elif frame is None:
             hint = self._placeholder_for_channel(ch)
             self.overlay.show_text(hint)
             if panel_active:
                 self.panel.set_preview_image(None, placeholder=hint)
+            if stage_active:
+                self.stage.show_text(hint)
 
     def _placeholder_for_channel(self, ch: Channel) -> str:
         if ch.auth_msg:
@@ -882,6 +1077,8 @@ class ViewerApp(QObject):
             return "正在连接 %s (%s)…" % (ch.name, ch.addr)
         if ch.status == "receiving":
             return "已连接 %s，等待首个画面帧…" % ch.name
+        if ch.disconnect_reason:
+            return "%s\n%s" % (ch.name, ch.disconnect_reason)
         return "频道 %s 未连接，自动重连中…" % ch.name
 
     @staticmethod
@@ -901,6 +1098,7 @@ class ViewerApp(QObject):
 
     def _refresh_channels_and_overlay_text(self) -> None:
         panel_active = self.panel.isVisible() and not self.panel.isMinimized()
+        stage_active = self.stage.isVisible() and not self.stage.isMinimized()
         snaps: list[ChannelSnapshot] | None = None
         if panel_active:
             snaps = self.controller.get_snapshots()
@@ -909,6 +1107,9 @@ class ViewerApp(QObject):
         if active is None:
             self.overlay.show_text("请先在控制面板加入一个房间")
             self.overlay.update_status("未加入房间", "—")
+            if stage_active:
+                self.stage.show_text("请先在控制面板加入一个房间")
+                self.stage.update_status("未加入房间", "—")
             return
         idx = self.controller.active_idx
         if snaps is not None and 0 <= idx < len(snaps):
@@ -926,20 +1127,26 @@ class ViewerApp(QObject):
                 lat_txt,
                 p95_txt,
             )
-            self.overlay.update_status(
-                status_str,
-                snap.codec_name,
-                warn=(snap.backlog_ms >= 200.0),
-            )
+            warn = snap.backlog_ms >= 200.0
+            self.overlay.update_status(status_str, snap.codec_name, warn=warn)
+            if stage_active:
+                self.stage.update_status(status_str, snap.codec_name, warn=warn)
         else:
-            status_text = snap.auth_msg or channel_status_label(
-                snap.status, auth_required=snap.auth_pending
+            status_text = (
+                snap.auth_msg
+                or (snap.disconnect_reason if snap.status == "disconnected" else "")
+                or channel_status_label(snap.status, auth_required=snap.auth_pending)
             )
-            self.overlay.update_status(
-                "%s · %s" % (snap.name, status_text),
-                "—",
-                warn=bool(snap.auth_msg) or snap.auth_pending or snap.status == "auth",
+            status_str = "%s · %s" % (snap.name, status_text)
+            warn = (
+                bool(snap.auth_msg)
+                or snap.auth_pending
+                or snap.status == "auth"
+                or (snap.status == "disconnected" and bool(snap.disconnect_reason))
             )
+            self.overlay.update_status(status_str, "—", warn=warn)
+            if stage_active:
+                self.stage.update_status(status_str, "—", warn=warn)
 
     def _refresh_room(self, ch: Channel) -> None:
         self.panel.set_room(
@@ -1012,6 +1219,8 @@ class ViewerApp(QObject):
                     initial_user=ch.username or ch._last_auth_user,
                     error_text=ch._auth_error_text or ch.auth_msg,
                     initial_mode=ch._last_auth_mode,
+                    allow_register=ch.allow_register,
+                    register_reason=ch.register_reason,
                     parent=self.panel if self.panel.isVisible() else None,
                 )
                 if dlg.exec() == LoginDialog.DialogCode.Accepted and dlg.result_creds is not None:
@@ -1191,6 +1400,22 @@ class ViewerApp(QObject):
         cfg_dict = self.controller.set_share_settings(selection.to_config_dict())
         self._dispatch_set_share(active, True, share_config=cfg_dict)
 
+    def _on_switch_share_source(self) -> None:
+        active = self.controller.active_channel
+        if active is None:
+            return
+        if not (active.share_enabled and active.share_alive):
+            self._sync_active_share_state()
+            return
+        if self._share_controller.is_in_flight(active):
+            return
+        selection = self._open_share_picker(title_suffix=active.name)
+        if selection is None:
+            return
+        self._last_share_window_status = ""
+        cfg_dict = self.controller.set_share_settings(selection.to_config_dict())
+        self._dispatch_switch_share(active, share_config=cfg_dict)
+
     def _on_width_changed(self, width: int) -> None:
         screen = QGuiApplication.primaryScreen()
         sw = screen.availableGeometry().width() if screen is not None else None
@@ -1204,6 +1429,19 @@ class ViewerApp(QObject):
     def _on_alpha_changed(self, alpha: float) -> None:
         actual = self.controller.set_alpha(alpha)
         self.overlay.set_alpha(actual)
+
+    def _on_audio_muted_changed(self, muted: bool) -> None:
+        val = self.controller.set_audio_muted(muted)
+        self.overlay.set_audio_muted(val)
+        self.panel.set_audio_muted_value(val)
+        self.panel.set_status("伴音已%s" % ("静音" if val else "恢复"))
+
+    def _toggle_audio_muted(self) -> None:
+        self._on_audio_muted_changed(not self.controller.audio_muted)
+
+    def _on_audio_volume_changed(self, volume: float) -> None:
+        actual = self.controller.set_audio_volume(volume)
+        self.panel.set_audio_volume_value(actual)
 
     def _on_preset_clicked(self, key: str) -> None:
         screen = QGuiApplication.primaryScreen()
@@ -1291,17 +1529,62 @@ class ViewerApp(QObject):
             self._hotkeys.reload(self.controller.hotkey_bindings)
         self.panel.set_status("已恢复默认全局热键")
 
+    def _on_toggle_auto_update(self, enabled: bool) -> None:
+        val = self.controller.set_update_check_enabled(enabled)
+        self.panel.set_status("已开启启动自动检查更新" if val else "已关闭启动自动检查更新")
+
+    def _start_manual_update_check(self, on_result: Callable[[ReleaseInfo], None]) -> bool:
+        if self._update_check_in_flight or self._shutting_down:
+            return False
+        self._update_check_in_flight = True
+
+        def _work() -> None:
+            try:
+                info = check_release("viewer", current=APP_VERSION, force=True)
+            except Exception as exc:
+                get_logger().info("手动检查更新异常（不影响使用）：%s", exc)
+                info = {"update": False, "source": "none"}
+            self._safe_emit(self.sig_manual_update_done, info, on_result)
+
+        if not self._submit_io(_work):
+            self._update_check_in_flight = False
+            return False
+        return True
+
+    def _on_manual_update_done(self, info: object, on_result: object) -> None:
+        self._update_check_in_flight = False
+        if self._shutting_down:
+            return
+        data: ReleaseInfo = (
+            cast(ReleaseInfo, info)
+            if isinstance(info, dict)
+            else {"update": False, "source": "none"}
+        )
+        if data.get("update"):
+            tag = str(data.get("tag") or data.get("version") or "")
+            url = str(data.get("url") or RELEASES_URL)
+            self._on_update_msg("有新版 %s 可下载（GitHub Releases） - %s" % (tag, url))
+        if callable(on_result):
+            on_result(data)
+
     def _on_open_about(self) -> None:
+        controller = getattr(self, "controller", None)
+        auto_update = bool(controller.update_check_enabled) if controller is not None else False
         dlg = AboutDialog(
             version=APP_VERSION,
-            links=[("GitHub 发布页", RELEASES_URL)],
+            links=[("GitHub 发布页", RELEASES_URL), ("常见问题 (FAQ)", FAQ_URL)],
             parent=self.panel,
+            auto_update_enabled=auto_update,
+            on_auto_update_toggled=self._on_toggle_auto_update,
+            on_check_update=self._start_manual_update_check,
         )
         dlg.exec()
 
     def _on_copy_diag(self) -> None:
         text = build_report_text(
-            self.controller.cfg, extra_text=self.controller.build_diag_summary()
+            self.controller.cfg,
+            extra_text=self.controller.build_diag_summary(),
+            role="viewer",
         )
         cb = QGuiApplication.clipboard()
         if cb is not None:
@@ -1309,6 +1592,66 @@ class ViewerApp(QObject):
             self.panel.set_status("诊断摘要已复制到剪贴板")
         else:
             get_logger().info("诊断摘要:\n%s", text)
+
+    def _on_export_diag(self) -> None:
+        if self._diag_export_in_flight or self._shutting_down:
+            return
+        dest = QFileDialog.getExistingDirectory(self.panel, "选择诊断包保存目录")
+        if not dest or self._shutting_down or self._diag_export_in_flight:
+            return
+        cfg = copy.deepcopy(self.controller.cfg)
+        extra = self.controller.build_diag_summary()
+        log_root = logs_dir()
+        pid = os.getpid()
+
+        self._diag_export_in_flight = True
+        self.panel.set_diag_export_busy(True)
+        self.panel.set_status("正在导出诊断包…")
+
+        def _work() -> None:
+            ok = False
+            msg = ""
+            fallback_text = ""
+            try:
+                out = build_report_zip(
+                    dest,
+                    config=cfg,
+                    logs_dir=log_root,
+                    extra_text=extra,
+                    pid=pid,
+                    role="viewer",
+                )
+                ok = True
+                msg = "诊断包已导出：%s" % out.name
+            except Exception as exc:
+                fallback_text = build_report_text(cfg, extra_text=extra, role="viewer")
+                msg = "打包失败（已复制文本诊断）：%s" % exc
+            self._safe_emit(self.sig_diag_export_done, ok, msg, fallback_text)
+
+        if not self._submit_io(_work):
+            self._diag_export_in_flight = False
+            self.panel.set_diag_export_busy(False)
+
+    def _on_diag_export_done(self, ok: bool, msg: str, fallback_text: str) -> None:
+        self._diag_export_in_flight = False
+        self.panel.set_diag_export_busy(False)
+        if self._shutting_down:
+            return
+        if not ok and fallback_text:
+            cb = QGuiApplication.clipboard()
+            if cb is not None:
+                cb.setText(fallback_text)
+        self.panel.set_status(msg, error=not ok)
+
+    def _on_open_logs_dir(self) -> None:
+        path = logs_dir()
+        if not path:
+            self.panel.set_status("日志目录不可用", error=True)
+            return
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(path)):
+            self.panel.set_status("无法打开日志目录：%s" % path, error=True)
+            return
+        self.panel.set_status("已打开日志目录：%s" % path)
 
     def _on_open_update(self) -> None:
         if self._update_url:
@@ -1321,6 +1664,14 @@ class ViewerApp(QObject):
         active.retry_auth()
         self._refresh_all_views()
         self.panel.set_status("正在为频道「%s」重新发起登录…" % active.name)
+
+    def _on_reconnect(self) -> None:
+        active = self.controller.active_channel
+        if active is None:
+            return
+        active.wake_reconnect()
+        self._refresh_all_views()
+        self.panel.set_status("正在立即重连频道「%s」…" % active.name)
 
     def _on_switch_account(self) -> None:
         active = self.controller.active_channel
@@ -1391,3 +1742,5 @@ class ViewerApp(QObject):
             self.toggle_panel()
         elif action == "toggle_overlay":
             self._toggle_overlay_visible()
+        elif action == "toggle_stage_fullscreen":
+            self.toggle_stage_fullscreen()
