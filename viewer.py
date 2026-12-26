@@ -41,6 +41,8 @@ def main(argv: list[str] | None = None) -> int:
         from cooppeek.ui.viewer_app import ViewerApp
 
         app = ViewerApp(cfg, addr_override=addr_override)
+        if splash is not None:
+            splash.set_status("正在准备主界面…")
         return app.run(splash=splash)
 
 

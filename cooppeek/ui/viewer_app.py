@@ -59,11 +59,14 @@ from cooppeek.viewer.hotkeys import HOTKEY_ACTION_LABELS, HotkeyManager
 
 
 def ensure_qt_app(argv: list[str] | None = None) -> QApplication:
-    """获取或创建进程唯一 QApplication，并应用 v3 主题。"""
+    """获取或创建进程唯一 QApplication，应用 v3 主题并加载应用图标。"""
     app = QApplication.instance()
     if not isinstance(app, QApplication):
         app = QApplication(argv if argv is not None else sys.argv)
     apply_theme(app)
+    icon = load_app_icon(app)
+    if not icon.isNull():
+        app.setWindowIcon(icon)
     return app
 
 
@@ -1287,9 +1290,9 @@ class ViewerApp(QObject):
     def _on_update_msg(self, msg: str) -> None:
         self._update_url = extract_url(msg) or ""
         head = hint_headline(msg)
-        self.panel.set_update_available(
-            head.replace("有新版 ", "").split(" ")[0] if head else "新版本"
-        )
+        raw_ver = head.replace("有新版 ", "").split(" ")[0].strip() if head else ""
+        ver = raw_ver.lstrip("vV")
+        self.panel.set_update_available(ver or "新版本")
         self.panel.set_status(head or msg)
 
     # ------------------------- 面板交互槽 -------------------------

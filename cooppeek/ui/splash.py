@@ -6,11 +6,11 @@ from __future__ import annotations
 import os
 import sys
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QGuiApplication, QPixmap
-from PySide6.QtWidgets import QApplication, QFrame, QLabel, QVBoxLayout, QWidget
+from PySide6.QtCore import QRectF, Qt
+from PySide6.QtGui import QColor, QFont, QGuiApplication, QPainter, QPaintEvent, QPen
+from PySide6.QtWidgets import QApplication, QLabel, QVBoxLayout, QWidget
 
-from cooppeek.core.constants import APP_NAME, APP_VERSION
+from cooppeek.core.constants import APP_NAME, APP_NAME_EN, APP_VERSION
 from cooppeek.core.paths import exe_dir
 from cooppeek.ui import tokens as T
 
@@ -30,11 +30,96 @@ def find_splash_image() -> str | None:
     return None
 
 
+class _SplashBrandCard(QWidget):
+    """抗锯齿矢量品牌卡片：在任意高 DPI 缩放下保持锐利，不依赖位图缩放。"""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setMinimumSize(360, 144)
+
+    def paintEvent(self, _event: QPaintEvent) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        radius = float(T.RADIUS_MD)
+
+        # 卡片底面与细腻边框
+        p.setBrush(QColor(T.BG_RAISED))
+        p.setPen(QPen(QColor(T.BORDER_SUBTLE), 1.0))
+        p.drawRoundedRect(rect, radius, radius)
+
+        # 顶部强调光带
+        bar_rect = QRectF(rect.left() + 18.0, rect.top() + 1.0, rect.width() - 36.0, 3.0)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(T.ACCENT))
+        p.drawRoundedRect(bar_rect, 1.5, 1.5)
+
+        # 左侧矢量品牌徽标（屏幕外框 + 视线光瞳）
+        emblem_size = 56.0
+        ex = rect.left() + 26.0
+        ey = rect.center().y() - emblem_size / 2.0
+        emblem_rect = QRectF(ex, ey, emblem_size, emblem_size)
+        p.setBrush(QColor(T.ACCENT_MUTED))
+        p.setPen(QPen(QColor(T.ACCENT_TEXT), 1.5))
+        p.drawRoundedRect(emblem_rect, float(T.RADIUS_MD), float(T.RADIUS_MD))
+
+        inner_eye = emblem_rect.adjusted(12.0, 17.0, -12.0, -17.0)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(QColor(T.FG_PRIMARY), 2.0))
+        p.drawEllipse(inner_eye)
+
+        pupil_r = 5.5
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(T.ACCENT_TEXT))
+        p.drawEllipse(inner_eye.center(), pupil_r, pupil_r)
+
+        # 右侧品牌标题、版本徽章与副标题
+        text_x = emblem_rect.right() + 18.0
+        text_w = max(80.0, rect.right() - text_x - 20.0)
+
+        title_font = QFont(self.font())
+        title_font.setPixelSize(T.FS_DISPLAY + 2)
+        title_font.setWeight(QFont.Weight.Bold)
+        p.setFont(title_font)
+        p.setPen(QColor(T.FG_PRIMARY))
+        title_rect = QRectF(text_x, rect.top() + 30.0, text_w, 28.0)
+        p.drawText(title_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, APP_NAME)
+
+        # 英文品牌名 + 版本胶囊
+        sub_font = QFont(self.font())
+        sub_font.setPixelSize(T.FS_BODY)
+        sub_font.setWeight(QFont.Weight.DemiBold)
+        p.setFont(sub_font)
+        p.setPen(QColor(T.ACCENT_TEXT))
+        ver_rect = QRectF(text_x, title_rect.bottom() + 4.0, text_w, 22.0)
+        p.drawText(
+            ver_rect,
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            "%s  ·  v%s" % (APP_NAME_EN, APP_VERSION),
+        )
+
+        hint_font = QFont(self.font())
+        hint_font.setPixelSize(T.FS_SMALL)
+        hint_font.setWeight(QFont.Weight.Normal)
+        p.setFont(hint_font)
+        p.setPen(QColor(T.FG_SECONDARY))
+        hint_rect = QRectF(text_x, ver_rect.bottom() + 6.0, text_w, 20.0)
+        p.drawText(
+            hint_rect,
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            "低延迟队友同屏 · 硬件编码直连",
+        )
+        p.end()
+
+
 class SplashWindow(QWidget):
-    """无边框置顶启动画面：不依赖 Tkinter，首屏即可呈现品牌与启动进度。"""
+    """无边框置顶启动画面：不依赖 Tkinter，首屏即可呈现抗锯齿矢量品牌与启动进度。"""
 
     def __init__(self, subtitle: str = "正在初始化…") -> None:
         super().__init__(None)
+        self.setObjectName("splash-window")
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
@@ -42,59 +127,24 @@ class SplashWindow(QWidget):
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, False)
         self.setFixedSize(420, 220)
-        self.setStyleSheet(f"background-color: {T.BG_DEEP}; border: 1px solid {T.BORDER_SUBTLE};")
+        self.setStyleSheet(
+            f"QWidget#splash-window {{ background-color: {T.BG_DEEP}; "
+            f"border: 1px solid {T.BORDER_SUBTLE}; }}"
+        )
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(24, 24, 24, 20)
+        lay.setContentsMargins(20, 20, 20, 16)
         lay.setSpacing(10)
 
-        img_path = find_splash_image()
-        pix = QPixmap(img_path) if img_path else QPixmap()
-        if not pix.isNull():
-            img_lbl = QLabel(self)
-            img_lbl.setTextFormat(Qt.TextFormat.PlainText)
-            img_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            img_lbl.setPixmap(
-                pix.scaled(
-                    372,
-                    136,
-                    Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation,
-                )
-            )
-            lay.addWidget(img_lbl, 1)
-        else:
-            card = QFrame(self)
-            card.setStyleSheet(
-                f"background-color: {T.BG_RAISED}; border: 1px solid {T.BORDER_SUBTLE}; "
-                f"border-radius: {T.RADIUS_MD}px;"
-            )
-            cl = QVBoxLayout(card)
-            cl.setContentsMargins(20, 22, 20, 22)
-            cl.setSpacing(6)
-            title = QLabel(APP_NAME, card)
-            title.setTextFormat(Qt.TextFormat.PlainText)
-            title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            title.setStyleSheet(
-                f"color: {T.FG_PRIMARY}; font-size: {T.FS_DISPLAY}px; font-weight: 700; border: none;"
-            )
-            ver = QLabel("v%s · 低延迟队友同屏" % APP_VERSION, card)
-            ver.setTextFormat(Qt.TextFormat.PlainText)
-            ver.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            ver.setStyleSheet(
-                f"color: {T.ACCENT_TEXT}; font-size: {T.FS_BODY}px; font-weight: 600; border: none;"
-            )
-            cl.addStretch(1)
-            cl.addWidget(title)
-            cl.addWidget(ver)
-            cl.addStretch(1)
-            lay.addWidget(card, 1)
+        self._brand_card = _SplashBrandCard(self)
+        lay.addWidget(self._brand_card, 1)
 
         self._status = QLabel(subtitle, self)
         self._status.setTextFormat(Qt.TextFormat.PlainText)
         self._status.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._status.setStyleSheet(
-            f"color: {T.FG_SECONDARY}; font-size: {T.FS_SMALL}px; border: none;"
+            f"color: {T.FG_SECONDARY}; font-size: {T.FS_SMALL}px; "
+            "border: none; background: transparent;"
         )
         lay.addWidget(self._status)
         self._center_on_primary()

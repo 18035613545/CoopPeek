@@ -49,8 +49,12 @@ def main(argv: list[str] | None = None) -> int:
     ) as splash:
         runtime = HostRuntime(cfg)
         if cfg_section(cfg_section(cfg, "host"), "frp").get("auto_start"):
+            if splash is not None:
+                splash.set_status("正在启动内网穿透隧道…")
             ok, msg = runtime.frp.start()
             (log.info if ok else log.warning)("%s", msg)
+        if splash is not None:
+            splash.set_status("正在启动共享监听服务…")
         runtime.start_server()
 
         if args.console:

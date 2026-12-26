@@ -402,9 +402,7 @@ class HostConsoleWindow(QWidget):
 
         # ==================== 底部运行日志抽屉（默认折叠） ====================
         self._log_frame = QFrame(self)
-        self._log_frame.setStyleSheet(
-            f"background-color: {T.BG_SIDEBAR}; border-top: 1px solid {T.DIVIDER};"
-        )
+        self._log_frame.setProperty("role", "log-drawer")
         self._log_frame_lay = QVBoxLayout(self._log_frame)
         self._log_frame_lay.setContentsMargins(14, 6, 14, 6)
         self._log_frame_lay.setSpacing(6)
@@ -679,6 +677,24 @@ class HostConsoleWindow(QWidget):
         self._clients_box.addWidget(self._empty_clients_lbl)
         cli_card.body.addLayout(self._clients_box)
         lay.addWidget(cli_card)
+
+        update_card = SectionCard(
+            "应用更新",
+            "默认关闭联网检查以保护隐私；开启后启动时检查 GitHub Releases，也可随时手动检查",
+            parent=page,
+        )
+        upd_row = QHBoxLayout()
+        upd_row.setSpacing(12)
+        self._update_en_chk = ToggleSwitch("启动时自动检查更新（GitHub Releases）", update_card)
+        self._update_en_chk.toggled.connect(self._on_update_check_toggled)
+        self._check_update_btn = QPushButton("立即检查更新", update_card)
+        self._check_update_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._check_update_btn.clicked.connect(self._on_manual_update_check)
+        upd_row.addWidget(self._update_en_chk, 1)
+        upd_row.addWidget(self._check_update_btn)
+        update_card.body.addLayout(upd_row)
+        lay.addWidget(update_card)
+
         lay.addStretch(1)
         return self._wrap_scroll(page)
 
@@ -1358,6 +1374,9 @@ class HostConsoleWindow(QWidget):
             pidx = self._reg_policy_combo.findData(pol)
             if pidx >= 0:
                 self._reg_policy_combo.setCurrentIndex(pidx)
+
+            update_cfg = cfg_section(self.runtime.cfg, "update_check")
+            self._update_en_chk.setChecked(bool(update_cfg.get("enabled", False)))
         finally:
             self._loading_forms = False
         self._refresh_lan_ip_options()
@@ -2762,22 +2781,32 @@ class HostConsoleWindow(QWidget):
     def _on_toggle_auto_update(self, enabled: bool) -> None:
         if self.runtime is None:
             return
+        flag = bool(enabled)
         sec = cfg_section(self.runtime.cfg, "update_check")
         if self.runtime.cfg.get("update_check") is not sec:
             self.runtime.cfg["update_check"] = sec
-        sec["enabled"] = bool(enabled)
+        sec["enabled"] = flag
+        if self._update_en_chk.isChecked() != flag:
+            prev_loading = self._loading_forms
+            self._loading_forms = True
+            try:
+                self._update_en_chk.setChecked(flag)
+            finally:
+                self._loading_forms = prev_loading
         self._submit_config_save(
-            "已开启启动自动检查更新" if enabled else "已关闭启动自动检查更新",
+            "已开启启动自动检查更新" if flag else "已关闭启动自动检查更新",
             "更新检查设置写盘失败",
             section="update_check",
         )
 
-    def _start_manual_update_check(self, on_result: Callable[[ReleaseInfo], None]) -> bool:
+    def _start_manual_update_check(self, on_result: Callable[[ReleaseInfo], None] | None) -> bool:
         if self._update_check_in_flight or self._shutting_down:
             return False
         self._update_check_in_flight = True
+        self._check_update_btn.setEnabled(False)
 
         def _work() -> None:
+            info: ReleaseInfo
             try:
                 info = check_release("host", current=APP_VERSION, force=True)
             except Exception as exc:
@@ -2793,11 +2822,13 @@ class HostConsoleWindow(QWidget):
             self._worker_pool.submit(_work)
         except RuntimeError:
             self._update_check_in_flight = False
+            self._check_update_btn.setEnabled(True)
             return False
         return True
 
-    def _on_manual_update_done(self, info: object, on_result: object) -> None:
+    def _on_manual_update_done(self, info: object, on_result: object = None) -> None:
         self._update_check_in_flight = False
+        self._check_update_btn.setEnabled(True)
         if self._shutting_down:
             return
         data: ReleaseInfo = (
@@ -2806,9 +2837,14 @@ class HostConsoleWindow(QWidget):
             else {"update": False, "source": "none"}
         )
         if data.get("update"):
-            tag = str(data.get("tag") or data.get("version") or "")
-            url = str(data.get("url") or RELEASES_URL)
+            tag = str(data.get("tag") or data.get("version") or "").strip()
+            url = str(data.get("url") or RELEASES_URL).strip()
             self._on_update_hint("有新版 %s 可下载（GitHub Releases） - %s" % (tag, url))
+        elif on_result is None:
+            if data.get("source") == "releases":
+                self.set_status("当前已是最新版本（v%s）" % APP_VERSION)
+            else:
+                self.set_status("检查更新失败，请检查网络或前往 GitHub 发布页查看", error=True)
         if callable(on_result):
             on_result(data)
 
@@ -2824,10 +2860,21 @@ class HostConsoleWindow(QWidget):
         )
         dlg.exec()
 
+    def _on_update_check_toggled(self, checked: bool) -> None:
+        if self._loading_forms or self.runtime is None:
+            return
+        self._on_toggle_auto_update(checked)
+
+    def _on_manual_update_check(self) -> None:
+        if self._start_manual_update_check(None):
+            self.set_status("正在检查 GitHub Releases 新版本…")
+
     def _on_update_hint(self, msg: str) -> None:
         self._update_url = extract_url(msg) or ""
         head = hint_headline(msg)
-        self._update_btn.setText(head.replace("有新版 ", "").split(" ")[0] if head else "新版本")
+        raw_ver = head.replace("有新版 ", "").split(" ")[0].strip() if head else ""
+        ver = raw_ver.lstrip("vV")
+        self._update_btn.setText(("新版本 v%s" % ver) if ver else "新版本")
         self._update_btn.setVisible(True)
         self.set_status(head or msg)
 
