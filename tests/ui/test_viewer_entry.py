@@ -4,14 +4,31 @@
 from __future__ import annotations
 
 import copy
+import importlib.util
 import unittest
+from pathlib import Path
+from types import ModuleType
 from unittest.mock import patch
 
 from PySide6.QtWidgets import QApplication
 
-import viewer
 from cooppeek.core.config import DEFAULT_CONFIG
 from cooppeek.ui.viewer_app import ViewerApp
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _load_viewer_entry_module() -> ModuleType:
+    """从仓库根加载 viewer.py，避免 unittest discover -s tests 时与 tests/viewer 包重名冲突。"""
+    viewer_path = _REPO_ROOT / "viewer.py"
+    spec = importlib.util.spec_from_file_location("_cooppeek_viewer_entry", viewer_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+viewer = _load_viewer_entry_module()
 
 
 def setUpModule() -> None:
@@ -41,10 +58,10 @@ class TestViewerSmokeTestEntry(unittest.TestCase):
             orig_shutdown(self_app)
 
         with (
-            patch("viewer.load_config", return_value=cfg),
-            patch("viewer.setup_logger"),
-            patch("viewer.install_excepthooks") as mock_hooks,
-            patch("viewer.hand_over_to_qt", return_value=True) as mock_dpi,
+            patch.object(viewer, "load_config", return_value=cfg),
+            patch.object(viewer, "setup_logger"),
+            patch.object(viewer, "install_excepthooks") as mock_hooks,
+            patch.object(viewer, "hand_over_to_qt", return_value=True) as mock_dpi,
             patch("PySide6.QtWidgets.QApplication.exec") as mock_exec,
             patch.object(ViewerApp, "__init__", spy_init),
             patch.object(ViewerApp, "shutdown", spy_shutdown),
@@ -71,10 +88,10 @@ class TestViewerSmokeTestEntry(unittest.TestCase):
     def test_main_smoke_test_raises_when_pyav_unavailable(self) -> None:
         cfg = copy.deepcopy(DEFAULT_CONFIG)
         with (
-            patch("viewer.load_config", return_value=cfg),
-            patch("viewer.setup_logger"),
-            patch("viewer.install_excepthooks") as mock_hooks,
-            patch("viewer.hand_over_to_qt", return_value=True),
+            patch.object(viewer, "load_config", return_value=cfg),
+            patch.object(viewer, "setup_logger"),
+            patch.object(viewer, "install_excepthooks") as mock_hooks,
+            patch.object(viewer, "hand_over_to_qt", return_value=True),
             patch("PySide6.QtWidgets.QApplication.exec") as mock_exec,
             patch("cooppeek.media.codec._AV_AVAILABLE", False),
             self.assertRaisesRegex(RuntimeError, "PyAV"),
