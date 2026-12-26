@@ -45,6 +45,7 @@ from cooppeek.ui.widgets import (
     ShareInviteBanner,
     SourceRow,
     StatusBarMessage,
+    TlsTrustBanner,
     ToggleSwitch,
     VideoCanvas,
     bind_accessible_label,
@@ -102,6 +103,8 @@ class ViewerPanelWindow(QWidget):
     sig_reconnect_channel = Signal()
     sig_switch_account = Signal()
     sig_reconnect = Signal()
+    sig_reverify_tls = Signal()
+    sig_update_tls_pin = Signal()
     sig_hidden_to_tray = Signal()
     sig_closing = Signal()
 
@@ -114,7 +117,8 @@ class ViewerPanelWindow(QWidget):
         self._active_idx = 0
         self._share_enabled = False
         self._share_pending = False
-        self._last_share_state: tuple[bool, bool, bool, str, str, bool] | None = None
+        self._share_channel_connected = True
+        self._last_share_state: tuple[bool, bool, bool, str, str, bool, bool] | None = None
         self._member_request_cooldown_s = self.MEMBER_REQUEST_COOLDOWN_S
         self._member_request_cooldowns: dict[tuple[int, str], float] = {}
         self._member_request_buttons: dict[str, QPushButton] = {}
@@ -399,6 +403,11 @@ class ViewerPanelWindow(QWidget):
         self.kick_banner.reconnect_clicked.connect(self.sig_reconnect_channel.emit)
         self.kick_banner.switch_account_clicked.connect(self.sig_switch_account.emit)
         st_lay.addWidget(self.kick_banner)
+
+        self.tls_banner = TlsTrustBanner(stage_page)
+        self.tls_banner.verify_clicked.connect(self.sig_reverify_tls.emit)
+        self.tls_banner.update_pin_clicked.connect(self.sig_update_tls_pin.emit)
+        st_lay.addWidget(self.tls_banner)
 
         self.reconnect_banner = ReconnectBanner(stage_page)
         self.reconnect_banner.reconnect_clicked.connect(self.sig_reconnect.emit)
@@ -1028,6 +1037,7 @@ class ViewerPanelWindow(QWidget):
                 self._switch_account_btn,
                 self.auth_banner,
                 self.kick_banner,
+                self.tls_banner,
                 self.reconnect_banner,
                 self._stage_page,
             ]
@@ -1050,10 +1060,12 @@ class ViewerPanelWindow(QWidget):
             self._share_btn.setEnabled(False)
             self._switch_share_btn.setEnabled(False)
             self._switch_share_btn.setVisible(False)
+            self._last_share_state = None
             self._room_title.setText("未加入房间")
             self._last_announced_status_key = None
             self.auth_banner.hide_banner()
             self.kick_banner.hide_banner()
+            self.tls_banner.hide_banner()
             self.reconnect_banner.hide_banner()
             if not self._switch_account_btn.isHidden():
                 self._switch_account_btn.setVisible(False)
@@ -1141,8 +1153,6 @@ class ViewerPanelWindow(QWidget):
 
         self._stage_stack.setCurrentIndex(1)
         self._remove_btn.setEnabled(True)
-        self._share_btn.setEnabled(not self._share_pending)
-        self._switch_share_btn.setEnabled(not self._share_pending and self._share_enabled)
 
         cur = snapshots[self._active_idx]
         self._chan_title.setText(cur.name)
@@ -1152,22 +1162,39 @@ class ViewerPanelWindow(QWidget):
             "connecting": "busy",
             "auth": "error",
             "kicked": "error",
+            "tls_blocked": "busy",
             "disconnected": "offline",
         }
         is_kicked = cur.kicked or cur.status == "kicked"
+        is_tls_blocked = (not is_kicked) and cur.status == "tls_blocked"
         st_txt = channel_status_label(cur.status)
         st_tone = tone_map.get(cur.status, "neutral")
         if is_kicked:
             st_txt = "账号已撤销" if cur.kick_code == "account_revoked" else "已被移出"
             st_tone = "error"
+        elif is_tls_blocked:
+            if cur.tls_reason == "pin_mismatch":
+                st_txt = "证书已变更"
+                st_tone = "busy"
+            elif cur.tls_reason == "tofu_rejected":
+                st_txt = "证书未信任"
+                st_tone = "busy"
+            elif cur.tls_reason == "invalid_pin":
+                st_txt = "固定指纹无效"
+                st_tone = "error"
+            else:
+                st_txt = "证书校验失败"
+                st_tone = "error"
         elif cur.auth_msg:
             st_txt = cur.auth_msg
             st_tone = "error"
         self._badge_status.setText(st_txt)
         self._badge_status.set_tone(st_tone)
 
-        needs_auth = (not is_kicked) and (
-            cur.auth_pending or cur.status == "auth" or bool(cur.auth_msg)
+        needs_auth = (
+            (not is_kicked)
+            and (not is_tls_blocked)
+            and (cur.auth_pending or cur.status == "auth" or bool(cur.auth_msg))
         )
         if is_kicked:
             if not self.auth_banner.isHidden():
@@ -1176,6 +1203,12 @@ class ViewerPanelWindow(QWidget):
                     [self.kick_banner.reconnect_btn, *self._sidebar_fallback_candidates()],
                 )
             self.auth_banner.hide_banner()
+            if not self.tls_banner.isHidden():
+                self._relocate_focus_if_within(
+                    self.tls_banner,
+                    [self.kick_banner.reconnect_btn, *self._sidebar_fallback_candidates()],
+                )
+            self.tls_banner.hide_banner()
             if not self.reconnect_banner.isHidden():
                 self._relocate_focus_if_within(
                     self.reconnect_banner,
@@ -1189,6 +1222,26 @@ class ViewerPanelWindow(QWidget):
                     [self.kick_banner.reconnect_btn, *self._sidebar_fallback_candidates()],
                 )
                 self._switch_account_btn.setVisible(False)
+        elif is_tls_blocked:
+            tls_focus_targets = [self.tls_banner.action_btn, *self._sidebar_fallback_candidates()]
+            if not self.kick_banner.isHidden():
+                self._relocate_focus_if_within(self.kick_banner, tls_focus_targets)
+            self.kick_banner.hide_banner()
+            if not self.auth_banner.isHidden():
+                self._relocate_focus_if_within(self.auth_banner, tls_focus_targets)
+            self.auth_banner.hide_banner()
+            if not self.reconnect_banner.isHidden():
+                self._relocate_focus_if_within(self.reconnect_banner, tls_focus_targets)
+            self.reconnect_banner.hide_banner()
+            self.tls_banner.show_tls_blocked(
+                cur.name,
+                cur.tls_reason,
+                cur.tls_error,
+                has_peer_fp=bool(cur.observed_peer_fp),
+            )
+            if not self._switch_account_btn.isHidden():
+                self._relocate_focus_if_within(self._switch_account_btn, tls_focus_targets)
+                self._switch_account_btn.setVisible(False)
         elif needs_auth:
             if not self.kick_banner.isHidden():
                 self._relocate_focus_if_within(
@@ -1196,6 +1249,12 @@ class ViewerPanelWindow(QWidget):
                     [self.auth_banner.retry_btn, *self._sidebar_fallback_candidates()],
                 )
             self.kick_banner.hide_banner()
+            if not self.tls_banner.isHidden():
+                self._relocate_focus_if_within(
+                    self.tls_banner,
+                    [self.auth_banner.retry_btn, *self._sidebar_fallback_candidates()],
+                )
+            self.tls_banner.hide_banner()
             banner_msg = cur.auth_error or cur.auth_msg or "该频道需要登录后观看"
             self.auth_banner.show_auth(cur.name, banner_msg)
             if not self.reconnect_banner.isHidden():
@@ -1217,6 +1276,12 @@ class ViewerPanelWindow(QWidget):
                     self._sidebar_fallback_candidates(),
                 )
             self.kick_banner.hide_banner()
+            if not self.tls_banner.isHidden():
+                self._relocate_focus_if_within(
+                    self.tls_banner,
+                    self._sidebar_fallback_candidates(),
+                )
+            self.tls_banner.hide_banner()
             if not self.auth_banner.isHidden():
                 self._relocate_focus_if_within(
                     self.auth_banner,
@@ -1287,13 +1352,19 @@ class ViewerPanelWindow(QWidget):
         self._badge_codec.set_tone(
             "accent" if cur.codec_name and cur.codec_name != "—" else "neutral"
         )
+        can_share = cur.status == "receiving"
         if not self._share_pending:
             self.set_share_state(
                 cur.sharing,
                 source_label=cur.share_source_label,
                 quality_label=cur.share_quality_label,
                 demand_active=cur.share_demand_active,
+                connected=can_share,
             )
+        else:
+            self._share_channel_connected = can_share
+            self._share_btn.setEnabled(False)
+            self._switch_share_btn.setEnabled(False)
 
     def set_room(
         self,
@@ -1607,8 +1678,10 @@ class ViewerPanelWindow(QWidget):
                 [self._share_btn, self._switch_share_btn],
                 self._sidebar_fallback_candidates(exclude_share=True),
             )
-        self._share_btn.setEnabled(not self._share_pending)
-        self._switch_share_btn.setEnabled(not self._share_pending and self._share_enabled)
+        self._share_btn.setEnabled(not self._share_pending and self._share_channel_connected)
+        self._switch_share_btn.setEnabled(
+            not self._share_pending and self._share_enabled and self._share_channel_connected
+        )
 
     def set_share_state(
         self,
@@ -1619,6 +1692,7 @@ class ViewerPanelWindow(QWidget):
         quality_label: str = "",
         demand_active: bool = True,
         switching: bool = False,
+        connected: bool | None = None,
     ) -> None:
         enabled_flag = bool(enabled)
         pending_flag = bool(pending)
@@ -1626,11 +1700,23 @@ class ViewerPanelWindow(QWidget):
         src_text = str(source_label or "").strip()
         qual_text = str(quality_label or "").strip()
         demand_flag = bool(demand_active)
-        state_key = (enabled_flag, pending_flag, switching_flag, src_text, qual_text, demand_flag)
+        connected_flag = self._share_channel_connected if connected is None else bool(connected)
+        state_key = (
+            enabled_flag,
+            pending_flag,
+            switching_flag,
+            src_text,
+            qual_text,
+            demand_flag,
+            connected_flag,
+        )
         if state_key == self._last_share_state:
             return
+        first_apply = self._last_share_state is None
+        prev_variant = self._share_btn.property("variant")
         self._last_share_state = state_key
         self._share_pending = pending_flag
+        self._share_channel_connected = connected_flag
         if pending_flag:
             self._relocate_focus_if_within(
                 [self._share_btn, self._switch_share_btn],
@@ -1649,14 +1735,16 @@ class ViewerPanelWindow(QWidget):
             else:
                 self._share_btn.setText("正在停止共享…")
                 self._share_hint.setText("正在停止本机屏幕共享…")
+            self._share_btn.setToolTip("")
             self._share_hint.setToolTip("")
             self._share_btn.setProperty("variant", "ghost")
         else:
             self._share_enabled = enabled_flag
-            self._share_btn.setEnabled(True)
             if self._share_enabled:
+                self._share_btn.setEnabled(True)
                 self._share_btn.setText("停止共享我的屏幕")
                 self._share_btn.setProperty("variant", "danger")
+                self._share_btn.setToolTip("")
                 self._switch_share_btn.setVisible(True)
                 self._switch_share_btn.setEnabled(True)
                 demand_text = "队友观看中" if demand_flag else "无人观看（已暂停上传）"
@@ -1676,19 +1764,31 @@ class ViewerPanelWindow(QWidget):
                 self._share_hint.setText(hint_text)
                 self._share_hint.setToolTip(tip_text)
             else:
-                if not self._switch_share_btn.isHidden():
+                if not connected_flag:
+                    self._relocate_focus_if_within(
+                        [self._share_btn, self._switch_share_btn],
+                        self._sidebar_fallback_candidates(exclude_share=True),
+                    )
+                elif not self._switch_share_btn.isHidden():
                     self._relocate_focus_if_within(
                         self._switch_share_btn,
                         [self._share_btn, *self._sidebar_fallback_candidates(exclude_share=True)],
                     )
                 self._switch_share_btn.setVisible(False)
                 self._switch_share_btn.setEnabled(False)
+                self._share_btn.setEnabled(connected_flag)
                 self._share_btn.setText("共享我的屏幕")
                 self._share_btn.setProperty("variant", "primary")
-                self._share_hint.setText("开启后房间内队友可直接切到你的视角")
+                if connected_flag:
+                    self._share_btn.setToolTip("")
+                    self._share_hint.setText("开启后房间内队友可直接切到你的视角")
+                else:
+                    self._share_btn.setToolTip("频道连接成功后可开启共享")
+                    self._share_hint.setText("频道连接成功后可开启共享")
                 self._share_hint.setToolTip("")
-        self._share_btn.style().unpolish(self._share_btn)
-        self._share_btn.style().polish(self._share_btn)
+        if first_apply or self._share_btn.property("variant") != prev_variant:
+            self._share_btn.style().unpolish(self._share_btn)
+            self._share_btn.style().polish(self._share_btn)
 
     def set_preview_frame(self, frame_bgr: FrameBGR | None, placeholder: str = "") -> None:
         if frame_bgr is not None:

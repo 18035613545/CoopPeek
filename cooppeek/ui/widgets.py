@@ -51,6 +51,7 @@ _STATUS_COLOR: dict[str, str] = {
     "warn": T.STATUS_BUSY,
     "auth": T.STATUS_ERROR,
     "kicked": T.STATUS_ERROR,
+    "tls_blocked": T.STATUS_BUSY,
     "error": T.STATUS_ERROR,
     "offline": T.STATUS_OFFLINE,
     "disconnected": T.STATUS_OFFLINE,
@@ -66,6 +67,7 @@ _STATUS_A11Y_LABEL: dict[str, str] = {
     "warn": "状态：警告",
     "auth": "状态：需要登录",
     "kicked": "状态：已被移出",
+    "tls_blocked": "状态：证书待确认",
     "error": "状态：错误",
     "offline": "状态：离线",
     "disconnected": "状态：已断开",
@@ -102,6 +104,7 @@ _CHANNEL_STATUS_TEXT: dict[str, str] = {
     "warn": "连接波动",
     "auth": "需要登录",
     "kicked": "已被移出",
+    "tls_blocked": "证书待确认",
     "error": "连接异常",
     "offline": "离线",
     "disconnected": "已断开",
@@ -1529,6 +1532,143 @@ class KickBanner(QFrame):
             "频道「%s」断开提示已关闭" % prev_name if prev_name else "会话断开提示已关闭",
             urgency="polite",
         )
+
+    def message_text(self) -> str:
+        return self._body_lbl.text()
+
+
+class TlsTrustBanner(QFrame):
+    """当前频道内联 TLS 证书信任与指纹变更恢复横幅：暂停自动重连并引导核对指纹。"""
+
+    verify_clicked = Signal()
+    update_pin_clicked = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setProperty("role", "tls-banner")
+        self.setProperty("tone", "error")
+        self.setAccessibleName("主机 TLS 证书信任提示")
+        self._state_key: tuple[bool, str, str, str, bool] = (False, "", "", "", False)
+        self._is_pin_mismatch = False
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(14, 10, 14, 10)
+        lay.setSpacing(10)
+
+        self._badge = PillBadge("证书未信任", tone="busy", show_tone_marker=True, parent=self)
+        lay.addWidget(self._badge)
+
+        text_col = QVBoxLayout()
+        text_col.setSpacing(2)
+        self._title_lbl = plain_label("主机 TLS 证书需要确认", self, role="heading")
+        self._body_lbl = plain_label("", self, role="muted", word_wrap=True)
+        text_col.addWidget(self._title_lbl)
+        text_col.addWidget(self._body_lbl)
+        lay.addLayout(text_col, 1)
+
+        self.action_btn = QPushButton("重新验证指纹", self)
+        self.action_btn.setProperty("variant", "primary")
+        self.action_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.action_btn.setAutoDefault(True)
+        self.action_btn.setAccessibleName("重新验证主机 TLS 证书指纹")
+        self.action_btn.clicked.connect(self._on_action_clicked)
+        lay.addWidget(self.action_btn)
+
+        self.setVisible(False)
+
+    def _on_action_clicked(self) -> None:
+        if self._is_pin_mismatch:
+            self.update_pin_clicked.emit()
+        else:
+            self.verify_clicked.emit()
+
+    def show_tls_blocked(
+        self,
+        channel_name: str,
+        reason: str,
+        detail: str = "",
+        *,
+        has_peer_fp: bool = False,
+    ) -> None:
+        clean_name = channel_name.strip() or "当前频道"
+        clean_reason = reason.strip() or "pin_mismatch"
+        clean_detail = detail.strip()
+        can_compare = clean_reason == "pin_mismatch" and bool(has_peer_fp)
+        key = (True, clean_name, clean_reason, clean_detail, can_compare)
+        if key == self._state_key:
+            return
+        self._state_key = key
+        self._is_pin_mismatch = can_compare
+
+        if clean_reason == "pin_mismatch":
+            badge_text = "证书已变更"
+            badge_tone = "busy"
+            banner_tone = "error"
+            title = "「%s」主机 TLS 证书已变更" % clean_name
+            body = "连接已暂停。请与房主核对新的 SHA-256 指纹后再更新信任。"
+            btn_text = "核对并更新证书" if can_compare else "重新验证指纹"
+            btn_a11y = (
+                "核对新旧 SHA-256 指纹并更新固定证书"
+                if can_compare
+                else "清除旧指纹并重新验证主机证书"
+            )
+        elif clean_reason == "tofu_rejected":
+            badge_text = "证书未信任"
+            badge_tone = "busy"
+            banner_tone = "busy"
+            title = "「%s」主机 TLS 证书未信任" % clean_name
+            body = "连接已暂停，不再自动重连。与房主核对 SHA-256 指纹后，可点击右侧按钮重新验证。"
+            btn_text = "重新验证指纹"
+            btn_a11y = "重新验证主机 TLS 证书指纹"
+        elif clean_reason == "invalid_pin":
+            badge_text = "固定指纹无效"
+            badge_tone = "error"
+            banner_tone = "error"
+            title = "「%s」本地固定证书指纹无效" % clean_name
+            body = (
+                clean_detail or "本地保存的 SHA-256 指纹格式无效，连接已暂停。请重新验证主机指纹。"
+            )
+            btn_text = "重新验证指纹"
+            btn_a11y = "清除无效指纹并重新验证主机证书"
+        else:
+            badge_text = "证书校验失败"
+            badge_tone = "error"
+            banner_tone = "error"
+            title = "「%s」主机 TLS 证书校验失败" % clean_name
+            body = clean_detail or "连接已暂停。请确认主机证书状态后重新验证。"
+            btn_text = "重新验证指纹"
+            btn_a11y = "重新验证主机 TLS 证书指纹"
+
+        if self.property("tone") != banner_tone:
+            self.setProperty("tone", banner_tone)
+            self.style().unpolish(self)
+            self.style().polish(self)
+        self._badge.setText(badge_text)
+        self._badge.set_tone(badge_tone)
+        self._title_lbl.setText(title)
+        self._body_lbl.setText(body)
+        self.action_btn.setText(btn_text)
+        self.action_btn.setAccessibleName(btn_a11y)
+        summary = "%s（%s）：%s" % (title, badge_text, body)
+        self.setAccessibleName(summary)
+        self.setVisible(True)
+        get_announcer().announce(self, summary, urgency="assertive")
+
+    def hide_banner(self) -> None:
+        if not self._state_key[0]:
+            return
+        prev_name = self._state_key[1]
+        self._state_key = (False, "", "", "", False)
+        self._is_pin_mismatch = False
+        self.setVisible(False)
+        get_announcer().announce(
+            self,
+            "频道「%s」证书提示已关闭" % prev_name if prev_name else "主机证书提示已关闭",
+            urgency="polite",
+        )
+
+    def badge_text(self) -> str:
+        return self._badge.text()
 
     def message_text(self) -> str:
         return self._body_lbl.text()

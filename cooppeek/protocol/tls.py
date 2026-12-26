@@ -35,6 +35,19 @@ _cert_gen_lock = threading.Lock()
 class CertificatePinError(ConnectionError):
     """服务端证书缺失、指纹格式非法、指纹不匹配或用户拒绝信任时抛出的 fail-closed 异常。"""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "",
+        expected_fp: str = "",
+        peer_fp: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.reason = reason
+        self.expected_fp = expected_fp
+        self.peer_fp = peer_fp
+
 
 def normalize_fingerprint(fp: str | None) -> str:
     """将 SHA-256 指纹规范化为 64 位小写十六进制；空值返回空串，非法非空值抛 ValueError。"""
@@ -62,7 +75,7 @@ def format_fingerprint(fp: str) -> str:
 def cert_fingerprint_from_der(der: bytes) -> str:
     """计算 X.509 DER 证书字节的 SHA-256 十六进制指纹。"""
     if not der:
-        raise CertificatePinError("对端未提供 TLS 证书")
+        raise CertificatePinError("对端未提供 TLS 证书", reason="missing_cert")
     return hashlib.sha256(der).hexdigest()
 
 
@@ -238,6 +251,10 @@ def ensure_host_certificate(cert_dir: str | None = None) -> tuple[str, str, str]
     with _cert_gen_lock:
         existing_fp = _existing_cert_valid(cert_path, key_path)
         if existing_fp is not None:
+            get_logger().info(
+                "已加载主机 TLS 证书（SHA-256 指纹: %s）",
+                format_fingerprint(existing_fp),
+            )
             return cert_path, key_path, existing_fp
 
         lock_target = os.path.join(target_dir, "host.tls")
@@ -246,11 +263,18 @@ def ensure_host_certificate(cert_dir: str | None = None) -> tuple[str, str, str]
             # 加锁后二次检查，防止多进程并发首次启动时覆盖彼此刚生成的证书。
             existing_fp = _existing_cert_valid(cert_path, key_path)
             if existing_fp is not None:
+                get_logger().info(
+                    "已加载主机 TLS 证书（SHA-256 指纹: %s）",
+                    format_fingerprint(existing_fp),
+                )
                 return cert_path, key_path, existing_fp
             cert_pem, key_pem, fp = _generate_self_signed_cert()
             _write_atomic(key_path, key_pem, mode=0o600, restrict_to_current_user=True)
             _write_atomic(cert_path, cert_pem, mode=0o644)
-            get_logger().info("已生成并持久化主机 TLS 证书（SHA-256 指纹前 16 位: %s…）", fp[:16])
+            get_logger().info(
+                "已生成并持久化主机 TLS 证书（SHA-256 指纹: %s）",
+                format_fingerprint(fp),
+            )
             return cert_path, key_path, fp
         finally:
             release_file_lock(lock_target, lock_fd)
@@ -297,7 +321,11 @@ def wrap_client_socket(
                 sock.close()
             except OSError:
                 pass
-            raise CertificatePinError("已固定证书指纹格式非法：%s" % exc) from None
+            raise CertificatePinError(
+                "已固定证书指纹格式非法：%s" % exc,
+                reason="invalid_pin",
+                expected_fp=expected_fp.strip(),
+            ) from None
 
     client_ctx = build_client_ssl_context() if ctx is None else ctx
     prev_timeout = sock.gettimeout()
@@ -307,12 +335,19 @@ def wrap_client_socket(
         ssl_sock = client_ctx.wrap_socket(sock, server_side=False, do_handshake_on_connect=True)
         der: Any = ssl_sock.getpeercert(binary_form=True)
         if not isinstance(der, (bytes, bytearray)) or not der:
-            raise CertificatePinError("服务端未提供 TLS 证书，已拒绝连接")
+            raise CertificatePinError(
+                "服务端未提供 TLS 证书，已拒绝连接",
+                reason="missing_cert",
+                expected_fp=norm_expected,
+            )
         peer_fp = cert_fingerprint_from_der(bytes(der))
         if norm_expected and not hmac.compare_digest(peer_fp, norm_expected):
             raise CertificatePinError(
                 "主机证书指纹不匹配，已拒绝连接（期望 %s…，实际 %s…）"
-                % (norm_expected[:16], peer_fp[:16])
+                % (norm_expected[:16], peer_fp[:16]),
+                reason="pin_mismatch",
+                expected_fp=norm_expected,
+                peer_fp=peer_fp,
             )
         ssl_sock.settimeout(prev_timeout)
         return ssl_sock, peer_fp
