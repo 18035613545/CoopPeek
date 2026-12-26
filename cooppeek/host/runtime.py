@@ -683,7 +683,7 @@ class HostRuntime:
             ]
             counts: dict[str, int] = {}
             for info in self.clients.values():
-                if info.watch_source:
+                if info.watch_source and info.watch_source != "none":
                     counts[info.watch_source] = counts.get(info.watch_source, 0) + 1
             with self._demand_lock:
                 for sock, info, share_id in sharers:

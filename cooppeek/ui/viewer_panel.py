@@ -1615,10 +1615,13 @@ class ViewerPanelWindow(QWidget):
                 sub = "共享中 · 画面静默" if m.stale else "正在共享屏幕"
             else:
                 state = "online"
-                watch_label = (
-                    "房主" if m.watching == "local" else name_map.get(m.watching, m.watching)
-                )
-                sub = "观看 %s" % watch_label
+                if m.watching == "none":
+                    sub = "待机中"
+                else:
+                    watch_label = (
+                        "房主" if m.watching == "local" else name_map.get(m.watching, m.watching)
+                    )
+                    sub = "观看 %s" % watch_label
             action_text = ""
             on_action: Callable[[str], None] | None = None
             action_enabled = True
