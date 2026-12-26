@@ -1458,8 +1458,7 @@ class ViewerApp(QObject):
         self._dispatch_switch_share(active, share_config=cfg_dict)
 
     def _on_width_changed(self, width: int) -> None:
-        screen = QGuiApplication.primaryScreen()
-        sw = screen.availableGeometry().width() if screen is not None else None
+        sw = self.overlay.active_screen_width()
         actual = self.controller.set_display_width(width, screen_w=sw)
         self.overlay.set_display_width(actual)
         active = self.controller.active_channel
@@ -1485,8 +1484,7 @@ class ViewerApp(QObject):
         self.panel.set_audio_volume_value(actual)
 
     def _on_preset_clicked(self, key: str) -> None:
-        screen = QGuiApplication.primaryScreen()
-        sw = screen.availableGeometry().width() if screen is not None else None
+        sw = self.overlay.active_screen_width()
         res = self.controller.apply_layout_preset(key, screen_w=sw)
         if res is None:
             return
@@ -1510,8 +1508,7 @@ class ViewerApp(QObject):
         self.controller.set_overlay_pos((x, y))
 
     def _on_overlay_width_resized(self, width: int) -> None:
-        screen = QGuiApplication.primaryScreen()
-        sw = screen.availableGeometry().width() if screen is not None else None
+        sw = self.overlay.active_screen_width()
         actual = self.controller.set_display_width(width, screen_w=sw)
         self.panel.set_width_value(actual)
         if actual != self.overlay.display_width():
