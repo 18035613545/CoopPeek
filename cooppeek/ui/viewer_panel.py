@@ -1022,9 +1022,9 @@ class ViewerPanelWindow(QWidget):
         if text == self._hotkey_values.get(action, ""):
             row = self._hotkey_rows.get(action)
             if row is not None:
-                row.set_saved_value(text)
                 if self.hotkey_validation_banner.target_widget() is row.edit:
                     self.hotkey_validation_banner.clear_message()
+                row.set_saved_value(text)
             return
         self.sig_hotkey_changed.emit(action, text)
 
@@ -1032,6 +1032,9 @@ class ViewerPanelWindow(QWidget):
         row = self._hotkey_rows.get(action)
         if row is not None and self.hotkey_validation_banner.target_widget() is row.edit:
             self.hotkey_validation_banner.clear_message()
+            # ValidationBanner.clear_message() 会回写其缓存的旧描述，
+            # 需由 HotkeyInputRow 按当前基础提示与系统热键冲突态重新合成。
+            row.set_validation_error("")
 
     def show_hotkey_error(
         self,
@@ -1043,12 +1046,18 @@ class ViewerPanelWindow(QWidget):
         """在热键卡片内联展示校验错误，保留用户输入并同步三层无障碍描述。"""
         row = self._hotkey_rows.get(action)
         target = row.edit if row is not None else None
+        prev_target = self.hotkey_validation_banner.target_widget()
         self.hotkey_validation_banner.show_error(
             message,
             target=target,
             focus_target=focus_target,
             announce=True,
         )
+        if prev_target is not None and prev_target is not target:
+            for prev_row in self._hotkey_rows.values():
+                if prev_row.edit is prev_target:
+                    prev_row.set_validation_error("")
+                    break
         if row is not None:
             # 复用 ValidationBanner 格式化后的文本重新合成三层 accessibleDescription，
             # 防止基础用法提示与系统热键冲突层被单层错误文本覆盖。
@@ -1057,20 +1066,21 @@ class ViewerPanelWindow(QWidget):
     def show_hotkey_success(self, action: str, message: str) -> None:
         """在热键卡片内联展示保存确认提示并清除该行错误态。"""
         row = self._hotkey_rows.get(action)
-        if row is not None:
-            row.set_validation_error("")
+        prev_target = self.hotkey_validation_banner.target_widget()
         self.hotkey_validation_banner.show_success(
             message,
             target=row.edit if row is not None else None,
             announce=True,
         )
+        for candidate in self._hotkey_rows.values():
+            if candidate is row or candidate.edit is prev_target:
+                candidate.set_validation_error("")
 
     def clear_hotkey_validation(self) -> None:
         """清空热键校验横幅与所有行的校验错误态。"""
         self.hotkey_validation_banner.clear_message()
         for row in self._hotkey_rows.values():
-            if row.validation_error():
-                row.set_validation_error("")
+            row.set_validation_error("")
 
     def _on_preset_button_clicked(self, key: str) -> None:
         # 重复点击当前已选预设时保持其选中态，避免非互斥按钮组本地反选

@@ -1968,6 +1968,9 @@ class ClientMetricRow(QFrame):
         self._addr = plain_label("", self, role="mono")
         lay.addWidget(self._addr, 1)
 
+        self._activity_badge = PillBadge("观看中", tone="neutral", parent=self)
+        lay.addWidget(self._activity_badge)
+
         self._uptime = plain_label("", self, role="mono")
         lay.addWidget(self._uptime)
 
@@ -1984,10 +1987,11 @@ class ClientMetricRow(QFrame):
         self._badge = PillBadge("正常", tone="online", parent=self)
         lay.addWidget(self._badge)
 
-        self.kick_btn = QPushButton("踢出", self)
+        self.kick_btn = QPushButton("断开", self)
         self.kick_btn.setProperty("variant", "danger")
+        self.kick_btn.setMinimumHeight(T.MIN_TARGET_SIZE)
         self.kick_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.kick_btn.setAccessibleName("踢出观看者")
+        self.kick_btn.setAccessibleName("断开观看者")
         self.kick_btn.setVisible(False)
         self.kick_btn.clicked.connect(self._on_kick_clicked)
         lay.addWidget(self.kick_btn)
@@ -2010,9 +2014,22 @@ class ClientMetricRow(QFrame):
         tooltip: str = "",
         member_id: str = "",
         kick_pending: bool = False,
+        sharing: bool = False,
+        watch_source: str = "local",
     ) -> None:
         self._name.setText(name)
         self._addr.setText(addr)
+        is_sharing = bool(sharing)
+        self._activity_badge.setText("共享中" if is_sharing else "观看中")
+        self._activity_badge.set_tone("accent" if is_sharing else "neutral")
+        src = watch_source.strip() if isinstance(watch_source, str) else ""
+        if is_sharing:
+            act_tip = "正在向房间共享画面"
+        elif not src or src == "local":
+            act_tip = "正在观看房主画面"
+        else:
+            act_tip = "正在观看 %s" % src
+        self._activity_badge.setToolTip(plain_tooltip(act_tip))
         self._uptime.setText(uptime)
         self._rate.setText(rate)
         self._total.setText(total)
@@ -2035,10 +2052,10 @@ class ClientMetricRow(QFrame):
         has_target = bool(clean_id)
         self.kick_btn.setVisible(has_target)
         self.kick_btn.setEnabled(has_target and not kick_pending)
-        self.kick_btn.setText("踢出中…" if kick_pending else "踢出")
+        self.kick_btn.setText("断开中…" if kick_pending else "断开")
         target_label = name or addr or clean_id
         if target_label:
-            self.kick_btn.setAccessibleName("踢出观看者 %s" % target_label)
+            self.kick_btn.setAccessibleName("断开观看者 %s" % target_label)
             self.kick_btn.setToolTip(plain_tooltip("断开 %s 的连接" % target_label))
 
 
