@@ -16,13 +16,13 @@ from unittest.mock import patch
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 
 from cooppeek.core.constants import DEFAULT_CONFIG
 from cooppeek.host.runtime import HostRuntime
 from cooppeek.host.server import bind_listener
 from cooppeek.protocol.invite import parse_invite
-from cooppeek.ui.host_console import HostConsoleWindow
+from cooppeek.ui.host_console import HostConsoleWindow, run_host_gui
 
 
 def setUpModule() -> None:
@@ -654,6 +654,213 @@ class TestHostConsoleLanAndFrp(unittest.TestCase):
         win._nav_buttons[3].click()
         QApplication.processEvents()
         _assert_active(3)
+
+    def test_topbar_pause_button_toggles_runtime_and_perf_pill(self) -> None:
+        rt, win = self._make_console()
+        self.assertFalse(rt.is_local_paused())
+        self.assertFalse(win._pause_btn.isChecked())
+        self.assertEqual(win._pause_btn.text(), "暂停画面")
+
+        # 点击顶栏暂停按钮：更新 HostRuntime、按钮状态与性能徽章
+        win._pause_btn.click()
+        QApplication.processEvents()
+        self.assertTrue(rt.is_local_paused())
+        self.assertTrue(win._pause_btn.isChecked())
+        self.assertEqual(win._pause_btn.text(), "恢复画面")
+        self.assertEqual(win._pause_btn.property("variant"), "danger")
+        self.assertEqual(win._perf_pill._raw_text, "已暂停共享")
+        self.assertEqual(win._perf_pill._tone, "busy")
+
+        # _on_poll 持续保持已暂停状态展示
+        win._on_poll()
+        self.assertEqual(win._perf_pill._raw_text, "已暂停共享")
+        self.assertEqual(win._perf_pill._tone, "busy")
+
+        # 外部恢复 runtime 后，_on_poll 自动同步按钮与性能徽章
+        rt.set_local_paused(False)
+        win._on_poll()
+        self.assertFalse(win._pause_btn.isChecked())
+        self.assertEqual(win._pause_btn.text(), "暂停画面")
+        self.assertEqual(win._pause_btn.property("variant"), "")
+        self.assertNotEqual(win._perf_pill._raw_text, "已暂停共享")
+
+    def test_tray_hide_on_close_menu_actions_and_explicit_quit(self) -> None:
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["host"]["port"] = _free_port()
+        rt = HostRuntime(cfg, accounts=None)
+        self.addCleanup(rt.shutdown)
+        self.assertIsNotNone(bind_listener(rt))
+
+        with (
+            patch.object(QSystemTrayIcon, "isSystemTrayAvailable", return_value=True),
+            patch("cooppeek.ui.host_console.detect_lan_ipv4", return_value="192.168.1.25"),
+        ):
+            win = HostConsoleWindow(
+                runtime=rt,
+                monitors=["0: 全部屏幕 (1920x1080)"],
+                enable_tray=True,
+            )
+            self.assertTrue(_pump_until(lambda: not win._lan_probe_in_flight))
+        win.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+
+        def _cleanup_win() -> None:
+            win.allow_close()
+            win.close()
+
+        self.addCleanup(_cleanup_win)
+        self.assertIsNotNone(win._tray)
+        self.assertIsNotNone(win._tray_menu)
+        self.assertIsNotNone(win._act_toggle_window)
+        self.assertIsNotNone(win._act_toggle_pause)
+        self.assertIsNotNone(win._act_quit)
+        assert win._tray is not None
+        assert win._act_toggle_window is not None
+        assert win._act_toggle_pause is not None
+        assert win._act_quit is not None
+
+        with patch.object(QSystemTrayIcon, "isSystemTrayAvailable", return_value=True):
+            win.show()
+            QApplication.processEvents()
+
+            with patch.object(win._tray, "showMessage") as mock_msg:
+                # 1. 关闭窗口时隐藏到托盘，弹出一次性提示，不关闭 HostRuntime
+                win.close()
+                QApplication.processEvents()
+                self.assertFalse(win.isVisible())
+                self.assertFalse(win._shutting_down)
+                self.assertFalse(rt.stop_event.is_set())
+                self.assertEqual(mock_msg.call_count, 1)
+                self.assertEqual(win._act_toggle_window.text(), "显示共享控制台")
+
+                # 2. 单击托盘图标恢复控制台窗口
+                win._on_tray_activated(QSystemTrayIcon.ActivationReason.Trigger)
+                QApplication.processEvents()
+                self.assertTrue(win.isVisible())
+                self.assertEqual(win._act_toggle_window.text(), "隐藏共享控制台")
+
+                # 3. 再次关闭隐藏到托盘，不重复弹出气泡提示
+                win.close()
+                QApplication.processEvents()
+                self.assertFalse(win.isVisible())
+                self.assertEqual(mock_msg.call_count, 1)
+
+                # 4. 双击托盘图标恢复控制台窗口
+                win._on_tray_activated(QSystemTrayIcon.ActivationReason.DoubleClick)
+                QApplication.processEvents()
+                self.assertTrue(win.isVisible())
+
+                # 5. 托盘菜单暂停/恢复与顶栏按钮及 HostRuntime 双向同步
+                win._act_toggle_pause.trigger()
+                QApplication.processEvents()
+                self.assertTrue(rt.is_local_paused())
+                self.assertTrue(win._pause_btn.isChecked())
+                self.assertTrue(win._act_toggle_pause.isChecked())
+                self.assertEqual(win._act_toggle_pause.text(), "恢复画面共享")
+
+                win._act_toggle_pause.trigger()
+                QApplication.processEvents()
+                self.assertFalse(rt.is_local_paused())
+                self.assertFalse(win._pause_btn.isChecked())
+                self.assertFalse(win._act_toggle_pause.isChecked())
+                self.assertEqual(win._act_toggle_pause.text(), "暂停画面共享")
+
+                # 6. 显式点击托盘「退出」放行关闭、隐藏托盘并调用 app.quit()
+                app = QApplication.instance()
+                assert app is not None
+                with (
+                    patch.object(win._tray, "hide") as mock_tray_hide,
+                    patch.object(app, "quit") as mock_quit,
+                ):
+                    win._act_quit.trigger()
+                    QApplication.processEvents()
+                    self.assertTrue(win._force_close)
+                    self.assertTrue(win._shutting_down)
+                    self.assertFalse(win.isVisible())
+                    self.assertGreaterEqual(mock_tray_hide.call_count, 1)
+                    mock_quit.assert_called_once()
+
+    def test_no_tray_environment_closes_normally(self) -> None:
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["host"]["port"] = _free_port()
+        rt = HostRuntime(cfg, accounts=None)
+        self.addCleanup(rt.shutdown)
+        self.assertIsNotNone(bind_listener(rt))
+
+        with (
+            patch.object(QSystemTrayIcon, "isSystemTrayAvailable", return_value=False),
+            patch("cooppeek.ui.host_console.detect_lan_ipv4", return_value="192.168.1.25"),
+        ):
+            win = HostConsoleWindow(
+                runtime=rt,
+                monitors=["0: 全部屏幕 (1920x1080)"],
+                enable_tray=True,
+            )
+            self.assertTrue(_pump_until(lambda: not win._lan_probe_in_flight))
+        win.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        self.assertIsNone(win._tray)
+        self.assertFalse(win.is_tray_available())
+
+        with patch.object(QSystemTrayIcon, "isSystemTrayAvailable", return_value=False):
+            win.show()
+            QApplication.processEvents()
+            win.close()
+            QApplication.processEvents()
+            self.assertTrue(win._shutting_down)
+            self.assertFalse(win.isVisible())
+
+    def test_run_host_gui_configures_quit_on_last_window_closed_for_tray_mode(self) -> None:
+        class _FakeSignal:
+            def __init__(self) -> None:
+                self.callbacks: list[Callable[[], None]] = []
+
+            def connect(self, cb: Callable[[], None]) -> None:
+                self.callbacks.append(cb)
+
+        class _FakeApp:
+            def __init__(self) -> None:
+                self.quit_on_last: bool | None = None
+                self.aboutToQuit = _FakeSignal()
+
+            def setQuitOnLastWindowClosed(self, enabled: bool) -> None:
+                self.quit_on_last = bool(enabled)
+
+            def exec(self) -> int:
+                return 0
+
+        for tray_avail, expected_quit_on_last in ((True, False), (False, True)):
+            with self.subTest(tray_available=tray_avail):
+                cfg = copy.deepcopy(DEFAULT_CONFIG)
+                cfg["host"]["port"] = _free_port()
+                rt = HostRuntime(cfg, accounts=None)
+                self.addCleanup(rt.shutdown)
+                fake_app = _FakeApp()
+                created_wins: list[HostConsoleWindow] = []
+                orig_init = HostConsoleWindow.__init__
+
+                def _capture_win(
+                    self_win: HostConsoleWindow, *args: object, **kwargs: object
+                ) -> None:
+                    orig_init(self_win, *args, **kwargs)  # type: ignore[arg-type]
+                    self_win.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+                    created_wins.append(self_win)
+
+                with (
+                    patch.object(QSystemTrayIcon, "isSystemTrayAvailable", return_value=tray_avail),
+                    patch("cooppeek.ui.host_console.ensure_qt_app", return_value=fake_app),
+                    patch("cooppeek.ui.host_console.detect_lan_ipv4", return_value="192.168.1.25"),
+                    patch("cooppeek.ui.host_console.start_background_check"),
+                    patch.object(HostConsoleWindow, "__init__", _capture_win),
+                ):
+                    rc = run_host_gui(rt)
+                self.assertEqual(rc, 0)
+                self.assertEqual(fake_app.quit_on_last, expected_quit_on_last)
+                self.assertEqual(len(created_wins), 1)
+                self.assertEqual(len(fake_app.aboutToQuit.callbacks), 1)
+
+                # 模拟应用退出信号，确保控制台与 HostRuntime 均被干净关闭
+                fake_app.aboutToQuit.callbacks[0]()
+                self.assertTrue(created_wins[0]._shutting_down)
+                self.assertTrue(rt.stop_event.is_set())
 
 
 if __name__ == "__main__":
