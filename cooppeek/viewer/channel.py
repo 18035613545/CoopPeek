@@ -52,12 +52,14 @@ from cooppeek.protocol.framing import (
     tune_socket,
 )
 from cooppeek.protocol.messages import (
+    KICK_CODE_ACCOUNT_REVOKED,
     Act,
     QualityFeedback,
     RoomMember,
     RoomState,
     feedback_to_dict,
     parse_feedback,
+    parse_kick_msg,
     parse_room_state,
 )
 from cooppeek.protocol.tls import (
@@ -164,6 +166,9 @@ class ChannelSnapshot:
     auth_error: str = ""
     username: str = ""
     has_saved_auth: bool = False
+    kicked: bool = False
+    kick_code: str = ""
+    kick_reason: str = ""
     disconnect_code: str = ""
     disconnect_reason: str = ""
     reconnect_at: float = 0.0
@@ -249,6 +254,9 @@ class Channel:
         self.video_mode = False
         self.cur_codec = CODEC_H264
         self.status = "connecting"
+        self._kicked = False
+        self.kick_code = ""
+        self.kick_reason = ""
         self.fps = 0.0
         self.latency_ms = 0.0
         self.round_trip_ms = 0.0
@@ -454,6 +462,27 @@ class Channel:
             self._wake_requested = True
             self._sleep_cond.notify_all()
 
+    def reconnect(self) -> None:
+        """清除踢出/暂停状态并手动重新发起连接，不阻塞调用方。"""
+        with self._sleep_cond:
+            with self.lock:
+                self._kicked = False
+                self.kick_code = ""
+                self.kick_reason = ""
+                self.disconnect_code = ""
+                self.disconnect_reason = ""
+                self.reconnect_at = 0.0
+                self.status = "connecting"
+            self._retry_delay = 0.0
+            self._prompt_blocked_until = 0.0
+            need_start = self._recv_thread is None or not self._recv_thread.is_alive()
+            if not need_start:
+                self._wake_requested = True
+                self._sleep_cond.notify_all()
+        if need_start:
+            self.start()
+        self._notify_status()
+
     def mark_auth_pending(self, msg: str = "") -> None:
         """标记频道处于待认证状态（供后台门控或队列延迟时调用）。"""
         self._auth_pending = True
@@ -502,7 +531,18 @@ class Channel:
                 sock.close()
             except OSError:
                 pass
-        self.wake_reconnect()
+        with self._sleep_cond:
+            with self.lock:
+                self._kicked = False
+                self.kick_code = ""
+                self.kick_reason = ""
+            self._retry_delay = 0.0
+            need_start = self._recv_thread is None or not self._recv_thread.is_alive()
+            if not need_start:
+                self._wake_requested = True
+                self._sleep_cond.notify_all()
+        if need_start:
+            self.start()
         self._notify_status()
 
     @property
@@ -543,6 +583,9 @@ class Channel:
             auth_msg = self.auth_msg
             watch_src = self.watch_source
             rname = self.room_state.room_name if self.room_state else ""
+            kicked = self._kicked
+            kick_code = self.kick_code
+            kick_reason = self.kick_reason
             disconnect_code = self.disconnect_code
             disconnect_reason = self.disconnect_reason
             reconnect_at = self.reconnect_at
@@ -580,6 +623,9 @@ class Channel:
             auth_error=self._auth_error_text,
             username=self.username,
             has_saved_auth=bool(self.auth),
+            kicked=kicked,
+            kick_code=kick_code,
+            kick_reason=kick_reason,
             disconnect_code=disconnect_code,
             disconnect_reason=disconnect_reason,
             reconnect_at=reconnect_at,
@@ -1708,6 +1754,26 @@ class Channel:
                 sess = self._share
             if fb is not None and sess is not None:
                 sess.apply_feedback(fb)
+        elif action == Act.KICK:
+            notice = parse_kick_msg(msg)
+            if notice is not None:
+                default_reason = (
+                    "你的账号已被房主移除"
+                    if notice.code == KICK_CODE_ACCOUNT_REVOKED
+                    else "你已被房主移出房间"
+                )
+                reason = _clamp_ui_text(notice.reason, _MAX_AUTH_MSG_LEN, default=default_reason)
+                with self.lock:
+                    self._kicked = True
+                    self.kick_code = notice.code
+                    self.kick_reason = reason
+                    self.status = "kicked"
+                    self.share_enabled = False
+                get_logger().warning(
+                    "频道[%s] 已被房主断开 (%s): %s", self.name, notice.code, reason
+                )
+                self._stop_share()
+                self._invalidate_media()
 
     def _receiver_loop(self) -> None:
         log = get_logger()
@@ -1858,6 +1924,8 @@ class Channel:
                                 latest_jpeg = (ts, bytes(memoryview(payload)[8:]))
                     else:
                         self._handle_ctrl(payload)
+                        if self._kicked:
+                            return "kicked"
                     return None
 
                 def _on_batch(_buf: RecvBuffer) -> None:
@@ -1881,7 +1949,7 @@ class Channel:
 
                 message_pump(
                     sock,
-                    should_stop=lambda: not self._running,
+                    should_stop=lambda: not self._running or self._kicked,
                     on_idle=_on_idle,
                     on_eof=_on_eof,
                     on_buf=_on_buf,
@@ -1901,7 +1969,7 @@ class Channel:
                 log.warning("频道[%s] TLS 证书校验失败（已阻止连接）: %s", self.name, exc)
             except Exception as exc:
                 self._active_sock = None
-                if self.status == "auth":
+                if self._kicked or self.status == "auth":
                     self._clear_disconnect_state()
                 else:
                     code, reason = classify_disconnect_error(exc)
@@ -1910,7 +1978,9 @@ class Channel:
                         self.disconnect_reason = reason
                 log.warning("频道[%s] 连接断开: %s", self.name, exc)
             finally:
-                if self.status != "auth":
+                if self._kicked:
+                    self.status = "kicked"
+                elif self.status != "auth":
                     self.status = "disconnected"
                 self._active_sock = None
                 self.multiview = False
@@ -1933,6 +2003,11 @@ class Channel:
                 self._stop_sender(sock, join=True)
             if not self._running:
                 break
+            if self._kicked:
+                with self._sleep_cond:
+                    if self._kicked:
+                        self._recv_thread = None
+                        break
             if self._retry_delay <= 0.0:
                 self._retry_delay = self._backoff_base
             delay = self._retry_delay

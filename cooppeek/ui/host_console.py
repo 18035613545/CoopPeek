@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLineEdit,
     QMenu,
+    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
@@ -198,6 +199,8 @@ class HostConsoleWindow(QWidget):
     sig_lan_ip_detected = Signal(object)
     sig_rebind_done = Signal(str, int, bool, str, object)
     sig_diag_export_done = Signal(bool, str, str)
+    sig_kick_done = Signal(str, str, bool, str)
+    sig_kick_all_done = Signal(int, str)
     sig_manual_update_done = Signal(object, object)
     sig_hidden_to_tray = Signal()
 
@@ -221,6 +224,9 @@ class HostConsoleWindow(QWidget):
         self._nav_group = QButtonGroup(self)
         self._nav_group.setExclusive(True)
         self._client_rows: list[ClientMetricRow] = []
+        self._client_labels: dict[str, str] = {}
+        self._kicking_members: set[str] = set()
+        self._kick_all_in_flight = False
         self._log_handler: BoundedLogQueueHandler | None = None
         self._monitors = monitors if monitors is not None else self._probe_monitors()
         self._windows: list[WindowInfo] = (
@@ -278,6 +284,8 @@ class HostConsoleWindow(QWidget):
         self.sig_diag_export_done.connect(
             self._on_diag_export_done, Qt.ConnectionType.QueuedConnection
         )
+        self.sig_kick_done.connect(self._on_kick_done, Qt.ConnectionType.QueuedConnection)
+        self.sig_kick_all_done.connect(self._on_kick_all_done, Qt.ConnectionType.QueuedConnection)
         self.sig_manual_update_done.connect(
             self._on_manual_update_done, Qt.ConnectionType.QueuedConnection
         )
@@ -623,6 +631,14 @@ class HostConsoleWindow(QWidget):
         cli_card = SectionCard("在线观看者", "实时查看每个队友的码率与健康度", parent=page)
         self._clients_count_pill = PillBadge("0 人在线", tone="neutral", parent=cli_card)
         cli_card.header_row.addWidget(self._clients_count_pill)
+        self._kick_all_btn = QPushButton("全部踢出", cli_card)
+        self._kick_all_btn.setProperty("variant", "danger")
+        self._kick_all_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._kick_all_btn.setAccessibleName("踢出全部在线观看者")
+        self._kick_all_btn.setToolTip("断开当前所有在线观看者的连接")
+        self._kick_all_btn.setEnabled(False)
+        self._kick_all_btn.clicked.connect(self._on_kick_all)
+        cli_card.header_row.addWidget(self._kick_all_btn)
         self._clients_box = QVBoxLayout()
         self._clients_box.setSpacing(4)
         self._empty_clients_lbl = plain_label(
@@ -1329,20 +1345,42 @@ class HostConsoleWindow(QWidget):
         rows: Sequence[
             tuple[str, str, str, str, str, str, bool]
             | tuple[str, str, str, str, str, str, bool, str, str]
+            | tuple[str, str, str, str, str, str, bool, str, str, str]
         ],
     ) -> None:
         self._clients_count_pill.setText("%d 人在线" % len(rows))
         self._clients_count_pill.set_tone("online" if rows else "neutral")
         self._empty_clients_lbl.setVisible(not rows)
+        self._kick_all_btn.setEnabled(bool(rows) and not self._kick_all_in_flight)
+        self._client_labels.clear()
 
         while len(self._client_rows) < len(rows):
             row = ClientMetricRow(self)
+            row.kick_requested.connect(self._on_kick_client)
             self._clients_box.addWidget(row)
             self._client_rows.append(row)
         for idx, widget in enumerate(self._client_rows):
             if idx < len(rows):
                 item = rows[idx]
-                if len(item) == 9:
+                if len(item) == 10:
+                    ext10 = cast(tuple[str, str, str, str, str, str, bool, str, str, str], item)
+                    mid = ext10[9]
+                    if mid:
+                        self._client_labels[mid] = ext10[0] or ext10[1] or mid
+                    widget.update_data(
+                        ext10[0],
+                        ext10[1],
+                        ext10[2],
+                        ext10[3],
+                        ext10[4],
+                        ext10[5],
+                        ext10[6],
+                        tone=ext10[7],
+                        tooltip=ext10[8],
+                        member_id=mid,
+                        kick_pending=(mid in self._kicking_members),
+                    )
+                elif len(item) == 9:
                     ext = cast(tuple[str, str, str, str, str, str, bool, str, str], item)
                     widget.update_data(
                         ext[0],
@@ -1455,7 +1493,7 @@ class HostConsoleWindow(QWidget):
             elif prev_cap_status:
                 self.set_status("目标窗口已恢复，采集继续运行")
 
-        rows: list[tuple[str, str, str, str, str, str, bool, str, str]] = []
+        rows: list[tuple[str, str, str, str, str, str, bool, str, str, str]] = []
         for cli in snap.get("clients", []):
             name = str(cli.get("username") or "匿名")
             addr = str(cli.get("addr") or "")
@@ -1466,7 +1504,8 @@ class HostConsoleWindow(QWidget):
             raw_fb = cli.get("fb")
             fb = raw_fb if isinstance(raw_fb, QualityFeedback) else None
             qual, ok, tone, tooltip = _format_viewer_health(drops, fb)
-            rows.append((name, addr, up, rate, total, qual, ok, tone, tooltip))
+            member_id = str(cli.get("member_id") or "")
+            rows.append((name, addr, up, rate, total, qual, ok, tone, tooltip, member_id))
         self.set_clients(rows)
 
     # ------------------------- 表单交互动作 -------------------------
@@ -2388,10 +2427,110 @@ class HostConsoleWindow(QWidget):
         self.runtime.cfg["host"] = host
         self._submit_config_save("账户准入策略已保存", "策略写盘失败")
 
+    def _on_kick_client(self, member_id: str) -> None:
+        if (
+            self.runtime is None
+            or self._shutting_down
+            or not member_id
+            or member_id in self._kicking_members
+        ):
+            return
+        runtime = self.runtime
+        label = self._client_labels.get(member_id, member_id)
+        self._kicking_members.add(member_id)
+        for row in self._client_rows:
+            if row.isVisible() and row._member_id == member_id:
+                row.kick_btn.setEnabled(False)
+                row.kick_btn.setText("踢出中…")
+        self.set_status("正在将「%s」移出房间…" % label)
+
+        def _work() -> None:
+            ok = False
+            err_msg = ""
+            try:
+                ok = runtime.kick_client(member_id)
+            except Exception as exc:
+                err_msg = "移出「%s」失败：%s" % (label, exc)
+            if not self._shutting_down:
+                try:
+                    self.sig_kick_done.emit(member_id, label, ok, err_msg)
+                except RuntimeError:
+                    pass
+
+        try:
+            self._worker_pool.submit(_work)
+        except RuntimeError:
+            self._kicking_members.discard(member_id)
+
+    def _on_kick_done(self, member_id: str, label: str, ok: bool, err_msg: str) -> None:
+        self._kicking_members.discard(member_id)
+        if self._shutting_down:
+            return
+        if err_msg:
+            self.set_status(err_msg, error=True)
+        elif ok:
+            self.set_status("已将「%s」移出房间" % label)
+        else:
+            self.set_status("观看者「%s」已离线" % label)
+        self._on_poll()
+
+    def _on_kick_all(self) -> None:
+        if self.runtime is None or self._shutting_down or self._kick_all_in_flight:
+            return
+        reply = QMessageBox.question(
+            self,
+            "确认全部踢出",
+            "确定要断开当前所有在线观看者的连接吗？\n共享服务将继续运行，队友可稍后手动重新连接。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        runtime = self.runtime
+        self._kick_all_in_flight = True
+        self._kick_all_btn.setEnabled(False)
+        self.set_status("正在断开全部在线观看者…")
+
+        def _work() -> None:
+            count = 0
+            err_msg = ""
+            try:
+                count = runtime.kick_all()
+            except Exception as exc:
+                err_msg = "全部踢出失败：%s" % exc
+            if not self._shutting_down:
+                try:
+                    self.sig_kick_all_done.emit(count, err_msg)
+                except RuntimeError:
+                    pass
+
+        try:
+            self._worker_pool.submit(_work)
+        except RuntimeError:
+            self._kick_all_in_flight = False
+            self._kick_all_btn.setEnabled(bool(self._client_labels))
+
+    def _on_kick_all_done(self, count: int, err_msg: str) -> None:
+        self._kick_all_in_flight = False
+        if self._shutting_down:
+            return
+        if err_msg:
+            self.set_status(err_msg, error=True)
+        elif count > 0:
+            self.set_status("已断开 %d 名在线观看者的连接" % count)
+        else:
+            self.set_status("当前没有在线观看者")
+        self._on_poll()
+
     def _on_manage_accounts(self) -> None:
         if self.runtime is None:
             return
-        dlg = AccountsDialog(self.runtime.accounts, parent=self)
+        runtime = self.runtime
+        dlg = AccountsDialog(
+            runtime.accounts,
+            parent=self,
+            on_account_deleted=lambda username: runtime.drop_user_sessions(username),
+        )
         dlg.exec()
 
     def _on_copy_logs(self) -> None:

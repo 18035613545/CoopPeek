@@ -50,6 +50,7 @@ _STATUS_COLOR: dict[str, str] = {
     "connecting": T.STATUS_BUSY,
     "warn": T.STATUS_BUSY,
     "auth": T.STATUS_ERROR,
+    "kicked": T.STATUS_ERROR,
     "error": T.STATUS_ERROR,
     "offline": T.STATUS_OFFLINE,
     "disconnected": T.STATUS_OFFLINE,
@@ -64,6 +65,7 @@ _STATUS_A11Y_LABEL: dict[str, str] = {
     "connecting": "状态：正在连接",
     "warn": "状态：警告",
     "auth": "状态：需要登录",
+    "kicked": "状态：已被移出",
     "error": "状态：错误",
     "offline": "状态：离线",
     "disconnected": "状态：已断开",
@@ -99,6 +101,7 @@ _CHANNEL_STATUS_TEXT: dict[str, str] = {
     "connecting": "正在连接",
     "warn": "连接波动",
     "auth": "需要登录",
+    "kicked": "已被移出",
     "error": "连接异常",
     "offline": "离线",
     "disconnected": "已断开",
@@ -1323,6 +1326,91 @@ class AuthBanner(QFrame):
         return self._body_lbl.text()
 
 
+class KickBanner(QFrame):
+    """当前频道被房主移出/账号撤销的内联提示横幅：展示原因并提供手动「重新连接」入口。"""
+
+    reconnect_clicked = Signal()
+    switch_account_clicked = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setProperty("role", "kick-banner")
+        self.setAccessibleName("会话已断开提示")
+        self._state_key: tuple[bool, str, str, str] = (False, "", "", "")
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(14, 10, 14, 10)
+        lay.setSpacing(10)
+
+        self._badge = PillBadge("会话已结束", tone="error", show_tone_marker=True, parent=self)
+        lay.addWidget(self._badge)
+
+        text_col = QVBoxLayout()
+        text_col.setSpacing(2)
+        self._title_lbl = plain_label("房主已结束你的会话", self, role="heading")
+        self._body_lbl = plain_label("", self, role="muted", word_wrap=True)
+        text_col.addWidget(self._title_lbl)
+        text_col.addWidget(self._body_lbl)
+        lay.addLayout(text_col, 1)
+
+        self.switch_btn = QPushButton("切换账号", self)
+        self.switch_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.switch_btn.setAutoDefault(True)
+        self.switch_btn.setAccessibleName("清除保存凭据并切换账号")
+        self.switch_btn.clicked.connect(self.switch_account_clicked.emit)
+        self.switch_btn.setVisible(False)
+        lay.addWidget(self.switch_btn)
+
+        self.reconnect_btn = QPushButton("重新连接", self)
+        self.reconnect_btn.setProperty("variant", "primary")
+        self.reconnect_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.reconnect_btn.setAutoDefault(True)
+        self.reconnect_btn.setAccessibleName("手动重新连接当前频道")
+        self.reconnect_btn.clicked.connect(self.reconnect_clicked.emit)
+        lay.addWidget(self.reconnect_btn)
+
+        self.setVisible(False)
+
+    def show_kicked(self, channel_name: str, reason: str, *, code: str = "") -> None:
+        clean_name = channel_name.strip() or "当前频道"
+        clean_code = code.strip()
+        is_revoked = clean_code == "account_revoked"
+        default_reason = "你的账号已被房主移除" if is_revoked else "你已被房主移出房间"
+        clean_reason = reason.strip() or default_reason
+        key = (True, clean_name, clean_code, clean_reason)
+        if key == self._state_key:
+            return
+        self._state_key = key
+        self._badge.setText("账号已撤销" if is_revoked else "会话已结束")
+        title = (
+            "「%s」账号访问权限已撤销" % clean_name
+            if is_revoked
+            else "「%s」连接已由房主断开" % clean_name
+        )
+        self._title_lbl.setText(title)
+        self._body_lbl.setText(clean_reason)
+        self.switch_btn.setVisible(is_revoked)
+        summary = "%s：%s" % (title, clean_reason)
+        self.setAccessibleName(summary)
+        self.setVisible(True)
+        get_announcer().announce(self, summary, urgency="assertive")
+
+    def hide_banner(self) -> None:
+        if not self._state_key[0]:
+            return
+        prev_name = self._state_key[1]
+        self._state_key = (False, "", "", "")
+        self.setVisible(False)
+        get_announcer().announce(
+            self,
+            "频道「%s」断开提示已关闭" % prev_name if prev_name else "会话断开提示已关闭",
+            urgency="polite",
+        )
+
+    def message_text(self) -> str:
+        return self._body_lbl.text()
+
+
 class ReconnectBanner(QFrame):
     """当前频道内联断线重连横幅：展示具体断线原因、下次自动重连倒计时与「立即重连」按钮。"""
 
@@ -1518,9 +1606,12 @@ class EmptyStateCard(QFrame):
 class ClientMetricRow(QFrame):
     """共享端在线观看者遥测行。"""
 
+    kick_requested = Signal(str)
+
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setProperty("role", "row")
+        self._member_id = ""
         lay = QHBoxLayout(self)
         lay.setContentsMargins(10, 7, 10, 7)
         lay.setSpacing(10)
@@ -1554,6 +1645,18 @@ class ClientMetricRow(QFrame):
         self._badge = PillBadge("正常", tone="online", parent=self)
         lay.addWidget(self._badge)
 
+        self.kick_btn = QPushButton("踢出", self)
+        self.kick_btn.setProperty("variant", "danger")
+        self.kick_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.kick_btn.setAccessibleName("踢出观看者")
+        self.kick_btn.setVisible(False)
+        self.kick_btn.clicked.connect(self._on_kick_clicked)
+        lay.addWidget(self.kick_btn)
+
+    def _on_kick_clicked(self) -> None:
+        if self._member_id:
+            self.kick_requested.emit(self._member_id)
+
     def update_data(
         self,
         name: str,
@@ -1566,6 +1669,8 @@ class ClientMetricRow(QFrame):
         *,
         tone: str | None = None,
         tooltip: str = "",
+        member_id: str = "",
+        kick_pending: bool = False,
     ) -> None:
         self._name.setText(name)
         self._addr.setText(addr)
@@ -1585,6 +1690,16 @@ class ClientMetricRow(QFrame):
         self._badge.set_tone(resolved_tone)
         self.setToolTip(tooltip)
         self._badge.setToolTip(tooltip)
+        clean_id = member_id.strip() if isinstance(member_id, str) else ""
+        self._member_id = clean_id
+        has_target = bool(clean_id)
+        self.kick_btn.setVisible(has_target)
+        self.kick_btn.setEnabled(has_target and not kick_pending)
+        self.kick_btn.setText("踢出中…" if kick_pending else "踢出")
+        target_label = name or addr or clean_id
+        if target_label:
+            self.kick_btn.setAccessibleName("踢出观看者 %s" % target_label)
+            self.kick_btn.setToolTip("断开 %s 的连接" % target_label)
 
 
 class VideoCanvas(QWidget):

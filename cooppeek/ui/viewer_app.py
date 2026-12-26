@@ -261,6 +261,7 @@ class ViewerApp(QObject):
         self.panel.sig_open_logs_dir.connect(self._on_open_logs_dir)
         self.panel.sig_open_update.connect(self._on_open_update)
         self.panel.sig_retry_auth.connect(self._on_retry_auth)
+        self.panel.sig_reconnect_channel.connect(self._on_reconnect_channel)
         self.panel.sig_switch_account.connect(self._on_switch_account)
         self.panel.sig_reconnect.connect(self._on_reconnect)
         self.panel.sig_hidden_to_tray.connect(self._on_panel_hidden_to_tray)
@@ -1076,6 +1077,9 @@ class ViewerApp(QObject):
                 self.stage.show_text(hint)
 
     def _placeholder_for_channel(self, ch: Channel) -> str:
+        if ch.status == "kicked" or ch.kick_reason:
+            reason = ch.kick_reason or "你已被房主移出房间"
+            return "%s\n%s\n点击控制台「重新连接」可手动重连" % (ch.name, reason)
         if ch.auth_msg:
             return "%s\n%s" % (ch.name, ch.auth_msg)
         if ch.status == "connecting":
@@ -1137,14 +1141,19 @@ class ViewerApp(QObject):
             if stage_active:
                 self.stage.update_status(status_str, snap.codec_name, warn=warn)
         else:
-            status_text = (
-                snap.auth_msg
-                or (snap.disconnect_reason if snap.status == "disconnected" else "")
-                or channel_status_label(snap.status, auth_required=snap.auth_pending)
-            )
+            is_kicked = snap.kicked or snap.status == "kicked"
+            if is_kicked:
+                status_text = snap.kick_reason or channel_status_label("kicked")
+            else:
+                status_text = (
+                    snap.auth_msg
+                    or (snap.disconnect_reason if snap.status == "disconnected" else "")
+                    or channel_status_label(snap.status, auth_required=snap.auth_pending)
+                )
             status_str = "%s · %s" % (snap.name, status_text)
             warn = (
-                bool(snap.auth_msg)
+                is_kicked
+                or bool(snap.auth_msg)
                 or snap.auth_pending
                 or snap.status == "auth"
                 or (snap.status == "disconnected" and bool(snap.disconnect_reason))
@@ -1682,6 +1691,15 @@ class ViewerApp(QObject):
         active.retry_auth()
         self._refresh_all_views()
         self.panel.set_status("正在为频道「%s」重新发起登录…" % active.name)
+
+    def _on_reconnect_channel(self) -> None:
+        active = self.controller.active_channel
+        if active is None:
+            return
+        active.reconnect()
+        self._last_drawn_serial = (-1, -1)
+        self._refresh_all_views()
+        self.panel.set_status("正在重新连接频道「%s」…" % active.name)
 
     def _on_reconnect(self) -> None:
         active = self.controller.active_channel
