@@ -39,8 +39,6 @@ jobs:
   unit:
     runs-on: windows-latest
     timeout-minutes: 15
-    env:
-      PRE_COMMIT_HOME: ${{ runner.temp }}/pre-commit-cache
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
@@ -55,14 +53,14 @@ jobs:
       - name: Cache pre-commit environments
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
-          path: ${{ env.PRE_COMMIT_HOME }}
+          path: ${{ runner.temp }}/pre-commit-cache
           key: pre-commit-${{ runner.os }}-py3.10-${{ hashFiles('.pre-commit-config.yaml') }}
       - name: Pre-commit guardrails (编码、敏感文件、私钥、合并冲突与 ruff 门禁)
+        env:
+          PRE_COMMIT_HOME: ${{ runner.temp }}/pre-commit-cache
         run: |
           pre-commit validate-config
           pre-commit run --all-files --show-diff-on-failure
-      - name: Format check (全仓源码、脚本与测试目录；复用 ruff==0.16.8)
-        run: ruff format --check host.py viewer.py gen_assets.py cooppeek scripts tests
       - name: Cache mypy
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:

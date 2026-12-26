@@ -248,22 +248,186 @@ class TestPackagingContracts(unittest.TestCase):
         self.assertIn("pull_request:", wf)
         self.assertIn("workflow_dispatch:", wf)
         self.assertIn("requirements-dev.txt", wf)
-        self.assertIn("PRE_COMMIT_HOME", wf)
+        self.assertIn("path: ${{ runner.temp }}/pre-commit-cache", wf)
+        self.assertIn("PRE_COMMIT_HOME: ${{ runner.temp }}/pre-commit-cache", wf)
         self.assertIn(".mypy_cache", wf)
         self.assertIn("actions/cache@", wf)
         self.assertIn("pre-commit run --all-files", wf)
         self.assertNotIn("ruff check host.py viewer.py gen_assets.py cooppeek scripts tests", wf)
-        self.assertIn("ruff format --check host.py viewer.py gen_assets.py cooppeek scripts tests", wf)
+        self.assertNotIn("ruff format --check", wf)
         self.assertIn("python -m mypy", wf)
         self.assertIn("cmd /c run_tests.bat", wf)
 
         precommit_cfg = (ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8")
         self.assertIn("ruff-check", precommit_cfg)
+        self.assertIn("ruff-format", precommit_cfg)
 
         req_dev = (ROOT / "requirements-dev.txt").read_text(encoding="utf-8")
         self.assertIn("pre-commit==4.6.2", req_dev)
         self.assertIn("ruff==0.16.8", req_dev)
         self.assertIn("mypy==1.17.1", req_dev)
+
+    @staticmethod
+    def _find_disallowed_runner_context_in_env(wf_text: str) -> list[tuple[int, str, str]]:
+        """用标准库检测工作流级或 job 级 env 块中误用的 runner.* 上下文表达式。
+
+        GitHub Actions 仅在步骤级（steps.*）允许引用 runner 上下文；若在顶层 env 或
+        jobs.<job_id>.env 中使用 ${{ runner.* }}，工作流会在解析阶段直接 0 秒失败。
+        """
+        violations: list[tuple[int, str, str]] = []
+        in_jobs = False
+        job_indent: int | None = None
+        current_job: str | None = None
+        prop_indent: int | None = None
+        skip_block_indent: int | None = None
+        active_env_scope: str | None = None
+        active_env_indent: int | None = None
+
+        block_scalar_re = re.compile(r":\s*[|>][+-]?\d*\s*(?:#.*)?$")
+        job_key_re = re.compile(r"^([A-Za-z0-9_-]+):\s*(?:#.*)?$")
+        env_key_re = re.compile(r"^env:(.*)$")
+        expr_re = re.compile(r"\$\{\{(.*?)\}\}")
+        runner_ctx_re = re.compile(r"\brunner\.")
+
+        def _strip_unquoted_comment(text: str) -> str:
+            in_single = False
+            in_double = False
+            for idx, ch in enumerate(text):
+                if ch == "'" and not in_double:
+                    in_single = not in_single
+                elif ch == '"' and not in_single:
+                    in_double = not in_double
+                elif ch == "#" and not in_single and not in_double:
+                    if idx == 0 or text[idx - 1].isspace():
+                        return text[:idx]
+            return text
+
+        def _check_line(lineno: int, scope: str, text: str) -> None:
+            code_part = _strip_unquoted_comment(text)
+            for match in expr_re.finditer(code_part):
+                if runner_ctx_re.search(match.group(1)):
+                    violations.append((lineno, scope, text.strip()))
+                    return
+
+        for lineno, line in enumerate(wf_text.splitlines(), 1):
+            stripped = line.lstrip(" ")
+            indent = len(line) - len(stripped)
+
+            if skip_block_indent is not None:
+                if not stripped or indent > skip_block_indent:
+                    continue
+                skip_block_indent = None
+
+            if not stripped or stripped.startswith("#"):
+                continue
+
+            if active_env_indent is not None:
+                if indent > active_env_indent:
+                    assert active_env_scope is not None
+                    _check_line(lineno, active_env_scope, stripped)
+                    continue
+                active_env_indent = None
+                active_env_scope = None
+
+            if indent == 0:
+                in_jobs = bool(re.match(r"^jobs:\s*(?:#.*)?$", stripped))
+                job_indent = None
+                current_job = None
+                prop_indent = None
+                env_match = env_key_re.match(stripped)
+                if env_match:
+                    active_env_scope = "workflow.env"
+                    active_env_indent = 0
+                    inline_val = env_match.group(1).strip()
+                    if inline_val:
+                        _check_line(lineno, active_env_scope, inline_val)
+                    continue
+                if block_scalar_re.search(stripped):
+                    skip_block_indent = indent
+                continue
+
+            if in_jobs:
+                if job_indent is None:
+                    job_indent = indent
+                if indent == job_indent:
+                    match = job_key_re.match(stripped)
+                    if match:
+                        current_job = match.group(1)
+                        prop_indent = None
+                elif current_job is not None and indent > job_indent:
+                    if prop_indent is None:
+                        prop_indent = indent
+                    if indent == prop_indent:
+                        env_match = env_key_re.match(stripped)
+                        if env_match:
+                            active_env_scope = "jobs.%s.env" % current_job
+                            active_env_indent = prop_indent
+                            inline_val = env_match.group(1).strip()
+                            if inline_val:
+                                _check_line(lineno, active_env_scope, inline_val)
+                            continue
+
+            if block_scalar_re.search(stripped):
+                skip_block_indent = indent
+
+        return violations
+
+    def test_workflows_forbid_runner_context_in_workflow_and_job_env(self) -> None:
+        wf_dir = ROOT / ".github" / "workflows"
+        wf_files = sorted(wf_dir.glob("*.yml"))
+        self.assertGreaterEqual(len(wf_files), 2)
+        for wf_path in wf_files:
+            violations = self._find_disallowed_runner_context_in_env(
+                wf_path.read_text(encoding="utf-8")
+            )
+            self.assertEqual(
+                violations,
+                [],
+                "%s 在 workflow/job 级 env 中使用了非法的 runner.* 上下文: %r"
+                % (wf_path.name, violations),
+            )
+
+        # 验证守卫本身能拦截工作流级与 job 级 env 中的 runner.*，并放行步骤级 env/with
+        bad_wf = (
+            "name: bad\n"
+            "env:\n"
+            "  TOP_TMP: ${{ runner.temp }}/top\n"
+            "jobs:\n"
+            "  unit:\n"
+            "    runs-on: windows-latest\n"
+            "    env:\n"
+            "      PRE_COMMIT_HOME: ${{ runner.temp }}/pre-commit-cache\n"
+            "    steps:\n"
+            "      - name: Allowed step\n"
+            "        env:\n"
+            "          PRE_COMMIT_HOME: ${{ runner.temp }}/pre-commit-cache\n"
+            "        run: echo ok\n"
+        )
+        detected = self._find_disallowed_runner_context_in_env(bad_wf)
+        self.assertEqual(len(detected), 2)
+        self.assertEqual(detected[0][1], "workflow.env")
+        self.assertEqual(detected[1][1], "jobs.unit.env")
+
+        good_wf = (
+            "name: good\n"
+            "env:\n"
+            "  REF_NAME: ${{ github.ref_name }}\n"
+            "jobs:\n"
+            "  unit:\n"
+            "    runs-on: windows-latest\n"
+            "    env:\n"
+            "      # 注释中的 ${{ runner.temp }} 不应误报\n"
+            "      MODE: ci\n"
+            "    steps:\n"
+            "      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830\n"
+            "        with:\n"
+            "          path: ${{ runner.temp }}/pre-commit-cache\n"
+            "      - name: Run\n"
+            "        env:\n"
+            "          PRE_COMMIT_HOME: ${{ runner.temp }}/pre-commit-cache\n"
+            "        run: echo ok\n"
+        )
+        self.assertEqual(self._find_disallowed_runner_context_in_env(good_wf), [])
 
     @staticmethod
     def _parse_workflow_job_timeouts(wf_text: str) -> dict[str, str | None]:
