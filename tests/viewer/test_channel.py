@@ -1067,6 +1067,155 @@ class TestChannelUnit(unittest.TestCase):
         self.assertGreaterEqual(srv_received_msgs, 20)
         _ = (MSG_CTRL, MSG_VIDEO)
 
+    def test_receiving_kick_stops_auto_reconnect_clears_media_stops_share_and_reconnects_manually(
+        self,
+    ) -> None:
+        owner = _FakeOwner()
+        owner.cfg = {
+            "viewer": {
+                "ping_interval_s": 0.5,
+                "feedback_interval_s": 0.5,
+                "net": {"read_idle_s": 5.0},
+                "reconnect": {"base_s": 0.05, "max_s": 0.2, "factor": 2.0},
+            }
+        }
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(4)
+        port = srv.getsockname()[1]
+        self.addCleanup(srv.close)
+
+        cert_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(cert_tmp.cleanup)
+        cert_path, key_path, cert_fp = ensure_host_certificate(cert_tmp.name)
+        srv_ssl_ctx = build_server_ssl_context(cert_path, key_path)
+
+        img = np.full((32, 48, 3), 120, dtype=np.uint8)
+        ok_jpg, jpg_buf = cv2.imencode(".jpg", img)
+        self.assertTrue(ok_jpg)
+        jpg_packet = pack_frame(jpg_buf.tobytes(), ts=time.time_ns() // 1000)
+
+        conn_count = 0
+        send_kick_evt = threading.Event()
+        second_connected = threading.Event()
+        stop_srv = threading.Event()
+
+        def _fake_host() -> None:
+            nonlocal conn_count
+            srv.settimeout(0.2)
+            while not stop_srv.is_set():
+                try:
+                    raw_conn, _ = srv.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                conn_count += 1
+                idx = conn_count
+                conn: socket.socket = raw_conn
+                try:
+                    conn = wrap_server_socket(raw_conn, srv_ssl_ctx, timeout=3.0)
+                    conn.settimeout(3.0)
+                    server_handshake(conn, deadline=time.monotonic() + 3.0)
+                    _ = recv_msg(conn, deadline=time.monotonic() + 3.0)
+                    send_msg(conn, {"ok": True})
+                    conn.sendall(jpg_packet)
+                    if idx == 1:
+                        send_kick_evt.wait(timeout=3.0)
+                        send_msg(
+                            conn,
+                            {
+                                "action": Act.KICK.value,
+                                "code": "kicked",
+                                "reason": "你已被房主移出\r\n恶意换行\x07" + ("X" * 260),
+                            },
+                        )
+                    else:
+                        second_connected.set()
+                        end = time.monotonic() + 2.0
+                        while not stop_srv.is_set() and time.monotonic() < end:
+                            time.sleep(0.05)
+                finally:
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+
+        th = threading.Thread(target=_fake_host, daemon=True)
+        th.start()
+        self.addCleanup(stop_srv.set)
+
+        ch = Channel(
+            "踢出测试房",
+            "127.0.0.1:%d" % port,
+            cert_fp=cert_fp,
+            owner=owner,
+            auto_start=True,
+            active=True,
+        )
+        self.addCleanup(ch.stop)
+
+        deadline = time.monotonic() + 3.0
+        while (
+            ch.status != "receiving" or ch.get_frame()[1] is None
+        ) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(ch.status, "receiving")
+        self.assertIsNotNone(ch.get_frame()[1])
+
+        share_stopped = threading.Event()
+
+        class _FakeShare:
+            alive = True
+
+            def signal_stop(self) -> None:
+                self.alive = False
+
+            def stop(self) -> None:
+                self.alive = False
+                share_stopped.set()
+
+        ch.share_enabled = True
+        ch._share = _FakeShare()  # type: ignore[assignment]
+
+        # 触发服务端发送 Act.KICK
+        send_kick_evt.set()
+        deadline = time.monotonic() + 3.0
+        while ch.status != "kicked" and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(ch.status, "kicked")
+        self.assertTrue(share_stopped.wait(timeout=2.0))
+        self.assertFalse(ch.share_enabled)
+        self.assertIsNone(ch.get_frame()[1])
+
+        snap = ch.snapshot()
+        self.assertTrue(snap.kicked)
+        self.assertEqual(snap.kick_code, "kicked")
+        self.assertLessEqual(len(snap.kick_reason), 200)
+        self.assertNotIn("\n", snap.kick_reason)
+        self.assertNotIn("\r", snap.kick_reason)
+        self.assertNotIn("\x07", snap.kick_reason)
+
+        # 等待超过多个退避周期，确认接收线程已退出且绝不自动重连
+        time.sleep(0.35)
+        self.assertIsNone(ch._recv_thread)
+        self.assertEqual(conn_count, 1)
+
+        # 用户手动点击重新连接后恢复连接
+        ch.reconnect()
+        self.assertTrue(second_connected.wait(timeout=3.0))
+        deadline = time.monotonic() + 3.0
+        while ch.status != "receiving" and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(ch.status, "receiving")
+        self.assertFalse(ch.snapshot().kicked)
+        self.assertEqual(ch.snapshot().kick_reason, "")
+
+        stop_srv.set()
+        ch.stop()
+        th.join(timeout=2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

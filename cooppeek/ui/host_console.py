@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLineEdit,
     QMenu,
+    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
@@ -49,11 +50,18 @@ from cooppeek.core.diag import build_report_text, build_report_zip
 from cooppeek.core.logging import BoundedLogQueueHandler, get_logger
 from cooppeek.core.paths import logs_dir
 from cooppeek.core.update import (
+    FAQ_URL,
+    PANEL_URL,
     RELEASES_URL,
+    ReleaseInfo,
+    check_release,
     extract_url,
     hint_headline,
     open_url,
     start_background_check,
+)
+from cooppeek.core.update import (
+    enabled as update_check_enabled,
 )
 from cooppeek.core.win32 import format_addr, parse_addr
 from cooppeek.host.frp import sanitize_secret
@@ -79,6 +87,7 @@ from cooppeek.ui.splash import SplashWindow
 from cooppeek.ui.viewer_app import ensure_qt_app, load_app_icon
 from cooppeek.ui.widgets import (
     ClientMetricRow,
+    CollapsibleSection,
     LabeledField,
     PillBadge,
     SectionCard,
@@ -94,13 +103,22 @@ _MAX_LOG_LINES = 400
 _LOG_FMT = logging.Formatter("%(asctime)s %(levelname)-5s %(message)s", "%H:%M:%S")
 _SERVER_DETECT_LAN_IPV4 = detect_lan_ipv4
 _ENCODER_OPTIONS: tuple[tuple[str, str], ...] = (
-    ("auto", "自动选择（硬件优先）"),
-    ("nvenc", "NVENC（NVIDIA H.264 硬件编码）"),
-    ("qsv", "QSV（Intel 核显硬件编码）"),
-    ("amf", "AMF（AMD 显卡硬件编码）"),
-    ("hevc", "HEVC / H.265（高压缩）"),
-    ("x264", "x264（CPU 软件编码）"),
-    ("jpeg", "JPEG（逐帧兼容模式）"),
+    ("auto", "自动选择（推荐，硬件优先）"),
+    ("nvenc", "NVIDIA 显卡硬件加速（低占用）"),
+    ("qsv", "Intel 核显硬件加速（低占用）"),
+    ("amf", "AMD 显卡硬件加速（低占用）"),
+    ("hevc", "高压缩硬件编码（更省带宽）"),
+    ("x264", "处理器软件编码（通用兼容）"),
+    ("jpeg", "逐帧兼容模式（无视频编码）"),
+)
+_CAPTURE_BACKEND_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("dxgi", "硬件加速捕获（推荐，低延迟）"),
+    ("mss", "通用兼容捕获（遇到黑屏时切换）"),
+)
+_REG_POLICY_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("closed", "仅房主手动添加队友（推荐）"),
+    ("bootstrap", "允许第一位队友自助注册后自动锁定"),
+    ("open", "允许任意队友自助注册加入"),
 )
 _NET_PILL_MAX_CHARS = 22
 _VIEWER_WARN_RTT_MS = 150.0
@@ -194,6 +212,9 @@ class HostConsoleWindow(QWidget):
     sig_lan_ip_detected = Signal(object)
     sig_rebind_done = Signal(str, int, bool, str, object)
     sig_diag_export_done = Signal(bool, str, str)
+    sig_kick_done = Signal(str, str, bool, str)
+    sig_kick_all_done = Signal(int, str)
+    sig_manual_update_done = Signal(object, object)
     sig_hidden_to_tray = Signal()
 
     def __init__(
@@ -218,6 +239,9 @@ class HostConsoleWindow(QWidget):
         self._nav_group = QButtonGroup(self)
         self._nav_group.setExclusive(True)
         self._client_rows: list[ClientMetricRow] = []
+        self._client_labels: dict[str, str] = {}
+        self._kicking_members: set[str] = set()
+        self._kick_all_in_flight = False
         self._log_handler: BoundedLogQueueHandler | None = None
         self._monitors = monitors if monitors is not None else self._probe_monitors()
         self._windows: list[WindowInfo] = (
@@ -228,6 +252,7 @@ class HostConsoleWindow(QWidget):
         self._last_net_status: tuple[str, str, str] | None = None
         self._last_frp_running: bool | None = None
         self._loading_forms = False
+        self._syncing_public_addr = False
         self._detected_lan_ip: str | None = None
         self._detected_lan_ips: list[str] = []
         self._warn_banner_source = ""
@@ -246,6 +271,7 @@ class HostConsoleWindow(QWidget):
         self._local_paused = bool(is_paused_fn()) if callable(is_paused_fn) else False
         self._frp_toggle_in_flight = False
         self._diag_export_in_flight = False
+        self._update_check_in_flight = False
         self._lan_probe_in_flight = False
         self._pending_fill_lan = False
         self._pending_fill_lan_and_save = False
@@ -273,6 +299,11 @@ class HostConsoleWindow(QWidget):
         self.sig_rebind_done.connect(self._on_rebind_done, Qt.ConnectionType.QueuedConnection)
         self.sig_diag_export_done.connect(
             self._on_diag_export_done, Qt.ConnectionType.QueuedConnection
+        )
+        self.sig_kick_done.connect(self._on_kick_done, Qt.ConnectionType.QueuedConnection)
+        self.sig_kick_all_done.connect(self._on_kick_all_done, Qt.ConnectionType.QueuedConnection)
+        self.sig_manual_update_done.connect(
+            self._on_manual_update_done, Qt.ConnectionType.QueuedConnection
         )
 
         root = QVBoxLayout(self)
@@ -391,16 +422,16 @@ class HostConsoleWindow(QWidget):
         self._stack.addWidget(self._build_auth_page())
         right_col.addWidget(self._stack, 1)
 
-        # ==================== 底部运行日志抽屉 ====================
-        log_frame = QFrame(self)
-        log_frame.setStyleSheet(
+        # ==================== 底部运行日志抽屉（默认折叠） ====================
+        self._log_frame = QFrame(self)
+        self._log_frame.setStyleSheet(
             f"background-color: {T.BG_SIDEBAR}; border-top: 1px solid {T.DIVIDER};"
         )
-        lf_lay = QVBoxLayout(log_frame)
-        lf_lay.setContentsMargins(14, 8, 14, 10)
-        lf_lay.setSpacing(6)
+        self._log_frame_lay = QVBoxLayout(self._log_frame)
+        self._log_frame_lay.setContentsMargins(14, 6, 14, 6)
+        self._log_frame_lay.setSpacing(6)
 
-        self._log_view = QPlainTextEdit(log_frame)
+        self._log_view = QPlainTextEdit(self._log_frame)
         self._log_view.setProperty("role", "log")
         self._log_view.setReadOnly(True)
         self._log_view.setTabChangesFocus(True)
@@ -410,24 +441,42 @@ class HostConsoleWindow(QWidget):
         self._log_view.setMinimumHeight(max(96, log_line_h * 4 + 16))
         self._log_view.setMaximumHeight(max(160, log_line_h * 6 + 16))
         self._log_view.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self._log_view.setVisible(False)
 
         lh = QHBoxLayout()
-        ltitle = bind_accessible_label(
+        lh.setSpacing(8)
+        self._log_title_lbl = bind_accessible_label(
             "实时日志",
             self._log_view,
+            description="查看共享端与隧道的实时运行日志",
             role="section-cap",
-            parent=log_frame,
+            parent=self._log_frame,
         )
-        lh.addWidget(ltitle)
-        lh.addStretch(1)
-        copy_log_btn = QPushButton("复制日志", log_frame)
-        copy_log_btn.setProperty("variant", "ghost")
-        copy_log_btn.clicked.connect(self._on_copy_logs)
-        lh.addWidget(copy_log_btn)
-        lf_lay.addLayout(lh)
+        lh.addWidget(self._log_title_lbl)
 
-        lf_lay.addWidget(self._log_view)
-        right_col.addWidget(log_frame)
+        self._log_toggle_btn = QPushButton("▸ 展开日志", self._log_frame)
+        self._log_toggle_btn.setProperty("variant", "ghost")
+        self._log_toggle_btn.setCheckable(True)
+        self._log_toggle_btn.setChecked(False)
+        self._log_toggle_btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self._log_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._log_toggle_btn.setAccessibleName("展开运行日志")
+        self._log_toggle_btn.setAccessibleDescription("展开或收起底部运行日志抽屉")
+        self._log_toggle_btn.toggled.connect(self._on_toggle_log_drawer)
+        lh.addWidget(self._log_toggle_btn)
+
+        lh.addStretch(1)
+        self._copy_log_btn = QPushButton("复制日志", self._log_frame)
+        self._copy_log_btn.setProperty("variant", "ghost")
+        self._copy_log_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._copy_log_btn.setAccessibleName("复制运行日志")
+        self._copy_log_btn.setAccessibleDescription("将当前运行日志内容复制到剪贴板")
+        self._copy_log_btn.clicked.connect(self._on_copy_logs)
+        lh.addWidget(self._copy_log_btn)
+        self._log_frame_lay.addLayout(lh)
+
+        self._log_frame_lay.addWidget(self._log_view)
+        right_col.addWidget(self._log_frame)
 
         # 底部状态条
         sbar = QFrame(self)
@@ -714,6 +763,14 @@ class HostConsoleWindow(QWidget):
         cli_card = SectionCard("在线观看者", "实时查看每个队友的码率与健康度", parent=page)
         self._clients_count_pill = PillBadge("0 人在线", tone="neutral", parent=cli_card)
         cli_card.header_row.addWidget(self._clients_count_pill)
+        self._kick_all_btn = QPushButton("全部踢出", cli_card)
+        self._kick_all_btn.setProperty("variant", "danger")
+        self._kick_all_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._kick_all_btn.setAccessibleName("踢出全部在线观看者")
+        self._kick_all_btn.setToolTip("断开当前所有在线观看者的连接")
+        self._kick_all_btn.setEnabled(False)
+        self._kick_all_btn.clicked.connect(self._on_kick_all)
+        cli_card.header_row.addWidget(self._kick_all_btn)
         self._clients_box = QVBoxLayout()
         self._clients_box.setSpacing(4)
         self._empty_clients_lbl = plain_label(
@@ -734,8 +791,8 @@ class HostConsoleWindow(QWidget):
         lay.setSpacing(14)
 
         card = SectionCard(
-            "编码与自适应码率",
-            "分辨率、帧率、缩放、编码器与码率保存后均实时生效",
+            "画面流畅度与清晰度",
+            "分辨率、帧率、自动画质调节及高级编码选项保存后均实时生效",
             parent=page,
         )
 
@@ -768,63 +825,77 @@ class HostConsoleWindow(QWidget):
             bind_accessible_label(
                 "目标帧率 (FPS)",
                 self._fps_spin,
-                description="推流目标帧率，范围 5~120 FPS",
+                description="每秒画面刷新次数，推荐 30 或 60，范围 5~120",
                 parent=card,
             )
         )
         r1.addWidget(self._fps_spin)
-        r1.addSpacing(16)
-        self._scale_spin = QDoubleSpinBox(card)
+        r1.addStretch(1)
+        card.body.addLayout(r1)
+
+        self._abr_chk = ToggleSwitch(
+            "网络波动时自动调节画质（卡顿时自动降码率，恢复后自动提清）",
+            card,
+        )
+        self._abr_chk.setChecked(True)
+        card.body.addWidget(self._abr_chk)
+
+        self._video_adv_section = CollapsibleSection(
+            "高级画质与编码选项",
+            expanded=False,
+            description="展开或收起画面缩放比例、目标码率与编码方案偏好等高级设置",
+            parent=card,
+        )
+
+        adv_r1 = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        adv_r1.setSpacing(8)
+        self._responsive_rows.append(adv_r1)
+        self._scale_spin = QDoubleSpinBox(self._video_adv_section.content)
         self._scale_spin.setRange(0.25, 1.0)
         self._scale_spin.setSingleStep(0.05)
         self._scale_spin.setValue(0.75)
-        r1.addWidget(
+        adv_r1.addWidget(
             bind_accessible_label(
                 "画面缩放比例",
                 self._scale_spin,
                 description="输出分辨率缩放比例，范围 0.25~1.00",
-                parent=card,
+                parent=self._video_adv_section.content,
             )
         )
-        r1.addWidget(self._scale_spin)
-        r1.addStretch(1)
-        card.body.addLayout(r1)
-
-        r2 = QBoxLayout(QBoxLayout.Direction.LeftToRight)
-        r2.setSpacing(8)
-        self._responsive_rows.append(r2)
-        self._enc_combo = QComboBox(card)
-        for key, label in _ENCODER_OPTIONS:
-            self._enc_combo.addItem(label, key)
-        r2.addWidget(
-            bind_accessible_label(
-                "编码器偏好",
-                self._enc_combo,
-                description="优先使用的视频编码后端，保存后实时切换",
-                parent=card,
-            )
-        )
-        r2.addWidget(self._enc_combo)
-        r2.addSpacing(16)
-        self._br_spin = QSpinBox(card)
+        adv_r1.addWidget(self._scale_spin)
+        adv_r1.addSpacing(16)
+        self._br_spin = QSpinBox(self._video_adv_section.content)
         self._br_spin.setRange(300, 12000)
         self._br_spin.setSingleStep(200)
         self._br_spin.setValue(2000)
-        r2.addWidget(
+        adv_r1.addWidget(
             bind_accessible_label(
                 "目标码率 (kbps)",
                 self._br_spin,
-                description="视频编码目标码率，单位 kbps，范围 300~12000",
-                parent=card,
+                description="画面传输目标码率，单位 kbps，范围 300~12000",
+                parent=self._video_adv_section.content,
             )
         )
-        r2.addWidget(self._br_spin)
-        r2.addStretch(1)
-        card.body.addLayout(r2)
+        adv_r1.addWidget(self._br_spin)
+        adv_r1.addStretch(1)
+        self._video_adv_section.body.addLayout(adv_r1)
 
-        self._abr_chk = ToggleSwitch("开启自适应降档/恢复（ABR：网络或解码吃紧时自动调节）", card)
-        self._abr_chk.setChecked(True)
-        card.body.addWidget(self._abr_chk)
+        adv_r2 = QHBoxLayout()
+        self._enc_combo = QComboBox(self._video_adv_section.content)
+        for key, label in _ENCODER_OPTIONS:
+            self._enc_combo.addItem(label, key)
+        adv_r2.addWidget(
+            bind_accessible_label(
+                "编码方案偏好",
+                self._enc_combo,
+                description="优先使用的画面编码方案，保存后实时切换",
+                parent=self._video_adv_section.content,
+            )
+        )
+        adv_r2.addWidget(self._enc_combo)
+        adv_r2.addStretch(1)
+        self._video_adv_section.body.addLayout(adv_r2)
+        card.body.addWidget(self._video_adv_section)
 
         save_btn = QPushButton("保存画质设置", card)
         save_btn.setProperty("variant", "primary")
@@ -841,8 +912,8 @@ class HostConsoleWindow(QWidget):
         lay.setSpacing(14)
 
         card = SectionCard(
-            "屏幕采集源",
-            "支持热切换应用窗口、显示器、采集后端与局部裁剪区域（移动或缩放窗口会自动追踪）",
+            "共享画面来源",
+            "选择要共享给队友的显示器或游戏窗口，切换后立即生效（移动或缩放窗口会自动追踪）",
             parent=page,
         )
 
@@ -852,13 +923,13 @@ class HostConsoleWindow(QWidget):
         self._capture_mode_combo = QComboBox(card)
         self._capture_mode_combo.addItem("整屏 / 显示器", "monitor")
         self._capture_mode_combo.addItem("指定应用窗口（自动追踪）", "window")
-        self._capture_mode_combo.addItem("自定义区域（手动像素）", "region")
+        self._capture_mode_combo.addItem("自定义局部区域", "region")
         self._capture_mode_combo.currentIndexChanged.connect(self._on_capture_mode_changed)
         r0.addWidget(
             bind_accessible_label(
                 "采集模式",
                 self._capture_mode_combo,
-                description="选择整屏显示器、自动追踪应用窗口或手动像素区域模式",
+                description="选择共享整台显示器、自动追踪应用窗口或仅共享自定义区域",
                 parent=card,
             )
         )
@@ -870,6 +941,22 @@ class HostConsoleWindow(QWidget):
         r0.addWidget(self._refresh_sources_btn)
         card.body.addLayout(r0)
 
+        r1 = QHBoxLayout()
+        r1.setSpacing(10)
+        self._mon_combo = QComboBox(card)
+        for label in self._monitors:
+            self._mon_combo.addItem(label)
+        r1.addWidget(
+            bind_accessible_label(
+                "目标显示器",
+                self._mon_combo,
+                description="选择要共享的显示器编号",
+                parent=card,
+            )
+        )
+        r1.addWidget(self._mon_combo, 1)
+        card.body.addLayout(r1)
+
         rw = QHBoxLayout()
         rw.setSpacing(10)
         self._win_combo = QComboBox(card)
@@ -878,7 +965,7 @@ class HostConsoleWindow(QWidget):
             bind_accessible_label(
                 "目标窗口",
                 self._win_combo,
-                description="选择要追踪采集的可见应用窗口",
+                description="选择要追踪共享的可见应用窗口",
                 parent=card,
             )
         )
@@ -895,52 +982,46 @@ class HostConsoleWindow(QWidget):
         cw_lay.addWidget(self._capture_warn_lbl, 1)
         card.body.addWidget(self._capture_warn_frame)
 
-        r1 = QBoxLayout(QBoxLayout.Direction.LeftToRight)
-        r1.setSpacing(8)
-        self._responsive_rows.append(r1)
-        self._mon_combo = QComboBox(card)
-        for label in self._monitors:
-            self._mon_combo.addItem(label)
-        r1.addWidget(
-            bind_accessible_label(
-                "目标显示器",
-                self._mon_combo,
-                description="选择要共享的显示器编号",
-                parent=card,
-            )
+        self._capture_adv_section = CollapsibleSection(
+            "高级采集与裁剪选项",
+            expanded=False,
+            description="展开或收起画面捕获方式与自定义裁剪坐标设置",
+            parent=card,
         )
-        r1.addWidget(self._mon_combo, 1)
-        r1.addSpacing(12)
-        self._backend_combo = QComboBox(card)
-        self._backend_combo.addItems(["dxgi", "mss"])
-        r1.addWidget(
+
+        adv_b = QHBoxLayout()
+        self._backend_combo = QComboBox(self._capture_adv_section.content)
+        for key, label in _CAPTURE_BACKEND_OPTIONS:
+            self._backend_combo.addItem(label, key)
+        adv_b.addWidget(
             bind_accessible_label(
-                "采集后端",
+                "画面捕获方式",
                 self._backend_combo,
-                description="选择屏幕采集后端（dxgi 或 mss）",
-                parent=card,
+                description="默认使用硬件加速捕获，如游戏画面黑屏可切换为通用兼容捕获",
+                parent=self._capture_adv_section.content,
             )
         )
-        r1.addWidget(self._backend_combo)
-        card.body.addLayout(r1)
+        adv_b.addWidget(self._backend_combo)
+        adv_b.addStretch(1)
+        self._capture_adv_section.body.addLayout(adv_b)
 
         r2 = QBoxLayout(QBoxLayout.Direction.LeftToRight)
         r2.setSpacing(8)
         self._responsive_rows.append(r2)
-        self._reg_x = QSpinBox(card)
-        self._reg_y = QSpinBox(card)
-        self._reg_w = QSpinBox(card)
-        self._reg_h = QSpinBox(card)
+        self._reg_x = QSpinBox(self._capture_adv_section.content)
+        self._reg_y = QSpinBox(self._capture_adv_section.content)
+        self._reg_w = QSpinBox(self._capture_adv_section.content)
+        self._reg_h = QSpinBox(self._capture_adv_section.content)
         for sp in (self._reg_x, self._reg_y, self._reg_w, self._reg_h):
             sp.setRange(0, 8192)
-        region_hint = "宽高为 0 表示采集整个显示器；填入具体像素后仅推送局部区域"
+        region_hint = "宽高为 0 表示共享整个显示器；填入具体像素后仅推送局部区域"
         r2.addWidget(
             bind_accessible_label(
                 "左:",
                 self._reg_x,
-                accessible_name="采集区域左偏移 (像素)",
+                accessible_name="裁剪区域左偏移 (像素)",
                 description=region_hint,
-                parent=card,
+                parent=self._capture_adv_section.content,
             )
         )
         r2.addWidget(self._reg_x)
@@ -948,9 +1029,9 @@ class HostConsoleWindow(QWidget):
             bind_accessible_label(
                 "上:",
                 self._reg_y,
-                accessible_name="采集区域上偏移 (像素)",
+                accessible_name="裁剪区域上偏移 (像素)",
                 description=region_hint,
-                parent=card,
+                parent=self._capture_adv_section.content,
             )
         )
         r2.addWidget(self._reg_y)
@@ -958,9 +1039,9 @@ class HostConsoleWindow(QWidget):
             bind_accessible_label(
                 "宽:",
                 self._reg_w,
-                accessible_name="采集区域宽度 (像素)",
+                accessible_name="裁剪区域宽度 (像素)",
                 description=region_hint,
-                parent=card,
+                parent=self._capture_adv_section.content,
             )
         )
         r2.addWidget(self._reg_w)
@@ -968,21 +1049,27 @@ class HostConsoleWindow(QWidget):
             bind_accessible_label(
                 "高:",
                 self._reg_h,
-                accessible_name="采集区域高度 (像素)",
+                accessible_name="裁剪区域高度 (像素)",
                 description=region_hint,
-                parent=card,
+                parent=self._capture_adv_section.content,
             )
         )
         r2.addWidget(self._reg_h)
-        card.body.addLayout(r2)
+        self._capture_adv_section.body.addLayout(r2)
 
         hint = plain_label(
-            "应用窗口模式会自动追踪窗口移动与缩放；自定义区域模式下宽高为 0 表示采集整个显示器。",
-            card,
+            "应用窗口模式会自动追踪窗口移动与缩放；自定义局部区域模式下宽高为 0 表示共享整个显示器。",
+            self._capture_adv_section.content,
             role="hint",
             word_wrap=True,
         )
-        card.body.addWidget(hint)
+        self._capture_adv_section.body.addWidget(hint)
+        card.body.addWidget(self._capture_adv_section)
+
+        self._audio_en_chk = ToggleSwitch("共享系统音频（WASAPI 环回 · Opus 48kHz 立体声）", card)
+        self._audio_en_chk.setChecked(False)
+        self._audio_en_chk.toggled.connect(self._on_audio_enabled_toggled)
+        card.body.addWidget(self._audio_en_chk)
 
         btn_row = QHBoxLayout()
         apply_btn = QPushButton("立即热切换采集源", card)
@@ -1007,14 +1094,14 @@ class HostConsoleWindow(QWidget):
         lay.setSpacing(14)
 
         import_card = SectionCard(
-            "一键粘贴导入 frpc 配置",
-            "粘贴 SakuraFrp 的 frpc.ini 或 frpc.toml 片段，自动填充访问密钥、隧道 ID 与公网地址",
+            "一键粘贴导入 SakuraFrp 配置",
+            "在 SakuraFrp 控制台复制隧道配置后，点击下方按钮自动填充访问密钥、隧道 ID 与公网地址",
             parent=page,
         )
         self._frp_paste_in = QPlainTextEdit(import_card)
         self._frp_paste_in.setTabChangesFocus(True)
         self._frp_paste_in.setPlaceholderText(
-            "粘贴 frpc.ini 或 frpc.toml 配置文本，点击下方按钮即可自动解析填充…"
+            "粘贴 frpc.ini 或 frpc.toml 配置文本，或直接点击「从剪贴板一键粘贴」…"
         )
         self._frp_paste_in.ensurePolished()
         paste_line_h = max(14, self._frp_paste_in.fontMetrics().lineSpacing())
@@ -1030,10 +1117,33 @@ class HostConsoleWindow(QWidget):
         )
         import_card.body.addWidget(self._frp_paste_in)
         irow = QHBoxLayout()
+        irow.setSpacing(8)
         self._frp_import_btn = QPushButton("解析并填充配置", import_card)
         self._frp_import_btn.setProperty("variant", "primary")
+        self._frp_import_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._frp_import_btn.clicked.connect(self._on_import_frpc_config)
+        self._frp_paste_clip_btn = QPushButton("从剪贴板一键粘贴", import_card)
+        self._frp_paste_clip_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._frp_paste_clip_btn.setAccessibleName("从剪贴板一键粘贴 SakuraFrp 配置")
+        self._frp_paste_clip_btn.setAccessibleDescription(
+            "读取剪贴板中的 SakuraFrp 配置并同步填充访问密钥、隧道 ID 与公网地址"
+        )
+        self._frp_paste_clip_btn.setToolTip(
+            "直接读取剪贴板中的 SakuraFrp 配置文件并自动填充全部隧道字段与概览页公网地址"
+        )
+        self._frp_paste_clip_btn.clicked.connect(self._on_paste_frpc_clipboard)
+        self._frp_panel_btn = QPushButton("打开 SakuraFrp 控制台", import_card)
+        self._frp_panel_btn.setProperty("variant", "ghost")
+        self._frp_panel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._frp_panel_btn.setAccessibleName("打开 SakuraFrp 网页控制台")
+        self._frp_panel_btn.setAccessibleDescription(
+            "在默认浏览器中打开 SakuraFrp 控制台以复制隧道配置"
+        )
+        self._frp_panel_btn.setToolTip("在浏览器中打开 %s" % PANEL_URL)
+        self._frp_panel_btn.clicked.connect(self._on_open_frp_panel)
         irow.addWidget(self._frp_import_btn)
+        irow.addWidget(self._frp_paste_clip_btn)
+        irow.addWidget(self._frp_panel_btn)
         irow.addStretch(1)
         import_card.body.addLayout(irow)
 
@@ -1053,7 +1163,9 @@ class HostConsoleWindow(QWidget):
         lay.addWidget(import_card)
 
         card = SectionCard(
-            "SakuraFrp 内网穿透", "配置访问密钥与隧道 ID，可一键启停内置 frpc", parent=page
+            "SakuraFrp 内网穿透",
+            "在一处完成访问密钥、隧道 ID、公网地址与 frpc.exe 路径配置并一键启停隧道",
+            parent=page,
         )
 
         self._frp_token_in = QLineEdit(card)
@@ -1061,9 +1173,18 @@ class HostConsoleWindow(QWidget):
         self._frp_token_in.setPlaceholderText("SakuraFrp 访问密钥（token）")
         self._frp_tunnels_in = QLineEdit(card)
         self._frp_tunnels_in.setPlaceholderText("隧道 ID（多个用逗号分隔，如 123456）")
+        self._frp_public_addr_in = QLineEdit(card)
+        self._frp_public_addr_in.setPlaceholderText(
+            "公网访问地址（如 frp.example.com:20001，与概览页实时同步）"
+        )
+        self._frp_public_addr_in.textChanged.connect(self._on_frp_public_addr_changed)
         self._frp_path_in = QLineEdit(card)
         self._frp_path_in.setPlaceholderText("frpc.exe 路径（留空自动查找同目录或樱花启动器）")
         self._frp_browse_btn = QPushButton("浏览…", card)
+        self._frp_browse_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._frp_browse_btn.setAccessibleName("浏览选择 frpc.exe 程序")
+        self._frp_browse_btn.setAccessibleDescription("打开文件选择器以指定本地 frpc.exe 路径")
+        self._frp_browse_btn.setToolTip("选择本地 frpc.exe 可执行文件")
         self._frp_browse_btn.clicked.connect(self._on_browse_frpc)
         self._frp_auto_chk = ToggleSwitch("启动共享端时自动拉起 frpc", card)
 
@@ -1085,6 +1206,15 @@ class HostConsoleWindow(QWidget):
             )
         )
         card.body.addWidget(self._frp_tunnels_in)
+        card.body.addWidget(
+            bind_accessible_label(
+                "公网地址（自动同步到概览页）",
+                self._frp_public_addr_in,
+                description="供好友连接的公网地址，与概览页公网或局域网地址字段双向同步",
+                parent=card,
+            )
+        )
+        card.body.addWidget(self._frp_public_addr_in)
         card.body.addWidget(
             bind_accessible_label(
                 "frpc 程序路径",
@@ -1122,28 +1252,34 @@ class HostConsoleWindow(QWidget):
         lay.setSpacing(14)
 
         card = SectionCard(
-            "账户准入与挑战-应答认证",
-            "v3.0 全程采用 PBKDF2 + HMAC-SHA256 挑战应答，口令不走明文",
+            "房间访问保护",
+            "开启后只有获得授权的队友才能进入房间，口令全程加密校验不明文传输",
             parent=page,
         )
-        self._auth_en_chk = ToggleSwitch("开启连接认证（公网映射强烈建议开启）", card)
+        self._auth_en_chk = ToggleSwitch("开启房间访问验证（公网共享时强烈建议开启）", card)
         card.body.addWidget(self._auth_en_chk)
 
+        self._auth_adv_section = CollapsibleSection(
+            "高级准入选项",
+            expanded=False,
+            description="展开或收起新队友自助注册策略等高级准入设置",
+            parent=card,
+        )
         prow = QHBoxLayout()
-        self._reg_policy_combo = QComboBox(card)
-        self._reg_policy_combo.addItem("closed（仅房主手动添加）", "closed")
-        self._reg_policy_combo.addItem("bootstrap（首个账号自动注册后关闭）", "bootstrap")
-        self._reg_policy_combo.addItem("open（允许任意队友自助注册）", "open")
+        self._reg_policy_combo = QComboBox(self._auth_adv_section.content)
+        for key, label in _REG_POLICY_OPTIONS:
+            self._reg_policy_combo.addItem(label, key)
         prow.addWidget(
             bind_accessible_label(
-                "自助注册策略",
+                "新队友加入方式",
                 self._reg_policy_combo,
-                description="控制队友是否允许自行注册观看账号",
-                parent=card,
+                description="控制未授权队友连接时是否允许自助注册账号",
+                parent=self._auth_adv_section.content,
             )
         )
         prow.addWidget(self._reg_policy_combo, 1)
-        card.body.addLayout(prow)
+        self._auth_adv_section.body.addLayout(prow)
+        card.body.addWidget(self._auth_adv_section)
 
         brow = QHBoxLayout()
         save_auth = QPushButton("保存准入策略", card)
@@ -1221,6 +1357,8 @@ class HostConsoleWindow(QWidget):
 
     def _on_capture_mode_changed(self, _index: int) -> None:
         self._sync_capture_mode_controls()
+        if not self._loading_forms and self._current_capture_mode() == "region":
+            self._capture_adv_section.set_expanded(True)
 
     def _on_refresh_capture_sources(self) -> None:
         """按需重新探测显示器与可见应用窗口，支持房间运行中动态发现新开游戏或插拔屏。"""
@@ -1260,12 +1398,15 @@ class HostConsoleWindow(QWidget):
             host = cfg_section(self.runtime.cfg, "host")
             frp = cfg_section(host, "frp")
             cap = cfg_section(host, "capture")
+            audio_cfg = cfg_section(host, "audio")
             codec = cfg_section(host, "codec")
             perf = cfg_section(host, "perf")
             auth = cfg_section(host, "auth")
 
             self._room_name_in.setText(str(host.get("room_name", "") or ""))
-            self._public_addr_in.setText(str(frp.get("public_addr", "") or ""))
+            public_addr = str(frp.get("public_addr", "") or "")
+            self._public_addr_in.setText(public_addr)
+            self._frp_public_addr_in.setText(public_addr)
             _listen_host, listen_port, _bind_all = listen_target(self.runtime.cfg)
             mode = normalize_connection_mode(self.runtime.cfg)
             midx = self._conn_mode_combo.findData(mode)
@@ -1294,7 +1435,7 @@ class HostConsoleWindow(QWidget):
             )
             if 0 <= mon < self._mon_combo.count():
                 self._mon_combo.setCurrentIndex(mon)
-            bidx = self._backend_combo.findText(str(cap.get("backend", "dxgi") or "dxgi"))
+            bidx = self._backend_combo.findData(str(cap.get("backend", "dxgi") or "dxgi"))
             if bidx >= 0:
                 self._backend_combo.setCurrentIndex(bidx)
             reg = cap.get("region")
@@ -1317,6 +1458,7 @@ class HostConsoleWindow(QWidget):
             if cm_idx >= 0:
                 self._capture_mode_combo.setCurrentIndex(cm_idx)
             self._sync_capture_mode_controls()
+            self._audio_en_chk.setChecked(bool(audio_cfg.get("enabled", False)))
 
             self._frp_token_in.setText(decrypt_frp_token(frp))
             self._frp_tunnels_in.setText(str(frp.get("tunnel_ids", "") or ""))
@@ -1419,26 +1561,50 @@ class HostConsoleWindow(QWidget):
     def set_room_fields(self, room_name: str, public_addr: str) -> None:
         self._room_name_in.setText(room_name)
         self._public_addr_in.setText(public_addr)
+        if self._frp_public_addr_in.text() != public_addr:
+            self._frp_public_addr_in.setText(public_addr)
 
     def set_clients(
         self,
         rows: Sequence[
             tuple[str, str, str, str, str, str, bool]
             | tuple[str, str, str, str, str, str, bool, str, str]
+            | tuple[str, str, str, str, str, str, bool, str, str, str]
         ],
     ) -> None:
         self._clients_count_pill.setText("%d 人在线" % len(rows))
         self._clients_count_pill.set_tone("online" if rows else "neutral")
         self._empty_clients_lbl.setVisible(not rows)
+        self._kick_all_btn.setEnabled(bool(rows) and not self._kick_all_in_flight)
+        self._client_labels.clear()
 
         while len(self._client_rows) < len(rows):
             row = ClientMetricRow(self)
+            row.kick_requested.connect(self._on_kick_client)
             self._clients_box.addWidget(row)
             self._client_rows.append(row)
         for idx, widget in enumerate(self._client_rows):
             if idx < len(rows):
                 item = rows[idx]
-                if len(item) == 9:
+                if len(item) == 10:
+                    ext10 = cast(tuple[str, str, str, str, str, str, bool, str, str, str], item)
+                    mid = ext10[9]
+                    if mid:
+                        self._client_labels[mid] = ext10[0] or ext10[1] or mid
+                    widget.update_data(
+                        ext10[0],
+                        ext10[1],
+                        ext10[2],
+                        ext10[3],
+                        ext10[4],
+                        ext10[5],
+                        ext10[6],
+                        tone=ext10[7],
+                        tooltip=ext10[8],
+                        member_id=mid,
+                        kick_pending=(mid in self._kicking_members),
+                    )
+                elif len(item) == 9:
                     ext = cast(tuple[str, str, str, str, str, str, bool, str, str], item)
                     widget.update_data(
                         ext[0],
@@ -1551,7 +1717,7 @@ class HostConsoleWindow(QWidget):
             elif prev_cap_status:
                 self.set_status("目标窗口已恢复，采集继续运行")
 
-        rows: list[tuple[str, str, str, str, str, str, bool, str, str]] = []
+        rows: list[tuple[str, str, str, str, str, str, bool, str, str, str]] = []
         for cli in snap.get("clients", []):
             name = str(cli.get("username") or "匿名")
             addr = str(cli.get("addr") or "")
@@ -1562,7 +1728,8 @@ class HostConsoleWindow(QWidget):
             raw_fb = cli.get("fb")
             fb = raw_fb if isinstance(raw_fb, QualityFeedback) else None
             qual, ok, tone, tooltip = _format_viewer_health(drops, fb)
-            rows.append((name, addr, up, rate, total, qual, ok, tone, tooltip))
+            member_id = str(cli.get("member_id") or "")
+            rows.append((name, addr, up, rate, total, qual, ok, tone, tooltip, member_id))
         self.set_clients(rows)
 
     # ------------------------- 表单交互动作 -------------------------
@@ -1590,6 +1757,7 @@ class HostConsoleWindow(QWidget):
         ok_msg: str,
         err_msg: str,
         *,
+        section: str = "host",
         after_save: Callable[[], None] | None = None,
     ) -> concurrent.futures.Future[bool] | None:
         """在主线程深拷贝配置快照并投递至单线程串行写盘执行器，避免竞态丢更新。"""
@@ -1602,7 +1770,7 @@ class HostConsoleWindow(QWidget):
         def _work() -> bool:
             ok = False
             try:
-                ok = bool(save_config(cfg_snapshot, "host"))
+                ok = bool(save_config(cfg_snapshot, section))
                 if after_save is not None:
                     after_save()
             except Exception as exc:
@@ -1657,10 +1825,37 @@ class HostConsoleWindow(QWidget):
     def _on_port_spin_changed(self, _value: int) -> None:
         self._refresh_lan_ip_options()
 
-    def _on_public_addr_changed(self, _text: str) -> None:
+    def _on_public_addr_changed(self, text: str) -> None:
+        if not self._syncing_public_addr and self._frp_public_addr_in.text() != text:
+            self._syncing_public_addr = True
+            try:
+                self._frp_public_addr_in.setText(text)
+            finally:
+                self._syncing_public_addr = False
         if self._loading_forms:
             return
         self._refresh_connection_guidance()
+
+    def _on_frp_public_addr_changed(self, text: str) -> None:
+        if not self._syncing_public_addr and self._public_addr_in.text() != text:
+            self._syncing_public_addr = True
+            try:
+                self._public_addr_in.setText(text)
+            finally:
+                self._syncing_public_addr = False
+        if self._loading_forms:
+            return
+        self._refresh_connection_guidance()
+
+    def _on_toggle_log_drawer(self, checked: bool) -> None:
+        expanded = bool(checked)
+        self._log_view.setVisible(expanded)
+        self._log_frame_lay.setContentsMargins(14, 8 if expanded else 6, 14, 10 if expanded else 6)
+        self._log_toggle_btn.setText("▾ 收起日志" if expanded else "▸ 展开日志")
+        acc_name = "收起运行日志" if expanded else "展开运行日志"
+        if acc_name != self._log_toggle_btn.accessibleName():
+            self._log_toggle_btn.setAccessibleName(acc_name)
+            get_announcer().notify_name_changed(self._log_toggle_btn)
 
     def _refresh_detected_lan_ip(self) -> str | None:
         if self._lan_probe_in_flight or self._shutting_down:
@@ -2215,7 +2410,8 @@ class HostConsoleWindow(QWidget):
             return
         mode = self._current_capture_mode()
         mon = self._mon_combo.currentIndex()
-        backend = self._backend_combo.currentText()
+        raw_backend = self._backend_combo.currentData()
+        backend = str(raw_backend) if isinstance(raw_backend, str) and raw_backend else "dxgi"
         region: dict[str, int] | None = None
         window_hwnd: int | None = None
         window_title = ""
@@ -2255,6 +2451,9 @@ class HostConsoleWindow(QWidget):
         )
         self._capture_warn_frame.setVisible(False)
         self._last_capture_window_status = ""
+        set_audio = getattr(self.runtime, "set_audio_enabled", None)
+        if callable(set_audio):
+            set_audio(bool(self._audio_en_chk.isChecked()), persist=False)
         if window_hwnd is not None:
             self._submit_config_save(
                 "已热切换至窗口采集：%s" % window_title,
@@ -2262,6 +2461,24 @@ class HostConsoleWindow(QWidget):
             )
         else:
             self._submit_config_save("采集源已热切换", "采集源已生效但配置未能写盘")
+
+    def _on_audio_enabled_toggled(self, enabled: bool) -> None:
+        if self._loading_forms or self.runtime is None:
+            return
+        flag = bool(enabled)
+        set_audio = getattr(self.runtime, "set_audio_enabled", None)
+        if callable(set_audio):
+            set_audio(flag, persist=False)
+        else:
+            host = cfg_section(self.runtime.cfg, "host")
+            audio_cfg = cfg_section(host, "audio")
+            audio_cfg["enabled"] = flag
+            host["audio"] = audio_cfg
+            self.runtime.cfg["host"] = host
+        self._submit_config_save(
+            "系统音频共享已%s" % ("开启" if flag else "关闭"),
+            "音频共享设置已生效但配置未能写盘",
+        )
 
     def _on_reset_region(self) -> None:
         midx = self._capture_mode_combo.findData("monitor")
@@ -2276,23 +2493,41 @@ class HostConsoleWindow(QWidget):
     def _on_browse_frpc(self) -> None:
         selected, _ = QFileDialog.getOpenFileName(
             self,
-            "选择 frpc 可执行文件",
+            "选择 frpc.exe 可执行文件",
             self._frp_path_in.text().strip() or "",
-            "可执行文件 (*.exe);;所有文件 (*)",
+            "SakuraFrp 客户端 (frpc.exe *.exe);;所有文件 (*)",
         )
         if selected:
             self._frp_path_in.setText(selected)
-            self.set_status("已选择 frpc 程序路径")
+            self.set_status("已选择 frpc.exe 程序路径")
+
+    def _on_open_frp_panel(self) -> None:
+        if open_url(PANEL_URL):
+            self.set_status("已在浏览器中打开 SakuraFrp 控制台")
+        else:
+            self.set_status("未能打开默认浏览器，请手动访问 %s" % PANEL_URL, error=True)
+
+    def _on_paste_frpc_clipboard(self) -> None:
+        cb = QGuiApplication.clipboard()
+        raw = cb.text() if cb is not None else ""
+        if not raw.strip():
+            self.set_status("剪贴板为空，请先在 SakuraFrp 控制台复制隧道配置", error=True)
+            return
+        self._apply_frpc_config_text(raw, from_clipboard=True)
 
     def _on_import_frpc_config(self) -> None:
         raw = self._frp_paste_in.toPlainText()
         if not raw.strip():
             self.set_status("请先粘贴 frpc.ini 或 frpc.toml 配置内容", error=True)
             return
+        self._apply_frpc_config_text(raw, from_clipboard=False)
+
+    def _apply_frpc_config_text(self, raw: str, *, from_clipboard: bool) -> None:
         try:
             parsed = parse_frpc_config(raw)
         except InviteError as exc:
-            self.set_status("解析 frpc 配置失败：%s" % exc, error=True)
+            prefix = "解析剪贴板配置失败" if from_clipboard else "解析 frpc 配置失败"
+            self.set_status("%s：%s" % (prefix, exc), error=True)
             return
 
         if parsed.token:
@@ -2300,6 +2535,7 @@ class HostConsoleWindow(QWidget):
         if parsed.tunnel_ids:
             self._frp_tunnels_in.setText(parsed.tunnel_ids)
         if parsed.public_addr:
+            self._frp_public_addr_in.setText(parsed.public_addr)
             self._public_addr_in.setText(parsed.public_addr)
             self._invite_warn_frame.setVisible(False)
 
@@ -2371,6 +2607,7 @@ class HostConsoleWindow(QWidget):
         raw_token = self._frp_token_in.text().strip()
         token_persisted = store_frp_token(frp, raw_token)
         frp["tunnel_ids"] = self._frp_tunnels_in.text().strip()
+        frp["public_addr"] = self._frp_public_addr_in.text().strip()
         frp["frpc_path"] = self._frp_path_in.text().strip() or "frpc.exe"
         frp["auto_start"] = bool(self._frp_auto_chk.isChecked())
         host["frp"] = frp
@@ -2388,6 +2625,7 @@ class HostConsoleWindow(QWidget):
         runtime = self.runtime
         token = self._frp_token_in.text().strip()
         tunnel_ids = self._frp_tunnels_in.text().strip()
+        public_addr = self._frp_public_addr_in.text().strip()
         frpc_path = self._frp_path_in.text().strip() or "frpc.exe"
         auto_start = bool(self._frp_auto_chk.isChecked())
 
@@ -2395,6 +2633,7 @@ class HostConsoleWindow(QWidget):
         frp = cfg_section(host, "frp")
         store_frp_token(frp, token)
         frp["tunnel_ids"] = tunnel_ids
+        frp["public_addr"] = public_addr
         frp["frpc_path"] = frpc_path
         frp["auto_start"] = auto_start
         host["frp"] = frp
@@ -2462,10 +2701,110 @@ class HostConsoleWindow(QWidget):
         self.runtime.cfg["host"] = host
         self._submit_config_save("账户准入策略已保存", "策略写盘失败")
 
+    def _on_kick_client(self, member_id: str) -> None:
+        if (
+            self.runtime is None
+            or self._shutting_down
+            or not member_id
+            or member_id in self._kicking_members
+        ):
+            return
+        runtime = self.runtime
+        label = self._client_labels.get(member_id, member_id)
+        self._kicking_members.add(member_id)
+        for row in self._client_rows:
+            if row.isVisible() and row._member_id == member_id:
+                row.kick_btn.setEnabled(False)
+                row.kick_btn.setText("踢出中…")
+        self.set_status("正在将「%s」移出房间…" % label)
+
+        def _work() -> None:
+            ok = False
+            err_msg = ""
+            try:
+                ok = runtime.kick_client(member_id)
+            except Exception as exc:
+                err_msg = "移出「%s」失败：%s" % (label, exc)
+            if not self._shutting_down:
+                try:
+                    self.sig_kick_done.emit(member_id, label, ok, err_msg)
+                except RuntimeError:
+                    pass
+
+        try:
+            self._worker_pool.submit(_work)
+        except RuntimeError:
+            self._kicking_members.discard(member_id)
+
+    def _on_kick_done(self, member_id: str, label: str, ok: bool, err_msg: str) -> None:
+        self._kicking_members.discard(member_id)
+        if self._shutting_down:
+            return
+        if err_msg:
+            self.set_status(err_msg, error=True)
+        elif ok:
+            self.set_status("已将「%s」移出房间" % label)
+        else:
+            self.set_status("观看者「%s」已离线" % label)
+        self._on_poll()
+
+    def _on_kick_all(self) -> None:
+        if self.runtime is None or self._shutting_down or self._kick_all_in_flight:
+            return
+        reply = QMessageBox.question(
+            self,
+            "确认全部踢出",
+            "确定要断开当前所有在线观看者的连接吗？\n共享服务将继续运行，队友可稍后手动重新连接。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        runtime = self.runtime
+        self._kick_all_in_flight = True
+        self._kick_all_btn.setEnabled(False)
+        self.set_status("正在断开全部在线观看者…")
+
+        def _work() -> None:
+            count = 0
+            err_msg = ""
+            try:
+                count = runtime.kick_all()
+            except Exception as exc:
+                err_msg = "全部踢出失败：%s" % exc
+            if not self._shutting_down:
+                try:
+                    self.sig_kick_all_done.emit(count, err_msg)
+                except RuntimeError:
+                    pass
+
+        try:
+            self._worker_pool.submit(_work)
+        except RuntimeError:
+            self._kick_all_in_flight = False
+            self._kick_all_btn.setEnabled(bool(self._client_labels))
+
+    def _on_kick_all_done(self, count: int, err_msg: str) -> None:
+        self._kick_all_in_flight = False
+        if self._shutting_down:
+            return
+        if err_msg:
+            self.set_status(err_msg, error=True)
+        elif count > 0:
+            self.set_status("已断开 %d 名在线观看者的连接" % count)
+        else:
+            self.set_status("当前没有在线观看者")
+        self._on_poll()
+
     def _on_manage_accounts(self) -> None:
         if self.runtime is None:
             return
-        dlg = AccountsDialog(self.runtime.accounts, parent=self)
+        runtime = self.runtime
+        dlg = AccountsDialog(
+            runtime.accounts,
+            parent=self,
+            on_account_deleted=lambda username: runtime.drop_user_sessions(username),
+        )
         dlg.exec()
 
     def _on_copy_logs(self) -> None:
@@ -2532,11 +2871,68 @@ class HostConsoleWindow(QWidget):
                 cb.setText(fallback_text)
         self.set_status(msg, error=not ok)
 
+    def _on_toggle_auto_update(self, enabled: bool) -> None:
+        if self.runtime is None:
+            return
+        sec = cfg_section(self.runtime.cfg, "update_check")
+        if self.runtime.cfg.get("update_check") is not sec:
+            self.runtime.cfg["update_check"] = sec
+        sec["enabled"] = bool(enabled)
+        self._submit_config_save(
+            "已开启启动自动检查更新" if enabled else "已关闭启动自动检查更新",
+            "更新检查设置写盘失败",
+            section="update_check",
+        )
+
+    def _start_manual_update_check(self, on_result: Callable[[ReleaseInfo], None]) -> bool:
+        if self._update_check_in_flight or self._shutting_down:
+            return False
+        self._update_check_in_flight = True
+
+        def _work() -> None:
+            try:
+                info = check_release("host", current=APP_VERSION, force=True)
+            except Exception as exc:
+                get_logger().info("手动检查更新异常（不影响使用）：%s", exc)
+                info = {"update": False, "source": "none"}
+            if not self._shutting_down:
+                try:
+                    self.sig_manual_update_done.emit(info, on_result)
+                except RuntimeError:
+                    pass
+
+        try:
+            self._worker_pool.submit(_work)
+        except RuntimeError:
+            self._update_check_in_flight = False
+            return False
+        return True
+
+    def _on_manual_update_done(self, info: object, on_result: object) -> None:
+        self._update_check_in_flight = False
+        if self._shutting_down:
+            return
+        data: ReleaseInfo = (
+            cast(ReleaseInfo, info)
+            if isinstance(info, dict)
+            else {"update": False, "source": "none"}
+        )
+        if data.get("update"):
+            tag = str(data.get("tag") or data.get("version") or "")
+            url = str(data.get("url") or RELEASES_URL)
+            self._on_update_hint("有新版 %s 可下载（GitHub Releases） - %s" % (tag, url))
+        if callable(on_result):
+            on_result(data)
+
     def _on_open_about(self) -> None:
+        auto_update = update_check_enabled(self.runtime.cfg) if self.runtime is not None else False
         dlg = AboutDialog(
             version=APP_VERSION,
-            links=[("GitHub 发布页", RELEASES_URL)],
+            links=[("GitHub 发布页", RELEASES_URL), ("常见问题 (FAQ)", FAQ_URL)],
             parent=self,
+            auto_update_enabled=auto_update,
+            on_auto_update_toggled=self._on_toggle_auto_update,
+            on_check_update=self._start_manual_update_check,
         )
         dlg.exec()
 

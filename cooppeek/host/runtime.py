@@ -20,7 +20,15 @@ from cooppeek.host.frp import FrpManager
 from cooppeek.media.capture import MonitorRect
 from cooppeek.media.codec import VideoEncoder, normalize_encoder_sel
 from cooppeek.protocol.auth import AccountStore
-from cooppeek.protocol.messages import Act, RoomMember, RoomStateBroadcaster
+from cooppeek.protocol.framing import pack_msg, send_with_timeout
+from cooppeek.protocol.messages import (
+    KICK_CODE_ACCOUNT_REVOKED,
+    KICK_CODE_KICKED,
+    Act,
+    RoomMember,
+    RoomStateBroadcaster,
+    build_kick_msg,
+)
 from cooppeek.protocol.tls import build_server_ssl_context, ensure_host_certificate
 
 #: 区分"参数未传"与"显式传 None（清空局部区域回全屏）"的哨兵。
@@ -335,6 +343,7 @@ class HostRuntime:
         *,
         accounts: AccountStore | None = None,
         capture_factory: Callable[[str, int, MonitorRect | None], Any] | None = None,
+        audio_capture_factory: Callable[[], Any] | None = None,
         cert_dir: str | None = None,
     ) -> None:
         self.cfg = cfg
@@ -343,11 +352,13 @@ class HostRuntime:
         self._sharers_by_id: dict[str, tuple[socket.socket, ClientInfo]] = {}
         self.clients_lock = threading.Lock()
         self.capture_factory = capture_factory
+        self.audio_capture_factory = audio_capture_factory
 
         host = cfg_section(cfg, "host")
         net_cfg = cfg_section(host, "net")
         codec_cfg = cfg_section(host, "codec")
         capture_cfg = cfg_section(host, "capture")
+        audio_cfg = cfg_section(host, "audio")
 
         self.max_clients = safe_int(net_cfg.get("max_clients", 32), 32, 1, 4096)
         self.msg_timeout = safe_float(net_cfg.get("msg_timeout_s", 15.0), 15.0, 1.0, 600.0)
@@ -383,6 +394,13 @@ class HostRuntime:
         self.up_max_fps = safe_int(net_cfg.get("upstream_max_fps", 0), 0, 0) or max(
             8, 2 * safe_int(host.get("fps", 30), 30, 1, 240)
         )
+        self.up_audio_max_kbps = 160.0
+        self.up_audio_max_pps = 75.0
+        self.audio_enabled = bool(audio_cfg.get("enabled", False))
+        self.audio_bitrate_bps = safe_int(audio_cfg.get("bitrate_kbps", 64), 64, 16, 128) * 1000
+        self.audio_enabled_evt = threading.Event()
+        if self.audio_enabled:
+            self.audio_enabled_evt.set()
 
         self.slot: dict[str, Any] = {
             "raw": None,
@@ -692,7 +710,7 @@ class HostRuntime:
             self.drop_client(sock, "控制消息写入失败")
         return sent
 
-    def unregister_sharer(self, info: ClientInfo) -> bool:
+    def unregister_sharer(self, info: ClientInfo, *, _broadcast: bool = True) -> bool:
         with self.clients_lock:
             if info.share_id is None:
                 return False
@@ -711,12 +729,15 @@ class HostRuntime:
             self._peer_fb_at.pop(share_id, None)
         with self._demand_lock:
             self._demand_state.pop(share_id, None)
-        self.sync_local_demand()
-        self.sync_peer_demand()
-        self.broadcast_room_state()
+        if _broadcast:
+            self.sync_local_demand()
+            self.sync_peer_demand()
+            self.broadcast_room_state()
         return True
 
-    def drop_client(self, sock: socket.socket, reason: str = "断开") -> bool:
+    def drop_client(
+        self, sock: socket.socket, reason: str = "断开", *, _broadcast: bool = True
+    ) -> bool:
         """幂等移除客户端并释放连接资源。"""
         with self.clients_lock:
             removed = self.clients.pop(sock, None)
@@ -726,11 +747,11 @@ class HostRuntime:
         if removed is None:
             return False
         if removed.share_id is not None:
-            if not self.unregister_sharer(removed):
+            if not self.unregister_sharer(removed, _broadcast=_broadcast) and _broadcast:
                 self.sync_local_demand()
                 self.sync_peer_demand()
                 self.broadcast_room_state()
-        else:
+        elif _broadcast:
             self.sync_local_demand()
             self.sync_peer_demand()
             self.broadcast_room_state()
@@ -748,6 +769,123 @@ class HostRuntime:
             remaining,
         )
         return True
+
+    def _send_kick_and_drop(
+        self,
+        targets: list[tuple[socket.socket, ClientInfo]],
+        *,
+        code: str,
+        reason: str,
+        drop_reason: str,
+        send_timeout: float = 0.5,
+    ) -> int:
+        """在锁外向目标连接发送 Act.KICK，等待短暂刷出后幂等断开全部目标连接。"""
+        if not targets:
+            return 0
+        raw = pack_msg(build_kick_msg(code=code, reason=reason))
+        timeout = max(0.05, float(send_timeout))
+        queued: list[ClientInfo] = []
+        sync_targets: list[tuple[socket.socket, ClientInfo]] = []
+        for sock, info in targets:
+            if info.enqueue_kick(raw):
+                queued.append(info)
+            else:
+                sync_targets.append((sock, info))
+        deadline = time.monotonic() + timeout
+        for sock, info in sync_targets:
+            rem = max(0.05, deadline - time.monotonic())
+            try:
+                send_with_timeout(sock, info._write_lock, raw, rem)
+            except OSError as exc:
+                get_logger().debug("向 %s 同步发送踢出通知失败: %s", info.addr, exc)
+        for info in queued:
+            rem = max(0.0, deadline - time.monotonic())
+            info.wait_kick_flushed(timeout=rem)
+        batch = len(targets) > 1
+        dropped = 0
+        for sock, _info in targets:
+            if self.drop_client(sock, drop_reason, _broadcast=not batch):
+                dropped += 1
+        if batch and dropped > 0:
+            self.sync_local_demand()
+            self.sync_peer_demand()
+            self.broadcast_room_state()
+        return dropped
+
+    def kick_client(
+        self,
+        member_id: str,
+        reason: str = "你已被房主移出房间",
+        *,
+        code: str = KICK_CODE_KICKED,
+        send_timeout: float = 0.5,
+    ) -> bool:
+        """线程安全地按 member_id 踢出单个在线观看者：先发 Act.KICK 再幂等断开。"""
+        target_id = member_id.strip() if isinstance(member_id, str) else ""
+        if not target_id:
+            return False
+        target: tuple[socket.socket, ClientInfo] | None = None
+        with self.clients_lock:
+            for sock, info in self.clients.items():
+                if target_id in (info.member_id, info.share_id, info.viewer_id):
+                    target = (sock, info)
+                    break
+        if target is None:
+            return False
+        return (
+            self._send_kick_and_drop(
+                [target],
+                code=code,
+                reason=reason,
+                drop_reason="被房主移出",
+                send_timeout=send_timeout,
+            )
+            > 0
+        )
+
+    def kick_all(
+        self,
+        reason: str = "房主已清空房间",
+        *,
+        code: str = KICK_CODE_KICKED,
+        send_timeout: float = 0.5,
+    ) -> int:
+        """线程安全地踢出全部在线观看者并保持监听服务继续运行。"""
+        with self.clients_lock:
+            targets = list(self.clients.items())
+        return self._send_kick_and_drop(
+            targets,
+            code=code,
+            reason=reason,
+            drop_reason="房主全员清退",
+            send_timeout=send_timeout,
+        )
+
+    def drop_user_sessions(
+        self,
+        username: str,
+        reason: str = "你的账号已被房主移除",
+        *,
+        code: str = KICK_CODE_ACCOUNT_REVOKED,
+        send_timeout: float = 0.5,
+    ) -> int:
+        """线程安全地撤销指定用户名的全部活跃会话：先发账号撤销通知再断开连接。"""
+        target_user = username.strip() if isinstance(username, str) else ""
+        if not target_user:
+            return 0
+        with self.clients_lock:
+            targets = [
+                (sock, info)
+                for sock, info in self.clients.items()
+                if (info.username or "").strip() == target_user
+            ]
+        return self._send_kick_and_drop(
+            targets,
+            code=code,
+            reason=reason,
+            drop_reason="账号已撤销",
+            send_timeout=send_timeout,
+        )
 
     def broadcast_room_state(self) -> None:
         """单发送者 + 脏标记合并广播房间成员视图，保证最新快照最后到达且不持锁发送。"""
@@ -788,6 +926,25 @@ class HostRuntime:
             with self._roster_lock:
                 self._roster_sending = False
             raise
+
+    def set_audio_enabled(self, enabled: bool, *, persist: bool = True) -> bool:
+        """在线切换共享端系统音频采集开关并按需持久化。"""
+        want = bool(enabled)
+        self.audio_enabled = want
+        if want:
+            self.audio_enabled_evt.set()
+        else:
+            self.audio_enabled_evt.clear()
+        host = cfg_section(self.cfg, "host")
+        if self.cfg.get("host") is not host:
+            self.cfg["host"] = host
+        audio_cfg = cfg_section(host, "audio")
+        if host.get("audio") is not audio_cfg:
+            host["audio"] = audio_cfg
+        audio_cfg["enabled"] = want
+        if not persist:
+            return True
+        return save_config(self.cfg, "host")
 
     def update_capture(
         self,
@@ -980,6 +1137,7 @@ class HostRuntime:
             fb, fb_at = info.latest_feedback()
             client_rows.append(
                 {
+                    "member_id": info.member_id,
                     "addr": format_client_addr(info.addr),
                     "username": info.username or "",
                     "uptime_s": now_mono - info.connected_at,

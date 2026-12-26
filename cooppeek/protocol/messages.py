@@ -41,6 +41,57 @@ class Act(str, Enum):
     SHARE_REQUEST = "share_request"
     SHARE_INVITE = "share_invite"
     SHARE_DEMAND = "share_demand"
+    KICK = "kick"
+
+
+KICK_CODE_KICKED = "kicked"
+KICK_CODE_ACCOUNT_REVOKED = "account_revoked"
+KICK_CODE_MAX_LEN = 64
+KICK_REASON_MAX_LEN = 200
+_DEFAULT_KICK_REASONS: dict[str, str] = {
+    KICK_CODE_KICKED: "你已被房主移出房间",
+    KICK_CODE_ACCOUNT_REVOKED: "你的账号已被房主移除",
+}
+
+
+@dataclass(frozen=True)
+class KickNotice:
+    code: str = KICK_CODE_KICKED
+    reason: str = _DEFAULT_KICK_REASONS[KICK_CODE_KICKED]
+
+
+def _sanitize_single_line(raw: Any, max_len: int, default: str = "") -> str:
+    if not isinstance(raw, str):
+        return default
+    text = raw.replace("\r", " ").replace("\n", " ")
+    text = "".join(ch for ch in text if ch.isprintable()).strip()
+    if not text:
+        return default
+    if len(text) > max_len:
+        return text[: max_len - 1] + "…"
+    return text
+
+
+def build_kick_msg(code: str = KICK_CODE_KICKED, reason: str = "") -> dict[str, Any]:
+    clean_code = _sanitize_single_line(code, KICK_CODE_MAX_LEN, default=KICK_CODE_KICKED)
+    default_reason = _DEFAULT_KICK_REASONS.get(clean_code, _DEFAULT_KICK_REASONS[KICK_CODE_KICKED])
+    clean_reason = _sanitize_single_line(reason, KICK_REASON_MAX_LEN, default=default_reason)
+    return {
+        "action": Act.KICK.value,
+        "code": clean_code,
+        "reason": clean_reason,
+    }
+
+
+def parse_kick_msg(msg: Any) -> KickNotice | None:
+    if not isinstance(msg, dict) or msg.get("action") != Act.KICK:
+        return None
+    clean_code = _sanitize_single_line(msg.get("code"), KICK_CODE_MAX_LEN, default=KICK_CODE_KICKED)
+    default_reason = _DEFAULT_KICK_REASONS.get(clean_code, _DEFAULT_KICK_REASONS[KICK_CODE_KICKED])
+    clean_reason = _sanitize_single_line(
+        msg.get("reason"), KICK_REASON_MAX_LEN, default=default_reason
+    )
+    return KickNotice(code=clean_code, reason=clean_reason)
 
 
 def auth_result_body(ok: bool, msg: str, extra: dict[str, Any] | None = None) -> dict[str, Any]:

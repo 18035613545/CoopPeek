@@ -123,28 +123,37 @@ def _collection_note(
     )
 
 
-def build_report_text(config: dict[str, Any] | None, extra_text: str = "") -> str:
+def build_report_text(
+    config: dict[str, Any] | None, extra_text: str = "", role: str = "host"
+) -> str:
     """静态配置与运行态附注沿用原报告口径，便于版本间对照排障。"""
-    host = cfg_section(config, "host")
-    auth = cfg_section(host, "auth")
-    listen = host.get("listen_host")
-    target = listen.strip() if isinstance(listen, str) else ""
-    if not target:
-        listen_form = "127.0.0.1（回环/指定地址，非法值兜底）"
-    elif target in ("0.0.0.0", "::"):
-        listen_form = "%s（全网卡）" % target
-    else:
-        listen_form = "%s（回环/指定地址）" % target
     lines = [
         "%s 诊断报告（生成于 %s）" % (APP_NAME, time.strftime("%Y-%m-%d %H:%M:%S")),
         "版本: %s" % APP_VERSION,
         "Python: %s" % sys.version.replace("\n", " "),
-        "监听形态: %s:%s" % (listen_form, host.get("port", "")),
-        "账户准入: %s" % ("开启" if auth.get("enabled", False) else "关闭"),
-        "注册策略: %s" % register_policy(auth),
-        "公网地址: %s" % cfg_section(host, "frp").get("public_addr", ""),
-        "延迟 P95: 由观看端统计",
     ]
+    if role == "viewer":
+        lines.append("角色: 观看端")
+    else:
+        host = cfg_section(config, "host")
+        auth = cfg_section(host, "auth")
+        listen = host.get("listen_host")
+        target = listen.strip() if isinstance(listen, str) else ""
+        if not target:
+            listen_form = "127.0.0.1（回环/指定地址，非法值兜底）"
+        elif target in ("0.0.0.0", "::"):
+            listen_form = "%s（全网卡）" % target
+        else:
+            listen_form = "%s（回环/指定地址）" % target
+        lines.extend(
+            (
+                "监听形态: %s:%s" % (listen_form, host.get("port", "")),
+                "账户准入: %s" % ("开启" if auth.get("enabled", False) else "关闭"),
+                "注册策略: %s" % register_policy(auth),
+                "公网地址: %s" % cfg_section(host, "frp").get("public_addr", ""),
+                "延迟 P95: 由观看端统计",
+            )
+        )
     if extra_text:
         lines.extend(("", extra_text.rstrip()))
     return _redact_text("\n".join(lines) + "\n", _secret_pattern(config))
@@ -351,6 +360,7 @@ def build_report_zip(
     logs_dir: str | os.PathLike[str] | None = None,
     extra_text: str = "",
     pid: int | None | _CurrentPidSentinel = _CURRENT_PID,
+    role: str = "host",
 ) -> Path:
     """最终文件原子发布；默认仅收当前进程日志，单份日志轮转或被占用不影响诊断包。"""
     target_pid: int | None = os.getpid() if isinstance(pid, _CurrentPidSentinel) else pid
@@ -380,7 +390,9 @@ def build_report_zip(
                     _stream_redacted_log(src, dst, pattern)
                 collected.append(path)
             note = _collection_note(logs_dir, target_pid, collected)
-            report = build_report_text(config, "\n".join(filter(None, (extra_text.rstrip(), note))))
+            report = build_report_text(
+                config, "\n".join(filter(None, (extra_text.rstrip(), note))), role=role
+            )
             archive.writestr("report.txt", report.encode("utf-8", "replace"))
             dump = json.dumps(redact(config or {}), ensure_ascii=False, indent=2)
             archive.writestr("config.json", dump.encode("utf-8", "backslashreplace"))
