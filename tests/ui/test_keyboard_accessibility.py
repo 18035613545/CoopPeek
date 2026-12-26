@@ -186,8 +186,8 @@ class TestKeyboardAccessibility(unittest.TestCase):
         with patch("cooppeek.ui.dialogs.ShareInviteToast.show_corner", return_value=None):
             vapp._show_share_invite(fake_ch, "小明")
 
-        self.assertEqual(len(vapp._invite_toasts), 1)
-        toast = vapp._invite_toasts[0]
+        self.assertEqual(len(vapp._invite_manager.visible_toasts()), 1)
+        toast = vapp._invite_manager.visible_toasts()[0]
         self.assertTrue(toast.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating))
         self.assertTrue(bool(toast.windowFlags() & Qt.WindowType.WindowDoesNotAcceptFocus))
         self.assertTrue(vapp.panel.invite_banner.isVisible())
@@ -209,7 +209,7 @@ class TestKeyboardAccessibility(unittest.TestCase):
 
         fake_ch.set_share.assert_called_once_with(True)
         self.assertFalse(vapp.panel.invite_banner.isVisible())
-        self.assertEqual(len(vapp._invite_toasts), 0)
+        self.assertEqual(len(vapp._invite_manager.visible_toasts()), 0)
 
         # 2. 第二次邀请：在横幅内按 Escape 婉拒，不得开启共享
         fake_ch.reset_mock()
@@ -224,7 +224,7 @@ class TestKeyboardAccessibility(unittest.TestCase):
 
         fake_ch.set_share.assert_not_called()
         self.assertFalse(vapp.panel.invite_banner.isVisible())
-        self.assertEqual(len(vapp._invite_toasts), 0)
+        self.assertEqual(len(vapp._invite_manager.visible_toasts()), 0)
 
     def test_share_invite_toasts_deduplicated_capped_and_pruned_on_close(self) -> None:
         cfg = copy.deepcopy(DEFAULT_CONFIG)
@@ -245,26 +245,26 @@ class TestKeyboardAccessibility(unittest.TestCase):
         with patch("cooppeek.ui.dialogs.ShareInviteToast.show_corner", return_value=None):
             # 1) 同一频道连续邀请应替换旧 Toast，不重复堆积
             vapp._show_share_invite(channels[0], "队友A")
-            first_toast = vapp._invite_toasts[0]
+            first_toast = vapp._invite_manager.visible_toasts()[0]
             self.assertTrue(first_toast.testAttribute(Qt.WidgetAttribute.WA_DeleteOnClose))
             vapp._show_share_invite(channels[0], "队友B")
-            self.assertEqual(len(vapp._invite_toasts), 1)
-            self.assertIsNot(vapp._invite_toasts[0], first_toast)
+            self.assertEqual(len(vapp._invite_manager.visible_toasts()), 1)
+            self.assertIsNot(vapp._invite_manager.visible_toasts()[0], first_toast)
             self.assertEqual(vapp.panel.invite_banner.pending_count(), 1)
 
             # 2) 多频道并发邀请时并发 Toast 上限为 3
             for idx in range(1, 5):
                 vapp._show_share_invite(channels[idx], "队友%d" % idx)
-            self.assertEqual(len(vapp._invite_toasts), 3)
+            self.assertEqual(len(vapp._invite_manager.visible_toasts()), 3)
             self.assertEqual(vapp.panel.invite_banner.pending_count(), 3)
 
             # 3) 通过系统关闭/快速关闭 Toast 时立即清理且重复关闭不抛 ValueError
-            active_toasts = list(vapp._invite_toasts)
+            active_toasts = vapp._invite_manager.visible_toasts()
             for toast in active_toasts:
                 toast.close()
                 toast.close()
             QApplication.processEvents()
-            self.assertEqual(len(vapp._invite_toasts), 0)
+            self.assertEqual(len(vapp._invite_manager.visible_toasts()), 0)
             self.assertEqual(vapp.panel.invite_banner.pending_count(), 0)
 
     def test_overlay_nudge_position_clamps_and_locks_until_reset(self) -> None:
