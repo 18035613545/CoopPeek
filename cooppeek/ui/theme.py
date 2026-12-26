@@ -558,8 +558,17 @@ QLabel[role="tiny"] {{
 }}
 
 QLabel[role="rail-badge"] {{
+    background-color: {T.DANGER};
+    color: {T.FG_ON_ACCENT};
+    border: 1px solid {T.BG_DEEP};
+    border-radius: 8px;
     font-size: {fs_tiny};
     font-weight: 800;
+}}
+
+QFrame[role="rail-indicator"] {{
+    background-color: {T.ACCENT_TEXT};
+    border-radius: 2px;
 }}
 
 QLabel[role="brand-badge"] {{

@@ -786,24 +786,31 @@ class ChannelRailButton(QWidget):
         self._status = status
         self._active = bool(active)
         self._auth_required = bool(auth_required) or status == "auth"
+        self._metrics_synced = False
+
+        pt = self.font().pointSizeF()
+        scale = (
+            max(T.TEXT_SCALE_MIN, min(T.TEXT_SCALE_MAX, pt / T.FS_BODY_PT))
+            if pt > 0.0
+            else T.TEXT_SCALE_MIN
+        )
+        btn_side = max(38, int(round(38 * scale)))
+        badge_side = max(16, int(round(16 * scale)))
 
         lay = QHBoxLayout(self)
         lay.setContentsMargins(0, 4, 4, 4)
         lay.setSpacing(7)
 
         self._indicator = QFrame(self)
+        self._indicator.setProperty("role", "rail-indicator")
         self._indicator.setFixedSize(3, 24 if self._active else 0)
-        self._indicator.setStyleSheet(f"background-color: {T.ACCENT_TEXT}; border-radius: 2px;")
         lay.addWidget(self._indicator, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        monogram = (label.strip()[:2] or "?").upper()
-        self._btn = QPushButton(monogram, self)
+        self._monogram = (label.strip()[:2] or "?").upper()
+        self._btn = QPushButton(self._monogram, self)
         self._btn.setProperty("variant", "rail-icon")
         self._btn.setCheckable(True)
         self._btn.setChecked(self._active)
-        self._btn.ensurePolished()
-        btn_fm = self._btn.fontMetrics()
-        btn_side = max(38, btn_fm.height() + 10, btn_fm.horizontalAdvance(monogram) + 12)
         self._btn.setMinimumSize(btn_side, btn_side)
         self._btn.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
         self._btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -816,21 +823,42 @@ class ChannelRailButton(QWidget):
 
         self._auth_badge = plain_label("!", self, role="rail-badge")
         self._auth_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._auth_badge.ensurePolished()
-        badge_fm = self._auth_badge.fontMetrics()
-        badge_side = max(16, badge_fm.height() + 4, badge_fm.horizontalAdvance("!") + 8)
         self._auth_badge.setMinimumSize(badge_side, badge_side)
         self._auth_badge.resize(badge_side, badge_side)
         self._auth_badge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        self._auth_badge.setStyleSheet(
-            f"background-color: {T.DANGER}; color: {T.FG_ON_ACCENT}; "
-            f"border: 1px solid {T.BG_DEEP}; border-radius: {badge_side // 2}px; "
-            "font-weight: 800;"
-        )
         self._auth_badge.setVisible(self._auth_required)
         self._auth_badge.raise_()
-        self._position_overlays()
         self._refresh_accessible_name()
+
+    def _sync_font_metrics(self) -> None:
+        if self._metrics_synced:
+            return
+        self._metrics_synced = True
+        btn_fm = self._btn.fontMetrics()
+        btn_side = max(
+            38,
+            self._btn.minimumWidth(),
+            btn_fm.height() + 10,
+            btn_fm.horizontalAdvance(self._monogram) + 12,
+        )
+        if self._btn.minimumWidth() != btn_side or self._btn.minimumHeight() != btn_side:
+            self._btn.setMinimumSize(btn_side, btn_side)
+
+        badge_fm = self._auth_badge.fontMetrics()
+        badge_side = max(
+            16,
+            self._auth_badge.minimumWidth(),
+            badge_fm.height() + 4,
+            badge_fm.horizontalAdvance("!") + 8,
+        )
+        if (
+            self._auth_badge.minimumWidth() != badge_side
+            or self._auth_badge.minimumHeight() != badge_side
+        ):
+            self._auth_badge.setMinimumSize(badge_side, badge_side)
+            self._auth_badge.resize(badge_side, badge_side)
+        if badge_side > 16:
+            self._auth_badge.setStyleSheet(f"border-radius: {badge_side // 2}px;")
 
     def _position_overlays(self) -> None:
         btn_geo = self._btn.geometry()
@@ -860,6 +888,7 @@ class ChannelRailButton(QWidget):
 
     def showEvent(self, event: QShowEvent) -> None:
         super().showEvent(event)
+        self._sync_font_metrics()
         self._position_overlays()
 
     def _on_btn_clicked(self) -> None:

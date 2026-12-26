@@ -725,7 +725,16 @@ class ViewerPanelWindow(QWidget):
     def _sync_rail_width(self) -> None:
         rail_w = self._rail_min_w
         if self._rail_buttons:
-            rail_w = max(rail_w, *(btn.sizeHint().width() + 4 for btn in self._rail_buttons))
+            if self.isVisible():
+                rail_w = max(rail_w, *(btn.sizeHint().width() + 4 for btn in self._rail_buttons))
+            else:
+                rail_w = max(
+                    rail_w,
+                    *(
+                        max(btn.minimumWidth(), btn._btn.minimumWidth() + 14) + 4
+                        for btn in self._rail_buttons
+                    ),
+                )
         if self._rail.minimumWidth() != rail_w or self._rail.maximumWidth() != rail_w:
             self._rail.setMinimumWidth(rail_w)
             self._rail.setMaximumWidth(rail_w)
