@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
-"""pre-commit 本地校验脚本的单元测试：覆盖 .bat 编码、.py 编码头与敏感文件拦截。"""
+"""pre-commit 门禁配置契约与本地校验脚本的单元测试：覆盖配置钩子声明、.bat 编码、.py 编码头与敏感文件拦截。"""
 
 from __future__ import annotations
 
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -13,6 +14,8 @@ from scripts.check_py_encoding import check_py_file
 from scripts.check_py_encoding import main as py_main
 from scripts.check_sensitive_files import check_sensitive_path
 from scripts.check_sensitive_files import main as sensitive_main
+
+ROOT = Path(__file__).resolve().parents[2]
 
 
 class TestCheckBatEncoding(unittest.TestCase):
@@ -134,6 +137,58 @@ class TestCheckSensitiveFiles(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertIsNone(check_sensitive_path(path))
                 self.assertEqual(sensitive_main([path]), 0)
+
+
+class TestPreCommitConfigContracts(unittest.TestCase):
+    """验证 .pre-commit-config.yaml 与 CI 门禁保持一致（仅使用标准库，不依赖 PyYAML）。"""
+
+    def _read_config(self) -> str:
+        return (ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8")
+
+    def test_precommit_hooks_include_yaml_and_toml_checks(self) -> None:
+        cfg = self._read_config()
+        hooks_idx = cfg.index("repo: https://github.com/pre-commit/pre-commit-hooks")
+        ruff_idx = cfg.index("repo: https://github.com/astral-sh/ruff-pre-commit")
+        self.assertLess(hooks_idx, ruff_idx)
+        hooks_block = cfg[hooks_idx:ruff_idx]
+
+        for hook_id in (
+            "detect-private-key",
+            "check-merge-conflict",
+            "check-added-large-files",
+            "check-yaml",
+            "check-toml",
+        ):
+            with self.subTest(hook_id=hook_id):
+                self.assertRegex(
+                    hooks_block,
+                    rf"(?m)^\s*-\s*id:\s*{re.escape(hook_id)}\s*$",
+                )
+
+    def test_ruff_hooks_include_check_and_readonly_format(self) -> None:
+        cfg = self._read_config()
+        ruff_idx = cfg.index("repo: https://github.com/astral-sh/ruff-pre-commit")
+        local_idx = cfg.index("repo: local")
+        self.assertLess(ruff_idx, local_idx)
+        ruff_block = cfg[ruff_idx:local_idx]
+
+        self.assertRegex(ruff_block, r"(?m)^\s*-\s*id:\s*ruff-check\s*$")
+        self.assertRegex(
+            ruff_block,
+            r'(?m)^\s*-\s*id:\s*ruff-format\s*\n\s+args:\s*\[[^\]]*"--check"[^\]]*\]\s*$',
+        )
+
+    def test_local_hooks_are_preserved(self) -> None:
+        cfg = self._read_config()
+        local_idx = cfg.index("repo: local")
+        local_block = cfg[local_idx:]
+
+        for hook_id in ("check-bat-encoding", "check-py-encoding", "check-sensitive-files"):
+            with self.subTest(hook_id=hook_id):
+                self.assertRegex(
+                    local_block,
+                    rf"(?m)^\s*-\s*id:\s*{re.escape(hook_id)}\s*$",
+                )
 
 
 if __name__ == "__main__":

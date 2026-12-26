@@ -11,15 +11,23 @@ APP_AUTHOR = "by 西琳"
 
 MAGIC_CLIENT = b"CP03"
 MAGIC_SERVER = b"OK03"
-PROTOCOL_VERSION: tuple[int, int] = (3, 0)
+PROTOCOL_VERSION: tuple[int, int] = (3, 1)
 MSG_FRAME = 0x01
 MSG_CTRL = 0x02
 MSG_VIDEO = 0x03
+MSG_AUDIO = 0x04
 CODEC_H264 = 0x01
 CODEC_HEVC = 0x02
+CODEC_OPUS = 0x01
 VIDEO_FLAG_KEY = 0x01
+AUDIO_SAMPLE_RATE = 48_000
+AUDIO_CHANNELS = 2
+AUDIO_FRAME_MS = 20
+AUDIO_FRAME_SAMPLES = AUDIO_SAMPLE_RATE * AUDIO_FRAME_MS // 1000
+AUDIO_BITRATE_BPS = 64_000
 MAX_PAYLOAD = 32 * 1024 * 1024
 MAX_CTRL_PAYLOAD = 64 * 1024
+MAX_AUDIO_PAYLOAD = 64 * 1024
 
 PBKDF2_ITERATIONS = 100_000
 KDF_ITER_MIN = 10_000
@@ -101,8 +109,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "keyint": 60,
             "min_bitrate_kbps": 400,
             "max_bitrate_kbps": 6000,
-            "target_width": 854,
+            "target_width": 1280,
             "preset": "",
+        },
+        "audio": {
+            "enabled": False,
+            "bitrate_kbps": 64,
         },
         "frp": {
             "auto_start": False,
@@ -125,6 +137,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "click_through": True,
         "overlay_pos": None,
         "overlay_visible": True,
+        "audio_muted": False,
+        "audio_volume": 1.0,
         "stage_geometry": None,
         "channels": [],
         "wizard_done": False,
@@ -143,6 +157,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "fps": 30,
             "target_width": 1280,
             "bitrate_kbps": 2500,
+            "audio_enabled": False,
         },
     },
 }

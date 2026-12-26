@@ -245,3 +245,78 @@ class PipelineTests(unittest.TestCase):
         self.assertAlmostEqual(params.still_quiet_s, 3600 * 0.2)
         self.assertEqual(params.point_thr, 255)
         self.assertAlmostEqual(params.ratio_thr, 1.0)
+
+        # 未配置 target_width 时应默认 1280（720p）
+        default_params = pipeline.PipelineParams.from_config({})
+        self.assertEqual(default_params.target_width, 1280)
+
+    def test_frame_encoder_live_target_width_and_encoder_hotswap(self) -> None:
+        def _make_enc(name: str) -> MagicMock:
+            enc = MagicMock()
+            enc.name = name
+            enc.available = True
+            enc.set_fps.return_value = True
+            enc.set_size.return_value = True
+            enc.set_bitrate.return_value = True
+            enc.encode.return_value = (b"\x00\x00\x00\x01\x65", True, 1.0, 1000)
+            enc.codec_id = 1
+            enc.bitrate = 1_000_000
+            enc.keyframe_sent = 1
+            return enc
+
+        enc1 = _make_enc("libx264")
+        enc2 = _make_enc("hevc_qsv")
+        dropped: list[int] = []
+        built: list[str] = []
+
+        fe = pipeline.FrameEncoder(
+            fps=30,
+            bitrate=1_000_000,
+            keyint=60,
+            encoder_sel="x264",
+            target_width=854,
+            on_build=lambda enc, _w, _h, _b: built.append(enc.name),
+            on_drop=lambda: dropped.append(1),
+        )
+        img = np.zeros((1080, 1920, 3), dtype=np.uint8)
+
+        with patch.object(codec, "VideoEncoder", side_effect=[enc1, enc2]) as ctor:
+            # 1. 初始按 target_width=854 编码
+            f1 = fe.encode(img, 1000)
+            self.assertIsNotNone(f1)
+            assert f1 is not None
+            self.assertEqual((f1.w, f1.h), (854, 480))
+            self.assertEqual(built, ["libx264"])
+
+            # 2. 在线调整 target_width 至 1280，应触发 set_size 并输出 1280x720
+            f2 = fe.encode(img, 2000, target_width=1280)
+            self.assertIsNotNone(f2)
+            assert f2 is not None
+            self.assertEqual((f2.w, f2.h), (1280, 720))
+            enc1.set_size.assert_called_once_with(1280, 720)
+
+            # 3. 在线切换编码器至 qsv：销毁旧编码器、触发 on_drop、重建并强制关键帧
+            fe._backoff = 16.0
+            fe._retry_at = 999_999.0
+            f3 = fe.encode(img, 3000, target_width=1280, encoder_sel="h264_qsv")
+            self.assertIsNotNone(f3)
+            assert f3 is not None
+            self.assertTrue(f3.is_video)
+            enc1.close.assert_called_once()
+            self.assertEqual(len(dropped), 1)
+            self.assertIs(fe.encoder, enc2)
+            self.assertEqual(fe.encoder_sel, "qsv")
+            self.assertEqual(fe.backoff, 1.0)
+            self.assertEqual(ctor.call_count, 2)
+            self.assertEqual(ctor.call_args_list[1].args[5], "qsv")
+            self.assertTrue(enc2.encode.call_args.kwargs["force_key"])
+
+            # 4. 在线切换至 jpeg：关闭并清空视频编码器，返回 JPEG 帧且不再重建 VideoEncoder
+            f4 = fe.encode(img, 4000, encoder_sel="jpeg")
+            self.assertIsNotNone(f4)
+            assert f4 is not None
+            self.assertFalse(f4.is_video)
+            enc2.close.assert_called_once()
+            self.assertIsNone(fe.encoder)
+            self.assertEqual(len(dropped), 2)
+            self.assertEqual(ctor.call_count, 2)

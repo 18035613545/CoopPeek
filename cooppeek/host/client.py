@@ -20,6 +20,10 @@ _RATE_KEEP_S = 3.5
 SEND_MS_WINDOW_S = 3.0
 #: 单连接控制消息 FIFO 队列上限，防止彻底卡死的对端导致内存无限增长。
 _CTRL_QUEUE_MAX = 64
+#: 单连接音频包有界 FIFO 队列上限（16 帧 ≈ 320 ms），与容量 1 的视频队列隔离。
+_AUDIO_QUEUE_MAX = 16
+#: 单个客户端每次发送循环最多连续排空的音频包数，保证音频低延迟同时不饿死视频与控制帧。
+_AUDIO_DRAIN_BURST = 4
 #: 单个观看端 FEEDBACK 最小受理间隔（秒），防止高频伪造反馈洪泛（正常客户端默认 3 秒上报一次）。
 FEEDBACK_MIN_INTERVAL_S = 1.0
 #: 单个观看端触发队友流 FB_ADJUST 转发的最小间隔（秒），防止单人反复重置共享者码率恢复计时器。
@@ -41,6 +45,7 @@ class ClientInfo:
         username: str | None = None,
         *,
         ctrl_queue_max: int = _CTRL_QUEUE_MAX,
+        audio_queue_max: int = _AUDIO_QUEUE_MAX,
     ) -> None:
         self.addr = addr
         self.username = username
@@ -62,6 +67,13 @@ class ClientInfo:
         self._ctrl_queue: deque[bytes] = deque()
         self._ctrl_queue_max = max(1, int(ctrl_queue_max))
         self._ctrl_overflow = False
+        self._pending_kick: bytes | None = None
+        self._kick_done = threading.Event()
+        self._kick_done.set()
+        self._audio_queue: deque[bytes] = deque()
+        self._audio_queue_max = max(1, int(audio_queue_max))
+        self.dropped_audio_packets = 0
+        self.audio_capable = False
         self._pending_room_state: bytes | dict[str, Any] | None = None
         self._pending_keyframe = False
         self.sender_active = False
@@ -80,6 +92,11 @@ class ClientInfo:
         self._up_at = 0.0
         self._up_dropped = 0
         self._up_warned_at = 0.0
+        self._up_audio_tokens = 0.0
+        self._up_audio_pkts = 0.0
+        self._up_audio_at = 0.0
+        self._up_audio_dropped = 0
+        self._up_audio_warned_at = 0.0
         self._ctrl_btimes: deque[float] = deque()
         self._ctrl_bdropped = 0
         self._ctrl_bwarn_at = 0.0
@@ -125,6 +142,33 @@ class ClientInfo:
             return False
         self._up_tokens -= nbytes
         self._up_frames -= 1.0
+        return True
+
+    def allow_upstream_audio(
+        self,
+        nbytes: int,
+        max_kbps: float = 160.0,
+        max_pps: float = 75.0,
+        now: float | None = None,
+    ) -> bool:
+        """成员上行音频令牌桶：独立记账字节与包速率，避免 50 pps Opus 挤占 30 fps 视频配额。"""
+        cur = time.monotonic() if now is None else now
+        rate_bytes_s = max(1.0, float(max_kbps) * 125.0)
+        burst_bytes = rate_bytes_s * 1.0
+        pps_cap = max(1.0, float(max_pps))
+        if self._up_audio_at <= 0.0:
+            self._up_audio_tokens = burst_bytes
+            self._up_audio_pkts = pps_cap
+        else:
+            elapsed = max(0.0, cur - self._up_audio_at)
+            self._up_audio_tokens = min(burst_bytes, self._up_audio_tokens + elapsed * rate_bytes_s)
+            self._up_audio_pkts = min(pps_cap, self._up_audio_pkts + elapsed * pps_cap)
+        self._up_audio_at = cur
+        if self._up_audio_tokens < nbytes or self._up_audio_pkts < 1.0:
+            self._up_audio_dropped += 1
+            return False
+        self._up_audio_tokens -= nbytes
+        self._up_audio_pkts -= 1.0
         return True
 
     def allow_ctrl_broadcast(
@@ -325,6 +369,30 @@ class ClientInfo:
             except queue.Empty:
                 return None
 
+    def enqueue_audio(self, packet: bytes) -> bool:
+        """向独立有界音频队列追加 Opus 包；队列满时丢弃最旧音频包，不影响视频队列与关键帧状态。"""
+        with self._send_cond:
+            dropped = False
+            while len(self._audio_queue) >= self._audio_queue_max:
+                self._audio_queue.popleft()
+                self.dropped_audio_packets += 1
+                dropped = True
+            self._audio_queue.append(packet)
+            self._send_cond.notify()
+        return dropped
+
+    def consume_audio(self) -> bytes | None:
+        """原子取出一条待发音频包（FIFO）。"""
+        with self._lock:
+            if not self._audio_queue:
+                return None
+            return self._audio_queue.popleft()
+
+    def clear_audio_queue(self) -> None:
+        """切源时清空待发音频包，避免旧源音频在切源后继续发出。"""
+        with self._lock:
+            self._audio_queue.clear()
+
     def enqueue_room_state(self, msg: bytes | dict[str, Any]) -> None:
         """原子覆写待发房间状态最新快照并立即唤醒发送线程（不计入丢帧与 ABR 码率统计）。"""
         with self._send_cond:
@@ -359,6 +427,27 @@ class ClientInfo:
                 return None
             return self._ctrl_queue.popleft()
 
+    def enqueue_kick(self, raw: bytes) -> bool:
+        """若发送线程活跃则投递最高优先级踢出帧并唤醒写出；未启动发送线程时返回 False。"""
+        with self._send_cond:
+            if not self.sender_active or self._stop.is_set():
+                return False
+            self._pending_kick = raw
+            self._kick_done.clear()
+            self._send_cond.notify_all()
+            return True
+
+    def consume_kick(self) -> bytes | None:
+        """原子取出待发踢出控制帧。"""
+        with self._lock:
+            raw = self._pending_kick
+            self._pending_kick = None
+            return raw
+
+    def wait_kick_flushed(self, timeout: float = 0.5) -> bool:
+        """等待发送线程完成踢出帧写出（或退出），不持锁且有界超时。"""
+        return self._kick_done.wait(timeout=max(0.0, float(timeout)))
+
     def has_ctrl_overflow(self) -> bool:
         """检查控制队列是否已发生溢出。"""
         with self._lock:
@@ -366,10 +455,12 @@ class ClientInfo:
 
     def _has_pending_work_locked(self) -> bool:
         return (
-            self._ctrl_overflow
+            self._pending_kick is not None
+            or self._ctrl_overflow
             or bool(self._ctrl_queue)
             or self._pending_room_state is not None
             or self._pending_keyframe
+            or bool(self._audio_queue)
             or not self.send_queue.empty()
         )
 
@@ -444,6 +535,9 @@ class ClientInfo:
                 self._sender_tid = None
             self.sender_active = False
             self._ctrl_queue.clear()
+            self._pending_kick = None
+            self._kick_done.set()
+            self._audio_queue.clear()
             self._send_cond.notify_all()
 
     def signal_stop_sender(self) -> None:
@@ -489,6 +583,15 @@ def client_sender_loop(
                 continue
             if info.send_stop.is_set() or runtime.stop_event.is_set():
                 break
+            kick_raw = info.consume_kick()
+            if kick_raw is not None:
+                try:
+                    sock.sendall(kick_raw)
+                except OSError as exc:
+                    get_logger().debug("异步发送踢出控制消息失败: %s", exc)
+                finally:
+                    info._kick_done.set()
+                return
             if info.has_ctrl_overflow():
                 runtime.drop_client(sock, "控制消息写入失败")
                 return
@@ -533,7 +636,22 @@ def client_sender_loop(
                 break
             if info.send_stop.is_set() or runtime.stop_event.is_set():
                 break
-            # 2) 再弹出单槽最新视频帧直接写出
+            # 2) 发送独立有界音频队列中的待发音频包（不干扰视频丢帧与 ABR 耗时统计）
+            for _ in range(_AUDIO_DRAIN_BURST):
+                if info.send_stop.is_set() or runtime.stop_event.is_set():
+                    break
+                audio_pkt = info.consume_audio()
+                if audio_pkt is None:
+                    break
+                try:
+                    sock.sendall(audio_pkt)
+                    info.record_sent(len(audio_pkt))
+                except OSError:
+                    runtime.drop_client(sock, "发送失败")
+                    return
+            if info.send_stop.is_set() or runtime.stop_event.is_set():
+                break
+            # 3) 再弹出单槽最新视频帧直接写出
             frame = info.consume_frame()
             if frame is None:
                 continue

@@ -49,6 +49,7 @@ def splash_session(
             ensure_qt_app(app_argv)
             splash = SplashWindow(subtitle)
             splash.show()
+            splash.set_status(subtitle)
         except Exception:
             if not ignore_init_error:
                 raise

@@ -351,6 +351,139 @@ class TestHostRuntime(unittest.TestCase):
         self.assertIn("codec_name", snap["perf"])
         self.assertIn("net_status", snap)
 
+    def test_snapshot_exports_member_id(self) -> None:
+        rt = self._make_runtime()
+        s1, c1 = socket.socketpair()
+        s2, c2 = socket.socketpair()
+        for sk in (s1, c1, s2, c2):
+            self.addCleanup(sk.close)
+        info1 = ClientInfo(("127.0.0.1", 5301), username="alice")
+        info1.viewer_id = "viewer:1"
+        info2 = ClientInfo(("127.0.0.1", 5302), username="bob")
+        info2.viewer_id = "viewer:2"
+        info2.share_id = "peer:1"
+        with rt.clients_lock:
+            rt.clients[s1] = info1
+            rt.clients[s2] = info2
+
+        snap = rt.get_snapshot()
+        by_user = {row["username"]: row for row in snap["clients"]}
+        self.assertEqual(by_user["alice"]["member_id"], "viewer:1")
+        self.assertEqual(by_user["bob"]["member_id"], "peer:1")
+
+    def test_kick_client_sends_kick_drops_only_target_and_unregisters_sharer(self) -> None:
+        rt = self._make_runtime()
+        s_sharer, c_sharer = socket.socketpair()
+        s_viewer, c_viewer = socket.socketpair()
+        for sk in (s_sharer, c_sharer, s_viewer, c_viewer):
+            self.addCleanup(sk.close)
+        c_sharer.settimeout(2.0)
+        c_viewer.settimeout(2.0)
+
+        sharer = ClientInfo(("127.0.0.1", 5401), username="alice")
+        sharer.viewer_id = "viewer:1"
+        viewer = ClientInfo(("127.0.0.1", 5402), username="bob")
+        viewer.viewer_id = "viewer:2"
+
+        with rt.clients_lock:
+            rt.clients[s_sharer] = sharer
+            rt.clients[s_viewer] = viewer
+
+        share_id = rt.register_sharer(sharer)
+        # 消费注册共享者时的初始 ROOM_STATE
+        _ = recv_msg(c_sharer, deadline=time.monotonic() + 2.0)
+        _ = recv_msg(c_viewer, deadline=time.monotonic() + 2.0)
+        viewer.watch_source = share_id
+
+        th_sharer = threading.Thread(
+            target=client_sender_loop, args=(s_sharer, sharer, rt), daemon=True
+        )
+        th_viewer = threading.Thread(
+            target=client_sender_loop, args=(s_viewer, viewer, rt), daemon=True
+        )
+        th_sharer.start()
+        th_viewer.start()
+        deadline = time.monotonic() + 2.0
+        while (
+            not sharer.sender_active or not viewer.sender_active
+        ) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        try:
+            self.assertTrue(rt.kick_client(share_id, "测试移出共享者"))
+            # 幂等：重复踢出同一 member_id 返回 False
+            self.assertFalse(rt.kick_client(share_id, "重复踢出"))
+
+            kick_msg = recv_msg(c_sharer, deadline=time.monotonic() + 2.0)
+            self.assertEqual(kick_msg["action"], Act.KICK.value)
+            self.assertEqual(kick_msg["code"], "kicked")
+            self.assertEqual(kick_msg["reason"], "测试移出共享者")
+            # 紧随其后套接字关闭（EOF）
+            self.assertEqual(c_sharer.recv(16), b"")
+
+            # 仅目标被移除，另一位观看者仍在线并已切回 local 且收到更新的 ROOM_STATE
+            with rt.clients_lock:
+                self.assertNotIn(s_sharer, rt.clients)
+                self.assertIn(s_viewer, rt.clients)
+            self.assertEqual(viewer.watch_source, "local")
+            self.assertIsNone(rt.get_sharer(share_id)[0])
+
+            room_msg = recv_msg(c_viewer, deadline=time.monotonic() + 2.0)
+            state = parse_room_state(room_msg)
+            self.assertIsNotNone(state)
+            assert state is not None
+            self.assertEqual([m.id for m in state.members], ["viewer:2"])
+        finally:
+            sharer.stop_sender()
+            viewer.stop_sender()
+            th_sharer.join(timeout=2.0)
+            th_viewer.join(timeout=2.0)
+
+    def test_kick_all_and_drop_user_sessions_and_older_viewer_disconnect(self) -> None:
+        rt = self._make_runtime()
+        s1, c1 = socket.socketpair()
+        s2, c2 = socket.socketpair()
+        s3, c3 = socket.socketpair()
+        for sk in (s1, c1, s2, c2, s3, c3):
+            self.addCleanup(sk.close)
+        for c in (c1, c2, c3):
+            c.settimeout(2.0)
+
+        i1 = ClientInfo(("127.0.0.1", 5501), username="alice")
+        i1.viewer_id = "viewer:1"
+        i2 = ClientInfo(("127.0.0.1", 5502), username="alice")
+        i2.viewer_id = "viewer:2"
+        i3 = ClientInfo(("127.0.0.1", 5503), username="bob")
+        i3.viewer_id = "viewer:3"
+        with rt.clients_lock:
+            rt.clients[s1] = i1
+            rt.clients[s2] = i2
+            rt.clients[s3] = i3
+
+        # 撤销 alice 的全部会话：仅断开 2 个 alice 连接，bob 不受影响
+        dropped_alice = rt.drop_user_sessions("alice")
+        self.assertEqual(dropped_alice, 2)
+        for c in (c1, c2):
+            m = recv_msg(c, deadline=time.monotonic() + 2.0)
+            self.assertEqual(m["action"], Act.KICK.value)
+            self.assertEqual(m["code"], "account_revoked")
+            self.assertEqual(c.recv(16), b"")
+        with rt.clients_lock:
+            self.assertEqual(list(rt.clients.keys()), [s3])
+
+        # 消费掉 bob 收到的 ROOM_STATE 广播
+        _ = recv_msg(c3, deadline=time.monotonic() + 2.0)
+
+        # 全员踢出：断开剩余 bob（即便旧版观看端忽略 Act.KICK 也会被 drop_client 断开）
+        dropped_all = rt.kick_all("房间结束")
+        self.assertEqual(dropped_all, 1)
+        m3 = recv_msg(c3, deadline=time.monotonic() + 2.0)
+        self.assertEqual(m3["action"], Act.KICK.value)
+        self.assertEqual(m3["reason"], "房间结束")
+        self.assertEqual(c3.recv(16), b"")
+        with rt.clients_lock:
+            self.assertEqual(len(rt.clients), 0)
+        self.assertFalse(rt.stop_event.is_set())
+
     def test_update_video_persists_applies_live_bitrate_and_updates_abr_ceiling(self) -> None:
         from cooppeek.host.server import _perf_tick
         from cooppeek.media.pipeline import PipelineParams
@@ -428,6 +561,45 @@ class TestHostRuntime(unittest.TestCase):
         calls_before = len(enc.calls)
         _perf_tick(rt, params)
         self.assertEqual(len(enc.calls), calls_before)
+
+    def test_update_video_propagates_target_width_encoder_sel_and_jpeg_switch(self) -> None:
+        rt = self._make_runtime()
+        self.assertEqual(rt.slot["target_width"], 1280)
+        self.assertEqual(rt.slot["encoder_sel"], "auto")
+
+        class _DummyEnc:
+            available = True
+
+            def __init__(self) -> None:
+                self.calls: list[int] = []
+
+            def set_bitrate(self, bps: int) -> bool:
+                self.calls.append(bps)
+                return True
+
+        enc = _DummyEnc()
+        with rt.codec_lock:
+            rt.video_encoder = enc  # type: ignore[assignment]
+
+        with patch("cooppeek.host.runtime.save_config", return_value=True):
+            rt.update_video(target_width=1920, encoder="hevc_qsv")
+        self.assertEqual(rt.cfg["host"]["codec"]["target_width"], 1920)
+        self.assertEqual(rt.cfg["host"]["codec"]["encoder"], "qsv")
+        self.assertEqual(rt.slot["target_width"], 1920)
+        self.assertEqual(rt.slot["encoder_sel"], "qsv")
+        self.assertTrue(rt.force_key)
+
+        # 切到原始分辨率（0）与 jpeg 模式：清空 video_encoder、更新 telemetry 且不向旧编码器下发码率
+        rt.force_key = False
+        with patch("cooppeek.host.runtime.save_config", return_value=True):
+            rt.update_video(target_width=0, encoder="jpeg", bitrate_kbps=3200)
+        self.assertEqual(rt.cfg["host"]["codec"]["target_width"], 0)
+        self.assertEqual(rt.slot["target_width"], 0)
+        self.assertEqual(rt.slot["encoder_sel"], "jpeg")
+        self.assertTrue(rt.force_key)
+        self.assertIsNone(rt.video_encoder)
+        self.assertEqual(rt.stats["codec_name"], "jpeg")
+        self.assertEqual(enc.calls, [])
 
     def test_tunnel_selfcheck_structured_rejections_wake_and_reread_public_addr(self) -> None:
         rt = self._make_runtime()

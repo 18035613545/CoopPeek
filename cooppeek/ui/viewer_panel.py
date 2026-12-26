@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Callable, Sequence
 
@@ -13,7 +14,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
-    QLineEdit,
+    QMenu,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -33,10 +34,13 @@ from cooppeek.ui.widgets import (
     AuthBanner,
     ChannelRailButton,
     EmptyStateCard,
+    HotkeyCaptureEdit,
     HotkeyConflictBanner,
     IconButton,
+    KickBanner,
     MemberRow,
     PillBadge,
+    ReconnectBanner,
     SectionCard,
     ShareInviteBanner,
     SourceRow,
@@ -74,6 +78,8 @@ class ViewerPanelWindow(QWidget):
     sig_switch_share_source = Signal()
     sig_width_changed = Signal(int)
     sig_alpha_changed = Signal(float)
+    sig_audio_muted_toggled = Signal(bool)
+    sig_audio_volume_changed = Signal(float)
     sig_preset_clicked = Signal(str)
     sig_click_through_toggled = Signal(bool)
     sig_panel_topmost_toggled = Signal(bool)
@@ -85,12 +91,17 @@ class ViewerPanelWindow(QWidget):
     sig_nudge_overlay_pos = Signal(int, int)
     sig_reset_overlay_pos = Signal()
     sig_hotkey_changed = Signal(str, str)
+    sig_hotkey_capture_changed = Signal(bool)
     sig_hotkeys_reset = Signal()
     sig_open_about = Signal()
     sig_copy_diag = Signal()
+    sig_export_diag = Signal()
+    sig_open_logs_dir = Signal()
     sig_open_update = Signal()
     sig_retry_auth = Signal()
+    sig_reconnect_channel = Signal()
     sig_switch_account = Signal()
+    sig_reconnect = Signal()
     sig_hidden_to_tray = Signal()
     sig_closing = Signal()
 
@@ -114,9 +125,10 @@ class ViewerPanelWindow(QWidget):
         self._force_close = False
         self._preset_buttons: dict[str, QPushButton] = {}
         self._corner_buttons: dict[str, QPushButton] = {}
-        self._hotkey_inputs: dict[str, QLineEdit] = {}
+        self._hotkey_inputs: dict[str, HotkeyCaptureEdit] = {}
         self._hotkey_conflict_badges: dict[str, PillBadge] = {}
         self._hotkey_values: dict[str, str] = dict(DEFAULT_HOTKEY_BINDINGS)
+        self._recording_hotkey_actions: set[str] = set()
         self._rail_buttons: list[ChannelRailButton] = []
         self._rail_keys: list[tuple[str, str]] = []
         self._source_rows: dict[str, SourceRow] = {}
@@ -346,11 +358,20 @@ class ViewerPanelWindow(QWidget):
         self._switch_account_btn.clicked.connect(self.sig_switch_account.emit)
         tb_head_row.addWidget(self._switch_account_btn)
 
-        diag_btn = QPushButton("复制诊断", topbar)
-        diag_btn.setProperty("variant", "ghost")
-        diag_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        diag_btn.clicked.connect(self.sig_copy_diag.emit)
-        tb_head_row.addWidget(diag_btn)
+        self._diag_btn = QPushButton("诊断", topbar)
+        self._diag_btn.setProperty("variant", "ghost")
+        self._diag_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._diag_btn.setAccessibleName("诊断与日志操作")
+        self._diag_menu = QMenu(self._diag_btn)
+        self._act_copy_diag = self._diag_menu.addAction("复制诊断摘要")
+        self._act_copy_diag.triggered.connect(self.sig_copy_diag.emit)
+        self._act_export_diag = self._diag_menu.addAction("导出诊断包 (.zip)…")
+        self._act_export_diag.triggered.connect(self.sig_export_diag.emit)
+        self._diag_menu.addSeparator()
+        self._act_open_logs_dir = self._diag_menu.addAction("打开日志目录")
+        self._act_open_logs_dir.triggered.connect(self.sig_open_logs_dir.emit)
+        self._diag_btn.setMenu(self._diag_menu)
+        tb_head_row.addWidget(self._diag_btn)
 
         tb_badges_row = QHBoxLayout()
         tb_badges_row.setContentsMargins(0, 0, 0, 0)
@@ -373,6 +394,15 @@ class ViewerPanelWindow(QWidget):
         self.auth_banner.retry_clicked.connect(self.sig_retry_auth.emit)
         self.auth_banner.switch_account_clicked.connect(self.sig_switch_account.emit)
         st_lay.addWidget(self.auth_banner)
+
+        self.kick_banner = KickBanner(stage_page)
+        self.kick_banner.reconnect_clicked.connect(self.sig_reconnect_channel.emit)
+        self.kick_banner.switch_account_clicked.connect(self.sig_switch_account.emit)
+        st_lay.addWidget(self.kick_banner)
+
+        self.reconnect_banner = ReconnectBanner(stage_page)
+        self.reconnect_banner.reconnect_clicked.connect(self.sig_reconnect.emit)
+        st_lay.addWidget(self.reconnect_banner)
 
         content_scroll = QScrollArea(stage_page)
         content_scroll.setWidgetResizable(True)
@@ -477,6 +507,31 @@ class ViewerPanelWindow(QWidget):
         a_row.addWidget(self._alpha_val)
         layout_card.body.addLayout(a_row)
         layout_card.body.addWidget(self._alpha_slider)
+
+        self._chk_mute = ToggleSwitch("静音伴音", layout_card)
+        self._chk_mute.setChecked(False)
+        self._chk_mute.toggled.connect(self.sig_audio_muted_toggled.emit)
+        layout_card.body.addWidget(self._chk_mute)
+
+        self._volume_slider = QSlider(Qt.Orientation.Horizontal, layout_card)
+        self._volume_slider.setRange(0, 100)
+        self._volume_slider.setValue(100)
+        self._volume_slider.valueChanged.connect(self._on_volume_slider)
+
+        v_row = QHBoxLayout()
+        v_row.addWidget(
+            bind_accessible_label(
+                "伴音音量",
+                self._volume_slider,
+                description="调节伴音播放音量（百分比）",
+                parent=layout_card,
+            )
+        )
+        self._volume_val = plain_label("100%", layout_card, role="mono")
+        v_row.addStretch(1)
+        v_row.addWidget(self._volume_val)
+        layout_card.body.addLayout(v_row)
+        layout_card.body.addWidget(self._volume_slider)
         layout_card.body.addStretch(1)
         grid.addWidget(layout_card, 1)
 
@@ -567,7 +622,7 @@ class ViewerPanelWindow(QWidget):
         inter_card.body.addLayout(pos_row)
 
         self._hk_hint = plain_label(
-            "全局热键：Ctrl+Alt+←/→ 切频道 · ↑/↓ 切视角 · X 切换穿透 · P 显隐面板 · O 显隐悬浮窗 · F 独立舞台全屏",
+            "全局热键：Ctrl+Alt+←/→ 切频道 · ↑/↓ 切视角 · X 切换穿透 · P 显隐面板 · O 显隐悬浮窗 · F 独立舞台全屏 · S 启停共享",
             inter_card,
             role="hint",
             word_wrap=True,
@@ -581,21 +636,29 @@ class ViewerPanelWindow(QWidget):
         # 全局热键自定义卡片
         hk_card = SectionCard(
             "全局热键",
-            "输入修饰键与按键（如 Ctrl+Shift+F9）后回车生效，与其他软件冲突时会自动标红",
+            "点击快捷键框后直接按下组合键即可录制，按 Esc 取消、Backspace 清除；冲突时会自动标红",
             parent=content_inner,
         )
         for _hk_id, _mods, _vk, default_label, action in HOTKEY_SPECS:
             row_lay = QHBoxLayout()
             row_lay.setSpacing(8)
             action_title = HOTKEY_ACTION_LABELS.get(action, action)
-            edit = QLineEdit(default_label, hk_card)
-            edit.setPlaceholderText(default_label)
+            edit = HotkeyCaptureEdit(default_label, hk_card)
             edit.setMinimumWidth(140)
-            edit.editingFinished.connect(lambda act=action: self._on_hotkey_edit_finished(act))
+            edit.hotkey_recorded.connect(
+                lambda key_str, act=action: self._on_hotkey_recorded(act, key_str)
+            )
+            edit.recording_changed.connect(
+                lambda active, act=action: self._on_hotkey_recording_changed(act, active)
+            )
+            edit.invalid_input.connect(
+                lambda msg: self.set_status("热键录制提示：%s" % msg, error=True)
+            )
             lbl = bind_accessible_label(
                 action_title,
                 edit,
-                description="全局热键：%s，输入如 Ctrl+Alt+X 后按回车应用" % action_title,
+                description="全局热键：%s，点击或按回车/空格后按下组合键录制，按 Esc 取消，Backspace 清除"
+                % action_title,
                 parent=hk_card,
             )
             lbl.setMinimumWidth(96)
@@ -886,11 +949,27 @@ class ViewerPanelWindow(QWidget):
         self._alpha_val.setText("%d%%" % value)
         self.sig_alpha_changed.emit(value / 100.0)
 
-    def _on_hotkey_edit_finished(self, action: str) -> None:
-        edit = self._hotkey_inputs.get(action)
-        if edit is None:
-            return
-        text = edit.text().strip()
+    def _on_volume_slider(self, value: int) -> None:
+        self._volume_val.setText("%d%%" % value)
+        self.sig_audio_volume_changed.emit(value / 100.0)
+
+    def _on_hotkey_recording_changed(self, action: str, recording: bool) -> None:
+        was_any = bool(self._recording_hotkey_actions)
+        if recording:
+            for other_act in list(self._recording_hotkey_actions):
+                if other_act != action:
+                    other_edit = self._hotkey_inputs.get(other_act)
+                    if other_edit is not None and other_edit.is_recording():
+                        other_edit.cancel_recording()
+            self._recording_hotkey_actions.add(action)
+        else:
+            self._recording_hotkey_actions.discard(action)
+        is_any = bool(self._recording_hotkey_actions)
+        if is_any != was_any:
+            self.sig_hotkey_capture_changed.emit(is_any)
+
+    def _on_hotkey_recorded(self, action: str, key_str: str) -> None:
+        text = (key_str or "").strip()
         if text == self._hotkey_values.get(action, ""):
             return
         self.sig_hotkey_changed.emit(action, text)
@@ -948,6 +1027,8 @@ class ViewerPanelWindow(QWidget):
                 self._switch_share_btn,
                 self._switch_account_btn,
                 self.auth_banner,
+                self.kick_banner,
+                self.reconnect_banner,
                 self._stage_page,
             ]
             had_losing_focus = any(self._is_focus_within(w) for w in losing)
@@ -972,6 +1053,8 @@ class ViewerPanelWindow(QWidget):
             self._room_title.setText("未加入房间")
             self._last_announced_status_key = None
             self.auth_banner.hide_banner()
+            self.kick_banner.hide_banner()
+            self.reconnect_banner.hide_banner()
             if not self._switch_account_btn.isHidden():
                 self._switch_account_btn.setVisible(False)
             self._clear_sidebar_rows()
@@ -1068,20 +1151,59 @@ class ViewerPanelWindow(QWidget):
             "receiving": "online",
             "connecting": "busy",
             "auth": "error",
+            "kicked": "error",
             "disconnected": "offline",
         }
+        is_kicked = cur.kicked or cur.status == "kicked"
         st_txt = channel_status_label(cur.status)
         st_tone = tone_map.get(cur.status, "neutral")
-        if cur.auth_msg:
+        if is_kicked:
+            st_txt = "账号已撤销" if cur.kick_code == "account_revoked" else "已被移出"
+            st_tone = "error"
+        elif cur.auth_msg:
             st_txt = cur.auth_msg
             st_tone = "error"
         self._badge_status.setText(st_txt)
         self._badge_status.set_tone(st_tone)
 
-        needs_auth = cur.auth_pending or cur.status == "auth" or bool(cur.auth_msg)
-        if needs_auth:
+        needs_auth = (not is_kicked) and (
+            cur.auth_pending or cur.status == "auth" or bool(cur.auth_msg)
+        )
+        if is_kicked:
+            if not self.auth_banner.isHidden():
+                self._relocate_focus_if_within(
+                    self.auth_banner,
+                    [self.kick_banner.reconnect_btn, *self._sidebar_fallback_candidates()],
+                )
+            self.auth_banner.hide_banner()
+            if not self.reconnect_banner.isHidden():
+                self._relocate_focus_if_within(
+                    self.reconnect_banner,
+                    [self.kick_banner.reconnect_btn, *self._sidebar_fallback_candidates()],
+                )
+            self.reconnect_banner.hide_banner()
+            self.kick_banner.show_kicked(cur.name, cur.kick_reason, code=cur.kick_code)
+            if not self._switch_account_btn.isHidden():
+                self._relocate_focus_if_within(
+                    self._switch_account_btn,
+                    [self.kick_banner.reconnect_btn, *self._sidebar_fallback_candidates()],
+                )
+                self._switch_account_btn.setVisible(False)
+        elif needs_auth:
+            if not self.kick_banner.isHidden():
+                self._relocate_focus_if_within(
+                    self.kick_banner,
+                    [self.auth_banner.retry_btn, *self._sidebar_fallback_candidates()],
+                )
+            self.kick_banner.hide_banner()
             banner_msg = cur.auth_error or cur.auth_msg or "该频道需要登录后观看"
             self.auth_banner.show_auth(cur.name, banner_msg)
+            if not self.reconnect_banner.isHidden():
+                self._relocate_focus_if_within(
+                    self.reconnect_banner,
+                    [self.auth_banner.retry_btn, *self._sidebar_fallback_candidates()],
+                )
+            self.reconnect_banner.hide_banner()
             if not self._switch_account_btn.isHidden():
                 self._relocate_focus_if_within(
                     self._switch_account_btn,
@@ -1089,12 +1211,36 @@ class ViewerPanelWindow(QWidget):
                 )
                 self._switch_account_btn.setVisible(False)
         else:
+            if not self.kick_banner.isHidden():
+                self._relocate_focus_if_within(
+                    self.kick_banner,
+                    self._sidebar_fallback_candidates(),
+                )
+            self.kick_banner.hide_banner()
             if not self.auth_banner.isHidden():
                 self._relocate_focus_if_within(
                     self.auth_banner,
                     self._sidebar_fallback_candidates(),
                 )
             self.auth_banner.hide_banner()
+            if cur.status == "disconnected":
+                remaining_s = (
+                    max(0, math.ceil(cur.reconnect_at - time.monotonic()))
+                    if cur.reconnect_at > 0.0
+                    else 0
+                )
+                self.reconnect_banner.show_disconnect(
+                    cur.name,
+                    cur.disconnect_reason,
+                    remaining_s,
+                )
+            else:
+                if not self.reconnect_banner.isHidden():
+                    self._relocate_focus_if_within(
+                        self.reconnect_banner,
+                        self._sidebar_fallback_candidates(),
+                    )
+                self.reconnect_banner.hide_banner()
             can_switch = bool(cur.username) or cur.has_saved_auth or cur.status == "receiving"
             if self._switch_account_btn.isHidden() == can_switch:
                 if not can_switch:
@@ -1572,6 +1718,18 @@ class ViewerPanelWindow(QWidget):
         self._alpha_slider.blockSignals(False)
         self._alpha_val.setText("%d%%" % pct)
 
+    def set_audio_muted_value(self, muted: bool) -> None:
+        self._chk_mute.blockSignals(True)
+        self._chk_mute.setChecked(bool(muted))
+        self._chk_mute.blockSignals(False)
+
+    def set_audio_volume_value(self, volume: float) -> None:
+        pct = max(0, min(100, int(round(float(volume) * 100))))
+        self._volume_slider.blockSignals(True)
+        self._volume_slider.setValue(pct)
+        self._volume_slider.blockSignals(False)
+        self._volume_val.setText("%d%%" % pct)
+
     def set_click_through_value(self, enabled: bool) -> None:
         self._chk_ct.blockSignals(True)
         self._chk_ct.setChecked(bool(enabled))
@@ -1588,53 +1746,76 @@ class ViewerPanelWindow(QWidget):
         self._chk_top.blockSignals(False)
 
     def set_hotkey_bindings(self, bindings: dict[str, str]) -> None:
-        """更新全局热键输入框与交互卡片中的快捷键文案。"""
+        """更新全局热键录制框与交互卡片中的快捷键文案。"""
         merged = dict(DEFAULT_HOTKEY_BINDINGS)
         for act, val in bindings.items():
-            if act in merged and isinstance(val, str) and val.strip():
+            if act in merged and isinstance(val, str):
                 merged[act] = val.strip()
         self._hotkey_values = merged
         for act, edit in self._hotkey_inputs.items():
-            val = merged.get(act, DEFAULT_HOTKEY_BINDINGS.get(act, ""))
+            val = merged.get(act, "")
             edit.blockSignals(True)
-            edit.setText(val)
+            edit.set_hotkey(val)
             edit.blockSignals(False)
-        ct_key = merged.get("toggle_click_through", "Ctrl+Alt+X")
-        ov_key = merged.get("toggle_overlay", "Ctrl+Alt+O")
-        panel_key = merged.get("toggle_panel", "Ctrl+Alt+P")
+
+        def _fmt(act: str) -> str:
+            return merged.get(act) or "未绑定"
+
+        ct_key = _fmt("toggle_click_through")
+        ov_key = _fmt("toggle_overlay")
+        panel_key = _fmt("toggle_panel")
+        stage_key = _fmt("toggle_stage_fullscreen")
+        share_key = _fmt("toggle_share")
         self._chk_ct.setText("悬浮窗鼠标穿透（%s）" % ct_key)
         self._chk_overlay_vis.setText("显示悬浮窗（%s）" % ov_key)
         self._toggle_panel_btn.setToolTip("隐藏控制面板（对应悬浮窗「面板」按钮 / %s）" % panel_key)
         self._hk_hint.setText(
-            "全局热键：%s / %s 切频道 · %s / %s 切视角 · %s 切换穿透 · %s 显隐面板 · %s 显隐悬浮窗"
+            "全局热键：%s / %s 切频道 · %s / %s 切视角 · %s 切换穿透 · %s 显隐面板 · %s 显隐悬浮窗 · %s 独立舞台全屏 · %s 启停共享"
             % (
-                merged.get("prev_channel", "Ctrl+Alt+←"),
-                merged.get("next_channel", "Ctrl+Alt+→"),
-                merged.get("prev_source", "Ctrl+Alt+↑"),
-                merged.get("next_source", "Ctrl+Alt+↓"),
+                _fmt("prev_channel"),
+                _fmt("next_channel"),
+                _fmt("prev_source"),
+                _fmt("next_source"),
                 ct_key,
                 panel_key,
                 ov_key,
+                stage_key,
+                share_key,
             )
         )
+
+    def set_diag_export_busy(self, busy: bool) -> None:
+        """在诊断包导出期间禁用导出菜单项，防止重复触发。"""
+        in_flight = bool(busy)
+        self._act_export_diag.setEnabled(not in_flight)
+        self._act_export_diag.setText("正在导出诊断包…" if in_flight else "导出诊断包 (.zip)…")
 
     def set_status(self, msg: str, *, error: bool = False) -> None:
         self._status_bar_label.set_message(msg, error=error)
 
     def set_hotkey_conflicts(self, failed: list[str]) -> None:
-        """设置或清除全局热键冲突常驻内联提示（不受状态栏后续消息影响）。"""
+        """设置或清除全局热键冲突常驻内联提示与输入框冲突高亮（不受状态栏后续消息影响）。"""
         self.hotkey_banner.set_conflicts(failed)
         failed_set = {item.strip() for item in failed if item and item.strip()}
         for act, badge in self._hotkey_conflict_badges.items():
-            cur_label = self._hotkey_values.get(act, DEFAULT_HOTKEY_BINDINGS.get(act, ""))
-            badge.setVisible(cur_label in failed_set)
+            cur_label = self._hotkey_values.get(act, "")
+            has_conflict = bool(cur_label) and cur_label in failed_set
+            badge.setVisible(has_conflict)
+            edit = self._hotkey_inputs.get(act)
+            if edit is not None:
+                edit.set_conflict(has_conflict)
 
     def set_update_available(self, version: str) -> None:
-        if version:
-            self._update_btn.setText("新版本 v%s" % version)
-            self._update_btn.setVisible(True)
-        else:
+        raw = version.strip()
+        if not raw:
             self._update_btn.setVisible(False)
+            return
+        if raw == "新版本":
+            self._update_btn.setText("新版本")
+        else:
+            norm = raw.lstrip("vV")
+            self._update_btn.setText(("新版本 v%s" % norm) if norm else "新版本")
+        self._update_btn.setVisible(True)
 
     def add_share_invite(
         self,

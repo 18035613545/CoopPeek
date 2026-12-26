@@ -311,10 +311,10 @@ class TestAccessibleMetadata(unittest.TestCase):
         self.addCleanup(sp.finish)
 
         self.assertTrue(bool(sp.accessibleName()))
+        self.assertTrue(bool(sp._brand_card.accessibleName()))
+        self.assertTrue(bool(sp._brand_card.accessibleDescription()))
         self.assertTrue(bool(sp._status.accessibleName()))
         self.assertEqual(sp._status.accessibleDescription(), "正在初始化…")
-        if sp._img_lbl is not None:
-            self.assertTrue(bool(sp._img_lbl.accessibleName()))
 
         with _capture_a11y_events() as events:
             # 相同状态不重复播报

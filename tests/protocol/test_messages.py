@@ -17,17 +17,23 @@ from cooppeek.core.constants import (
 )
 from cooppeek.protocol.framing import RecvBuffer, pack_msg, pack_raw_ctrl
 from cooppeek.protocol.messages import (
+    KICK_CODE_ACCOUNT_REVOKED,
+    KICK_CODE_KICKED,
+    KICK_REASON_MAX_LEN,
     Act,
+    KickNotice,
     QualityFeedback,
     RoomMember,
     RoomState,
     RoomStateBroadcaster,
     auth_result_body,
+    build_kick_msg,
     build_room_state,
     feedback_is_decode_bound,
     feedback_is_stuck,
     feedback_to_dict,
     parse_feedback,
+    parse_kick_msg,
     parse_room_state,
     proto_compatible,
 )
@@ -42,15 +48,15 @@ class TestMessages(unittest.TestCase):
                 "action": "auth_result",
                 "ok": True,
                 "msg": "已登录",
-                "proto": [3, 0],
+                "proto": [3, 1],
                 "room": "小队",
             },
         )
         self.assertEqual(extra["proto"], [2, 6])
 
     def test_protocol_version_compatibility_and_validation(self) -> None:
-        self.assertEqual(proto_compatible({"proto": [3, 0]}), (True, False))
-        self.assertEqual(proto_compatible({"proto": [3, 1]}), (True, True))
+        self.assertEqual(proto_compatible({"proto": [3, 1]}), (True, False))
+        self.assertEqual(proto_compatible({"proto": [3, 0]}), (True, True))
         for msg in (
             None,
             {},
@@ -234,3 +240,37 @@ class TestMessages(unittest.TestCase):
         self.assertTrue(feedback_is_decode_bound(feedback))
         self.assertTrue(feedback_is_decode_bound(feedback, fps=float("nan")))
         self.assertFalse(feedback_is_decode_bound(feedback, fps=20.0))
+
+    def test_kick_message_build_parse_and_sanitization(self) -> None:
+        self.assertEqual(Act.KICK.value, "kick")
+        default_kick = build_kick_msg()
+        self.assertEqual(default_kick["action"], "kick")
+        self.assertEqual(default_kick["code"], KICK_CODE_KICKED)
+        self.assertTrue(default_kick["reason"])
+        self.assertEqual(
+            parse_kick_msg(default_kick),
+            KickNotice(code=KICK_CODE_KICKED, reason=default_kick["reason"]),
+        )
+
+        revoked = build_kick_msg(code=KICK_CODE_ACCOUNT_REVOKED)
+        parsed_revoked = parse_kick_msg(revoked)
+        self.assertIsNotNone(parsed_revoked)
+        assert parsed_revoked is not None
+        self.assertEqual(parsed_revoked.code, KICK_CODE_ACCOUNT_REVOKED)
+        self.assertIn("账号", parsed_revoked.reason)
+
+        dirty_reason = "第一行\r\n第二行\x07" + ("甲" * (KICK_REASON_MAX_LEN + 50))
+        parsed_dirty = parse_kick_msg(
+            {"action": "kick", "code": "kicked\n\x00", "reason": dirty_reason}
+        )
+        self.assertIsNotNone(parsed_dirty)
+        assert parsed_dirty is not None
+        self.assertEqual(parsed_dirty.code, "kicked")
+        self.assertLessEqual(len(parsed_dirty.reason), KICK_REASON_MAX_LEN)
+        self.assertNotIn("\n", parsed_dirty.reason)
+        self.assertNotIn("\r", parsed_dirty.reason)
+        self.assertNotIn("\x07", parsed_dirty.reason)
+        self.assertTrue(parsed_dirty.reason.endswith("…"))
+
+        self.assertIsNone(parse_kick_msg(None))
+        self.assertIsNone(parse_kick_msg({"action": "ping"}))
