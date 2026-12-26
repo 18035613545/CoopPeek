@@ -166,7 +166,6 @@ class OverlayWindow(QWidget):
 
         self._on_position_changed = on_position_changed
         self._on_width_resized = on_width_resized
-        self._on_toggle_visible = on_toggle_visible
         self._on_open_stage = on_open_stage
         self._on_toggle_stage_fullscreen = on_toggle_stage_fullscreen
 

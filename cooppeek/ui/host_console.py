@@ -39,6 +39,7 @@ from PySide6.QtWidgets import (
 from cooppeek.core.config import (
     cfg_section,
     decrypt_frp_token,
+    ensure_cfg_section,
     register_policy,
     safe_float,
     safe_int,
@@ -2482,12 +2483,10 @@ class HostConsoleWindow(QWidget):
         if self.runtime is None:
             return
         runtime = self.runtime
-        host = cfg_section(runtime.cfg, "host")
-        frp = cfg_section(host, "frp")
+        host = ensure_cfg_section(runtime.cfg, "host")
+        frp = ensure_cfg_section(host, "frp")
         host["room_name"] = self._room_name_in.text().strip()
         frp["public_addr"] = self._public_addr_in.text().strip()
-        host["frp"] = frp
-        runtime.cfg["host"] = host
 
         def _after_save() -> None:
             broadcast = getattr(runtime, "broadcast_room_state", None)
@@ -2543,18 +2542,15 @@ class HostConsoleWindow(QWidget):
                 apply_bitrate=False,
             )
         else:
-            host = cfg_section(runtime.cfg, "host")
-            codec = cfg_section(host, "codec")
-            perf = cfg_section(host, "perf")
+            host = ensure_cfg_section(runtime.cfg, "host")
+            codec = ensure_cfg_section(host, "codec")
+            perf = ensure_cfg_section(host, "perf")
             host["fps"] = fps
             host["scale"] = scale
             codec["target_width"] = target_width
             codec["encoder"] = encoder
             codec["bitrate_kbps"] = bitrate_kbps
             perf["adaptive"] = adaptive
-            host["codec"] = codec
-            host["perf"] = perf
-            runtime.cfg["host"] = host
             with runtime.slot_lock:
                 runtime.slot["fps"] = fps
                 runtime.slot["scale"] = scale
@@ -2635,11 +2631,9 @@ class HostConsoleWindow(QWidget):
         if callable(set_audio):
             set_audio(flag, persist=False)
         else:
-            host = cfg_section(self.runtime.cfg, "host")
-            audio_cfg = cfg_section(host, "audio")
+            host = ensure_cfg_section(self.runtime.cfg, "host")
+            audio_cfg = ensure_cfg_section(host, "audio")
             audio_cfg["enabled"] = flag
-            host["audio"] = audio_cfg
-            self.runtime.cfg["host"] = host
         self._submit_config_save(
             "系统音频共享已%s" % ("开启" if flag else "关闭"),
             "音频共享设置已生效但配置未能写盘",
@@ -2717,13 +2711,11 @@ class HostConsoleWindow(QWidget):
             self._loading_forms = False
 
         if self.runtime is not None:
-            host = cfg_section(self.runtime.cfg, "host")
-            frp = cfg_section(host, "frp")
+            host = ensure_cfg_section(self.runtime.cfg, "host")
+            frp = ensure_cfg_section(host, "frp")
             store_frp_token(frp, self._frp_token_in.text().strip())
             frp["tunnel_ids"] = self._frp_tunnels_in.text().strip()
             frp["public_addr"] = self._public_addr_in.text().strip()
-            host["frp"] = frp
-            self.runtime.cfg["host"] = host
 
         needs_rebind = prev_mode != "frp" or prev_host != "127.0.0.1"
         if needs_rebind:
@@ -2797,16 +2789,14 @@ class HostConsoleWindow(QWidget):
     def _on_save_frp(self) -> None:
         if self.runtime is None:
             return
-        host = cfg_section(self.runtime.cfg, "host")
-        frp = cfg_section(host, "frp")
+        host = ensure_cfg_section(self.runtime.cfg, "host")
+        frp = ensure_cfg_section(host, "frp")
         raw_token = self._frp_token_in.text().strip()
         token_persisted = store_frp_token(frp, raw_token)
         frp["tunnel_ids"] = self._frp_tunnels_in.text().strip()
         frp["public_addr"] = self._frp_public_addr_in.text().strip()
         frp["frpc_path"] = self._frp_path_in.text().strip() or "frpc.exe"
         frp["auto_start"] = bool(self._frp_auto_chk.isChecked())
-        host["frp"] = frp
-        self.runtime.cfg["host"] = host
         ok_msg = (
             "隧道配置已保存（当前环境不支持 DPAPI，访问密钥仅本次运行有效，未明文落盘）"
             if raw_token and not token_persisted
@@ -2824,15 +2814,13 @@ class HostConsoleWindow(QWidget):
         frpc_path = self._frp_path_in.text().strip() or "frpc.exe"
         auto_start = bool(self._frp_auto_chk.isChecked())
 
-        host = cfg_section(runtime.cfg, "host")
-        frp = cfg_section(host, "frp")
+        host = ensure_cfg_section(runtime.cfg, "host")
+        frp = ensure_cfg_section(host, "frp")
         store_frp_token(frp, token)
         frp["tunnel_ids"] = tunnel_ids
         frp["public_addr"] = public_addr
         frp["frpc_path"] = frpc_path
         frp["auto_start"] = auto_start
-        host["frp"] = frp
-        runtime.cfg["host"] = host
         save_future = self._submit_config_save("", "")
 
         self._frp_toggle_in_flight = True
@@ -2909,12 +2897,10 @@ class HostConsoleWindow(QWidget):
     def _on_save_auth(self) -> None:
         if self.runtime is None:
             return
-        host = cfg_section(self.runtime.cfg, "host")
-        auth = cfg_section(host, "auth")
+        host = ensure_cfg_section(self.runtime.cfg, "host")
+        auth = ensure_cfg_section(host, "auth")
         auth["enabled"] = bool(self._auth_en_chk.isChecked())
         auth["allow_register"] = str(self._reg_policy_combo.currentData() or "closed")
-        host["auth"] = auth
-        self.runtime.cfg["host"] = host
         self._submit_config_save("账户准入策略已保存", "策略写盘失败")
 
     def _on_kick_client(self, member_id: str) -> None:
@@ -3091,9 +3077,7 @@ class HostConsoleWindow(QWidget):
         if self.runtime is None:
             return
         flag = bool(enabled)
-        sec = cfg_section(self.runtime.cfg, "update_check")
-        if self.runtime.cfg.get("update_check") is not sec:
-            self.runtime.cfg["update_check"] = sec
+        sec = ensure_cfg_section(self.runtime.cfg, "update_check")
         sec["enabled"] = flag
         if self._update_en_chk.isChecked() != flag:
             prev_loading = self._loading_forms

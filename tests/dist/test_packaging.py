@@ -248,22 +248,186 @@ class TestPackagingContracts(unittest.TestCase):
         self.assertIn("pull_request:", wf)
         self.assertIn("workflow_dispatch:", wf)
         self.assertIn("requirements-dev.txt", wf)
-        self.assertIn("PRE_COMMIT_HOME", wf)
+        self.assertIn("path: ${{ runner.temp }}/pre-commit-cache", wf)
+        self.assertIn("PRE_COMMIT_HOME: ${{ runner.temp }}/pre-commit-cache", wf)
         self.assertIn(".mypy_cache", wf)
         self.assertIn("actions/cache@", wf)
         self.assertIn("pre-commit run --all-files", wf)
         self.assertNotIn("ruff check host.py viewer.py gen_assets.py cooppeek scripts tests", wf)
-        self.assertIn("ruff format --check host.py viewer.py gen_assets.py cooppeek scripts tests", wf)
+        self.assertNotIn("ruff format --check", wf)
         self.assertIn("python -m mypy", wf)
         self.assertIn("cmd /c run_tests.bat", wf)
 
         precommit_cfg = (ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8")
         self.assertIn("ruff-check", precommit_cfg)
+        self.assertIn("ruff-format", precommit_cfg)
 
         req_dev = (ROOT / "requirements-dev.txt").read_text(encoding="utf-8")
         self.assertIn("pre-commit==4.6.2", req_dev)
         self.assertIn("ruff==0.16.8", req_dev)
         self.assertIn("mypy==1.17.1", req_dev)
+
+    @staticmethod
+    def _find_disallowed_runner_context_in_env(wf_text: str) -> list[tuple[int, str, str]]:
+        """用标准库检测工作流级或 job 级 env 块中误用的 runner.* 上下文表达式。
+
+        GitHub Actions 仅在步骤级（steps.*）允许引用 runner 上下文；若在顶层 env 或
+        jobs.<job_id>.env 中使用 ${{ runner.* }}，工作流会在解析阶段直接 0 秒失败。
+        """
+        violations: list[tuple[int, str, str]] = []
+        in_jobs = False
+        job_indent: int | None = None
+        current_job: str | None = None
+        prop_indent: int | None = None
+        skip_block_indent: int | None = None
+        active_env_scope: str | None = None
+        active_env_indent: int | None = None
+
+        block_scalar_re = re.compile(r":\s*[|>][+-]?\d*\s*(?:#.*)?$")
+        job_key_re = re.compile(r"^([A-Za-z0-9_-]+):\s*(?:#.*)?$")
+        env_key_re = re.compile(r"^env:(.*)$")
+        expr_re = re.compile(r"\$\{\{(.*?)\}\}")
+        runner_ctx_re = re.compile(r"\brunner\.")
+
+        def _strip_unquoted_comment(text: str) -> str:
+            in_single = False
+            in_double = False
+            for idx, ch in enumerate(text):
+                if ch == "'" and not in_double:
+                    in_single = not in_single
+                elif ch == '"' and not in_single:
+                    in_double = not in_double
+                elif ch == "#" and not in_single and not in_double:
+                    if idx == 0 or text[idx - 1].isspace():
+                        return text[:idx]
+            return text
+
+        def _check_line(lineno: int, scope: str, text: str) -> None:
+            code_part = _strip_unquoted_comment(text)
+            for match in expr_re.finditer(code_part):
+                if runner_ctx_re.search(match.group(1)):
+                    violations.append((lineno, scope, text.strip()))
+                    return
+
+        for lineno, line in enumerate(wf_text.splitlines(), 1):
+            stripped = line.lstrip(" ")
+            indent = len(line) - len(stripped)
+
+            if skip_block_indent is not None:
+                if not stripped or indent > skip_block_indent:
+                    continue
+                skip_block_indent = None
+
+            if not stripped or stripped.startswith("#"):
+                continue
+
+            if active_env_indent is not None:
+                if indent > active_env_indent:
+                    assert active_env_scope is not None
+                    _check_line(lineno, active_env_scope, stripped)
+                    continue
+                active_env_indent = None
+                active_env_scope = None
+
+            if indent == 0:
+                in_jobs = bool(re.match(r"^jobs:\s*(?:#.*)?$", stripped))
+                job_indent = None
+                current_job = None
+                prop_indent = None
+                env_match = env_key_re.match(stripped)
+                if env_match:
+                    active_env_scope = "workflow.env"
+                    active_env_indent = 0
+                    inline_val = env_match.group(1).strip()
+                    if inline_val:
+                        _check_line(lineno, active_env_scope, inline_val)
+                    continue
+                if block_scalar_re.search(stripped):
+                    skip_block_indent = indent
+                continue
+
+            if in_jobs:
+                if job_indent is None:
+                    job_indent = indent
+                if indent == job_indent:
+                    match = job_key_re.match(stripped)
+                    if match:
+                        current_job = match.group(1)
+                        prop_indent = None
+                elif current_job is not None and indent > job_indent:
+                    if prop_indent is None:
+                        prop_indent = indent
+                    if indent == prop_indent:
+                        env_match = env_key_re.match(stripped)
+                        if env_match:
+                            active_env_scope = "jobs.%s.env" % current_job
+                            active_env_indent = prop_indent
+                            inline_val = env_match.group(1).strip()
+                            if inline_val:
+                                _check_line(lineno, active_env_scope, inline_val)
+                            continue
+
+            if block_scalar_re.search(stripped):
+                skip_block_indent = indent
+
+        return violations
+
+    def test_workflows_forbid_runner_context_in_workflow_and_job_env(self) -> None:
+        wf_dir = ROOT / ".github" / "workflows"
+        wf_files = sorted(wf_dir.glob("*.yml"))
+        self.assertGreaterEqual(len(wf_files), 2)
+        for wf_path in wf_files:
+            violations = self._find_disallowed_runner_context_in_env(
+                wf_path.read_text(encoding="utf-8")
+            )
+            self.assertEqual(
+                violations,
+                [],
+                "%s 在 workflow/job 级 env 中使用了非法的 runner.* 上下文: %r"
+                % (wf_path.name, violations),
+            )
+
+        # 验证守卫本身能拦截工作流级与 job 级 env 中的 runner.*，并放行步骤级 env/with
+        bad_wf = (
+            "name: bad\n"
+            "env:\n"
+            "  TOP_TMP: ${{ runner.temp }}/top\n"
+            "jobs:\n"
+            "  unit:\n"
+            "    runs-on: windows-latest\n"
+            "    env:\n"
+            "      PRE_COMMIT_HOME: ${{ runner.temp }}/pre-commit-cache\n"
+            "    steps:\n"
+            "      - name: Allowed step\n"
+            "        env:\n"
+            "          PRE_COMMIT_HOME: ${{ runner.temp }}/pre-commit-cache\n"
+            "        run: echo ok\n"
+        )
+        detected = self._find_disallowed_runner_context_in_env(bad_wf)
+        self.assertEqual(len(detected), 2)
+        self.assertEqual(detected[0][1], "workflow.env")
+        self.assertEqual(detected[1][1], "jobs.unit.env")
+
+        good_wf = (
+            "name: good\n"
+            "env:\n"
+            "  REF_NAME: ${{ github.ref_name }}\n"
+            "jobs:\n"
+            "  unit:\n"
+            "    runs-on: windows-latest\n"
+            "    env:\n"
+            "      # 注释中的 ${{ runner.temp }} 不应误报\n"
+            "      MODE: ci\n"
+            "    steps:\n"
+            "      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830\n"
+            "        with:\n"
+            "          path: ${{ runner.temp }}/pre-commit-cache\n"
+            "      - name: Run\n"
+            "        env:\n"
+            "          PRE_COMMIT_HOME: ${{ runner.temp }}/pre-commit-cache\n"
+            "        run: echo ok\n"
+        )
+        self.assertEqual(self._find_disallowed_runner_context_in_env(good_wf), [])
 
     @staticmethod
     def _parse_workflow_job_timeouts(wf_text: str) -> dict[str, str | None]:
@@ -547,6 +711,163 @@ class TestPackagingContracts(unittest.TestCase):
         self.assertIn("-notin $existingThumbprints", text)
         self.assertIn("Remove-ImportedCodeSigningCert", text)
         self.assertIn("} finally {", text)
+
+    @staticmethod
+    def _normalize_pkg_name(name: str) -> str:
+        """按 PEP 503 归一化包名（小写并折叠 [-_.] 为单连字符）。"""
+        return re.sub(r"[-_.]+", "-", name).lower()
+
+    @classmethod
+    def _parse_hashed_lockfile(cls, text: str) -> dict[str, tuple[str, list[str]]]:
+        """解析带 SHA-256 哈希的 pip 锁文件；发现未钉死或缺失哈希的条目立即抛出 ValueError。"""
+        logical_lines: list[tuple[int, str]] = []
+        buf = ""
+        start_lineno = 0
+        for lineno, raw_line in enumerate(text.splitlines(), 1):
+            stripped = raw_line.strip()
+            if not buf:
+                if not stripped or stripped.startswith("#"):
+                    continue
+                start_lineno = lineno
+            if stripped.endswith("\\"):
+                buf += stripped[:-1].rstrip() + " "
+                continue
+            buf += stripped
+            logical_lines.append((start_lineno, buf.strip()))
+            buf = ""
+        if buf.strip():
+            logical_lines.append((start_lineno, buf.strip()))
+
+        pin_re = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)==([A-Za-z0-9][A-Za-z0-9.+!_-]*)$")
+        hash_re = re.compile(r"^--hash=sha256:([0-9a-f]{64})$")
+        parsed: dict[str, tuple[str, list[str]]] = {}
+
+        for lineno, entry in logical_lines:
+            # 去掉行尾注释（如 uv 输出的 # via ...）
+            code_part = entry.split("#", 1)[0].strip()
+            if not code_part:
+                continue
+            tokens = code_part.split()
+            spec = tokens[0]
+            pin_match = pin_re.match(spec)
+            if not pin_match:
+                raise ValueError("第 %d 行未使用精确 == 锁定: %r" % (lineno, spec))
+
+            pkg_name = cls._normalize_pkg_name(pin_match.group(1))
+            version = pin_match.group(2)
+            if pkg_name in parsed:
+                raise ValueError("第 %d 行重复锁定依赖: %s" % (lineno, pkg_name))
+
+            hashes: list[str] = []
+            for token in tokens[1:]:
+                hash_match = hash_re.match(token)
+                if not hash_match:
+                    raise ValueError("第 %d 行包含非法哈希参数: %r" % (lineno, token))
+                hashes.append(hash_match.group(1))
+
+            if not hashes:
+                raise ValueError("第 %d 行依赖 %s==%s 缺少 --hash=sha256" % (lineno, pkg_name, version))
+
+            parsed[pkg_name] = (version, hashes)
+
+        return parsed
+
+    def test_release_lockfile_pins_hashes_and_excludes_vendored_packages(self) -> None:
+        lock_path = ROOT / "requirements.lock"
+        self.assertTrue(lock_path.is_file(), "缺少发布锁文件 requirements.lock")
+        raw = lock_path.read_bytes()
+        self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), "requirements.lock 不得带 UTF-8 BOM")
+        lock_text = raw.decode("utf-8")
+
+        locked = self._parse_hashed_lockfile(lock_text)
+        self.assertGreaterEqual(len(locked), 8, "requirements.lock 至少应包含全部 8 个直接运行依赖")
+
+        # 校验 requirements.txt 保留全部 8 个直接依赖的上下界约束，且不含 dxcam/comtypes
+        req_text = (ROOT / "requirements.txt").read_text(encoding="utf-8")
+        range_re = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)\s*>=[^,\s]+,\s*<[^,\s]+$")
+        direct_pkgs: set[str] = set()
+        for line in req_text.splitlines():
+            code = line.split("#", 1)[0].strip()
+            if not code:
+                continue
+            match = range_re.match(code)
+            self.assertIsNotNone(
+                match,
+                "requirements.txt 依赖必须保留上下界 (>=...,<...): %r" % code,
+            )
+            assert match is not None
+            direct_pkgs.add(self._normalize_pkg_name(match.group(1)))
+
+        expected_direct = {
+            "mss",
+            "pyside6",
+            "opencv-python-headless",
+            "numpy",
+            "pillow",
+            "pywin32",
+            "av",
+            "cryptography",
+        }
+        self.assertEqual(direct_pkgs, expected_direct)
+
+        for pkg in expected_direct:
+            self.assertIn(pkg, locked, "requirements.lock 缺少直接运行依赖: %s" % pkg)
+
+        for vendored in ("dxcam", "comtypes"):
+            self.assertNotIn(vendored, direct_pkgs, "requirements.txt 不得包含 vendored 依赖: %s" % vendored)
+            self.assertNotIn(vendored, locked, "requirements.lock 不得包含 vendored 依赖: %s" % vendored)
+
+        # 负向校验：解析器必须拒绝未锁定版本、范围约束与缺失哈希的条目
+        with self.assertRaises(ValueError):
+            self._parse_hashed_lockfile("mss>=9.0.1,<11 --hash=sha256:" + "a" * 64)
+        with self.assertRaises(ValueError):
+            self._parse_hashed_lockfile("mss==10.2.0")
+        with self.assertRaises(ValueError):
+            self._parse_hashed_lockfile("mss==10.2.0 --hash=sha256:not-a-valid-hex")
+
+    def test_release_workflow_uses_hashed_lockfile_and_pyinstaller_matches_build_bat(self) -> None:
+        release_wf = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        self.assertRegex(
+            release_wf,
+            r"(?m)^\s+cache-dependency-path:\s*requirements\.lock\s*$",
+        )
+        self.assertRegex(
+            release_wf,
+            r"(?m)^\s+run:\s*pip install --require-hashes --no-deps -r requirements\.lock\s*$",
+        )
+        self.assertNotRegex(
+            release_wf,
+            r"(?m)^\s+run:\s*pip install\s+-r\s+requirements\.txt\s*$",
+        )
+
+        # release.yml 与 build_exe.bat 必须锁定完全相同的 PyInstaller 版本
+        wf_pyinstaller = re.findall(r"\bpyinstaller==([0-9]+(?:\.[0-9]+)*)\b", release_wf)
+        self.assertEqual(
+            len(wf_pyinstaller),
+            1,
+            "release.yml 应精确声明一处 pyinstaller==<ver>: %r" % wf_pyinstaller,
+        )
+
+        bat_raw = (ROOT / "build_exe.bat").read_bytes()
+        self.assertFalse(bat_raw.startswith(b"\xef\xbb\xbf"), "build_exe.bat 不得带 UTF-8 BOM")
+        bat_text = bat_raw.decode("cp936")
+        self.assertRegex(bat_text.splitlines()[1], r"(?i)^\s*chcp\s+936\b")
+
+        bat_pyinstaller = re.findall(
+            r"(?m)^\s*python\s+-m\s+pip\s+install\b[^\r\n]*\bpyinstaller==([0-9]+(?:\.[0-9]+)*)\b",
+            bat_text,
+        )
+        self.assertEqual(
+            bat_pyinstaller,
+            wf_pyinstaller,
+            "build_exe.bat 的 pyinstaller 版本 (%r) 与 release.yml (%r) 不一致"
+            % (bat_pyinstaller, wf_pyinstaller),
+        )
+        self.assertNotRegex(
+            bat_text,
+            r"(?m)^\s*python\s+-m\s+pip\s+install\b[^\r\n]*\bpyinstaller(?:\s|$)",
+            "build_exe.bat 不得存在未锁定版本的 pyinstaller 安装命令",
+        )
 
 
 if __name__ == "__main__":

@@ -47,7 +47,7 @@ rem （TV_USE_MIRROR=1）才用；并去掉 --trusted-host —— 源本身是 HTTPS，那个参数
 rem "跳过该主机证书校验"的纯降级作用，没有额外收益。
 set "PIP_INDEX=-i https://pypi.org/simple/"
 if /i "%TV_USE_MIRROR%"=="1" set "PIP_INDEX=-i https://mirrors.aliyun.com/pypi/simple/"
-python -m pip install %PIP_INDEX% pyinstaller
+python -m pip install %PIP_INDEX% pyinstaller==6.21.0
 if errorlevel 1 goto :failed
 echo PyInstaller 安装完成。
 echo.

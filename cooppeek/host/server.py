@@ -17,7 +17,14 @@ from collections import deque
 from collections.abc import Callable
 from typing import Any, TypeVar, overload
 
-from cooppeek.core.config import cfg_section, register_policy, safe_float, safe_int, save_config
+from cooppeek.core.config import (
+    cfg_section,
+    ensure_cfg_section,
+    register_policy,
+    safe_float,
+    safe_int,
+    save_config,
+)
 from cooppeek.core.constants import (
     AUTH_TIMEOUT_DEFAULT_S,
     AUTH_TIMEOUT_MIN_S,
@@ -155,11 +162,6 @@ def _find_member_sock(
 def _sharer_sock(runtime: HostRuntime, share_id: str) -> socket.socket | None:
     sock, _info = runtime.get_sharer(share_id)
     return sock
-
-
-def _live_share_ids(runtime: HostRuntime) -> set[str]:
-    with runtime.clients_lock:
-        return {info.share_id for info in runtime.clients.values() if info.share_id}
 
 
 def _subscriber_count(runtime: HostRuntime, source: str = "local") -> int:
@@ -1407,12 +1409,11 @@ def rebind_listener(
             and prev_host == target_host
             and prev_port == port
         ):
-            host_cfg = cfg_section(runtime.cfg, "host")
+            host_cfg = ensure_cfg_section(runtime.cfg, "host")
             host_cfg["listen_host"] = target_host
             host_cfg["port"] = port
             if valid_mode is not None:
                 host_cfg["connection_mode"] = valid_mode
-            runtime.cfg["host"] = host_cfg
             save_config(runtime.cfg, "host")
             return True, "当前已监听 %s:%d" % (runtime.bound_addr or target_display, port)
 
@@ -1453,12 +1454,11 @@ def rebind_listener(
             runtime._rebind_event.set()
             return False, bind_err
 
-        host_cfg = cfg_section(runtime.cfg, "host")
+        host_cfg = ensure_cfg_section(runtime.cfg, "host")
         host_cfg["listen_host"] = target_host
         host_cfg["port"] = port
         if valid_mode is not None:
             host_cfg["connection_mode"] = valid_mode
-        runtime.cfg["host"] = host_cfg
         saved = save_config(runtime.cfg, "host")
         runtime._servers = new_servers
         runtime._server = new_servers[0]

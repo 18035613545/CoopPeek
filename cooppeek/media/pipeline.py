@@ -646,7 +646,6 @@ class PipelineParams:
 
     base_fps: int
     base_quality: int
-    base_scale: float
     quality_min: int
     scale_min: float
     fps_min: int
@@ -679,7 +678,6 @@ class PipelineParams:
         return cls(
             base_fps=safe_int(host_cfg.get("fps", 30), 30, 1, 240),
             base_quality=safe_int(host_cfg.get("jpeg_quality", 80), 80, 1, 100),
-            base_scale=safe_float(host_cfg.get("scale", 1.0), 1.0, 0.05, 4.0),
             quality_min=safe_int(perf_cfg.get("quality_min", 40), 40, 1, 100),
             scale_min=safe_float(perf_cfg.get("scale_min", 0.25), 0.25, 0.05, 1.0),
             fps_min=safe_int(perf_cfg.get("fps_min", 10), 10, 1, 240),
