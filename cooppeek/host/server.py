@@ -26,6 +26,7 @@ from cooppeek.core.constants import (
     FB_STUCK_BACKLOG_MS,
     FB_STUCK_DROP_PCT,
     MAX_USERNAME_LEN,
+    MSG_AUDIO,
     MSG_FRAME,
     MSG_VIDEO,
     PROTOCOL_VERSION,
@@ -36,8 +37,9 @@ from cooppeek.core.logging import get_logger
 from cooppeek.core.win32 import parse_addr
 from cooppeek.host.client import ClientInfo, client_sender_loop
 from cooppeek.host.runtime import HostRuntime, SelfcheckStartResult
+from cooppeek.media.audio import AudioCapturePipeline
 from cooppeek.media.capture import FrameBGR, encode_bgr
-from cooppeek.media.codec import VideoEncoder
+from cooppeek.media.codec import VideoEncoder, normalize_encoder_sel
 from cooppeek.media.pipeline import (
     CaptureSource,
     EncodedFrame,
@@ -53,6 +55,7 @@ from cooppeek.protocol.framing import (
     message_pump,
     pack_frame,
     pack_video,
+    peek_audio_header,
     peek_video_header,
     recv_msg,
     send_msg,
@@ -229,10 +232,16 @@ def _register_allowed(runtime: HostRuntime, auth_cfg: dict[str, Any]) -> tuple[b
     return False, "服务端已关闭自助注册，请联系共享端添加账户"
 
 
-def _send_auth_result(sock: socket.socket, ok: bool, text: str) -> bool:
+def _send_auth_result(
+    sock: socket.socket,
+    ok: bool,
+    text: str,
+    *,
+    extra: dict[str, Any] | None = None,
+) -> bool:
     """发送 AUTH_RESULT 响应；套接字写入失败时吞掉 OSError 并返回 False。"""
     try:
-        send_msg(sock, auth_result_body(ok, text))
+        send_msg(sock, auth_result_body(ok, text, extra=extra))
         return True
     except OSError:
         return False
@@ -276,7 +285,13 @@ def _auth_required_phase(
 
         action = msg.get("action")
         if action == Act.PROBE:
-            if not _send_auth_result(sock, False, "需要登录"):
+            allow_reg, reg_reason = _register_allowed(runtime, auth_cfg)
+            if not _send_auth_result(
+                sock,
+                False,
+                "需要登录",
+                extra={"allow_register": allow_reg, "register_reason": reg_reason},
+            ):
                 return False, None
             continue
 
@@ -517,6 +532,60 @@ def route_frame(
     return len(targets)
 
 
+def route_audio(
+    runtime: HostRuntime,
+    source: str,
+    packet: bytes,
+    *,
+    send_timeout: float = 2.0,
+) -> int:
+    """将完整 MSG_AUDIO 线包零拷贝投递给订阅 source 且支持音频的存活客户端，返回投递客户端数。"""
+    if not packet:
+        return 0
+    with runtime.clients_lock:
+        targets: list[tuple[socket.socket, ClientInfo]] = [
+            (sock, info)
+            for sock, info in runtime.clients.items()
+            if info.watch_source == source and info.audio_capable
+        ]
+    for sock, info in targets:
+        if info.sender_active:
+            info.enqueue_audio(packet)
+        else:
+            try:
+                info.send_raw_sync(sock, packet, send_timeout=send_timeout)
+                info.record_sent(len(packet))
+            except OSError:
+                runtime.drop_client(sock, "发送失败")
+    return len(targets)
+
+
+def _forward_upstream_audio(
+    runtime: HostRuntime,
+    info: ClientInfo,
+    payload: bytes | memoryview,
+    raw: bytes | None,
+) -> None:
+    share_id = info.share_id
+    if not share_id:
+        return
+    nbytes = len(raw) if raw is not None else len(payload)
+    if not info.allow_upstream_audio(nbytes, runtime.up_audio_max_kbps, runtime.up_audio_max_pps):
+        now = time.monotonic()
+        if now - info._up_audio_warned_at >= 10.0:
+            info._up_audio_warned_at = now
+            get_logger().warning(
+                "共享成员 %s 上行音频超限，已丢弃 %d 包", info.addr, info._up_audio_dropped
+            )
+        return
+    try:
+        peek_audio_header(payload)
+    except ValueError:
+        return
+    wire = raw if raw is not None else bytes(payload)
+    route_audio(runtime, share_id, wire)
+
+
 def _forward_upstream_frame(
     runtime: HostRuntime,
     info: ClientInfo,
@@ -740,13 +809,24 @@ def _dispatch_ctrl(
             return "控制消息写入失败"
         return None
     if action == Act.CAP_PROBE:
+        if msg.get("audio") is True:
+            info.audio_capable = True
         if not _reply_ctrl(
             sock,
             info,
-            {"action": Act.CAP.value, "multiview": True, "proto": list(PROTOCOL_VERSION)},
+            {
+                "action": Act.CAP.value,
+                "multiview": True,
+                "audio": True,
+                "proto": list(PROTOCOL_VERSION),
+            },
             addr,
         ):
             return "控制消息写入失败"
+        return None
+    if action == Act.CAP:
+        if "audio" in msg:
+            info.audio_capable = msg.get("audio") is True
         return None
     if action == Act.WATCH:
         src = _sanitize_watch_source(msg.get("source"))
@@ -794,6 +874,7 @@ def _dispatch_ctrl(
         if accepted:
             if switched:
                 info.clear_feedback()
+                info.clear_audio_queue()
             runtime.sync_local_demand()
             # 先同步队友按需共享状态再请求关键帧，避免处于暂停态的共享端先收到 REQ_KEYFRAME 仅重发旧帧。
             runtime.sync_peer_demand()
@@ -886,6 +967,9 @@ def _client_recv_loop(
         if kind in (MSG_VIDEO, MSG_FRAME):
             _forward_upstream_frame(runtime, info, kind, payload, raw)
             return None
+        if kind == MSG_AUDIO:
+            _forward_upstream_audio(runtime, info, payload, raw)
+            return None
         try:
             data = bytes(payload) if isinstance(payload, memoryview) else payload
             msg = json.loads(data.decode("utf-8"))
@@ -903,7 +987,7 @@ def _client_recv_loop(
             on_eof=lambda: "断开",
             on_message=_on_message,
             on_buf=_on_buf,
-            raw_kinds=(MSG_VIDEO, MSG_FRAME),
+            raw_kinds=(MSG_VIDEO, MSG_FRAME, MSG_AUDIO),
         )
         return reason if reason is not None else "断开"
     except Exception as exc:
@@ -1887,6 +1971,12 @@ def _encode_loop(runtime: HostRuntime, params: PipelineParams) -> None:
             params.keyint,
         )
 
+    def _on_drop() -> None:
+        with runtime.codec_lock:
+            runtime.video_encoder = None
+        with runtime.stats_lock:
+            runtime.stats["codec_name"] = ""
+
     def _on_error(err: Exception) -> None:
         nonlocal cooldown_until
         now = time.perf_counter()
@@ -1903,6 +1993,7 @@ def _encode_loop(runtime: HostRuntime, params: PipelineParams) -> None:
         target_width=params.target_width,
         quality=params.base_quality,
         on_build=_on_build,
+        on_drop=_on_drop,
         on_error=_on_error,
     )
     paused = False
@@ -1924,6 +2015,15 @@ def _encode_loop(runtime: HostRuntime, params: PipelineParams) -> None:
                 scale = float(runtime.slot["scale"])
                 quality = int(runtime.slot["quality"])
                 fps_now = safe_int(runtime.slot["fps"], params.base_fps, 1, 240, warn=False)
+                target_width = safe_int(
+                    runtime.slot.get("target_width", params.target_width),
+                    params.target_width,
+                    0,
+                    warn=False,
+                )
+                encoder_sel = normalize_encoder_sel(
+                    runtime.slot.get("encoder_sel", params.encoder_sel)
+                )
             if raw is None or raw_ts == last_raw_ts:
                 if runtime.force_key:
                     cooldown_until = _encode_static_keyframe(
@@ -1945,6 +2045,8 @@ def _encode_loop(runtime: HostRuntime, params: PipelineParams) -> None:
                 quality=quality,
                 fps=fps_now,
                 bitrate=target_b,
+                target_width=target_width,
+                encoder_sel=encoder_sel,
             )
             if ef is None:
                 if force_key:
@@ -1963,6 +2065,8 @@ def _encode_loop(runtime: HostRuntime, params: PipelineParams) -> None:
                 runtime.stats["encode_ms"] = ef.ms
                 if ef.is_video:
                     runtime.stats["keyframe_total"] = ef.keyframes
+                else:
+                    runtime.stats["codec_name"] = "jpeg"
     finally:
         fe.close()
         with runtime.codec_lock:
@@ -2265,6 +2369,65 @@ def _room_state_tick(runtime: HostRuntime) -> None:
     _demand_tick(runtime)
 
 
+def _audio_subscriber_count(runtime: HostRuntime, source: str = "local") -> int:
+    with runtime.clients_lock:
+        return sum(
+            1
+            for info in runtime.clients.values()
+            if info.watch_source == source and info.audio_capable
+        )
+
+
+def _audio_loop(runtime: HostRuntime) -> None:
+    """共享端系统音频环回采集与 Opus 广播线程；硬件不可用时软降级且不影响视频推流。"""
+    pipe: AudioCapturePipeline | None = None
+    warned_unavail = False
+    try:
+        while not runtime.stop_event.is_set():
+            if not runtime.audio_enabled:
+                if pipe is not None:
+                    pipe.close()
+                    pipe = None
+                warned_unavail = False
+                runtime.audio_enabled_evt.wait(0.2)
+                continue
+            if (
+                not runtime.local_demand_evt.is_set()
+                or _audio_subscriber_count(runtime, "local") <= 0
+            ):
+                if pipe is not None:
+                    pipe.close()
+                    pipe = None
+                runtime.stop_event.wait(0.1)
+                continue
+            if pipe is None:
+                pipe = AudioCapturePipeline(
+                    bitrate=runtime.audio_bitrate_bps,
+                    capture_factory=runtime.audio_capture_factory,
+                )
+                if not pipe.available:
+                    if not warned_unavail:
+                        warned_unavail = True
+                        get_logger().warning("共享端系统音频采集不可用，继续纯画面共享")
+                    pipe.close()
+                    pipe = None
+                    runtime.stop_event.wait(2.0)
+                    continue
+                warned_unavail = False
+            packets = pipe.poll_packets(timeout_s=0.02)
+            for pkt in packets:
+                if runtime.stop_event.is_set() or not runtime.audio_enabled:
+                    break
+                route_audio(runtime, "local", pkt, send_timeout=2.0)
+            if not pipe.available:
+                pipe.close()
+                pipe = None
+                runtime.stop_event.wait(1.0)
+    finally:
+        if pipe is not None:
+            pipe.close()
+
+
 def _room_state_loop(runtime: HostRuntime) -> None:
     while not runtime.stop_event.wait(1.0):
         try:
@@ -2304,6 +2467,7 @@ def run_server(runtime: HostRuntime) -> None:
             target=_encode_loop, args=(runtime, params), name="host-encode", daemon=True
         ),
         threading.Thread(target=_send_loop, args=(runtime,), name="host-send", daemon=True),
+        threading.Thread(target=_audio_loop, args=(runtime,), name="host-audio", daemon=True),
         threading.Thread(target=_perf_loop, args=(runtime, params), name="host-perf", daemon=True),
         threading.Thread(target=_room_state_loop, args=(runtime,), name="host-room", daemon=True),
     ]
@@ -2316,6 +2480,7 @@ def run_server(runtime: HostRuntime) -> None:
     except KeyboardInterrupt:
         runtime.stop_event.set()
     finally:
+        runtime.audio_enabled_evt.set()
         runtime.local_demand_evt.set()
         runtime.raw_evt.set()
         runtime.enc_evt.set()

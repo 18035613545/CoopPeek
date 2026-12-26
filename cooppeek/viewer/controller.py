@@ -16,6 +16,7 @@ from cooppeek.core.config import (
     save_config,
 )
 from cooppeek.core.logging import get_logger
+from cooppeek.core.update import enabled as update_check_is_enabled
 from cooppeek.core.win32 import canonical_addr
 from cooppeek.viewer.channel import Channel, ChannelSnapshot
 from cooppeek.viewer.hotkeys import (
@@ -134,6 +135,8 @@ class ViewerController:
             viewer_cfg.get("overlay_pos")
         )
         self.overlay_visible = bool(viewer_cfg.get("overlay_visible", True))
+        self.audio_muted = bool(viewer_cfg.get("audio_muted", False))
+        self.audio_volume = safe_float(viewer_cfg.get("audio_volume", 1.0), 1.0, 0.0, 1.0)
         self.stage_geometry: tuple[int, int, int, int] | None = self._parse_stage_geometry(
             viewer_cfg.get("stage_geometry")
         )
@@ -581,6 +584,28 @@ class ViewerController:
         self._saver.schedule(self.cfg, "viewer")
         return val
 
+    def set_audio_muted(self, muted: bool) -> bool:
+        val = bool(muted)
+        self.audio_muted = val
+        self.cfg["viewer"]["audio_muted"] = val
+        with self._channels_lock:
+            chans = list(self.channels)
+        for ch in chans:
+            ch.set_audio_muted(val)
+        self._saver.schedule(self.cfg, "viewer")
+        return val
+
+    def set_audio_volume(self, volume: float) -> float:
+        val = round(max(0.0, min(1.0, float(volume))), 3)
+        self.audio_volume = val
+        self.cfg["viewer"]["audio_volume"] = val
+        with self._channels_lock:
+            chans = list(self.channels)
+        for ch in chans:
+            ch.set_audio_volume(val)
+        self._saver.schedule(self.cfg, "viewer")
+        return val
+
     def set_stage_geometry(
         self, geom: tuple[int, int, int, int] | None
     ) -> tuple[int, int, int, int] | None:
@@ -657,6 +682,7 @@ class ViewerController:
             "fps": safe_int(src.get("fps", 30), 30, 1, 240, warn=False),
             "target_width": safe_int(src.get("target_width", 1280) or 0, 1280, 0, warn=False),
             "bitrate_kbps": safe_int(src.get("bitrate_kbps", 2500), 2500, 64, warn=False),
+            "audio_enabled": bool(src.get("audio_enabled", False)),
         }
 
     def set_share_settings(self, settings: dict[str, Any]) -> dict[str, Any]:
@@ -668,6 +694,20 @@ class ViewerController:
         self.cfg["viewer"]["share"] = dict(norm)
         self._saver.schedule(self.cfg, "viewer")
         return dict(norm)
+
+    @property
+    def update_check_enabled(self) -> bool:
+        return update_check_is_enabled(self.cfg)
+
+    def set_update_check_enabled(self, enabled: bool) -> bool:
+        """切换启动自动检查更新开关并仅落盘 update_check 节。"""
+        val = bool(enabled)
+        sec = cfg_section(self.cfg, "update_check")
+        if self.cfg.get("update_check") is not sec:
+            self.cfg["update_check"] = sec
+        sec["enabled"] = val
+        self._saver.schedule(self.cfg, "update_check")
+        return val
 
     def build_diag_summary(self) -> str:
         lines = ["频道状态:"]

@@ -12,8 +12,9 @@ from collections.abc import Callable, Sequence
 from typing import Any, cast
 
 from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QCloseEvent, QGuiApplication
+from PySide6.QtGui import QAction, QCloseEvent, QGuiApplication, QIcon
 from PySide6.QtWidgets import (
+    QApplication,
     QButtonGroup,
     QComboBox,
     QDoubleSpinBox,
@@ -21,11 +22,13 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLineEdit,
+    QMenu,
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QSpinBox,
     QStackedWidget,
+    QSystemTrayIcon,
     QVBoxLayout,
     QWidget,
 )
@@ -44,11 +47,17 @@ from cooppeek.core.diag import build_report_text, build_report_zip
 from cooppeek.core.logging import BoundedLogQueueHandler, get_logger
 from cooppeek.core.paths import logs_dir
 from cooppeek.core.update import (
+    FAQ_URL,
     RELEASES_URL,
+    ReleaseInfo,
+    check_release,
     extract_url,
     hint_headline,
     open_url,
     start_background_check,
+)
+from cooppeek.core.update import (
+    enabled as update_check_enabled,
 )
 from cooppeek.core.win32 import format_addr, parse_addr
 from cooppeek.host.frp import sanitize_secret
@@ -69,8 +78,9 @@ from cooppeek.protocol.invite import InviteError, make_invite, parse_frpc_config
 from cooppeek.protocol.messages import QualityFeedback, feedback_is_stuck
 from cooppeek.ui import tokens as T
 from cooppeek.ui.dialogs import AboutDialog, AccountsDialog
+from cooppeek.ui.share_picker import SHARE_RESOLUTION_PRESETS
 from cooppeek.ui.splash import SplashWindow
-from cooppeek.ui.viewer_app import ensure_qt_app
+from cooppeek.ui.viewer_app import ensure_qt_app, load_app_icon
 from cooppeek.ui.widgets import (
     ClientMetricRow,
     LabeledField,
@@ -89,22 +99,18 @@ _LOG_FMT = logging.Formatter("%(asctime)s %(levelname)-5s %(message)s", "%H:%M:%
 _SERVER_DETECT_LAN_IPV4 = detect_lan_ipv4
 _ENCODER_OPTIONS: tuple[tuple[str, str], ...] = (
     ("auto", "自动选择（硬件优先）"),
-    ("nvenc", "NVENC（H.264 硬件编码）"),
+    ("nvenc", "NVENC（NVIDIA H.264 硬件编码）"),
+    ("qsv", "QSV（Intel 核显硬件编码）"),
+    ("amf", "AMF（AMD 显卡硬件编码）"),
     ("hevc", "HEVC / H.265（高压缩）"),
     ("x264", "x264（CPU 软件编码）"),
     ("jpeg", "JPEG（逐帧兼容模式）"),
 )
-_ENCODER_LABEL_MAP: dict[str, str] = dict(_ENCODER_OPTIONS)
 _NET_PILL_MAX_CHARS = 22
 _VIEWER_WARN_RTT_MS = 150.0
 _VIEWER_WARN_BACKLOG_MS = 120.0
 _VIEWER_WARN_DROP_PCT = 1.0
 _VIEWER_ERR_DROPPED_FRAMES = 10
-
-
-def _encoder_label(key: str) -> str:
-    norm = normalize_encoder_sel(key)
-    return _ENCODER_LABEL_MAP.get(norm, norm)
 
 
 def _format_viewer_health(
@@ -192,6 +198,8 @@ class HostConsoleWindow(QWidget):
     sig_lan_ip_detected = Signal(object)
     sig_rebind_done = Signal(str, int, bool, str, object)
     sig_diag_export_done = Signal(bool, str, str)
+    sig_manual_update_done = Signal(object, object)
+    sig_hidden_to_tray = Signal()
 
     def __init__(
         self,
@@ -199,6 +207,7 @@ class HostConsoleWindow(QWidget):
         *,
         monitors: list[str] | None = None,
         windows: list[WindowInfo] | None = None,
+        enable_tray: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -221,17 +230,26 @@ class HostConsoleWindow(QWidget):
         self._last_server_status: tuple[str, str] | None = None
         self._last_net_status: tuple[str, str, str] | None = None
         self._last_frp_running: bool | None = None
-        self._startup_encoder = self._resolve_startup_encoder()
-        self._saved_encoder = self._startup_encoder
-        self._last_enc_restart_msg = ""
         self._loading_forms = False
         self._detected_lan_ip: str | None = None
         self._detected_lan_ips: list[str] = []
         self._warn_banner_source = ""
         self._pending_frp_local_port: int | None = None
         self._shutting_down = False
+        self._quitting = False
+        self._hide_to_tray_enabled = False
+        self._force_close = False
+        self._tray_notice_shown = False
+        self._tray: QSystemTrayIcon | None = None
+        self._tray_menu: QMenu | None = None
+        self._act_toggle_window: QAction | None = None
+        self._act_toggle_pause: QAction | None = None
+        self._act_quit: QAction | None = None
+        is_paused_fn = getattr(runtime, "is_local_paused", None)
+        self._local_paused = bool(is_paused_fn()) if callable(is_paused_fn) else False
         self._frp_toggle_in_flight = False
         self._diag_export_in_flight = False
+        self._update_check_in_flight = False
         self._lan_probe_in_flight = False
         self._pending_fill_lan = False
         self._pending_fill_lan_and_save = False
@@ -259,6 +277,9 @@ class HostConsoleWindow(QWidget):
         self.sig_rebind_done.connect(self._on_rebind_done, Qt.ConnectionType.QueuedConnection)
         self.sig_diag_export_done.connect(
             self._on_diag_export_done, Qt.ConnectionType.QueuedConnection
+        )
+        self.sig_manual_update_done.connect(
+            self._on_manual_update_done, Qt.ConnectionType.QueuedConnection
         )
 
         root = QVBoxLayout(self)
@@ -290,6 +311,13 @@ class HostConsoleWindow(QWidget):
         self._update_btn.setVisible(False)
         self._update_btn.clicked.connect(self._on_open_update)
         tb_lay.addWidget(self._update_btn)
+
+        self._pause_btn = QPushButton("暂停画面", topbar)
+        self._pause_btn.setCheckable(True)
+        self._pause_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._pause_btn.setToolTip("暂停或恢复本机画面采集与推流（不断开已连接队友）")
+        self._pause_btn.clicked.connect(self._on_toggle_pause)
+        tb_lay.addWidget(self._pause_btn)
 
         copy_inv_btn = QPushButton("复制 CP3 邀请码", topbar)
         copy_inv_btn.setProperty("variant", "primary")
@@ -398,6 +426,13 @@ class HostConsoleWindow(QWidget):
 
         self._select_page(0)
         self._load_config_into_forms()
+        self._apply_pause_ui_state(self._local_paused, announce=False)
+
+        app_icon = load_app_icon()
+        if not app_icon.isNull():
+            self.setWindowIcon(app_icon)
+        if enable_tray:
+            self._setup_tray(app_icon)
 
         self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(500)
@@ -609,9 +644,28 @@ class HostConsoleWindow(QWidget):
 
         card = SectionCard(
             "编码与自适应码率",
-            "帧率、缩放与码率保存后实时生效；切换编码器需重启共享端后生效",
+            "分辨率、帧率、缩放、编码器与码率保存后均实时生效",
             parent=page,
         )
+
+        r0 = QHBoxLayout()
+        self._res_combo = QComboBox(card)
+        for label, width in SHARE_RESOLUTION_PRESETS:
+            self._res_combo.addItem(label, width)
+        default_res_idx = self._res_combo.findData(1280)
+        if default_res_idx >= 0:
+            self._res_combo.setCurrentIndex(default_res_idx)
+        r0.addWidget(
+            bind_accessible_label(
+                "输出分辨率",
+                self._res_combo,
+                description="传输画面最大宽度预设，保存后实时生效",
+                parent=card,
+            )
+        )
+        r0.addWidget(self._res_combo)
+        r0.addStretch(1)
+        card.body.addLayout(r0)
 
         r1 = QHBoxLayout()
         self._fps_spin = QSpinBox(card)
@@ -647,12 +701,11 @@ class HostConsoleWindow(QWidget):
         self._enc_combo = QComboBox(card)
         for key, label in _ENCODER_OPTIONS:
             self._enc_combo.addItem(label, key)
-        self._enc_combo.currentIndexChanged.connect(self._on_encoder_selection_changed)
         r2.addWidget(
             bind_accessible_label(
                 "编码器偏好",
                 self._enc_combo,
-                description="优先使用的视频编码后端（切换后需重启共享端生效）",
+                description="优先使用的视频编码后端，保存后实时切换",
                 parent=card,
             )
         )
@@ -673,16 +726,6 @@ class HostConsoleWindow(QWidget):
         r2.addWidget(self._br_spin)
         r2.addStretch(1)
         card.body.addLayout(r2)
-
-        self._enc_restart_banner = QFrame(card)
-        self._enc_restart_banner.setProperty("role", "warning-banner")
-        self._enc_restart_banner.setVisible(False)
-        enc_b_lay = QHBoxLayout(self._enc_restart_banner)
-        enc_b_lay.setContentsMargins(12, 8, 12, 8)
-        enc_b_lay.setSpacing(8)
-        self._enc_restart_lbl = plain_label("", self._enc_restart_banner, word_wrap=True)
-        enc_b_lay.addWidget(self._enc_restart_lbl, 1)
-        card.body.addWidget(self._enc_restart_banner)
 
         self._abr_chk = ToggleSwitch("开启自适应降档/恢复（ABR：网络或解码吃紧时自动调节）", card)
         self._abr_chk.setChecked(True)
@@ -840,6 +883,11 @@ class HostConsoleWindow(QWidget):
             word_wrap=True,
         )
         card.body.addWidget(hint)
+
+        self._audio_en_chk = ToggleSwitch("共享系统音频（WASAPI 环回 · Opus 48kHz 立体声）", card)
+        self._audio_en_chk.setChecked(False)
+        self._audio_en_chk.toggled.connect(self._on_audio_enabled_toggled)
+        card.body.addWidget(self._audio_en_chk)
 
         btn_row = QHBoxLayout()
         apply_btn = QPushButton("立即热切换采集源", card)
@@ -1114,6 +1162,7 @@ class HostConsoleWindow(QWidget):
             host = cfg_section(self.runtime.cfg, "host")
             frp = cfg_section(host, "frp")
             cap = cfg_section(host, "capture")
+            audio_cfg = cfg_section(host, "audio")
             codec = cfg_section(host, "codec")
             perf = cfg_section(host, "perf")
             auth = cfg_section(host, "auth")
@@ -1131,11 +1180,13 @@ class HostConsoleWindow(QWidget):
             self._scale_spin.setValue(
                 safe_float(host.get("scale", 0.75), 0.75, 0.25, 1.0, warn=False)
             )
+            raw_tw = codec.get("target_width", 1280)
+            target_width = safe_int(0 if raw_tw is None else raw_tw, 1280, 0, warn=False)
+            self._set_resolution_value(target_width)
             enc = normalize_encoder_sel(codec.get("encoder", "auto"))
             eidx = self._enc_combo.findData(enc)
             if eidx >= 0:
                 self._enc_combo.setCurrentIndex(eidx)
-            self._saved_encoder = enc
             self._br_spin.setValue(
                 safe_int(codec.get("bitrate_kbps", 2000), 2000, 300, 12000, warn=False)
             )
@@ -1169,6 +1220,7 @@ class HostConsoleWindow(QWidget):
             if cm_idx >= 0:
                 self._capture_mode_combo.setCurrentIndex(cm_idx)
             self._sync_capture_mode_controls()
+            self._audio_en_chk.setChecked(bool(audio_cfg.get("enabled", False)))
 
             self._frp_token_in.setText(decrypt_frp_token(frp))
             self._frp_tunnels_in.setText(str(frp.get("tunnel_ids", "") or ""))
@@ -1184,48 +1236,27 @@ class HostConsoleWindow(QWidget):
             self._loading_forms = False
         self._refresh_lan_ip_options()
         self._refresh_connection_guidance()
-        self._refresh_encoder_restart_banner(announce=False)
 
-    def _resolve_startup_encoder(self) -> str:
-        if self.runtime is None:
-            return "auto"
-        startup = getattr(self.runtime, "startup_encoder", None)
-        if isinstance(startup, str) and startup:
-            return normalize_encoder_sel(startup)
-        codec = cfg_section(cfg_section(self.runtime.cfg, "host"), "codec")
-        return normalize_encoder_sel(codec.get("encoder", "auto"))
+    def _set_resolution_value(self, target_width: int) -> None:
+        tw = max(0, int(target_width))
+        while self._res_combo.count() > len(SHARE_RESOLUTION_PRESETS):
+            self._res_combo.removeItem(self._res_combo.count() - 1)
+        idx = self._res_combo.findData(tw)
+        if idx >= 0:
+            self._res_combo.setCurrentIndex(idx)
+            return
+        self._res_combo.addItem("自定义 (%dpx)" % tw, tw)
+        self._res_combo.setCurrentIndex(self._res_combo.count() - 1)
+
+    def _current_target_width(self) -> int:
+        data = self._res_combo.currentData()
+        if isinstance(data, int):
+            return max(0, data)
+        return safe_int(data, 1280, 0, warn=False)
 
     def _current_encoder_key(self) -> str:
         data = self._enc_combo.currentData()
         return normalize_encoder_sel(data if isinstance(data, str) else "auto")
-
-    def _on_encoder_selection_changed(self, _index: int) -> None:
-        if self._loading_forms:
-            return
-        self._refresh_encoder_restart_banner(announce=True)
-
-    def _refresh_encoder_restart_banner(self, *, announce: bool = True) -> None:
-        selected = self._current_encoder_key()
-        startup = self._startup_encoder
-        saved = self._saved_encoder
-        if saved != startup and selected == saved:
-            msg = "需重启共享端生效：当前运行编码器为「%s」，已保存编码器偏好为「%s」。" % (
-                _encoder_label(startup),
-                _encoder_label(saved),
-            )
-        elif selected != startup:
-            msg = (
-                "切换编码器需重启共享端：当前运行「%s」，所选「%s」将在保存并重启共享端后生效。"
-                % (_encoder_label(startup), _encoder_label(selected))
-            )
-        else:
-            msg = ""
-        visible = bool(msg)
-        self._enc_restart_lbl.setText(msg)
-        self._enc_restart_banner.setVisible(visible)
-        if visible and announce and msg != self._last_enc_restart_msg:
-            get_announcer().announce(self._enc_restart_lbl, msg, urgency="polite")
-        self._last_enc_restart_msg = msg
 
     # ------------------------- 公开更新方法（也供截图脚本直接调用） -------------------------
 
@@ -1376,14 +1407,21 @@ class HostConsoleWindow(QWidget):
         srv_text, srv_state = self._format_server_status(snap)
         self.set_server_status(srv_text, srv_state)
 
+        local_paused = bool(snap.get("local_paused", False))
+        if local_paused != self._local_paused:
+            self._apply_pause_ui_state(local_paused, announce=True)
+
         perf: dict[str, Any] = snap.get("perf", {})
-        fps = float(perf.get("send_fps", 0.0))
-        kbps = float(perf.get("egress_bps", 0)) / 8192.0
-        codec_name = str(perf.get("codec_name") or "待机")
-        self.set_perf_text(
-            "%.0ffps · %s · %s" % (fps, _format_rate(kbps), codec_name),
-            "online" if fps > 0 else "neutral",
-        )
+        if local_paused:
+            self.set_perf_text("已暂停共享", "busy")
+        else:
+            fps = float(perf.get("send_fps", 0.0))
+            kbps = float(perf.get("egress_bps", 0)) / 8192.0
+            codec_name = str(perf.get("codec_name") or "待机")
+            self.set_perf_text(
+                "%.0ffps · %s · %s" % (fps, _format_rate(kbps), codec_name),
+                "online" if fps > 0 else "neutral",
+            )
 
         net = snap.get("net_status", {})
         net_state = str(net.get("state", "unknown") or "unknown")
@@ -1456,6 +1494,7 @@ class HostConsoleWindow(QWidget):
         ok_msg: str,
         err_msg: str,
         *,
+        section: str = "host",
         after_save: Callable[[], None] | None = None,
     ) -> concurrent.futures.Future[bool] | None:
         """在主线程深拷贝配置快照并投递至单线程串行写盘执行器，避免竞态丢更新。"""
@@ -1468,7 +1507,7 @@ class HostConsoleWindow(QWidget):
         def _work() -> bool:
             ok = False
             try:
-                ok = bool(save_config(cfg_snapshot, "host"))
+                ok = bool(save_config(cfg_snapshot, section))
                 if after_save is not None:
                     after_save()
             except Exception as exc:
@@ -2031,6 +2070,7 @@ class HostConsoleWindow(QWidget):
         runtime = self.runtime
         fps = int(self._fps_spin.value())
         scale = round(float(self._scale_spin.value()), 2)
+        target_width = self._current_target_width()
         encoder = self._current_encoder_key()
         bitrate_kbps = int(self._br_spin.value())
         adaptive = bool(self._abr_chk.isChecked())
@@ -2040,6 +2080,7 @@ class HostConsoleWindow(QWidget):
             update_video(
                 fps=fps,
                 scale=scale,
+                target_width=target_width,
                 encoder=encoder,
                 bitrate_kbps=bitrate_kbps,
                 adaptive=adaptive,
@@ -2052,6 +2093,7 @@ class HostConsoleWindow(QWidget):
             perf = cfg_section(host, "perf")
             host["fps"] = fps
             host["scale"] = scale
+            codec["target_width"] = target_width
             codec["encoder"] = encoder
             codec["bitrate_kbps"] = bitrate_kbps
             perf["adaptive"] = adaptive
@@ -2061,12 +2103,11 @@ class HostConsoleWindow(QWidget):
             with runtime.slot_lock:
                 runtime.slot["fps"] = fps
                 runtime.slot["scale"] = scale
-
-        self._saved_encoder = encoder
-        self._refresh_encoder_restart_banner(announce=True)
+                runtime.slot["target_width"] = target_width
+                runtime.slot["encoder_sel"] = encoder
 
         apply_bitrate = getattr(runtime, "apply_target_bitrate", None)
-        if callable(apply_bitrate) and not self._shutting_down:
+        if callable(apply_bitrate) and encoder != "jpeg" and not self._shutting_down:
             try:
                 self._worker_pool.submit(apply_bitrate)
             except RuntimeError:
@@ -2119,6 +2160,9 @@ class HostConsoleWindow(QWidget):
         )
         self._capture_warn_frame.setVisible(False)
         self._last_capture_window_status = ""
+        set_audio = getattr(self.runtime, "set_audio_enabled", None)
+        if callable(set_audio):
+            set_audio(bool(self._audio_en_chk.isChecked()), persist=False)
         if window_hwnd is not None:
             self._submit_config_save(
                 "已热切换至窗口采集：%s" % window_title,
@@ -2126,6 +2170,24 @@ class HostConsoleWindow(QWidget):
             )
         else:
             self._submit_config_save("采集源已热切换", "采集源已生效但配置未能写盘")
+
+    def _on_audio_enabled_toggled(self, enabled: bool) -> None:
+        if self._loading_forms or self.runtime is None:
+            return
+        flag = bool(enabled)
+        set_audio = getattr(self.runtime, "set_audio_enabled", None)
+        if callable(set_audio):
+            set_audio(flag, persist=False)
+        else:
+            host = cfg_section(self.runtime.cfg, "host")
+            audio_cfg = cfg_section(host, "audio")
+            audio_cfg["enabled"] = flag
+            host["audio"] = audio_cfg
+            self.runtime.cfg["host"] = host
+        self._submit_config_save(
+            "系统音频共享已%s" % ("开启" if flag else "关闭"),
+            "音频共享设置已生效但配置未能写盘",
+        )
 
     def _on_reset_region(self) -> None:
         midx = self._capture_mode_combo.findData("monitor")
@@ -2396,11 +2458,68 @@ class HostConsoleWindow(QWidget):
                 cb.setText(fallback_text)
         self.set_status(msg, error=not ok)
 
+    def _on_toggle_auto_update(self, enabled: bool) -> None:
+        if self.runtime is None:
+            return
+        sec = cfg_section(self.runtime.cfg, "update_check")
+        if self.runtime.cfg.get("update_check") is not sec:
+            self.runtime.cfg["update_check"] = sec
+        sec["enabled"] = bool(enabled)
+        self._submit_config_save(
+            "已开启启动自动检查更新" if enabled else "已关闭启动自动检查更新",
+            "更新检查设置写盘失败",
+            section="update_check",
+        )
+
+    def _start_manual_update_check(self, on_result: Callable[[ReleaseInfo], None]) -> bool:
+        if self._update_check_in_flight or self._shutting_down:
+            return False
+        self._update_check_in_flight = True
+
+        def _work() -> None:
+            try:
+                info = check_release("host", current=APP_VERSION, force=True)
+            except Exception as exc:
+                get_logger().info("手动检查更新异常（不影响使用）：%s", exc)
+                info = {"update": False, "source": "none"}
+            if not self._shutting_down:
+                try:
+                    self.sig_manual_update_done.emit(info, on_result)
+                except RuntimeError:
+                    pass
+
+        try:
+            self._worker_pool.submit(_work)
+        except RuntimeError:
+            self._update_check_in_flight = False
+            return False
+        return True
+
+    def _on_manual_update_done(self, info: object, on_result: object) -> None:
+        self._update_check_in_flight = False
+        if self._shutting_down:
+            return
+        data: ReleaseInfo = (
+            cast(ReleaseInfo, info)
+            if isinstance(info, dict)
+            else {"update": False, "source": "none"}
+        )
+        if data.get("update"):
+            tag = str(data.get("tag") or data.get("version") or "")
+            url = str(data.get("url") or RELEASES_URL)
+            self._on_update_hint("有新版 %s 可下载（GitHub Releases） - %s" % (tag, url))
+        if callable(on_result):
+            on_result(data)
+
     def _on_open_about(self) -> None:
+        auto_update = update_check_enabled(self.runtime.cfg) if self.runtime is not None else False
         dlg = AboutDialog(
             version=APP_VERSION,
-            links=[("GitHub 发布页", RELEASES_URL)],
+            links=[("GitHub 发布页", RELEASES_URL), ("常见问题 (FAQ)", FAQ_URL)],
             parent=self,
+            auto_update_enabled=auto_update,
+            on_auto_update_toggled=self._on_toggle_auto_update,
+            on_check_update=self._start_manual_update_check,
         )
         dlg.exec()
 
@@ -2411,7 +2530,179 @@ class HostConsoleWindow(QWidget):
         self._update_btn.setVisible(True)
         self.set_status(head or msg)
 
+    # ------------------------- 画面暂停与系统托盘生命周期 -------------------------
+
+    def _apply_pause_ui_state(self, paused: bool, *, announce: bool = True) -> None:
+        """同步顶栏暂停按钮、托盘菜单勾选状态与无障碍播报。"""
+        flag = bool(paused)
+        changed = flag != self._local_paused
+        self._local_paused = flag
+        self._pause_btn.blockSignals(True)
+        self._pause_btn.setChecked(flag)
+        self._pause_btn.blockSignals(False)
+        self._pause_btn.setText("恢复画面" if flag else "暂停画面")
+        self._pause_btn.setProperty("variant", "danger" if flag else "")
+        self._pause_btn.style().unpolish(self._pause_btn)
+        self._pause_btn.style().polish(self._pause_btn)
+        self._sync_tray_menu()
+        if announce and changed:
+            get_announcer().announce(
+                self._pause_btn,
+                "已暂停本机画面共享" if flag else "已恢复本机画面共享",
+                urgency="polite",
+            )
+
+    def _on_toggle_pause(self, checked: bool | None = None) -> None:
+        """切换房主本机画面采集与推流暂停状态，不断开房间或队友中继。"""
+        target = (not self._local_paused) if checked is None else bool(checked)
+        set_paused_fn = getattr(self.runtime, "set_local_paused", None)
+        if callable(set_paused_fn):
+            actual = bool(set_paused_fn(target))
+        else:
+            actual = target
+        self._apply_pause_ui_state(actual, announce=True)
+        if actual:
+            self.set_perf_text("已暂停共享", "busy")
+            self.set_status("已暂停本机画面共享（房间与队友连接保持在线）")
+        else:
+            self.set_perf_text("恢复中…", "neutral")
+            self.set_status("已恢复本机画面共享")
+
+    def is_tray_available(self) -> bool:
+        """返回共享端系统托盘图标是否已创建且系统托盘可用。"""
+        return self._tray is not None and QSystemTrayIcon.isSystemTrayAvailable()
+
+    def set_hide_to_tray(self, enabled: bool) -> None:
+        """设置关闭窗口时是否拦截并隐藏至系统托盘。"""
+        self._hide_to_tray_enabled = bool(enabled)
+
+    def allow_close(self) -> None:
+        """放行窗口直接关闭（用于托盘菜单「退出」或应用关停）。"""
+        self._force_close = True
+
+    def _setup_tray(self, icon: QIcon) -> None:
+        """在系统托盘可用时创建共享端托盘图标与右键菜单，支持后台常驻与快捷暂停。"""
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            self.set_hide_to_tray(False)
+            return
+
+        tray = QSystemTrayIcon(icon, self)
+        tray.setToolTip("%s 共享端" % APP_NAME)
+        menu = QMenu()
+        menu.aboutToShow.connect(self._sync_tray_menu)
+
+        act_toggle = menu.addAction("隐藏共享控制台")
+        act_toggle.triggered.connect(self.toggle_console)
+
+        act_pause = menu.addAction("暂停画面共享")
+        act_pause.setCheckable(True)
+        act_pause.setChecked(self._local_paused)
+        act_pause.triggered.connect(self._on_toggle_pause)
+
+        menu.addSeparator()
+
+        act_quit = menu.addAction("退出 %s 共享端" % APP_NAME)
+        act_quit.triggered.connect(self.quit_app)
+
+        tray.setContextMenu(menu)
+        tray.activated.connect(self._on_tray_activated)
+
+        self._tray = tray
+        self._tray_menu = menu
+        self._act_toggle_window = act_toggle
+        self._act_toggle_pause = act_pause
+        self._act_quit = act_quit
+        self.set_hide_to_tray(True)
+        self._sync_tray_menu()
+
+    def show_tray_icon(self) -> None:
+        """显示共享端系统托盘图标（仅在托盘可用时生效）。"""
+        if self.is_tray_available():
+            assert self._tray is not None
+            self._tray.show()
+
+    def _sync_tray_menu(self) -> None:
+        if self._act_toggle_window is not None:
+            shown = self.isVisible() and not self.isMinimized()
+            self._act_toggle_window.setText("隐藏共享控制台" if shown else "显示共享控制台")
+        if self._act_toggle_pause is not None:
+            self._act_toggle_pause.blockSignals(True)
+            self._act_toggle_pause.setChecked(self._local_paused)
+            self._act_toggle_pause.setText("恢复画面共享" if self._local_paused else "暂停画面共享")
+            self._act_toggle_pause.blockSignals(False)
+
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason in (
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
+            self.show_console()
+
+    def show_console(self) -> None:
+        """恢复并激活共享端控制台窗口（兼容隐藏与最小化状态）。"""
+        if self.isMinimized():
+            self.showNormal()
+        else:
+            self.show()
+        self.raise_()
+        self.activateWindow()
+        self._sync_tray_menu()
+
+    def toggle_console(self) -> None:
+        """在显示与隐藏到托盘之间切换共享端控制台窗口。"""
+        if self.isVisible() and not self.isMinimized():
+            if self.is_tray_available():
+                self.hide()
+                self._notify_hidden_to_tray()
+                self.sig_hidden_to_tray.emit()
+            else:
+                self.showMinimized()
+            self._sync_tray_menu()
+        else:
+            self.show_console()
+
+    def _notify_hidden_to_tray(self) -> None:
+        """首次隐藏至系统托盘时弹出一次性气泡提示，说明共享服务仍在后台运行。"""
+        if self._tray_notice_shown or not self.is_tray_available():
+            return
+        assert self._tray is not None
+        self._tray_notice_shown = True
+        self._tray.showMessage(
+            "%s 共享端" % APP_NAME,
+            "共享端已隐藏到系统托盘，房间与队友连接仍在后台运行；点击托盘图标可重新打开控制台。",
+            QSystemTrayIcon.MessageIcon.Information,
+            4000,
+        )
+
+    def quit_app(self) -> None:
+        """显式退出共享端：放行窗口关闭、隐藏托盘图标并退出 Qt 事件循环。"""
+        if self._quitting:
+            return
+        self._quitting = True
+        self.allow_close()
+        if self._tray is not None:
+            try:
+                self._tray.hide()
+            except Exception:
+                pass
+        self.close()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
+
     def closeEvent(self, event: QCloseEvent) -> None:
+        if self._hide_to_tray_enabled and not self._force_close and self.is_tray_available():
+            event.ignore()
+            self.hide()
+            self._notify_hidden_to_tray()
+            self._sync_tray_menu()
+            self.sig_hidden_to_tray.emit()
+            return
+        if self._tray is not None:
+            try:
+                self._tray.hide()
+            except Exception:
+                pass
         self._shutting_down = True
         self._poll_timer.stop()
         if self._log_handler is not None:
@@ -2423,11 +2714,28 @@ class HostConsoleWindow(QWidget):
 
 
 def run_host_gui(runtime: HostRuntime, splash: SplashWindow | None = None) -> int:
-    """启动共享端 Qt 主循环并在退出时优雅关闭服务与 frpc。"""
+    """启动共享端 Qt 主循环；系统托盘可用时关闭窗口最小化到托盘，显式退出时关闭服务与 frpc。"""
     app = ensure_qt_app()
-    win = HostConsoleWindow(runtime)
-    app.aboutToQuit.connect(runtime.shutdown)
+    win = HostConsoleWindow(runtime, enable_tray=True)
+    tray_active = win.is_tray_available()
+    app.setQuitOnLastWindowClosed(not tray_active)
+    if tray_active:
+        win.show_tray_icon()
+
+    def _on_about_to_quit() -> None:
+        win.allow_close()
+        if win._tray is not None:
+            try:
+                win._tray.hide()
+            except Exception:
+                pass
+        if not win._shutting_down:
+            win.close()
+        runtime.shutdown()
+
+    app.aboutToQuit.connect(_on_about_to_quit)
     win.show()
+    win._sync_tray_menu()
     if splash is not None:
         splash.finish()
 

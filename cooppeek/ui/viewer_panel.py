@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Callable, Sequence
 
@@ -13,6 +14,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QMenu,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -37,6 +39,7 @@ from cooppeek.ui.widgets import (
     IconButton,
     MemberRow,
     PillBadge,
+    ReconnectBanner,
     SectionCard,
     ShareInviteBanner,
     SourceRow,
@@ -74,6 +77,8 @@ class ViewerPanelWindow(QWidget):
     sig_switch_share_source = Signal()
     sig_width_changed = Signal(int)
     sig_alpha_changed = Signal(float)
+    sig_audio_muted_toggled = Signal(bool)
+    sig_audio_volume_changed = Signal(float)
     sig_preset_clicked = Signal(str)
     sig_click_through_toggled = Signal(bool)
     sig_panel_topmost_toggled = Signal(bool)
@@ -89,9 +94,12 @@ class ViewerPanelWindow(QWidget):
     sig_hotkeys_reset = Signal()
     sig_open_about = Signal()
     sig_copy_diag = Signal()
+    sig_export_diag = Signal()
+    sig_open_logs_dir = Signal()
     sig_open_update = Signal()
     sig_retry_auth = Signal()
     sig_switch_account = Signal()
+    sig_reconnect = Signal()
     sig_hidden_to_tray = Signal()
     sig_closing = Signal()
 
@@ -348,11 +356,20 @@ class ViewerPanelWindow(QWidget):
         self._switch_account_btn.clicked.connect(self.sig_switch_account.emit)
         tb_head_row.addWidget(self._switch_account_btn)
 
-        diag_btn = QPushButton("复制诊断", topbar)
-        diag_btn.setProperty("variant", "ghost")
-        diag_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        diag_btn.clicked.connect(self.sig_copy_diag.emit)
-        tb_head_row.addWidget(diag_btn)
+        self._diag_btn = QPushButton("诊断", topbar)
+        self._diag_btn.setProperty("variant", "ghost")
+        self._diag_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._diag_btn.setAccessibleName("诊断与日志操作")
+        self._diag_menu = QMenu(self._diag_btn)
+        self._act_copy_diag = self._diag_menu.addAction("复制诊断摘要")
+        self._act_copy_diag.triggered.connect(self.sig_copy_diag.emit)
+        self._act_export_diag = self._diag_menu.addAction("导出诊断包 (.zip)…")
+        self._act_export_diag.triggered.connect(self.sig_export_diag.emit)
+        self._diag_menu.addSeparator()
+        self._act_open_logs_dir = self._diag_menu.addAction("打开日志目录")
+        self._act_open_logs_dir.triggered.connect(self.sig_open_logs_dir.emit)
+        self._diag_btn.setMenu(self._diag_menu)
+        tb_head_row.addWidget(self._diag_btn)
 
         tb_badges_row = QHBoxLayout()
         tb_badges_row.setContentsMargins(0, 0, 0, 0)
@@ -375,6 +392,10 @@ class ViewerPanelWindow(QWidget):
         self.auth_banner.retry_clicked.connect(self.sig_retry_auth.emit)
         self.auth_banner.switch_account_clicked.connect(self.sig_switch_account.emit)
         st_lay.addWidget(self.auth_banner)
+
+        self.reconnect_banner = ReconnectBanner(stage_page)
+        self.reconnect_banner.reconnect_clicked.connect(self.sig_reconnect.emit)
+        st_lay.addWidget(self.reconnect_banner)
 
         content_scroll = QScrollArea(stage_page)
         content_scroll.setWidgetResizable(True)
@@ -478,6 +499,31 @@ class ViewerPanelWindow(QWidget):
         a_row.addWidget(self._alpha_val)
         layout_card.body.addLayout(a_row)
         layout_card.body.addWidget(self._alpha_slider)
+
+        self._chk_mute = ToggleSwitch("静音伴音", layout_card)
+        self._chk_mute.setChecked(False)
+        self._chk_mute.toggled.connect(self.sig_audio_muted_toggled.emit)
+        layout_card.body.addWidget(self._chk_mute)
+
+        self._volume_slider = QSlider(Qt.Orientation.Horizontal, layout_card)
+        self._volume_slider.setRange(0, 100)
+        self._volume_slider.setValue(100)
+        self._volume_slider.valueChanged.connect(self._on_volume_slider)
+
+        v_row = QHBoxLayout()
+        v_row.addWidget(
+            bind_accessible_label(
+                "伴音音量",
+                self._volume_slider,
+                description="调节伴音播放音量（百分比）",
+                parent=layout_card,
+            )
+        )
+        self._volume_val = plain_label("100%", layout_card, role="mono")
+        v_row.addStretch(1)
+        v_row.addWidget(self._volume_val)
+        layout_card.body.addLayout(v_row)
+        layout_card.body.addWidget(self._volume_slider)
         layout_card.body.addStretch(1)
         grid.addWidget(layout_card, 1)
 
@@ -895,6 +941,10 @@ class ViewerPanelWindow(QWidget):
         self._alpha_val.setText("%d%%" % value)
         self.sig_alpha_changed.emit(value / 100.0)
 
+    def _on_volume_slider(self, value: int) -> None:
+        self._volume_val.setText("%d%%" % value)
+        self.sig_audio_volume_changed.emit(value / 100.0)
+
     def _on_hotkey_recording_changed(self, action: str, recording: bool) -> None:
         was_any = bool(self._recording_hotkey_actions)
         if recording:
@@ -969,6 +1019,7 @@ class ViewerPanelWindow(QWidget):
                 self._switch_share_btn,
                 self._switch_account_btn,
                 self.auth_banner,
+                self.reconnect_banner,
                 self._stage_page,
             ]
             had_losing_focus = any(self._is_focus_within(w) for w in losing)
@@ -993,6 +1044,7 @@ class ViewerPanelWindow(QWidget):
             self._room_title.setText("未加入房间")
             self._last_announced_status_key = None
             self.auth_banner.hide_banner()
+            self.reconnect_banner.hide_banner()
             if not self._switch_account_btn.isHidden():
                 self._switch_account_btn.setVisible(False)
             self._clear_sidebar_rows()
@@ -1103,6 +1155,12 @@ class ViewerPanelWindow(QWidget):
         if needs_auth:
             banner_msg = cur.auth_error or cur.auth_msg or "该频道需要登录后观看"
             self.auth_banner.show_auth(cur.name, banner_msg)
+            if not self.reconnect_banner.isHidden():
+                self._relocate_focus_if_within(
+                    self.reconnect_banner,
+                    [self.auth_banner.retry_btn, *self._sidebar_fallback_candidates()],
+                )
+            self.reconnect_banner.hide_banner()
             if not self._switch_account_btn.isHidden():
                 self._relocate_focus_if_within(
                     self._switch_account_btn,
@@ -1116,6 +1174,24 @@ class ViewerPanelWindow(QWidget):
                     self._sidebar_fallback_candidates(),
                 )
             self.auth_banner.hide_banner()
+            if cur.status == "disconnected":
+                remaining_s = (
+                    max(0, math.ceil(cur.reconnect_at - time.monotonic()))
+                    if cur.reconnect_at > 0.0
+                    else 0
+                )
+                self.reconnect_banner.show_disconnect(
+                    cur.name,
+                    cur.disconnect_reason,
+                    remaining_s,
+                )
+            else:
+                if not self.reconnect_banner.isHidden():
+                    self._relocate_focus_if_within(
+                        self.reconnect_banner,
+                        self._sidebar_fallback_candidates(),
+                    )
+                self.reconnect_banner.hide_banner()
             can_switch = bool(cur.username) or cur.has_saved_auth or cur.status == "receiving"
             if self._switch_account_btn.isHidden() == can_switch:
                 if not can_switch:
@@ -1593,6 +1669,18 @@ class ViewerPanelWindow(QWidget):
         self._alpha_slider.blockSignals(False)
         self._alpha_val.setText("%d%%" % pct)
 
+    def set_audio_muted_value(self, muted: bool) -> None:
+        self._chk_mute.blockSignals(True)
+        self._chk_mute.setChecked(bool(muted))
+        self._chk_mute.blockSignals(False)
+
+    def set_audio_volume_value(self, volume: float) -> None:
+        pct = max(0, min(100, int(round(float(volume) * 100))))
+        self._volume_slider.blockSignals(True)
+        self._volume_slider.setValue(pct)
+        self._volume_slider.blockSignals(False)
+        self._volume_val.setText("%d%%" % pct)
+
     def set_click_through_value(self, enabled: bool) -> None:
         self._chk_ct.blockSignals(True)
         self._chk_ct.setChecked(bool(enabled))
@@ -1646,6 +1734,12 @@ class ViewerPanelWindow(QWidget):
                 share_key,
             )
         )
+
+    def set_diag_export_busy(self, busy: bool) -> None:
+        """在诊断包导出期间禁用导出菜单项，防止重复触发。"""
+        in_flight = bool(busy)
+        self._act_export_diag.setEnabled(not in_flight)
+        self._act_export_diag.setText("正在导出诊断包…" if in_flight else "导出诊断包 (.zip)…")
 
     def set_status(self, msg: str, *, error: bool = False) -> None:
         self._status_bar_label.set_message(msg, error=error)
