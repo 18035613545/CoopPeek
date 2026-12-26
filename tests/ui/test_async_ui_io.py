@@ -13,7 +13,7 @@ import unittest
 from typing import Any
 from unittest.mock import MagicMock, patch
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QUrl
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from cooppeek.core.constants import DEFAULT_CONFIG
@@ -866,7 +866,11 @@ class TestAsyncUiIo(unittest.TestCase):
             ):
                 vapp._on_open_logs_dir()
                 m_open.assert_called_once()
-                self.assertEqual(m_open.call_args.args[0].toLocalFile(), td)
+                self.assertEqual(m_open.call_args.args[0], QUrl.fromLocalFile(td))
+                self.assertEqual(
+                    os.path.normpath(m_open.call_args.args[0].toLocalFile()),
+                    os.path.normpath(td),
+                )
             self.assertFalse(vapp.panel._status_bar_label.is_error())
             self.assertIn(td, vapp.panel._status_bar_label.text())
 
