@@ -1176,6 +1176,37 @@ QTabBar::tab:selected:focus {{
     padding: 5px 15px 6px 15px;
 }}
 
+QMenu {{
+    background-color: {T.BG_RAISED};
+    color: {T.FG_PRIMARY};
+    border: 1px solid {T.BORDER_SUBTLE};
+    border-radius: {T.RADIUS_SM}px;
+    padding: 4px 0px;
+    font-size: {T.FS_BODY}px;
+}}
+
+QMenu::item {{
+    background-color: transparent;
+    color: {T.FG_PRIMARY};
+    padding: 6px 12px;
+    min-height: {T.MIN_TARGET_SIZE}px;
+}}
+
+QMenu::item:selected {{
+    background-color: {T.ACCENT_MUTED};
+    color: {T.ACCENT_TEXT};
+}}
+
+QMenu::item:disabled {{
+    color: {T.FG_DISABLED};
+}}
+
+QMenu::separator {{
+    height: 1px;
+    background-color: {T.DIVIDER};
+    margin: 4px 8px;
+}}
+
 QToolTip {{
     background-color: {T.BG_DEEP};
     color: {T.FG_PRIMARY};
