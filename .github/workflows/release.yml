@@ -33,7 +33,7 @@ jobs:
         with:
           python-version: "3.10"
           cache: pip
-          cache-dependency-path: requirements.txt
+          cache-dependency-path: requirements.lock
       - name: Verify tag matches APP_VERSION
         # 保留版本真源契约（constants.py / version_info.txt / installer.iss）：
         # 每次运行都读取并导出 APP_VERSION，供下游精确绑定安装包文件名；
@@ -60,7 +60,7 @@ jobs:
           }
           "app_version=$appVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
       - name: Install deps
-        run: pip install -r requirements.txt
+        run: pip install --require-hashes --no-deps -r requirements.lock
       - name: Unit tests (run_tests.bat，口径单一来源)
         # 在打包前运行完整单元测试（含 tests/dist/test_packaging.py 对 constants.py /
         # version_info.txt / installer.iss 的版本一致性校验），避免未测代码进入发布产物。

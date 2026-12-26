@@ -273,6 +273,7 @@ class HostConsoleWindow(QWidget):
         self._pending_fill_lan = False
         self._pending_fill_lan_and_save = False
         self._rebind_in_flight = False
+        self._rebind_announce_status = True
         self._rebind_followup: Callable[[], None] | None = None
         self._pending_config_saves = 0
         self._config_io_lock = threading.Lock()
@@ -464,6 +465,8 @@ class HostConsoleWindow(QWidget):
 
         self._select_page(0)
         self._load_config_into_forms()
+        if self.runtime is None:
+            self._refresh_connection_guidance()
         self._apply_pause_ui_state(self._local_paused, announce=False)
 
         app_icon = load_app_icon()
@@ -531,12 +534,12 @@ class HostConsoleWindow(QWidget):
         )
         save_room_btn = QPushButton("保存并同步", room_card)
         save_room_btn.clicked.connect(self._on_save_room_info)
-        probe_btn = QPushButton("连通性自检", room_card)
-        probe_btn.clicked.connect(self._on_probe_tunnel)
+        self._probe_btn = QPushButton("连通性自检", room_card)
+        self._probe_btn.clicked.connect(self._on_probe_tunnel)
         row1.addWidget(room_field, 1)
         row1.addWidget(addr_field, 2)
         row1.addWidget(save_room_btn, 0, Qt.AlignmentFlag.AlignBottom)
-        row1.addWidget(probe_btn, 0, Qt.AlignmentFlag.AlignBottom)
+        row1.addWidget(self._probe_btn, 0, Qt.AlignmentFlag.AlignBottom)
         room_card.body.addLayout(row1)
 
         listen_row = QHBoxLayout()
@@ -1502,15 +1505,42 @@ class HostConsoleWindow(QWidget):
         self._net_pill.setToolTip(tooltip)
         tone = {"ok": "online", "busy": "busy", "error": "error"}.get(norm_state, "neutral")
         self._net_pill.set_tone(tone)
+        is_busy = norm_state == "busy"
+        self._probe_btn.setEnabled(not is_busy)
+        self._probe_btn.setText("自检中…" if is_busy else "连通性自检")
         get_announcer().announce(
             self._net_pill,
             "网络状态：%s" % (tooltip or text),
             urgency="assertive" if norm_state == "error" else "polite",
         )
 
+    def _apply_net_status_snapshot(self, net: dict[str, Any]) -> None:
+        net_state = str(net.get("state", "unknown") or "unknown")
+        net_detail = str(net.get("detail", "未自检") or "未自检")
+        pill_label = (
+            net_detail[: _NET_PILL_MAX_CHARS - 1] + "…"
+            if len(net_detail) > _NET_PILL_MAX_CHARS
+            else net_detail
+        )
+        ui_net_state = {
+            "ok": "ok",
+            "fail": "error",
+            "error": "error",
+            "unknown": "neutral",
+        }.get(net_state, "busy")
+        self.set_net_status(pill_label, ui_net_state, tooltip=net_detail)
+
+    def _reset_net_status(self) -> None:
+        if self.runtime is not None:
+            setter = getattr(self.runtime, "set_net_status", None)
+            if callable(setter):
+                setter("unknown", "未自检")
+        self.set_net_status("未自检", "neutral", tooltip="未自检")
+
     def set_frp_status(self, running: bool) -> None:
         running_flag = bool(running)
-        if running_flag == self._last_frp_running:
+        prev_running = self._last_frp_running
+        if running_flag == prev_running:
             return
         self._last_frp_running = running_flag
         text = "隧道运行中" if running_flag else "隧道未启动"
@@ -1521,6 +1551,9 @@ class HostConsoleWindow(QWidget):
         self._frp_toggle_btn.style().unpolish(self._frp_toggle_btn)
         self._frp_toggle_btn.style().polish(self._frp_toggle_btn)
         get_announcer().announce(self._frp_pill, text, urgency="polite")
+        if prev_running is True and not running_flag:
+            self._reset_net_status()
+        self._refresh_connection_guidance()
 
     def set_room_fields(self, room_name: str, public_addr: str) -> None:
         self._room_name_in.setText(room_name)
@@ -1650,20 +1683,7 @@ class HostConsoleWindow(QWidget):
             )
 
         net = snap.get("net_status", {})
-        net_state = str(net.get("state", "unknown") or "unknown")
-        net_detail = str(net.get("detail", "未自检") or "未自检")
-        pill_label = (
-            net_detail[: _NET_PILL_MAX_CHARS - 1] + "…"
-            if len(net_detail) > _NET_PILL_MAX_CHARS
-            else net_detail
-        )
-        ui_net_state = {
-            "ok": "ok",
-            "fail": "error",
-            "error": "error",
-            "unknown": "neutral",
-        }.get(net_state, "busy")
-        self.set_net_status(pill_label, ui_net_state, tooltip=net_detail)
+        self._apply_net_status_snapshot(net if isinstance(net, dict) else {})
 
         if not self._frp_toggle_in_flight:
             self.set_frp_status(bool(snap.get("frp_running", False)))
@@ -1724,18 +1744,21 @@ class HostConsoleWindow(QWidget):
         *,
         section: str = "host",
         after_save: Callable[[], None] | None = None,
+        snapshot_in_worker: bool = False,
     ) -> concurrent.futures.Future[bool] | None:
         """在主线程深拷贝配置快照并投递至单线程串行写盘执行器，避免竞态丢更新。"""
         if self.runtime is None or self._shutting_down:
             return None
-        cfg_snapshot = copy.deepcopy(self.runtime.cfg)
+        runtime = self.runtime
+        cfg_snapshot = None if snapshot_in_worker else copy.deepcopy(runtime.cfg)
         with self._config_io_lock:
             self._pending_config_saves += 1
 
         def _work() -> bool:
             ok = False
             try:
-                ok = bool(save_config(cfg_snapshot, section))
+                to_save = copy.deepcopy(runtime.cfg) if cfg_snapshot is None else cfg_snapshot
+                ok = bool(save_config(to_save, section))
                 if after_save is not None:
                     after_save()
             except Exception as exc:
@@ -1912,6 +1935,7 @@ class HostConsoleWindow(QWidget):
         *,
         connection_mode: str | None = None,
         on_success: Callable[[], None] | None = None,
+        announce_status: bool = True,
     ) -> bool:
         if self.runtime is None:
             fake_snap = {
@@ -1923,7 +1947,8 @@ class HostConsoleWindow(QWidget):
             }
             text, state = self._format_server_status(fake_snap)
             self.set_server_status(text, state)
-            self.set_status("已切换监听目标为 %s:%d" % (target_host, target_port))
+            if announce_status:
+                self.set_status("已切换监听目标为 %s:%d" % (target_host, target_port))
             self._refresh_connection_guidance(snap=fake_snap)
             if on_success is not None:
                 on_success()
@@ -1932,9 +1957,11 @@ class HostConsoleWindow(QWidget):
             return False
         runtime = self.runtime
         self._rebind_in_flight = True
+        self._rebind_announce_status = announce_status
         self._rebind_followup = on_success
         self._set_listen_controls_enabled(False)
-        self.set_status("正在切换监听目标至 %s:%d…" % (target_host, target_port))
+        if announce_status:
+            self.set_status("正在切换监听目标至 %s:%d…" % (target_host, target_port))
 
         def _work() -> None:
             ok = False
@@ -1979,6 +2006,8 @@ class HostConsoleWindow(QWidget):
         snap_obj: object,
     ) -> None:
         self._rebind_in_flight = False
+        announce_status = self._rebind_announce_status
+        self._rebind_announce_status = True
         self._set_listen_controls_enabled(True)
         followup = self._rebind_followup
         self._rebind_followup = None
@@ -1994,7 +2023,8 @@ class HostConsoleWindow(QWidget):
             self.set_server_status(srv_text, srv_state)
         elif not ok:
             self.set_server_status("重绑失败 · %s" % msg, "error")
-        self.set_status(msg, error=not ok)
+        if announce_status or not ok:
+            self.set_status(msg, error=not ok)
         if ok:
             if (
                 self._pending_frp_local_port is not None
@@ -2014,6 +2044,8 @@ class HostConsoleWindow(QWidget):
         mode = self._current_connection_mode()
         if mode == "lan":
             self._refresh_detected_lan_ip()
+        if mode != "frp":
+            self._reset_net_status()
         self._hide_invite_warning()
         self._on_apply_listen()
         self._refresh_connection_guidance()
@@ -2081,6 +2113,11 @@ class HostConsoleWindow(QWidget):
             bound_addr = "0.0.0.0" if mode == "lan" else "127.0.0.1"
             frp_running = bool(self._last_frp_running)
 
+        show_frp_controls = (mode == "frp") or frp_running
+        self._probe_btn.setVisible(show_frp_controls)
+        self._net_pill.setVisible(show_frp_controls)
+        self._frp_pill.setVisible(show_frp_controls)
+
         self._lan_helper_frame.setVisible(mode == "lan")
         show_frp_helper = mode == "frp" and (not frp_running or not addr)
         if show_frp_helper:
@@ -2140,6 +2177,7 @@ class HostConsoleWindow(QWidget):
             self._set_connection_mode_ui("lan")
         finally:
             self._loading_forms = False
+        self._reset_net_status()
         self._refresh_detected_lan_ip()
         self._apply_listen_target("0.0.0.0", port, connection_mode="lan", on_success=_after_rebind)
 
@@ -2361,6 +2399,12 @@ class HostConsoleWindow(QWidget):
         if not result.started:
             self.set_status(result.message, error=True)
             return
+        snap = self.runtime.get_snapshot()
+        net = snap.get("net_status", {}) if isinstance(snap, dict) else {}
+        if isinstance(net, dict) and net.get("state"):
+            self._apply_net_status_snapshot(net)
+        else:
+            self._apply_net_status_snapshot({"state": "busy", "detail": result.message})
         self.set_status(result.message, error=False)
 
     def _on_save_video(self) -> None:
@@ -2548,6 +2592,18 @@ class HostConsoleWindow(QWidget):
             self._public_addr_in.setText(parsed.public_addr)
             self._invite_warn_frame.setVisible(False)
 
+        prev_mode = self._current_connection_mode()
+        prev_host, current_port = (
+            listen_target(self.runtime.cfg)[:2]
+            if self.runtime is not None
+            else ("0.0.0.0" if prev_mode == "lan" else "127.0.0.1", int(self._port_spin.value()))
+        )
+        self._loading_forms = True
+        try:
+            self._set_connection_mode_ui("frp")
+        finally:
+            self._loading_forms = False
+
         if self.runtime is not None:
             host = cfg_section(self.runtime.cfg, "host")
             frp = cfg_section(host, "frp")
@@ -2556,16 +2612,27 @@ class HostConsoleWindow(QWidget):
             frp["public_addr"] = self._public_addr_in.text().strip()
             host["frp"] = frp
             self.runtime.cfg["host"] = host
-            self._submit_config_save("", "隧道配置写盘失败")
+
+        needs_rebind = prev_mode != "frp" or prev_host != "127.0.0.1"
+        if needs_rebind:
+            self._apply_listen_target(
+                "127.0.0.1",
+                current_port,
+                connection_mode="frp",
+                announce_status=False,
+            )
+
+        if self.runtime is not None:
+            self._submit_config_save(
+                "",
+                "隧道配置写盘失败",
+                snapshot_in_worker=needs_rebind,
+            )
 
         # 导入成功后清空明文粘贴框，避免 token 长时间停留在可见输入框中。
         self._frp_paste_in.clear()
+        self._refresh_connection_guidance()
 
-        current_port = (
-            listen_target(self.runtime.cfg)[1]
-            if self.runtime is not None
-            else int(self._port_spin.value())
-        )
         if parsed.local_port != current_port:
             self._pending_frp_local_port = parsed.local_port
             self._frp_port_warn_lbl.setText(
@@ -2595,18 +2662,25 @@ class HostConsoleWindow(QWidget):
         if self._pending_frp_local_port is None:
             return
         target_port = self._pending_frp_local_port
-        cur_host = (
-            listen_target(self.runtime.cfg)[0]
-            if self.runtime is not None
-            else ("0.0.0.0" if self._current_connection_mode() == "lan" else "127.0.0.1")
-        )
-        self._port_spin.setValue(target_port)
+        self._loading_forms = True
+        try:
+            self._set_connection_mode_ui("frp")
+            self._port_spin.setValue(target_port)
+        finally:
+            self._loading_forms = False
+        self._refresh_lan_ip_options()
+        self._refresh_connection_guidance()
 
         def _after_align() -> None:
             self._pending_frp_local_port = None
             self._frp_port_warn_frame.setVisible(False)
 
-        self._apply_listen_target(cur_host, target_port, on_success=_after_align)
+        self._apply_listen_target(
+            "127.0.0.1",
+            target_port,
+            connection_mode="frp",
+            on_success=_after_align,
+        )
 
     def _on_save_frp(self) -> None:
         if self.runtime is None:
@@ -2697,6 +2771,27 @@ class HostConsoleWindow(QWidget):
             return
         self.set_status(msg, error=is_error)
         self.set_frp_status(running)
+        if running:
+            cur_mode = self._current_connection_mode()
+            cur_host, cur_port = (
+                listen_target(self.runtime.cfg)[:2]
+                if self.runtime is not None
+                else ("0.0.0.0" if cur_mode == "lan" else "127.0.0.1", int(self._port_spin.value()))
+            )
+            if cur_mode != "frp" or cur_host != "127.0.0.1":
+                self._loading_forms = True
+                try:
+                    self._set_connection_mode_ui("frp")
+                finally:
+                    self._loading_forms = False
+                self._apply_listen_target(
+                    "127.0.0.1",
+                    cur_port,
+                    connection_mode="frp",
+                    announce_status=False,
+                )
+        else:
+            self._reset_net_status()
         self._refresh_connection_guidance()
 
     def _on_save_auth(self) -> None:

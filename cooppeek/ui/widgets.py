@@ -403,26 +403,30 @@ class ValidationBanner(QFrame):
             f"color: {fg}; font-size: {T.FS_SMALL}px; background: transparent;"
         )
 
-    def show_error(
+    def _show_message(
         self,
+        severity: Literal["error", "success"],
         message: str,
         *,
         target: QWidget | None = None,
-        focus_target: bool = True,
+        focus_target: bool = False,
         announce: bool = True,
         action_text: str = "",
         on_action: Callable[[], None] | None = None,
     ) -> None:
-        """展示错误提示（带 [错误] 前缀与图标），可选聚焦失败控件、提供重试动作并立即播报。"""
         raw = message.strip()
         if not raw:
             self.clear_message()
             return
-        formatted = raw if raw.startswith("[错误]") else "[错误] %s" % raw
-        self._severity = "error"
+        is_error = severity == "error"
+        prefix = "[错误]" if is_error else "[成功]"
+        formatted = raw if raw.startswith(prefix) else "%s %s" % (prefix, raw)
+        self._severity = severity
         self._target = target
-        self._on_action = on_action if (action_text.strip() and on_action is not None) else None
-        self._apply_tone("error")
+        self._on_action = (
+            on_action if (is_error and action_text.strip() and on_action is not None) else None
+        )
+        self._apply_tone(severity)
         self._text_lbl.setText(formatted)
         self.setAccessibleName(formatted)
         if self._on_action is not None:
@@ -436,13 +440,35 @@ class ValidationBanner(QFrame):
             self._action_btn.setVisible(False)
         self.setVisible(True)
 
-        if target is not None:
+        if target is not None and is_error:
             target.setAccessibleDescription(formatted)
             if focus_target:
                 target.setFocus(Qt.FocusReason.OtherFocusReason)
 
         if announce:
-            self._announcer.announce(self, formatted, urgency="assertive")
+            urgency: Urgency = "assertive" if is_error else "polite"
+            self._announcer.announce(self, formatted, urgency=urgency)
+
+    def show_error(
+        self,
+        message: str,
+        *,
+        target: QWidget | None = None,
+        focus_target: bool = True,
+        announce: bool = True,
+        action_text: str = "",
+        on_action: Callable[[], None] | None = None,
+    ) -> None:
+        """展示错误提示（带 [错误] 前缀与图标），可选聚焦失败控件、提供重试动作并立即播报。"""
+        self._show_message(
+            "error",
+            message,
+            target=target,
+            focus_target=focus_target,
+            announce=announce,
+            action_text=action_text,
+            on_action=on_action,
+        )
 
     def show_success(
         self,
@@ -452,23 +478,7 @@ class ValidationBanner(QFrame):
         announce: bool = True,
     ) -> None:
         """展示成功提示（带 [成功] 前缀与图标），不抢占焦点并温和播报。"""
-        raw = message.strip()
-        if not raw:
-            self.clear_message()
-            return
-        formatted = raw if raw.startswith("[成功]") else "[成功] %s" % raw
-        self._severity = "success"
-        self._target = target
-        self._on_action = None
-        self._action_btn.setText("")
-        self._action_btn.setVisible(False)
-        self._apply_tone("success")
-        self._text_lbl.setText(formatted)
-        self.setAccessibleName(formatted)
-        self.setVisible(True)
-
-        if announce:
-            self._announcer.announce(self, formatted, urgency="polite")
+        self._show_message("success", message, target=target, announce=announce)
 
     def clear_message(self) -> None:
         """清空并隐藏校验提示条。"""
@@ -1236,47 +1246,93 @@ class ToggleSwitch(QCheckBox):
             )
 
 
-class ShareInviteBanner(QFrame):
-    """控制台内可键盘聚焦的共享邀请镜像横幅（配合非抢焦点 ShareInviteToast 使用）。"""
+class _InlineBannerBase(QFrame):
+    """内联横幅共享骨架：统一角色属性、徽章、标题/正文纵向布局、操作按钮工厂与默认隐藏态。"""
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        role: str,
+        accessible_name: str,
+        badge_text: str,
+        badge_tone: str,
+        title: str,
+        show_tone_marker: bool = True,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
-        self.setProperty("role", "invite-banner")
-        self.setAccessibleName("待处理共享邀请")
-        self._invites: list[tuple[str, str, str, Callable[[], None], Callable[[], None]]] = []
-        self._announced_state: tuple[str, str, str, int] | None = None
+        self.setProperty("role", role)
+        self.setAccessibleName(accessible_name)
 
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(14, 10, 14, 10)
-        lay.setSpacing(10)
+        self._lay = QHBoxLayout(self)
+        self._lay.setContentsMargins(14, 10, 14, 10)
+        self._lay.setSpacing(10)
 
-        self._badge = PillBadge("共享邀请", tone="accent", parent=self)
-        lay.addWidget(self._badge)
+        self._badge = PillBadge(
+            badge_text,
+            tone=badge_tone,
+            show_tone_marker=show_tone_marker,
+            parent=self,
+        )
+        self._lay.addWidget(self._badge)
 
         text_col = QVBoxLayout()
         text_col.setSpacing(2)
-        self._title_lbl = plain_label("队友请求看你的画面", self, role="heading")
+        self._title_lbl = plain_label(title, self, role="heading")
         self._body_lbl = plain_label("", self, role="muted", word_wrap=True)
         text_col.addWidget(self._title_lbl)
         text_col.addWidget(self._body_lbl)
-        lay.addLayout(text_col, 1)
-
-        self.decline_btn = QPushButton("暂不", self)
-        self.decline_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.decline_btn.setAutoDefault(True)
-        self.decline_btn.setAccessibleName("暂不开启共享")
-        self.decline_btn.clicked.connect(self._on_decline_clicked)
-        lay.addWidget(self.decline_btn)
-
-        self.accept_btn = QPushButton("开启共享", self)
-        self.accept_btn.setProperty("variant", "primary")
-        self.accept_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.accept_btn.setAutoDefault(True)
-        self.accept_btn.setAccessibleName("接受邀请并开启共享")
-        self.accept_btn.clicked.connect(self._on_accept_clicked)
-        lay.addWidget(self.accept_btn)
+        self._lay.addLayout(text_col, 1)
 
         self.setVisible(False)
+
+    def _add_action_button(
+        self,
+        text: str,
+        *,
+        accessible_name: str,
+        on_click: Callable[[], None],
+        variant: str = "",
+    ) -> QPushButton:
+        """创建并插入横幅操作按钮：统一手型光标、键盘 autoDefault、样式变体与读屏名称。"""
+        btn = QPushButton(text, self)
+        if variant:
+            btn.setProperty("variant", variant)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setAutoDefault(True)
+        btn.setAccessibleName(accessible_name)
+        btn.clicked.connect(on_click)
+        self._lay.addWidget(btn)
+        return btn
+
+
+class ShareInviteBanner(_InlineBannerBase):
+    """控制台内可键盘聚焦的共享邀请镜像横幅（配合非抢焦点 ShareInviteToast 使用）。"""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(
+            role="invite-banner",
+            accessible_name="待处理共享邀请",
+            badge_text="共享邀请",
+            badge_tone="accent",
+            title="队友请求看你的画面",
+            show_tone_marker=False,
+            parent=parent,
+        )
+        self._invites: list[tuple[str, str, str, Callable[[], None], Callable[[], None]]] = []
+        self._announced_state: tuple[str, str, str, int] | None = None
+
+        self.decline_btn = self._add_action_button(
+            "暂不",
+            accessible_name="暂不开启共享",
+            on_click=self._on_decline_clicked,
+        )
+        self.accept_btn = self._add_action_button(
+            "开启共享",
+            accessible_name="接受邀请并开启共享",
+            on_click=self._on_accept_clicked,
+            variant="primary",
+        )
 
     def add_invite(
         self,
@@ -1337,19 +1393,18 @@ class ShareInviteBanner(QFrame):
             self._announced_state = state
             get_announcer().announce(self, summary, urgency="polite")
 
-    def _on_accept_clicked(self) -> None:
+    def _resolve_current_invite(self, *, accept: bool) -> None:
         if not self._invites:
             return
-        _iid, _req, _ch, on_accept, _on_decline = self._invites.pop(0)
+        _iid, _req, _ch, on_accept, on_decline = self._invites.pop(0)
         self._sync_view()
-        on_accept()
+        (on_accept if accept else on_decline)()
+
+    def _on_accept_clicked(self) -> None:
+        self._resolve_current_invite(accept=True)
 
     def _on_decline_clicked(self) -> None:
-        if not self._invites:
-            return
-        _iid, _req, _ch, _on_accept, on_decline = self._invites.pop(0)
-        self._sync_view()
-        on_decline()
+        self._resolve_current_invite(accept=False)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         if event.key() == Qt.Key.Key_Escape and self._invites:
@@ -1359,49 +1414,34 @@ class ShareInviteBanner(QFrame):
         super().keyPressEvent(event)
 
 
-class AuthBanner(QFrame):
+class AuthBanner(_InlineBannerBase):
     """当前频道内联认证恢复横幅：提供「重新登录」与「切换账号」立即恢复入口。"""
 
     retry_clicked = Signal()
     switch_account_clicked = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.setProperty("role", "auth-banner")
-        self.setAccessibleName("频道认证提示")
+        super().__init__(
+            role="auth-banner",
+            accessible_name="频道认证提示",
+            badge_text="需要认证",
+            badge_tone="error",
+            title="频道需要登录",
+            parent=parent,
+        )
         self._state_key: tuple[bool, str, str] = (False, "", "")
 
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(14, 10, 14, 10)
-        lay.setSpacing(10)
-
-        self._badge = PillBadge("需要认证", tone="error", show_tone_marker=True, parent=self)
-        lay.addWidget(self._badge)
-
-        text_col = QVBoxLayout()
-        text_col.setSpacing(2)
-        self._title_lbl = plain_label("频道需要登录", self, role="heading")
-        self._body_lbl = plain_label("", self, role="muted", word_wrap=True)
-        text_col.addWidget(self._title_lbl)
-        text_col.addWidget(self._body_lbl)
-        lay.addLayout(text_col, 1)
-
-        self.switch_btn = QPushButton("切换账号", self)
-        self.switch_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.switch_btn.setAutoDefault(True)
-        self.switch_btn.setAccessibleName("清除保存凭据并切换账号")
-        self.switch_btn.clicked.connect(self.switch_account_clicked.emit)
-        lay.addWidget(self.switch_btn)
-
-        self.retry_btn = QPushButton("重新登录", self)
-        self.retry_btn.setProperty("variant", "primary")
-        self.retry_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.retry_btn.setAutoDefault(True)
-        self.retry_btn.setAccessibleName("立即重新登录当前频道")
-        self.retry_btn.clicked.connect(self.retry_clicked.emit)
-        lay.addWidget(self.retry_btn)
-
-        self.setVisible(False)
+        self.switch_btn = self._add_action_button(
+            "切换账号",
+            accessible_name="清除保存凭据并切换账号",
+            on_click=self.switch_account_clicked.emit,
+        )
+        self.retry_btn = self._add_action_button(
+            "重新登录",
+            accessible_name="立即重新登录当前频道",
+            on_click=self.retry_clicked.emit,
+            variant="primary",
+        )
 
     def show_auth(self, channel_name: str, message: str) -> None:
         clean_name = channel_name.strip() or "当前频道"
@@ -1436,50 +1476,35 @@ class AuthBanner(QFrame):
         return self._body_lbl.text()
 
 
-class KickBanner(QFrame):
+class KickBanner(_InlineBannerBase):
     """当前频道被房主移出/账号撤销的内联提示横幅：展示原因并提供手动「重新连接」入口。"""
 
     reconnect_clicked = Signal()
     switch_account_clicked = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.setProperty("role", "kick-banner")
-        self.setAccessibleName("会话已断开提示")
+        super().__init__(
+            role="kick-banner",
+            accessible_name="会话已断开提示",
+            badge_text="会话已结束",
+            badge_tone="error",
+            title="房主已结束你的会话",
+            parent=parent,
+        )
         self._state_key: tuple[bool, str, str, str] = (False, "", "", "")
 
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(14, 10, 14, 10)
-        lay.setSpacing(10)
-
-        self._badge = PillBadge("会话已结束", tone="error", show_tone_marker=True, parent=self)
-        lay.addWidget(self._badge)
-
-        text_col = QVBoxLayout()
-        text_col.setSpacing(2)
-        self._title_lbl = plain_label("房主已结束你的会话", self, role="heading")
-        self._body_lbl = plain_label("", self, role="muted", word_wrap=True)
-        text_col.addWidget(self._title_lbl)
-        text_col.addWidget(self._body_lbl)
-        lay.addLayout(text_col, 1)
-
-        self.switch_btn = QPushButton("切换账号", self)
-        self.switch_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.switch_btn.setAutoDefault(True)
-        self.switch_btn.setAccessibleName("清除保存凭据并切换账号")
-        self.switch_btn.clicked.connect(self.switch_account_clicked.emit)
+        self.switch_btn = self._add_action_button(
+            "切换账号",
+            accessible_name="清除保存凭据并切换账号",
+            on_click=self.switch_account_clicked.emit,
+        )
         self.switch_btn.setVisible(False)
-        lay.addWidget(self.switch_btn)
-
-        self.reconnect_btn = QPushButton("重新连接", self)
-        self.reconnect_btn.setProperty("variant", "primary")
-        self.reconnect_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.reconnect_btn.setAutoDefault(True)
-        self.reconnect_btn.setAccessibleName("手动重新连接当前频道")
-        self.reconnect_btn.clicked.connect(self.reconnect_clicked.emit)
-        lay.addWidget(self.reconnect_btn)
-
-        self.setVisible(False)
+        self.reconnect_btn = self._add_action_button(
+            "重新连接",
+            accessible_name="手动重新连接当前频道",
+            on_click=self.reconnect_clicked.emit,
+            variant="primary",
+        )
 
     def show_kicked(self, channel_name: str, reason: str, *, code: str = "") -> None:
         clean_name = channel_name.strip() or "当前频道"
@@ -1521,44 +1546,31 @@ class KickBanner(QFrame):
         return self._body_lbl.text()
 
 
-class TlsTrustBanner(QFrame):
+class TlsTrustBanner(_InlineBannerBase):
     """当前频道内联 TLS 证书信任与指纹变更恢复横幅：暂停自动重连并引导核对指纹。"""
 
     verify_clicked = Signal()
     update_pin_clicked = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.setProperty("role", "tls-banner")
+        super().__init__(
+            role="tls-banner",
+            accessible_name="主机 TLS 证书信任提示",
+            badge_text="证书未信任",
+            badge_tone="busy",
+            title="主机 TLS 证书需要确认",
+            parent=parent,
+        )
         self.setProperty("tone", "error")
-        self.setAccessibleName("主机 TLS 证书信任提示")
         self._state_key: tuple[bool, str, str, str, bool] = (False, "", "", "", False)
         self._is_pin_mismatch = False
 
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(14, 10, 14, 10)
-        lay.setSpacing(10)
-
-        self._badge = PillBadge("证书未信任", tone="busy", show_tone_marker=True, parent=self)
-        lay.addWidget(self._badge)
-
-        text_col = QVBoxLayout()
-        text_col.setSpacing(2)
-        self._title_lbl = plain_label("主机 TLS 证书需要确认", self, role="heading")
-        self._body_lbl = plain_label("", self, role="muted", word_wrap=True)
-        text_col.addWidget(self._title_lbl)
-        text_col.addWidget(self._body_lbl)
-        lay.addLayout(text_col, 1)
-
-        self.action_btn = QPushButton("重新验证指纹", self)
-        self.action_btn.setProperty("variant", "primary")
-        self.action_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.action_btn.setAutoDefault(True)
-        self.action_btn.setAccessibleName("重新验证主机 TLS 证书指纹")
-        self.action_btn.clicked.connect(self._on_action_clicked)
-        lay.addWidget(self.action_btn)
-
-        self.setVisible(False)
+        self.action_btn = self._add_action_button(
+            "重新验证指纹",
+            accessible_name="重新验证主机 TLS 证书指纹",
+            on_click=self._on_action_clicked,
+            variant="primary",
+        )
 
     def _on_action_clicked(self) -> None:
         if self._is_pin_mismatch:
@@ -1658,42 +1670,29 @@ class TlsTrustBanner(QFrame):
         return self._body_lbl.text()
 
 
-class ReconnectBanner(QFrame):
+class ReconnectBanner(_InlineBannerBase):
     """当前频道内联断线重连横幅：展示具体断线原因、下次自动重连倒计时与「立即重连」按钮。"""
 
     reconnect_clicked = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.setProperty("role", "warning-banner")
-        self.setAccessibleName("频道重连提示")
+        super().__init__(
+            role="warning-banner",
+            accessible_name="频道重连提示",
+            badge_text="连接断开",
+            badge_tone="busy",
+            title="频道连接已断开",
+            parent=parent,
+        )
         self._announced_key: tuple[bool, str, str] = (False, "", "")
         self._render_key: tuple[bool, str, str, int] = (False, "", "", -1)
 
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(14, 10, 14, 10)
-        lay.setSpacing(10)
-
-        self._badge = PillBadge("连接断开", tone="busy", show_tone_marker=True, parent=self)
-        lay.addWidget(self._badge)
-
-        text_col = QVBoxLayout()
-        text_col.setSpacing(2)
-        self._title_lbl = plain_label("频道连接已断开", self, role="heading")
-        self._body_lbl = plain_label("", self, role="muted", word_wrap=True)
-        text_col.addWidget(self._title_lbl)
-        text_col.addWidget(self._body_lbl)
-        lay.addLayout(text_col, 1)
-
-        self.reconnect_btn = QPushButton("立即重连", self)
-        self.reconnect_btn.setProperty("variant", "primary")
-        self.reconnect_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.reconnect_btn.setAutoDefault(True)
-        self.reconnect_btn.setAccessibleName("立即重连当前频道")
-        self.reconnect_btn.clicked.connect(self.reconnect_clicked.emit)
-        lay.addWidget(self.reconnect_btn)
-
-        self.setVisible(False)
+        self.reconnect_btn = self._add_action_button(
+            "立即重连",
+            accessible_name="立即重连当前频道",
+            on_click=self.reconnect_clicked.emit,
+            variant="primary",
+        )
 
     def show_disconnect(
         self,
@@ -1742,31 +1741,19 @@ class ReconnectBanner(QFrame):
         return self._body_lbl.text()
 
 
-class HotkeyConflictBanner(QFrame):
+class HotkeyConflictBanner(_InlineBannerBase):
     """全局热键冲突常驻内联提示条：不被状态栏后续消息覆盖，并引导用户使用系统托盘。"""
 
     def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.setProperty("role", "warning-banner")
-        self.setAccessibleName("全局热键冲突提示")
+        super().__init__(
+            role="warning-banner",
+            accessible_name="全局热键冲突提示",
+            badge_text="热键冲突",
+            badge_tone="busy",
+            title="部分全局热键注册失败",
+            parent=parent,
+        )
         self._failed: list[str] = []
-
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(14, 10, 14, 10)
-        lay.setSpacing(10)
-
-        self._badge = PillBadge("热键冲突", tone="busy", show_tone_marker=True, parent=self)
-        lay.addWidget(self._badge)
-
-        text_col = QVBoxLayout()
-        text_col.setSpacing(2)
-        self._title_lbl = plain_label("部分全局热键注册失败", self, role="heading")
-        self._body_lbl = plain_label("", self, role="muted", word_wrap=True)
-        text_col.addWidget(self._title_lbl)
-        text_col.addWidget(self._body_lbl)
-        lay.addLayout(text_col, 1)
-
-        self.setVisible(False)
 
     def set_conflicts(self, failed: list[str]) -> None:
         cleaned = [item.strip() for item in failed if item and item.strip()]

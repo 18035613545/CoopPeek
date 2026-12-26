@@ -5,6 +5,7 @@
 ## 环境与命令
 
 - 安装依赖: `setup.bat`（建 conda 环境 `fps-screen` / Python 3.10 + `pip install -r requirements.txt`）；国内镜像用 `setup.bat --mirror`；开发与 CI 质量门禁工具链（`pre-commit`/`ruff`/`mypy`）执行 `pip install -r requirements-dev.txt`
+- 发布锁文件: 重新生成 Windows Python 3.10 带 SHA-256 哈希锁文件执行 `uv pip compile requirements.txt --python-platform x86_64-pc-windows-msvc --python-version 3.10 --generate-hashes -o requirements.lock`；发布构建安装命令为 `pip install --require-hashes --no-deps -r requirements.lock`（`requirements.lock` 与 `requirements.txt` 均不包含 `dxcam`/`comtypes`，二者继续由发布流水线以 `--no-deps` 单独 vendor 到 `vendor/`）
 - 提交前钩子: 在 `fps-screen` 环境中执行 `pip install -r requirements-dev.txt && pre-commit install` 注册本地 Git 钩子；手工全量校验执行 `pre-commit run --all-files`
 - 运行: `python host.py`（共享端，默认监听 127.0.0.1:5700；加 `--console` 无界面运行）/ `python viewer.py`（主控端；可带 `--addr host:port`）
 - 打包: `build_exe.bat` → `build_installer.bat` → `sign_exe.ps1`（可选；仅当配置 `TEAMVIEW_PFX` 时签名，否则跳过）
