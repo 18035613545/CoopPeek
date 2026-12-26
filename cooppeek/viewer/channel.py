@@ -226,7 +226,6 @@ class Channel:
         self._password: str | None = None
         self._prompt_blocked_until = 0.0
         self._auth_pending = False
-        self._anon_ok = False
         self._cred_timeout = False
         self._cred_evicted = False
         self._cred_deferred = False
@@ -543,7 +542,6 @@ class Channel:
         self._auth_error_text = ""
         self.auth_msg = "需要登录"
         self._auth_pending = True
-        self._anon_ok = False
         self._prompt_blocked_until = 0.0
         self._clear_disconnect_state()
         self.auth = {}
@@ -1499,7 +1497,6 @@ class Channel:
                 self.auth_msg = "认证通信失败: %s" % exc
                 return None
             if reply.get("ok"):
-                self._anon_ok = True
                 self.auth_msg = ""
                 self._auth_error_text = ""
                 self._last_auth_mode = "login"
@@ -1527,7 +1524,6 @@ class Channel:
                 return None
 
             # 释放探测连接后再弹出凭据对话框，避免用户输入期间占用服务端未认证槽位
-            self._anon_ok = False
             if self._auth_error_text:
                 self.auth_msg = self._auth_error_text
             elif not (time.monotonic() < self._prompt_blocked_until and self.auth_msg):

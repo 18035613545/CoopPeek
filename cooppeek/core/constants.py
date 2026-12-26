@@ -143,7 +143,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "channels": [],
         "wizard_done": False,
         "panel_topmost": True,
-        "hotkeys": {"direct": True, "bindings": {}},
+        "hotkeys": {"bindings": {}},
         "net": {"rcvbuf_kb": 4096, "read_idle_s": 5.0},
         "ping_interval_s": 2.0,
         "feedback_interval_s": 3.0,

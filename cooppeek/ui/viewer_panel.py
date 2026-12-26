@@ -1726,22 +1726,6 @@ class ViewerPanelWindow(QWidget):
         if sources_order_changed or members_order_changed or action_btn_structure_changed:
             self._sync_sidebar_tab_order()
 
-    def set_share_busy(self, busy: bool) -> None:
-        """在共享启停后台执行期间禁用按钮，防止重复点击。"""
-        self._share_pending = bool(busy)
-        if self._share_pending:
-            self._relocate_focus_if_within(
-                [self._share_btn, self._switch_share_btn, self._share_warn_action_btn],
-                self._sidebar_fallback_candidates(exclude_share=True),
-            )
-        self._share_btn.setEnabled(not self._share_pending and self._share_channel_connected)
-        self._switch_share_btn.setEnabled(
-            not self._share_pending and self._share_enabled and self._share_channel_connected
-        )
-        self._share_warn_action_btn.setEnabled(
-            not self._share_pending and self._share_channel_connected
-        )
-
     def set_share_warning(self, message: str, *, severity: str = "warn") -> None:
         """在侧栏共享控制坞内联展示或清除窗口状态警告（最小化/离屏/关闭/无效）。"""
         msg = str(message or "").strip()
