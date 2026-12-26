@@ -15,7 +15,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable
-from typing import Any
+from typing import Any, TypeVar, overload
 
 from cooppeek.core.config import cfg_section, register_policy, safe_float, safe_int, save_config
 from cooppeek.core.constants import (
@@ -135,7 +135,7 @@ def _send_ctrl_safe(runtime: HostRuntime, sock: socket.socket | None, obj: dict[
         return True
     except OSError as exc:
         get_logger().debug("跨连接发送控制消息失败: %s", exc)
-        runtime.drop_client(sock, target, "控制消息写入失败")
+        runtime.drop_client(sock, "控制消息写入失败")
         return False
 
 
@@ -229,6 +229,15 @@ def _register_allowed(runtime: HostRuntime, auth_cfg: dict[str, Any]) -> tuple[b
     return False, "服务端已关闭自助注册，请联系共享端添加账户"
 
 
+def _send_auth_result(sock: socket.socket, ok: bool, text: str) -> bool:
+    """发送 AUTH_RESULT 响应；套接字写入失败时吞掉 OSError 并返回 False。"""
+    try:
+        send_msg(sock, auth_result_body(ok, text))
+        return True
+    except OSError:
+        return False
+
+
 def _auth_required_phase(
     sock: socket.socket,
     addr: Any,
@@ -262,17 +271,12 @@ def _auth_required_phase(
 
         compat, _minor_diff = proto_compatible(msg)
         if not compat:
-            try:
-                send_msg(sock, auth_result_body(False, "协议版本不兼容，请升级到 CoopPeek v3.0"))
-            except OSError:
-                pass
+            _send_auth_result(sock, False, "协议版本不兼容，请升级到 CoopPeek v3.0")
             return False, None
 
         action = msg.get("action")
         if action == Act.PROBE:
-            try:
-                send_msg(sock, auth_result_body(False, "需要登录"))
-            except OSError:
+            if not _send_auth_result(sock, False, "需要登录"):
                 return False, None
             continue
 
@@ -281,18 +285,14 @@ def _auth_required_phase(
             raw_user = msg.get("user")
             user = raw_user.strip() if isinstance(raw_user, str) else ""
             if mode not in ("login", "register") or not user or len(user) > MAX_USERNAME_LEN:
-                try:
-                    send_msg(sock, auth_result_body(False, "用户名或认证模式无效"))
-                except OSError:
-                    pass
+                if not _send_auth_result(sock, False, "用户名或认证模式无效"):
+                    return False, None
                 continue
             if mode == "register":
                 allowed, why = _register_allowed(runtime, auth_cfg)
                 if not allowed:
-                    try:
-                        send_msg(sock, auth_result_body(False, why))
-                    except OSError:
-                        pass
+                    if not _send_auth_result(sock, False, why):
+                        return False, None
                     continue
             if runtime.auth_limiter.is_blocked(addr, user):
                 rate_msg = _REG_RATE_LIMIT_MSG if mode == "register" else _AUTH_RATE_LIMIT_MSG
@@ -302,17 +302,11 @@ def _auth_required_phase(
                     "注册" if mode == "register" else "登录",
                     user,
                 )
-                try:
-                    send_msg(sock, auth_result_body(False, rate_msg))
-                except OSError:
-                    pass
+                _send_auth_result(sock, False, rate_msg)
                 return False, None
             if mode == "register" and runtime.reg_limiter.is_blocked(addr):
                 log.warning("客户端 %s 注册频率超限，拒绝下发注册挑战", addr)
-                try:
-                    send_msg(sock, auth_result_body(False, _REG_RATE_LIMIT_MSG))
-                except OSError:
-                    pass
+                _send_auth_result(sock, False, _REG_RATE_LIMIT_MSG)
                 return False, None
             salt, iterations = runtime.accounts.challenge_for(user)
             nonce = secrets.token_bytes(32)
@@ -335,9 +329,7 @@ def _auth_required_phase(
 
         if action == Act.AUTH_PROOF:
             if pending_nonce is None or pending_mode != "login":
-                try:
-                    send_msg(sock, auth_result_body(False, "请先请求登录挑战"))
-                except OSError:
+                if not _send_auth_result(sock, False, "请先请求登录挑战"):
                     return False, None
                 continue
             raw_user = msg.get("user")
@@ -345,34 +337,25 @@ def _auth_required_phase(
             raw_proof = msg.get("proof")
             nonce, pending_nonce = pending_nonce, None
             if user != pending_user or not isinstance(raw_proof, str):
-                try:
-                    send_msg(sock, auth_result_body(False, "认证响应格式非法"))
-                except OSError:
+                if not _send_auth_result(sock, False, "认证响应格式非法"):
                     return False, None
                 continue
             try:
                 proof = b64d(raw_proof)
             except Exception:
-                try:
-                    send_msg(sock, auth_result_body(False, "认证签名编码非法"))
-                except OSError:
+                if not _send_auth_result(sock, False, "认证签名编码非法"):
                     return False, None
                 continue
             if runtime.auth_limiter.is_blocked(addr, user):
                 log.warning("客户端 %s 登录用户 %s 触发频率限制，拒绝校验凭据", addr, user)
-                try:
-                    send_msg(sock, auth_result_body(False, _AUTH_RATE_LIMIT_MSG))
-                except OSError:
-                    pass
+                _send_auth_result(sock, False, _AUTH_RATE_LIMIT_MSG)
                 return False, None
             ok, text = runtime.accounts.verify_login_proof(user, nonce, proof)
             if ok:
                 runtime.auth_limiter.record_success(addr, user)
             else:
                 runtime.auth_limiter.record_failure(addr, user)
-            try:
-                send_msg(sock, auth_result_body(ok, text))
-            except OSError:
+            if not _send_auth_result(sock, ok, text):
                 return False, None
             if ok:
                 return True, user
@@ -380,17 +363,12 @@ def _auth_required_phase(
 
         if action == Act.REG_PROOF:
             if pending_nonce is None or pending_mode != "register":
-                try:
-                    send_msg(sock, auth_result_body(False, "请先请求注册挑战"))
-                except OSError:
+                if not _send_auth_result(sock, False, "请先请求注册挑战"):
                     return False, None
                 continue
             allowed, why = _register_allowed(runtime, auth_cfg)
             if not allowed:
-                try:
-                    send_msg(sock, auth_result_body(False, why))
-                except OSError:
-                    pass
+                _send_auth_result(sock, False, why)
                 return False, None
             raw_user = msg.get("user")
             user = raw_user.strip() if isinstance(raw_user, str) else ""
@@ -401,17 +379,11 @@ def _auth_required_phase(
             target_user = user or pending_user
             if runtime.auth_limiter.is_blocked(addr, target_user):
                 log.warning("客户端 %s 注册用户 %s 触发频率限制，拒绝提交注册", addr, target_user)
-                try:
-                    send_msg(sock, auth_result_body(False, _REG_RATE_LIMIT_MSG))
-                except OSError:
-                    pass
+                _send_auth_result(sock, False, _REG_RATE_LIMIT_MSG)
                 return False, None
             if not runtime.reg_limiter.try_acquire(addr):
                 log.warning("客户端 %s 单 IP 注册频率超限，拒绝提交注册", addr)
-                try:
-                    send_msg(sock, auth_result_body(False, _REG_RATE_LIMIT_MSG))
-                except OSError:
-                    pass
+                _send_auth_result(sock, False, _REG_RATE_LIMIT_MSG)
                 return False, None
             if (
                 user != pending_user
@@ -420,9 +392,7 @@ def _auth_required_phase(
                 or not isinstance(raw_proof, str)
             ):
                 runtime.auth_limiter.record_failure(addr, pending_user)
-                try:
-                    send_msg(sock, auth_result_body(False, "注册凭据格式非法"))
-                except OSError:
+                if not _send_auth_result(sock, False, "注册凭据格式非法"):
                     return False, None
                 continue
             try:
@@ -437,16 +407,12 @@ def _auth_required_phase(
                 matched = hmac.compare_digest(expected, proof)
             except Exception:
                 runtime.auth_limiter.record_failure(addr, user)
-                try:
-                    send_msg(sock, auth_result_body(False, "注册凭据校验异常"))
-                except OSError:
+                if not _send_auth_result(sock, False, "注册凭据校验异常"):
                     return False, None
                 continue
             if not matched:
                 runtime.auth_limiter.record_failure(addr, user)
-                try:
-                    send_msg(sock, auth_result_body(False, "注册挑战校验失败"))
-                except OSError:
+                if not _send_auth_result(sock, False, "注册挑战校验失败"):
                     return False, None
                 continue
             policy = register_policy(auth_cfg)
@@ -458,17 +424,13 @@ def _auth_required_phase(
             )
             if not ok:
                 runtime.auth_limiter.record_failure(addr, user)
-            try:
-                send_msg(sock, auth_result_body(ok, text))
-            except OSError:
+            if not _send_auth_result(sock, ok, text):
                 return False, None
             if ok:
                 return True, user
             continue
 
-        try:
-            send_msg(sock, auth_result_body(False, "未通过认证，不支持的操作"))
-        except OSError:
+        if not _send_auth_result(sock, False, "未通过认证，不支持的操作"):
             return False, None
     return False, None
 
@@ -532,26 +494,26 @@ def route_frame(
             if not is_jpeg and is_key:
                 info.need_key = False
             targets.append((sock, info))
-    need_peer_key = False
+    dropped_infos: list[ClientInfo] = []
     for sock, info in targets:
         if info.sender_active:
             dropped = info.enqueue_frame(frame)
             if dropped and not is_jpeg and not is_key:
-                info.need_key = True
-                if source == "local":
-                    with runtime.slot_lock:
-                        runtime.force_key = True
-                    runtime.raw_evt.set()
-                elif source.startswith("peer:"):
-                    need_peer_key = True
+                dropped_infos.append(info)
         else:
             try:
                 info.send_raw_sync(sock, frame, send_timeout=send_timeout)
                 info.record_sent(len(frame))
             except OSError:
-                runtime.drop_client(sock, info, "发送失败")
-    if need_peer_key:
-        _request_peer_keyframe(runtime, source)
+                runtime.drop_client(sock, "发送失败")
+    if dropped_infos:
+        with runtime.clients_lock:
+            for info in dropped_infos:
+                info.need_key = True
+        if source == "local":
+            _request_local_keyframe(runtime)
+        elif source.startswith("peer:"):
+            _request_peer_keyframe(runtime, source)
     return len(targets)
 
 
@@ -833,6 +795,8 @@ def _dispatch_ctrl(
             if switched:
                 info.clear_feedback()
             runtime.sync_local_demand()
+            # 先同步队友按需共享状态再请求关键帧，避免处于暂停态的共享端先收到 REQ_KEYFRAME 仅重发旧帧。
+            runtime.sync_peer_demand()
             if src == "local":
                 _request_local_keyframe(runtime)
             else:
@@ -1051,7 +1015,7 @@ def _handle_client_inner(
         reason = "异常: %s" % exc
         log.warning("客户端 %s 处理异常: %s", addr, exc)
     finally:
-        runtime.drop_client(sock, info, reason)
+        runtime.drop_client(sock, reason)
 
 
 def is_loopback_host(host: str) -> bool:
@@ -1254,13 +1218,12 @@ def _bind_target_sockets(
     listen_host: str,
     port: int,
     backlog: int,
-) -> tuple[list[socket.socket], str, bool]:
-    """按目标地址与端口创建监听套接字，返回 (servers, bound_addr, dual_loopback)。"""
+) -> tuple[list[socket.socket], str]:
+    """按目标地址与端口创建监听套接字，返回 (servers, bound_addr)。"""
     log = get_logger()
     bind_all = listen_host in ("0.0.0.0", "::")
     bound_addr = "0.0.0.0" if bind_all else listen_host
     servers: list[socket.socket] = []
-    loopback_dual = False
     try:
         if bind_all:
             try:
@@ -1274,7 +1237,6 @@ def _bind_target_sockets(
                 servers.append(
                     _make_listener(socket.AF_INET6, ("::1", port), backlog, dual_v6only=1)
                 )
-                loopback_dual = True
             except OSError as exc:
                 log.warning("IPv6 回环 [::1]:%d 监听失败（%s）", port, exc)
             bound_addr = "127.0.0.1"
@@ -1284,7 +1246,7 @@ def _bind_target_sockets(
     except OSError:
         _close_listeners(servers)
         raise
-    return servers, bound_addr, loopback_dual
+    return servers, bound_addr
 
 
 def bind_listener(runtime: HostRuntime) -> list[socket.socket] | None:
@@ -1296,7 +1258,6 @@ def bind_listener(runtime: HostRuntime) -> list[socket.socket] | None:
         with runtime._listener_lock:
             runtime._server = None
             runtime._servers = []
-            runtime.listen_dual_loopback = False
             runtime.startup_error = "TLS 证书初始化失败（%s）" % exc
             runtime._listener_gen += 1
             runtime._rebind_event.set()
@@ -1306,12 +1267,11 @@ def bind_listener(runtime: HostRuntime) -> list[socket.socket] | None:
     bound_addr = "0.0.0.0" if bind_all else listen_host
     backlog = max(16, min(128, runtime.max_clients * 2))
     try:
-        servers, bound_addr, loopback_dual = _bind_target_sockets(listen_host, port, backlog)
+        servers, bound_addr = _bind_target_sockets(listen_host, port, backlog)
     except OSError as exc:
         with runtime._listener_lock:
             runtime._server = None
             runtime._servers = []
-            runtime.listen_dual_loopback = False
             runtime.startup_error = "无法监听 %s:%d（%s）；端口可能已被占用" % (
                 bound_addr,
                 port,
@@ -1324,7 +1284,6 @@ def bind_listener(runtime: HostRuntime) -> list[socket.socket] | None:
     with runtime._listener_lock:
         runtime._server = servers[0]
         runtime._servers = servers
-        runtime.listen_dual_loopback = loopback_dual
         runtime.startup_error = None
         runtime.bound_addr = bound_addr
         runtime._listener_gen += 1
@@ -1385,19 +1344,14 @@ def rebind_listener(
         _close_listeners(old_servers)
 
         try:
-            new_servers, bound_addr, loopback_dual = _bind_target_sockets(
-                target_host, port, backlog
-            )
+            new_servers, bound_addr = _bind_target_sockets(target_host, port, backlog)
         except OSError as exc:
             bind_err = "无法监听 %s:%d（%s）；端口可能已被占用" % (target_display, port, exc)
             log.error("在线重绑失败：%s", bind_err)
             if had_listeners:
                 try:
-                    restored, prev_bound, prev_dual = _bind_target_sockets(
-                        prev_host, prev_port, backlog
-                    )
+                    restored, prev_bound = _bind_target_sockets(prev_host, prev_port, backlog)
                 except OSError as restore_exc:
-                    runtime.listen_dual_loopback = False
                     runtime.startup_error = bind_err
                     runtime._listener_gen += 1
                     runtime._rebind_event.set()
@@ -1406,12 +1360,10 @@ def rebind_listener(
                 runtime._servers = restored
                 runtime._server = restored[0]
                 runtime.bound_addr = prev_bound
-                runtime.listen_dual_loopback = prev_dual
                 runtime.startup_error = None
                 runtime._listener_gen += 1
                 runtime._rebind_event.set()
                 return False, "%s；已恢复原监听 %s:%d" % (bind_err, prev_bound, prev_port)
-            runtime.listen_dual_loopback = False
             runtime.startup_error = bind_err
             runtime._listener_gen += 1
             runtime._rebind_event.set()
@@ -1427,7 +1379,6 @@ def rebind_listener(
         runtime._servers = new_servers
         runtime._server = new_servers[0]
         runtime.bound_addr = bound_addr
-        runtime.listen_dual_loopback = loopback_dual
         runtime.startup_error = None
         runtime._listener_gen += 1
         runtime._rebind_event.set()
@@ -1675,11 +1626,35 @@ def start_tunnel_selfcheck(
         return SelfcheckStartResult(True, "started", "已发起外网连通性自检（%s）…" % raw_pub)
 
 
-def _fps_from_window(window: deque[float], now: float) -> float:
-    while window and (now - window[0]) > 1.0:
+_WindowItem = TypeVar("_WindowItem")
+
+
+def _identity_ts(item: float) -> float:
+    return item
+
+
+@overload
+def _fps_from_window(window: deque[float], now: float, ts_fn: None = None) -> float: ...
+
+
+@overload
+def _fps_from_window(
+    window: deque[_WindowItem],
+    now: float,
+    ts_fn: Callable[[_WindowItem], float],
+) -> float: ...
+
+
+def _fps_from_window(
+    window: deque[Any],
+    now: float,
+    ts_fn: Callable[[Any], float] | None = None,
+) -> float:
+    get_ts: Callable[[Any], float] = _identity_ts if ts_fn is None else ts_fn
+    while window and (now - get_ts(window[0])) > 1.0:
         window.popleft()
     if len(window) >= 2:
-        span = window[-1] - window[0]
+        span = get_ts(window[-1]) - get_ts(window[0])
         return (len(window) - 1) / span if span > 0.0 else float(len(window))
     return 1.0 if window else 0.0
 
@@ -1848,28 +1823,43 @@ def _encode_static_keyframe(
             with runtime.slot_lock:
                 runtime.force_key = True
             return cooldown_until
-        with runtime.slot_lock:
-            runtime.slot["jpeg"] = jpeg
-            runtime.slot["ts"] = time.time_ns() // 1000
-            runtime.slot["bitrate"] = 0
-            runtime.slot["encode_ms"] = ms
-            runtime.slot["out_w"] = last_frame.shape[1]
-            runtime.slot["out_h"] = last_frame.shape[0]
-        runtime.enc_evt.set()
+        now_ts = time.time_ns() // 1000
+        _store_encoded(
+            runtime,
+            EncodedFrame(
+                data=jpeg,
+                is_key=False,
+                is_video=False,
+                ts=now_ts,
+                ms=ms,
+                frame=last_frame,
+                w=last_frame.shape[1],
+                h=last_frame.shape[0],
+            ),
+            now_ts,
+        )
         return cooldown_until
     nal, is_key, encode_ms, out_ts = res
     if not is_key or fe.encoder is None:
         with runtime.slot_lock:
             runtime.force_key = True
         return cooldown_until
-    with runtime.slot_lock:
-        runtime.slot["video"] = nal
-        runtime.slot["video_ts"] = out_ts
-        runtime.slot["is_key"] = True
-        runtime.slot["video_codec"] = fe.encoder.codec_id
-        runtime.slot["encode_ms"] = encode_ms
-        runtime.slot["bitrate"] = fe.encoder.bitrate
-    runtime.enc_evt.set()
+    _store_encoded(
+        runtime,
+        EncodedFrame(
+            data=nal,
+            is_key=True,
+            is_video=True,
+            ts=out_ts,
+            ms=encode_ms,
+            frame=last_frame,
+            w=last_frame.shape[1],
+            h=last_frame.shape[0],
+            codec_id=fe.encoder.codec_id,
+            bitrate=fe.encoder.bitrate,
+        ),
+        out_ts,
+    )
     with runtime.stats_lock:
         runtime.stats["encode_ms"] = encode_ms
     return cooldown_until
@@ -2040,14 +2030,8 @@ def _send_loop(runtime: HostRuntime) -> None:
         send_ms = (time.perf_counter() - send_start) * 1000.0
         now = time.perf_counter()
         send_window.append((now, send_ms))
-        while send_window and (now - send_window[0][0]) > 1.0:
-            send_window.popleft()
-        if len(send_window) >= 2:
-            span = send_window[-1][0] - send_window[0][0]
-            send_fps = (len(send_window) - 1) / span if span > 0.0 else float(len(send_window))
-        else:
-            send_fps = 1.0 if send_window else 0.0
-        avg_ms = sum(ms for _, ms in send_window) / len(send_window)
+        send_fps = _fps_from_window(send_window, now, lambda item: item[0])
+        avg_ms = sum(ms for _, ms in send_window) / len(send_window) if send_window else 0.0
         with runtime.stats_lock:
             runtime.stats["send_fps"] = send_fps
             runtime.stats["avg_send_ms"] = avg_ms
@@ -2083,6 +2067,22 @@ def _set_encoder_bitrate(runtime: HostRuntime, bps: int, cooldown: float = 0.0) 
             runtime.stats["last_abr_at"] = time.monotonic()
         get_logger().info("ABR 码率调整: %d Kbps", bps // 1000)
     return changed
+
+
+def _drop_encoder_bitrate(
+    runtime: HostRuntime,
+    cur_bitrate: int,
+    min_bitrate: int,
+    egress_bps: float,
+) -> bool:
+    """拥塞降档时按当前码率与出口带宽估算目标码率，并下发给编码器。"""
+    target = int(cur_bitrate * 0.7)
+    if egress_bps > 0:
+        target = min(target, int(egress_bps * 0.9))
+    new_b = max(min_bitrate, target)
+    if new_b < cur_bitrate:
+        return _set_encoder_bitrate(runtime, new_b)
+    return False
 
 
 def _worst_local_feedback(
@@ -2201,19 +2201,9 @@ def _perf_tick(runtime: HostRuntime, params: PipelineParams) -> None:
             elif fps_now > params.fps_min:
                 fps_now = max(params.fps_min, fps_now // 2)
             elif cur_bitrate > params.min_bitrate:
-                target = int(cur_bitrate * 0.7)
-                if egress_bps > 0:
-                    target = min(target, int(egress_bps * 0.9))
-                new_b = max(params.min_bitrate, target)
-                if new_b < cur_bitrate:
-                    _set_encoder_bitrate(runtime, new_b)
+                _drop_encoder_bitrate(runtime, cur_bitrate, params.min_bitrate, egress_bps)
         elif video_mode and cur_bitrate > params.min_bitrate:
-            target = int(cur_bitrate * 0.7)
-            if egress_bps > 0:
-                target = min(target, int(egress_bps * 0.9))
-            new_b = max(params.min_bitrate, target)
-            if new_b < cur_bitrate:
-                _set_encoder_bitrate(runtime, new_b)
+            _drop_encoder_bitrate(runtime, cur_bitrate, params.min_bitrate, egress_bps)
         elif not video_mode and quality > params.quality_min:
             quality = max(params.quality_min, quality - 10)
         elif scale > params.scale_min:
@@ -2260,24 +2250,7 @@ def _perf_loop(runtime: HostRuntime, params: PipelineParams) -> None:
 
 def _demand_tick(runtime: HostRuntime) -> None:
     runtime.sync_local_demand()
-    with runtime.clients_lock:
-        sharers = [(s, c) for s, c in runtime.clients.items() if c.share_id]
-        counts: dict[str, int] = {}
-        for c in runtime.clients.values():
-            if c.watch_source:
-                counts[c.watch_source] = counts.get(c.watch_source, 0) + 1
-    for sock, info in sharers:
-        share_id = info.share_id
-        if not share_id:
-            continue
-        active = counts.get(share_id, 0) > 0
-        if runtime._demand_state.get(share_id) == active:
-            continue
-        runtime._demand_state[share_id] = active
-        _send_ctrl_safe(runtime, sock, {"action": Act.SHARE_DEMAND.value, "active": active})
-        get_logger().info(
-            "成员 %s 当前%s订阅者，已下发按需共享状态", share_id, "有" if active else "无"
-        )
+    runtime.sync_peer_demand()
 
 
 def _room_state_tick(runtime: HostRuntime) -> None:

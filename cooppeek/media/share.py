@@ -8,11 +8,11 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from cooppeek.core.config import cfg_section, normalize_region, safe_float, safe_int
+from cooppeek.core.config import cfg_section, normalize_region, safe_int
 from cooppeek.core.logging import get_logger
 from cooppeek.media.capture import FrameBGR, encode_bgr
 from cooppeek.media.codec import VideoEncoder
-from cooppeek.media.pipeline import CaptureSource, FrameEncoder, StillGate
+from cooppeek.media.pipeline import CaptureSource, FrameEncoder, PipelineParams, StillGate
 from cooppeek.protocol.framing import SeqCounter, pack_frame, pack_video, send_with_timeout
 from cooppeek.protocol.messages import QualityFeedback, feedback_is_stuck, parse_feedback
 
@@ -46,11 +46,10 @@ class ScreenShareSession:
         self._demand = threading.Event()
         self._demand.set()
 
+        params = PipelineParams.from_config(cfg)
         host_cfg = cfg_section(cfg, "host")
         capture_cfg = cfg_section(host_cfg, "capture")
         codec_cfg = cfg_section(host_cfg, "codec")
-        perf_cfg = cfg_section(host_cfg, "perf")
-        still_cfg = cfg_section(perf_cfg, "still")
         viewer_cfg = cfg_section(cfg, "viewer")
         viewer_share_cfg = cfg_section(viewer_cfg, "share") if "share" in viewer_cfg else {}
         eff_share: dict[str, Any] = dict(viewer_share_cfg)
@@ -88,33 +87,28 @@ class ScreenShareSession:
         if "fps" in eff_share:
             self._fps = safe_int(eff_share.get("fps", 30), 30, 1, 240)
         else:
-            self._fps = safe_int(host_cfg.get("fps", 30), 30, 1, 240)
-        self._quality = safe_int(host_cfg.get("jpeg_quality", 80), 80, 1, 100)
+            self._fps = params.base_fps
+        self._quality = params.base_quality
         if "target_width" in eff_share:
             self._target_width = safe_int(eff_share.get("target_width", 1280) or 0, 1280, 0)
         else:
-            self._target_width = safe_int(codec_cfg.get("target_width", 854) or 0, 854, 0)
-        self._encoder_sel = str(codec_cfg.get("encoder", "auto") or "auto")
+            self._target_width = params.target_width
+        self._encoder_sel = params.encoder_sel
         if "bitrate_kbps" in eff_share:
             self._bitrate = safe_int(eff_share.get("bitrate_kbps", 2500), 2500, 64) * 1000
         else:
             self._bitrate = safe_int(codec_cfg.get("bitrate_kbps", 2500), 2500, 64) * 1000
         self._cfg_bitrate = self._bitrate
-        self._min_bitrate = min(
-            self._cfg_bitrate,
-            safe_int(codec_cfg.get("min_bitrate_kbps", 400), 400, 64) * 1000,
-        )
+        self._min_bitrate = min(self._cfg_bitrate, params.min_bitrate)
         self._fb_stuck_at = 0.0
         self._fb_changed_at = 0.0
-        self._keyint = safe_int(codec_cfg.get("keyint", 60), 60, 1, 3600)
-        self._preset = str(codec_cfg.get("preset", "") or "")
-        self._still_enabled = bool(still_cfg.get("enabled", False))
-        probe_fps = safe_int(still_cfg.get("probe_fps", 5), 5, 1, 240)
-        self._probe_interval = 1.0 / probe_fps
-        still_frames = safe_int(still_cfg.get("still_frames", 3), 3, 1, 600)
-        self._quiet_s = still_frames * self._probe_interval
-        self._point_thr = safe_int(still_cfg.get("point_thr", 10), 10, 0, 255)
-        self._ratio_thr = safe_float(still_cfg.get("ratio_thr", 0.005), 0.005, 0.0, 1.0)
+        self._keyint = params.keyint
+        self._preset = params.codec_preset
+        self._still_enabled = params.still_enabled
+        self._probe_interval = params.still_probe_interval
+        self._quiet_s = params.still_quiet_s
+        self._point_thr = params.point_thr
+        self._ratio_thr = params.ratio_thr
 
         self._cap = capture
         self._cap_owned = capture is None

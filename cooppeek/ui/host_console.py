@@ -14,6 +14,7 @@ from typing import Any, cast
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QCloseEvent, QGuiApplication
 from PySide6.QtWidgets import (
+    QButtonGroup,
     QComboBox,
     QDoubleSpinBox,
     QFileDialog,
@@ -219,6 +220,8 @@ class HostConsoleWindow(QWidget):
 
         self._update_url = ""
         self._nav_buttons: list[QPushButton] = []
+        self._nav_group = QButtonGroup(self)
+        self._nav_group.setExclusive(True)
         self._client_rows: list[ClientMetricRow] = []
         self._log_handler: BoundedLogQueueHandler | None = None
         self._monitors = monitors if monitors is not None else self._probe_monitors()
@@ -327,8 +330,10 @@ class HostConsoleWindow(QWidget):
         for idx, label in enumerate(("概览与房间", "画质与编码", "采集源", "内网穿透", "账户准入")):
             btn = QPushButton(label, nav)
             btn.setProperty("variant", "nav")
+            btn.setCheckable(True)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.clicked.connect(self._make_nav_handler(idx))
+            self._nav_group.addButton(btn, idx)
             self._nav_buttons.append(btn)
             nav_lay.addWidget(btn)
 
@@ -1206,9 +1211,8 @@ class HostConsoleWindow(QWidget):
     def _select_page(self, index: int) -> None:
         self._stack.setCurrentIndex(index)
         for i, btn in enumerate(self._nav_buttons):
-            btn.setProperty("active", "true" if i == index else "false")
-            btn.style().unpolish(btn)
-            btn.style().polish(btn)
+            if i == index and not btn.isChecked():
+                btn.setChecked(True)
 
     def _load_config_into_forms(self) -> None:
         if self.runtime is None:

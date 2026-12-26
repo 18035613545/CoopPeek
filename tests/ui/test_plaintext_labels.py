@@ -274,7 +274,6 @@ class TestPlainTextRuntimeWidgets(unittest.TestCase):
             backlog_ms=0.0,
             drop_pct=0.0,
             room_name=MARKER,
-            member_count=1,
         )
         panel.set_channels([snap], 0)
         panel.set_room(

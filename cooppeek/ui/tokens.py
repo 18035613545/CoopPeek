@@ -69,15 +69,12 @@ RADIUS_XS = 4
 RADIUS_SM = 6
 RADIUS_MD = 10
 RADIUS_LG = 14
-RADIUS_PILL = 999
 
 # ------------------------------- 间距（4px 基准） -------------------------------
-SP_XS = 4
 SP_S = 8
 SP_M = 12
 SP_L = 16
 SP_XL = 24
-SP_2XL = 32
 
 # ------------------------------- 字号阶梯 -------------------------------
 FS_DISPLAY = 18
@@ -109,12 +106,8 @@ VIEWER_PANEL_MIN_W = 640
 VIEWER_PANEL_MIN_H = 420
 VIEWER_COMPACT_BREAKPOINT = 780
 HOST_SIDEBAR_W = 184
-MAX_CONTENT_W = 760
-ROW_H = 34
-ROW_H_COMPACT = 28
 MIN_TARGET_SIZE = 24  # WCAG 2.2 SC 2.5.8 最小指针目标尺寸（逻辑像素）
 STATUS_DOT = 7
-LOG_LINES = 8
 
 # ------------------------------- 对比度校验 -------------------------------
 _HEX_RE = re.compile(r"^#([0-9a-fA-F]{6})$")
@@ -145,14 +138,6 @@ def ui_contrast_ratio(fg: str, bg: str) -> float:
     a, b = relative_luminance(fg), relative_luminance(bg)
     hi, lo = max(a, b), min(a, b)
     return (hi + 0.05) / (lo + 0.05)
-
-
-def rgba(color: str, alpha: float) -> str:
-    """把 `#RRGGBB` 与不透明度转为 Qt QSS 的 `rgba(r, g, b, a)`。"""
-    if not 0.0 <= alpha <= 1.0:
-        raise ValueError("alpha 必须在 0~1：%r" % (alpha,))
-    r, g, b = parse_hex(color)
-    return "rgba(%d, %d, %d, %s)" % (r, g, b, round(alpha, 3))
 
 
 #: 前景色对常用卡片底色 CONTRAST_BG 的最低对比度（由 tests/ui/test_tokens.py 锁定）

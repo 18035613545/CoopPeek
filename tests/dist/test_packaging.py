@@ -47,24 +47,172 @@ class TestPackagingContracts(unittest.TestCase):
         self.assertIn('{app}\\cooppeek-viewer\\config.json', sec)
 
     def test_specs_slim_pyside6_and_keep_mandatory_guards(self) -> None:
+        from scripts import pyinstaller_common as common
+
+        helper_text = (ROOT / "scripts" / "pyinstaller_common.py").read_text(encoding="utf-8")
+        helper_code = "\n".join(
+            line for line in helper_text.splitlines() if not line.lstrip().startswith("#")
+        )
+        # 共享规则模块不得全量收集 PySide6（防吸入 ~350MB WebEngine/QML/3D）
+        self.assertNotIn("collect_all('PySide6')", helper_code)
+        self.assertNotIn('collect_all("PySide6")', helper_code)
+        self.assertRegex(helper_code, r"""collect_all\(\s*["']av["']\s*\)""")
+        self.assertIn("platforms\\\\qwindows.dll", helper_code)
+
+        # 校验共享排除项与裁剪规则完整存在
+        self.assertEqual(len(common.BASE_EXCLUDES), 20)
+        self.assertEqual(len(common.QT_EXCLUDES), 58)
+        self.assertEqual(len(common.B1_PRUNE), 29)
+        self.assertIn("PySide6.QtWebEngine", common.QT_EXCLUDES)
+        self.assertIn("tkinter", common.QT_EXCLUDES)
+        self.assertIn("cv2\\opencv_videoio_ffmpeg", common.B1_PRUNE)
+        # 防止 Conda ICU 73 遮蔽 Windows System32\icuuc.dll 导致冻结版 Qt6Core 加载失败
+        self.assertIn("icuuc.dll", common.B1_PRUNE)
+        self.assertIn("icudt", common.B1_PRUNE)
+        self.assertIn("icuin", common.B1_PRUNE)
+        self.assertIn(("assets/splash.png", "assets"), common.SPLASH_DATAS)
+
+        # 两个 spec 文件必须瘦身为薄入口并委托给 scripts.pyinstaller_common.build_onedir_spec
         for spec_name in ("cooppeek-host.spec", "cooppeek-viewer.spec"):
             text = (ROOT / spec_name).read_text(encoding="utf-8")
             code_only = "\n".join(
                 line for line in text.splitlines() if not line.lstrip().startswith("#")
             )
-            # 不再全量收集 PySide6（防吸入 ~350MB WebEngine/QML/3D）
+            self.assertIn("SPECPATH", code_only, spec_name)
+            self.assertIn("from scripts.pyinstaller_common import build_onedir_spec", code_only)
+            self.assertIn("build_onedir_spec(", code_only, spec_name)
             self.assertNotIn("collect_all('PySide6')", code_only, spec_name)
-            self.assertIn("collect_all('av')", code_only, spec_name)
-            self.assertIn("platforms\\\\qwindows.dll", code_only, spec_name)
-            self.assertIn("PySide6.QtWebEngine", code_only, spec_name)
-            self.assertIn("'tkinter'", code_only, spec_name)
-            self.assertIn("opencv_videoio_ffmpeg", code_only, spec_name)
-            # 防止 Conda ICU 73 遮蔽 Windows System32\icuuc.dll 导致冻结版 Qt6Core 加载失败
-            self.assertIn("icuuc.dll", code_only, spec_name)
+            self.assertNotIn('collect_all("PySide6")', code_only, spec_name)
+            self.assertNotIn("_QT_EXCLUDES", code_only, spec_name)
+            self.assertNotIn("_B1_PRUNE", code_only, spec_name)
 
         host_spec = (ROOT / "cooppeek-host.spec").read_text(encoding="utf-8")
         self.assertIn("'dxcam'", host_spec)
         self.assertIn("'comtypes'", host_spec)
+
+        viewer_spec = (ROOT / "cooppeek-viewer.spec").read_text(encoding="utf-8")
+        self.assertNotIn("'dxcam'", viewer_spec)
+        self.assertNotIn("'comtypes'", viewer_spec)
+
+    def test_spec_execution_and_shared_guards_behavior(self) -> None:
+        from typing import Any
+        from unittest.mock import patch
+
+        from scripts import pyinstaller_common as common
+
+        class FakeAnalysis:
+            def __init__(self, scripts: list[str], **kwargs: Any) -> None:
+                self.scripts = scripts
+                self.kwargs = kwargs
+                self.pure = [("dxcam", "", "PYMODULE"), ("comtypes", "", "PYMODULE")]
+                self.binaries = [
+                    ("PySide6/plugins/platforms/qwindows.dll", "qwindows.dll", "BINARY"),
+                    ("av.libs/avcodec-61.dll", "avcodec-61.dll", "BINARY"),
+                    ("PySide6/Qt6WebEngineCore.dll", "Qt6WebEngineCore.dll", "BINARY"),
+                    ("cv2/opencv_videoio_ffmpeg4100_64.dll", "ffmpeg.dll", "BINARY"),
+                    ("icuuc.dll", "icuuc.dll", "BINARY"),
+                ]
+                self.datas = [
+                    ("assets/splash.png", "assets/splash.png", "DATA"),
+                    ("PySide6/translations/qt_zh_CN.qm", "qt_zh_CN.qm", "DATA"),
+                ]
+
+        def run_spec(spec_name: str, analysis_cls: type[FakeAnalysis]) -> dict[str, Any]:
+            spec_text = (ROOT / spec_name).read_text(encoding="utf-8")
+            recorded: dict[str, Any] = {}
+
+            def fake_pyz(pure: Any) -> dict[str, Any]:
+                recorded["pyz_pure"] = pure
+                return {"kind": "pyz", "pure": pure}
+
+            def fake_exe(*args: Any, **kwargs: Any) -> dict[str, Any]:
+                recorded["exe_args"] = args
+                recorded["exe_kwargs"] = kwargs
+                return {"kind": "exe", "kwargs": kwargs}
+
+            def fake_collect(*args: Any, **kwargs: Any) -> dict[str, Any]:
+                recorded["collect_args"] = args
+                recorded["collect_kwargs"] = kwargs
+                return {"kind": "collect", "kwargs": kwargs}
+
+            ns: dict[str, Any] = {
+                "SPECPATH": str(ROOT),
+                "Analysis": analysis_cls,
+                "PYZ": fake_pyz,
+                "EXE": fake_exe,
+                "COLLECT": fake_collect,
+            }
+            fake_av = (
+                [("av/data.txt", "av/data.txt", "DATA")],
+                [("av.libs/avutil-59.dll", "avutil-59.dll", "BINARY")],
+                ["av.video"],
+            )
+            with patch.object(common, "collect_av_assets", return_value=fake_av) as mock_av:
+                exec(compile(spec_text, spec_name, "exec"), ns)
+                mock_av.assert_called_once()
+            recorded["a"] = ns["a"]
+            return recorded
+
+        # 1) 验证 host spec 完整参数与裁剪
+        host_res = run_spec("cooppeek-host.spec", FakeAnalysis)
+        host_a: FakeAnalysis = host_res["a"]
+        self.assertEqual(host_a.scripts, ["host.py"])
+        self.assertEqual(host_a.kwargs["pathex"], ["vendor"])
+        self.assertEqual(
+            host_a.kwargs["hiddenimports"],
+            [
+                "dxcam",
+                "comtypes",
+                "PySide6.QtCore",
+                "PySide6.QtGui",
+                "PySide6.QtWidgets",
+                "av.video",
+            ],
+        )
+        self.assertIn(("assets/splash.png", "assets"), host_a.kwargs["datas"])
+        self.assertEqual(
+            [b[0] for b in host_a.binaries],
+            ["PySide6/plugins/platforms/qwindows.dll", "av.libs/avcodec-61.dll"],
+        )
+        self.assertEqual([d[0] for d in host_a.datas], ["assets/splash.png"])
+        self.assertEqual(host_res["exe_kwargs"]["name"], "cooppeek-host")
+        self.assertEqual(host_res["exe_kwargs"]["version"], "version_info.txt")
+        self.assertEqual(host_res["exe_kwargs"]["icon"], ["assets\\app.ico"])
+        self.assertIs(host_res["exe_kwargs"]["upx"], False)
+        self.assertIs(host_res["exe_kwargs"]["console"], False)
+        self.assertEqual(host_res["collect_kwargs"]["name"], "cooppeek-host")
+
+        # 2) 验证 viewer spec 不携带 vendor/dxcam/comtypes，但保留共享裁剪与校验
+        viewer_res = run_spec("cooppeek-viewer.spec", FakeAnalysis)
+        viewer_a: FakeAnalysis = viewer_res["a"]
+        self.assertEqual(viewer_a.scripts, ["viewer.py"])
+        self.assertEqual(viewer_a.kwargs["pathex"], [])
+        self.assertEqual(
+            viewer_a.kwargs["hiddenimports"],
+            ["PySide6.QtCore", "PySide6.QtGui", "PySide6.QtWidgets", "av.video"],
+        )
+        self.assertEqual(viewer_res["exe_kwargs"]["name"], "cooppeek-viewer")
+        self.assertEqual(viewer_res["collect_kwargs"]["name"], "cooppeek-viewer")
+
+        # 3) 验证 host spec 缺失 dxcam 或 comtypes 时触发 SystemExit
+        class MissingDxcamAnalysis(FakeAnalysis):
+            def __init__(self, scripts: list[str], **kwargs: Any) -> None:
+                super().__init__(scripts, **kwargs)
+                self.pure = [("comtypes", "", "PYMODULE")]
+
+        with self.assertRaises(SystemExit) as ctx_dx:
+            run_spec("cooppeek-host.spec", MissingDxcamAnalysis)
+        self.assertIn("dxcam", str(ctx_dx.exception))
+
+        # 4) 验证缺失 platforms\qwindows.dll 时触发 SystemExit
+        class MissingQtPlatformAnalysis(FakeAnalysis):
+            def __init__(self, scripts: list[str], **kwargs: Any) -> None:
+                super().__init__(scripts, **kwargs)
+                self.binaries = [("av.libs/avcodec-61.dll", "avcodec-61.dll", "BINARY")]
+
+        with self.assertRaises(SystemExit) as ctx_qt:
+            run_spec("cooppeek-viewer.spec", MissingQtPlatformAnalysis)
+        self.assertIn("platforms\\qwindows.dll", str(ctx_qt.exception))
 
     def test_zero_tkinter_imports_in_production_code(self) -> None:
         pattern = re.compile(r"^\s*(import|from)\s+tkinter\b", re.MULTILINE)

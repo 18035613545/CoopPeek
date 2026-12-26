@@ -126,7 +126,7 @@ class TestHostRuntime(unittest.TestCase):
             # drop_client 同样移除索引
             sid2 = rt.register_sharer(info2)
             self.assertEqual(rt.get_sharer(sid2), (s2, info2))
-            self.assertTrue(rt.drop_client(s2, info2, "断开"))
+            self.assertTrue(rt.drop_client(s2, "断开"))
             self.assertEqual(rt.get_sharer(sid2), (None, None))
             self.assertNotIn(sid2, rt._sharers_by_id)
 

@@ -8,7 +8,6 @@ APP_NAME_EN = "CoopPeek"
 APP_ID = "CoopPeek"
 APP_VERSION = "3.0.0"
 APP_AUTHOR = "by 西琳"
-APP_COPYRIGHT = "Copyright © 2026 CoopPeek Team"
 
 MAGIC_CLIENT = b"CP03"
 MAGIC_SERVER = b"OK03"
@@ -40,7 +39,6 @@ FB_MAX_AGE_S = 10.0
 FB_STUCK_BACKLOG_MS = 800.0
 FB_STUCK_DROP_PCT = 5.0
 # 解码耗时达到源帧预算的八成即视为受限；不是固定毫秒数。
-FB_DECODE_BOUND_MS = 1_000.0
 FB_DECODE_BOUND_RATIO = 0.8
 FEEDBACK_FIELDS = {
     "fps": (0.0, 240.0),

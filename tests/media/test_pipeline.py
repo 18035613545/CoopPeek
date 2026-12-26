@@ -88,6 +88,86 @@ class PipelineTests(unittest.TestCase):
             fe.encode(img, 3000, fps=15)
             self.assertEqual(fake_enc.set_fps.call_count, 1)
 
+    def test_bitrate_backoff_isolated_hysteresis_and_reset(self) -> None:
+        fake_enc = MagicMock()
+        fake_enc.available = True
+        fake_enc.set_fps.return_value = True
+        fake_enc.set_size.return_value = True
+        fake_enc.set_bitrate.return_value = False
+        fake_enc.encode.return_value = (b"\x00\x00\x00\x01\x65", True, 1.0, 1000)
+        fake_enc.codec_id = 1
+        fake_enc.bitrate = 1_000_000
+        fake_enc.keyframe_sent = 1
+
+        fe = pipeline.FrameEncoder(fps=30, bitrate=1_000_000, keyint=60, encoder_sel="auto")
+        img = np.zeros((160, 160, 3), dtype=np.uint8)
+        clock = [100.0]
+
+        with (
+            patch.object(codec, "VideoEncoder", return_value=fake_enc),
+            patch.object(pipeline.time, "monotonic", side_effect=lambda: clock[0]),
+        ):
+            # 稳态码率与 15% 迟滞带内变化不触发 set_bitrate，也不增加 bitrate_backoff
+            self.assertIsNotNone(fe.encode(img, 1000, bitrate=1_000_000))
+            self.assertIsNotNone(fe.encode(img, 2000, bitrate=1_150_000))
+            self.assertIsNotNone(fe.encode(img, 3000, bitrate=850_000))
+            self.assertEqual(fake_enc.set_bitrate.call_count, 0)
+            self.assertEqual(fe.bitrate_backoff, 1.0)
+
+            # 30 帧连续码率更新失败：仅触发 1 次 set_bitrate，退避升至 2.0 且不影响其他退避状态
+            for i in range(30):
+                clock[0] += 0.03
+                self.assertIsNotNone(fe.encode(img, 4000 + i * 33_333, bitrate=2_000_000))
+            self.assertEqual(fake_enc.set_bitrate.call_count, 1)
+            self.assertEqual(fe.bitrate_backoff, 2.0)
+            self.assertEqual(fe.backoff, 1.0)
+            self.assertEqual(fe.fps_backoff, 1.0)
+
+            # 验证指数退避上限 30s（2 -> 4 -> 8 -> 16 -> 30 -> 30）
+            for expected in (4.0, 8.0, 16.0, 30.0, 30.0):
+                clock[0] += 31.0
+                fe.encode(img, 50_000, bitrate=2_000_000)
+                self.assertEqual(fe.bitrate_backoff, expected)
+
+            # set_bitrate 成功后立即重置退避为 1.0
+            fake_enc.set_bitrate.return_value = True
+            clock[0] += 31.0
+            fe.encode(img, 60_000, bitrate=2_000_000)
+            self.assertEqual(fe.bitrate_backoff, 1.0)
+
+    def test_bitrate_backoff_resets_on_encoder_instance_change(self) -> None:
+        def _make_enc() -> MagicMock:
+            enc = MagicMock()
+            enc.available = True
+            enc.set_fps.return_value = True
+            enc.set_size.return_value = True
+            enc.set_bitrate.return_value = False
+            enc.encode.return_value = (b"\x00\x00\x00\x01\x65", True, 1.0, 1000)
+            enc.codec_id = 1
+            enc.bitrate = 1_000_000
+            enc.keyframe_sent = 1
+            return enc
+
+        enc1 = _make_enc()
+        enc2 = _make_enc()
+        fe = pipeline.FrameEncoder(fps=30, bitrate=1_000_000, keyint=60, encoder_sel="auto")
+        img = np.zeros((160, 160, 3), dtype=np.uint8)
+        clock = [100.0]
+
+        with (
+            patch.object(codec, "VideoEncoder", side_effect=[enc1, enc2]),
+            patch.object(pipeline.time, "monotonic", side_effect=lambda: clock[0]),
+        ):
+            fe.encode(img, 1000, bitrate=1_000_000)
+            fe.encode(img, 2000, bitrate=2_000_000)
+            self.assertEqual(fe.bitrate_backoff, 2.0)
+
+            # 编码器失效重建产生新 enc_id，应重置 bitrate_backoff
+            enc1.available = False
+            fe.encode(img, 3000, bitrate=1_000_000)
+            self.assertIs(fe.encoder, enc2)
+            self.assertEqual(fe.bitrate_backoff, 1.0)
+
     def test_capture_source_owned_false_never_rebuilds(self) -> None:
         fake_cap = MagicMock()
         fake_cap.working = True
@@ -125,3 +205,43 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(params.base_fps, 30)
         self.assertEqual(params.min_bitrate, 1_000_000)
         self.assertEqual(params.max_bitrate, 5_000_000)
+
+    def test_pipeline_params_still_frames_upper_bound_and_normalization(self) -> None:
+        cfg: dict[str, Any] = {
+            "host": {
+                "fps": 999,
+                "jpeg_quality": 150,
+                "codec": {
+                    "encoder": "libx264",
+                    "target_width": 1280,
+                    "min_bitrate_kbps": 32,
+                    "max_bitrate_kbps": 8000,
+                    "keyint": 9999,
+                    "preset": "fast",
+                },
+                "perf": {
+                    "still": {
+                        "enabled": True,
+                        "probe_fps": 5,
+                        "still_frames": 9999,
+                        "point_thr": 300,
+                        "ratio_thr": 2.5,
+                    }
+                },
+            }
+        }
+        params = pipeline.PipelineParams.from_config(cfg)
+        self.assertEqual(params.base_fps, 240)
+        self.assertEqual(params.base_quality, 100)
+        self.assertEqual(params.encoder_sel, "x264")
+        self.assertEqual(params.target_width, 1280)
+        self.assertEqual(params.min_bitrate, 64_000)
+        self.assertEqual(params.max_bitrate, 8_000_000)
+        self.assertEqual(params.keyint, 3600)
+        self.assertEqual(params.codec_preset, "fast")
+        self.assertTrue(params.still_enabled)
+        self.assertAlmostEqual(params.still_probe_interval, 0.2)
+        # still_frames 上限为 3600，按 probe_fps=5 折算为 720.0 秒
+        self.assertAlmostEqual(params.still_quiet_s, 3600 * 0.2)
+        self.assertEqual(params.point_thr, 255)
+        self.assertAlmostEqual(params.ratio_thr, 1.0)

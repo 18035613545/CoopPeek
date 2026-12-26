@@ -771,6 +771,46 @@ class TestHostConsoleLanAndFrp(unittest.TestCase):
         self.assertTrue(rt.cfg["host"]["auth"]["enabled"])
         self.assertEqual(rt.cfg["host"]["auth"]["allow_register"], "bootstrap")
 
+    def test_sidebar_nav_buttons_expose_native_checkable_and_checked_state(self) -> None:
+        from PySide6.QtGui import QAccessible
+
+        _, win = self._make_console()
+        win.show()
+        QApplication.processEvents()
+
+        self.assertEqual(len(win._nav_buttons), 5)
+
+        def _assert_active(expected_idx: int) -> None:
+            self.assertEqual(win._stack.currentIndex(), expected_idx)
+            for idx, btn in enumerate(win._nav_buttons):
+                expected = idx == expected_idx
+                self.assertTrue(btn.isCheckable())
+                self.assertEqual(btn.isChecked(), expected)
+                iface = QAccessible.queryAccessibleInterface(btn)
+                self.assertIsNotNone(iface)
+                assert iface is not None
+                state = iface.state()
+                self.assertTrue(bool(state.checkable))
+                self.assertEqual(bool(state.checked), expected)
+
+        # 初始默认选中第 0 页「概览与房间」
+        _assert_active(0)
+
+        # 通过 _select_page 切换各页，原生 checked 与无障碍状态同步更新
+        for page_idx in (1, 2, 3, 4, 0):
+            win._select_page(page_idx)
+            QApplication.processEvents()
+            _assert_active(page_idx)
+
+        # 通过点击导航按钮切换与重复点击当前页按钮，均保持互斥且不被反选
+        win._nav_buttons[3].click()
+        QApplication.processEvents()
+        _assert_active(3)
+
+        win._nav_buttons[3].click()
+        QApplication.processEvents()
+        _assert_active(3)
+
 
 if __name__ == "__main__":
     unittest.main()

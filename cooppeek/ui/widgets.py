@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
-from typing import Any, Literal
+from typing import Literal
 
 import numpy as np
 from PySide6.QtCore import QPoint, QRect, QRectF, QSize, Qt, Signal
@@ -672,11 +672,9 @@ class SectionCard(QFrame):
         title_box.setSpacing(2)
         self.title_label = plain_label(title, self, role="heading")
         title_box.addWidget(self.title_label)
-        self.subtitle_label: QLabel | None = None
         if subtitle:
             sub = plain_label(subtitle, self, role="hint", word_wrap=True)
             title_box.addWidget(sub)
-            self.subtitle_label = sub
         self.header_row.addLayout(title_box, 1)
         self._root.addLayout(self.header_row)
 
@@ -792,12 +790,13 @@ class ChannelRailButton(QWidget):
         monogram = (label.strip()[:2] or "?").upper()
         self._btn = QPushButton(monogram, self)
         self._btn.setProperty("variant", "rail-icon")
-        self._btn.setProperty("active", "true" if self._active else "false")
+        self._btn.setCheckable(True)
+        self._btn.setChecked(self._active)
         self._btn.setFixedSize(38, 38)
         self._btn.move(10, 4)
         self._btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn.setToolTip(tooltip)
-        self._btn.clicked.connect(self.clicked.emit)
+        self._btn.clicked.connect(self._on_btn_clicked)
 
         self._dot = StatusDot(status, size=8, parent=self)
         self._dot.move(39, 32)
@@ -816,6 +815,12 @@ class ChannelRailButton(QWidget):
         self._auth_badge.setVisible(self._auth_required)
         self._auth_badge.raise_()
         self._refresh_accessible_name()
+
+    def _on_btn_clicked(self) -> None:
+        # 重复点击当前活跃频道按钮时保持原生选中态，避免脱离互斥组时被本地反选
+        if self._active and not self._btn.isChecked():
+            self._btn.setChecked(True)
+        self.clicked.emit()
 
     def _refresh_accessible_name(self) -> None:
         status_text = channel_status_label(self._status, auth_required=self._auth_required)
@@ -843,9 +848,8 @@ class ChannelRailButton(QWidget):
         if active_changed:
             self._active = active_flag
             self._indicator.setFixedHeight(24 if active_flag else 0)
-            self._btn.setProperty("active", "true" if active_flag else "false")
-            self._btn.style().unpolish(self._btn)
-            self._btn.style().polish(self._btn)
+        if self._btn.isChecked() != active_flag:
+            self._btn.setChecked(active_flag)
 
         if status_changed:
             self._status = status
@@ -1687,10 +1691,3 @@ class VideoCanvas(QWidget):
             p.setPen(QPen(QColor(T.BORDER_SUBTLE), 1))
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawRoundedRect(rect.adjusted(0, 0, -1, -1), T.RADIUS_SM, T.RADIUS_SM)
-
-    def debug_state(self) -> dict[str, Any]:
-        return {
-            "has_frame": self.has_frame,
-            "img_shape": self._img_shape,
-            "placeholder": self._placeholder,
-        }

@@ -98,7 +98,6 @@ class ViewerPanelWindow(QWidget):
         self.resize(940, 610)
 
         self._active_idx = 0
-        self._channel_count = 0
         self._share_enabled = False
         self._share_pending = False
         self._last_share_state: tuple[bool, bool] | None = None
@@ -399,8 +398,9 @@ class ViewerPanelWindow(QWidget):
         for key, (label, width, _alpha) in LAYOUT_PRESETS.items():
             btn = QPushButton("%s %d" % (label, width), layout_card)
             btn.setProperty("variant", "pill")
+            btn.setCheckable(True)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.clicked.connect(lambda _c=False, k=key: self.sig_preset_clicked.emit(k))
+            btn.clicked.connect(lambda _c=False, k=key: self._on_preset_button_clicked(k))
             self._preset_buttons[key] = btn
             preset_row.addWidget(btn, 1)
         layout_card.body.addLayout(preset_row)
@@ -763,6 +763,11 @@ class ViewerPanelWindow(QWidget):
             idx = self._rail_buttons.index(btn)
         except ValueError:
             return
+        # 非互斥按钮组下保持与当前活跃频道一致的选中态，避免保留焦点链 Tab 顺序时出现多选
+        for i, rail_btn in enumerate(self._rail_buttons):
+            expected = i == self._active_idx
+            if rail_btn._btn.isChecked() != expected:
+                rail_btn._btn.setChecked(expected)
         self.sig_select_channel.emit(idx)
 
     # ------------------------- 内部控件事件 -------------------------
@@ -850,13 +855,20 @@ class ViewerPanelWindow(QWidget):
             return
         self.sig_hotkey_changed.emit(action, text)
 
+    def _on_preset_button_clicked(self, key: str) -> None:
+        # 重复点击当前已选预设时保持其选中态，避免非互斥按钮组本地反选
+        for preset_key, btn in self._preset_buttons.items():
+            active = preset_key == key
+            if btn.isChecked() != active:
+                btn.setChecked(active)
+        self.sig_preset_clicked.emit(key)
+
     def _highlight_preset(self, width: int) -> None:
         for key, btn in self._preset_buttons.items():
             target_w = LAYOUT_PRESETS[key][1]
             active = abs(width - target_w) <= 6
-            btn.setProperty("active", "true" if active else "false")
-            btn.style().unpolish(btn)
-            btn.style().polish(btn)
+            if btn.isChecked() != active:
+                btn.setChecked(active)
 
     # ------------------------- 外部数据绑定 -------------------------
 
@@ -883,7 +895,6 @@ class ViewerPanelWindow(QWidget):
             self._members_empty_label = None
 
     def set_channels(self, snapshots: list[ChannelSnapshot], active_idx: int) -> None:
-        self._channel_count = len(snapshots)
         self._active_idx = max(0, min(active_idx, max(0, len(snapshots) - 1)))
 
         has_any = bool(snapshots)

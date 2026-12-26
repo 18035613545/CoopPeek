@@ -91,7 +91,7 @@ class TestClientInfo(unittest.TestCase):
         class _StubRuntime:
             stop_event = threading.Event()
 
-            def drop_client(self, _s: socket.socket, _i: ClientInfo, reason: str) -> bool:
+            def drop_client(self, _s: socket.socket, reason: str) -> bool:
                 dropped.append(reason)
                 return True
 
@@ -140,7 +140,7 @@ class TestClientInfo(unittest.TestCase):
         class _StubRuntime:
             stop_event = threading.Event()
 
-            def drop_client(self, _s: socket.socket, _i: ClientInfo, reason: str) -> bool:
+            def drop_client(self, _s: socket.socket, reason: str) -> bool:
                 dropped.append(reason)
                 return True
 
@@ -205,13 +205,13 @@ class TestClientInfo(unittest.TestCase):
         s1, _s2 = self._make_pair()
         info = ClientInfo(("127.0.0.1", 10006))
         info.sender_active = True
-        dropped: list[tuple[socket.socket, ClientInfo, str]] = []
+        dropped: list[tuple[socket.socket, str]] = []
 
         class _StubRuntime:
             stop_event = threading.Event()
 
-            def drop_client(self, sock: socket.socket, target: ClientInfo, reason: str) -> bool:
-                dropped.append((sock, target, reason))
+            def drop_client(self, sock: socket.socket, reason: str) -> bool:
+                dropped.append((sock, reason))
                 return True
 
         with patch.object(info, "send_ctrl", side_effect=OSError("stalled write")):
@@ -226,7 +226,7 @@ class TestClientInfo(unittest.TestCase):
 
         self.assertFalse(th.is_alive())
         self.assertFalse(info.sender_active)
-        self.assertEqual(dropped, [(s1, info, "控制消息写入失败")])
+        self.assertEqual(dropped, [(s1, "控制消息写入失败")])
 
     def test_sender_loop_prioritizes_and_coalesces_room_state_ahead_of_video(self) -> None:
         s1, s2 = self._make_pair()
@@ -237,7 +237,7 @@ class TestClientInfo(unittest.TestCase):
         class _StubRuntime:
             stop_event = threading.Event()
 
-            def drop_client(self, _s: socket.socket, _i: ClientInfo, reason: str) -> bool:
+            def drop_client(self, _s: socket.socket, reason: str) -> bool:
                 dropped.append(reason)
                 return True
 
@@ -345,13 +345,13 @@ class TestClientInfo(unittest.TestCase):
         s1, _s2 = self._make_pair()
         info = ClientInfo(("127.0.0.1", 10008))
         info.sender_active = True
-        dropped: list[tuple[socket.socket, ClientInfo, str]] = []
+        dropped: list[tuple[socket.socket, str]] = []
 
         class _StubRuntime:
             stop_event = threading.Event()
 
-            def drop_client(self, sock: socket.socket, target: ClientInfo, reason: str) -> bool:
-                dropped.append((sock, target, reason))
+            def drop_client(self, sock: socket.socket, reason: str) -> bool:
+                dropped.append((sock, reason))
                 return True
 
         with patch.object(info, "send_ctrl", side_effect=OSError("stalled room_state write")):
@@ -373,7 +373,7 @@ class TestClientInfo(unittest.TestCase):
 
         self.assertFalse(th.is_alive())
         self.assertFalse(info.sender_active)
-        self.assertEqual(dropped, [(s1, info, "控制消息写入失败")])
+        self.assertEqual(dropped, [(s1, "控制消息写入失败")])
 
     def test_sender_loop_sends_and_coalesces_prepacked_room_state_bytes(self) -> None:
         s1, s2 = self._make_pair()
@@ -384,7 +384,7 @@ class TestClientInfo(unittest.TestCase):
         class _StubRuntime:
             stop_event = threading.Event()
 
-            def drop_client(self, _s: socket.socket, _i: ClientInfo, reason: str) -> bool:
+            def drop_client(self, _s: socket.socket, reason: str) -> bool:
                 dropped.append(reason)
                 return True
 
@@ -458,7 +458,7 @@ class TestClientInfo(unittest.TestCase):
         class _StubRuntime:
             stop_event = threading.Event()
 
-            def drop_client(self, _s: socket.socket, _i: ClientInfo, reason: str) -> bool:
+            def drop_client(self, _s: socket.socket, reason: str) -> bool:
                 dropped.append(reason)
                 return True
 
@@ -574,7 +574,7 @@ class TestClientInfo(unittest.TestCase):
         class _StubRuntime:
             stop_event = threading.Event()
 
-            def drop_client(self, _s: socket.socket, _i: ClientInfo, reason: str) -> bool:
+            def drop_client(self, _s: socket.socket, reason: str) -> bool:
                 dropped.append(reason)
                 return True
 

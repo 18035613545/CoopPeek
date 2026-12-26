@@ -72,11 +72,6 @@ def enabled(cfg: object) -> bool:
     return isinstance(sec, dict) and sec.get("enabled") is True
 
 
-def release_url() -> str:
-    """远端没有提供可打开的页面时，回退到固定的 Releases 页。"""
-    return RELEASES_URL
-
-
 def _http_url(value: object) -> str | None:
     # 浏览器与 urlsplit 对反斜杠、控制字符的归一规则不同，解析之前先拒绝这些字符。
     if not isinstance(value, str) or any(

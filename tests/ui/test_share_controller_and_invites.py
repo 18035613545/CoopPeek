@@ -58,7 +58,6 @@ def _make_snap(name: str, addr: str, *, sharing: bool = False) -> ChannelSnapsho
         backlog_ms=0.0,
         drop_pct=0.0,
         room_name="小队",
-        member_count=2,
     )
 
 

@@ -12,17 +12,8 @@ from cooppeek.core.config import cfg_section, load_config, save_config
 from cooppeek.core.constants import APP_NAME
 from cooppeek.core.logging import get_logger, install_excepthooks, setup_logger
 from cooppeek.host.runtime import HostRuntime
+from cooppeek.ui.bootstrap import notify_gui_crash, splash_session
 from cooppeek.ui.dpi import hand_over_to_qt
-
-
-def _notify_gui_crash(title: str, body: str) -> None:
-    try:
-        from PySide6.QtWidgets import QApplication, QMessageBox
-
-        if QApplication.instance() is not None:
-            QMessageBox.critical(None, title, body)
-    except Exception:
-        pass
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -36,7 +27,7 @@ def main(argv: list[str] | None = None) -> int:
     cfg = load_config()
     setup_logger(cfg)
     log = get_logger()
-    install_excepthooks(APP_NAME, on_error=_notify_gui_crash if not args.console else None)
+    install_excepthooks(APP_NAME, on_error=notify_gui_crash if not args.console else None)
 
     if args.port is not None:
         host_cfg = cfg_section(cfg, "host")
@@ -50,20 +41,12 @@ def main(argv: list[str] | None = None) -> int:
     # DPI 声明必须在创建任何窗口或采集会话前完成（--console 同样需要统一 mss/dxcam 坐标）
     hand_over_to_qt(warn_log=log.warning)
 
-    splash = None
-    if not args.console:
-        try:
-            from cooppeek.ui.splash import SplashWindow
-            from cooppeek.ui.viewer_app import ensure_qt_app
-
-            ensure_qt_app(["cooppeek-host"])
-            splash = SplashWindow("正在启动共享端服务…")
-            splash.show()
-        except Exception:
-            log.debug("启动画面初始化失败，跳过", exc_info=True)
-            splash = None
-
-    try:
+    with splash_session(
+        ["cooppeek-host"],
+        "正在启动共享端服务…",
+        enabled=not args.console,
+        ignore_init_error=True,
+    ) as splash:
         runtime = HostRuntime(cfg)
         if cfg_section(cfg_section(cfg, "host"), "frp").get("auto_start"):
             ok, msg = runtime.frp.start()
@@ -84,10 +67,6 @@ def main(argv: list[str] | None = None) -> int:
         from cooppeek.ui.host_console import run_host_gui
 
         return run_host_gui(runtime, splash=splash)
-    except BaseException:
-        if splash is not None:
-            splash.finish()
-        raise
 
 
 if __name__ == "__main__":
