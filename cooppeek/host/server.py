@@ -1638,6 +1638,7 @@ def start_tunnel_selfcheck(
                 next_delay = 600.0
                 if not runtime.frp.is_running():
                     log.info("公网隧道自检停止：frpc 已不在运行")
+                    runtime.set_net_status("unknown", "未自检")
                     return
                 cur_pub = str(
                     cfg_section(cfg_section(runtime.cfg, "host"), "frp").get("public_addr", "")
@@ -1653,6 +1654,7 @@ def start_tunnel_selfcheck(
                         "fail", "公网地址格式无效（%s），应为 主机:端口" % cur_pub
                     )
                     continue
+                runtime.set_net_status("busy", "正在探测 %s:%d…" % (pub_host, pub_port))
                 cur_local_port = int(runtime._selfcheck_port)
                 try:
                     raw_sock = socket.create_connection((pub_host, pub_port), timeout=8.0)
@@ -1699,10 +1701,12 @@ def start_tunnel_selfcheck(
         runtime._selfcheck_port = int(port)
         prev = runtime._selfcheck_thread
         if prev is not None and prev.is_alive():
+            runtime.set_net_status("busy", "正在探测 %s…" % raw_pub)
             runtime._selfcheck_wake.set()
             return SelfcheckStartResult(
                 True, "woken", "已唤醒外网连通性自检，正在探测 %s…" % raw_pub
             )
+        runtime.set_net_status("busy", "正在探测 %s…" % raw_pub)
         runtime._selfcheck_wake.clear()
         th = threading.Thread(target=_probe, name="frp-selfcheck", daemon=True)
         runtime._selfcheck_thread = th
