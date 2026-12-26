@@ -1809,16 +1809,8 @@ def _capture_loop(runtime: HostRuntime, params: PipelineParams) -> None:
                 region = runtime.slot["region"]
                 window_hwnd = runtime.slot.get("window_hwnd")
                 fps_now = safe_int(runtime.slot["fps"], params.base_fps, 1, 240, warn=False)
-            if window_hwnd is not None:
-                if not src.set_params(backend, monitor, region, window_hwnd=window_hwnd):
-                    continue
-            else:
-                try:
-                    ok_params = src.set_params(backend, monitor, region, window_hwnd=None)
-                except TypeError:
-                    ok_params = src.set_params(backend, monitor, region)
-                if not ok_params:
-                    continue
+            if not src.set_params(backend, monitor, region, window_hwnd=window_hwnd):
+                continue
             frame_interval = 1.0 / fps_now
             frame_start = time.perf_counter()
             ts_us = time.time_ns() // 1000

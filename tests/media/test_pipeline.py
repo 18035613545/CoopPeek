@@ -320,3 +320,64 @@ class PipelineTests(unittest.TestCase):
             self.assertIsNone(fe.encoder)
             self.assertEqual(len(dropped), 2)
             self.assertEqual(ctor.call_count, 2)
+
+    def test_capture_source_set_params_passes_window_hwnd_directly(self) -> None:
+        fake_cap = MagicMock()
+        fake_cap.working = True
+        fake_cap.consecutive_errors = 0
+        src = pipeline.CaptureSource(
+            capture=fake_cap,
+            owned=False,
+            sleep_on_error=0.0,
+        )
+
+        self.assertTrue(src.set_params("mss", 1, None, window_hwnd=None))
+        self.assertTrue(src.set_params("mss", 1, (0, 0, 640, 360), window_hwnd=0))
+        self.assertTrue(src.set_params("dxgi", 2, None, window_hwnd=12345))
+
+        self.assertEqual(fake_cap.set_params.call_count, 3)
+        self.assertEqual(
+            fake_cap.set_params.call_args_list[0].args,
+            ("mss", 1, None),
+        )
+        self.assertEqual(
+            fake_cap.set_params.call_args_list[0].kwargs,
+            {"window_hwnd": None},
+        )
+        self.assertEqual(
+            fake_cap.set_params.call_args_list[1].args,
+            ("mss", 1, (0, 0, 640, 360)),
+        )
+        self.assertEqual(
+            fake_cap.set_params.call_args_list[1].kwargs,
+            {"window_hwnd": None},
+        )
+        self.assertEqual(
+            fake_cap.set_params.call_args_list[2].args,
+            ("dxgi", 2, None),
+        )
+        self.assertEqual(
+            fake_cap.set_params.call_args_list[2].kwargs,
+            {"window_hwnd": 12345},
+        )
+
+    def test_capture_source_set_params_typeerror_does_not_retry_three_args(self) -> None:
+        fake_cap = MagicMock()
+        fake_cap.working = True
+        fake_cap.consecutive_errors = 0
+        fake_cap.set_params.side_effect = TypeError("unexpected keyword argument")
+        src = pipeline.CaptureSource(
+            capture=fake_cap,
+            owned=False,
+            sleep_on_error=0.0,
+        )
+
+        mock_logger = MagicMock()
+        with patch.object(pipeline, "get_logger", return_value=mock_logger):
+            ok = src.set_params("mss", 1, None, window_hwnd=None)
+
+        self.assertFalse(ok)
+        # 遇到 TypeError 时直接进入外层失败路径，不再回退重试三参数调用
+        fake_cap.set_params.assert_called_once_with("mss", 1, None, window_hwnd=None)
+        self.assertEqual(src._errors, 1)
+        mock_logger.warning.assert_called_once()
