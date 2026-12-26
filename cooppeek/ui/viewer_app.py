@@ -52,7 +52,7 @@ from cooppeek.ui.splash import SplashWindow
 from cooppeek.ui.stage_window import StageWindow
 from cooppeek.ui.theme import apply_theme
 from cooppeek.ui.viewer_panel import ViewerPanelWindow
-from cooppeek.ui.widgets import channel_status_label
+from cooppeek.ui.widgets import channel_status_label, confirm_plain_question
 from cooppeek.viewer.channel import Channel, ChannelSnapshot
 from cooppeek.viewer.controller import ViewerController, compute_panel_geometry
 from cooppeek.viewer.hotkeys import HOTKEY_ACTION_LABELS, HotkeyManager
@@ -1339,7 +1339,7 @@ class ViewerApp(QObject):
             return
         idx = max(0, min(int(index), len(channels) - 1))
         target = channels[idx]
-        reply = QMessageBox.question(
+        reply = confirm_plain_question(
             self.panel,
             "确认移除频道",
             "确定要移除频道「%s」（%s）吗？\n该频道已保存的登录凭据也会一并清除。"
@@ -1547,28 +1547,58 @@ class ViewerApp(QObject):
         else:
             self._hotkeys.reload(self.controller.hotkey_bindings)
 
+    @staticmethod
+    def _format_hotkey_validation_error(action: str, reason: str) -> str:
+        """按 WCAG 2.2 SC 3.3.1/3.3.3 构造包含动作名、失败原因与修正建议的校验文案。"""
+        act_name = HOTKEY_ACTION_LABELS.get(action, action)
+        detail = (reason or "").strip()
+        if "已被" in detail:
+            return (
+                "「%s」热键无效：%s。请改用其他组合键（如 Ctrl+Shift+F9），或先清除冲突动作的热键。"
+                % (
+                    act_name,
+                    detail,
+                )
+            )
+        return (
+            "「%s」热键无效：%s。请使用「修饰键+主键」格式（例如 Ctrl+Alt+X 或 Ctrl+Shift+F9）。"
+            % (
+                act_name,
+                detail or "格式不正确",
+            )
+        )
+
     def _on_hotkey_changed(self, action: str, key_str: str) -> None:
         try:
             canonical = self.controller.set_hotkey_binding(action, key_str)
         except ValueError as exc:
-            self.panel.set_hotkey_bindings(self.controller.effective_hotkey_bindings())
-            self.panel.set_status("热键设置无效：%s" % exc, error=True)
+            detail_msg = self._format_hotkey_validation_error(action, str(exc))
+            self.panel.show_hotkey_error(action, detail_msg, focus_target=True)
+            self.panel.set_status("热键设置无效：%s" % exc, error=True, announce=False)
             return
-        self.panel.set_hotkey_bindings(self.controller.effective_hotkey_bindings())
+        self.panel.set_hotkey_bindings(
+            self.controller.effective_hotkey_bindings(),
+            preserve_dirty_except=action,
+        )
         if self._hotkeys is not None and not self._hotkey_capturing:
             self._hotkeys.reload(self.controller.hotkey_bindings)
         act_name = HOTKEY_ACTION_LABELS.get(action, action)
         if canonical:
-            self.panel.set_status("已将「%s」热键更新为 %s" % (act_name, canonical))
+            ok_msg = "已将「%s」热键更新为 %s" % (act_name, canonical)
         else:
-            self.panel.set_status("已清除「%s」全局热键" % act_name)
+            ok_msg = "已清除「%s」全局热键" % act_name
+        self.panel.show_hotkey_success(action, ok_msg)
+        self.panel.set_status(ok_msg, announce=False)
 
     def _on_hotkeys_reset(self) -> None:
         bindings = self.controller.reset_hotkey_bindings()
+        self.panel.clear_hotkey_validation()
         self.panel.set_hotkey_bindings(bindings)
         if self._hotkeys is not None:
             self._hotkeys.reload(self.controller.hotkey_bindings)
-        self.panel.set_status("已恢复默认全局热键")
+        msg = "已恢复默认全局热键"
+        self.panel.hotkey_validation_banner.show_success(msg, announce=True)
+        self.panel.set_status(msg, announce=False)
 
     def _on_toggle_auto_update(self, enabled: bool) -> None:
         val = self.controller.set_update_check_enabled(enabled)

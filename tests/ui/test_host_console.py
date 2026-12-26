@@ -569,15 +569,22 @@ class TestHostConsoleLanAndFrp(unittest.TestCase):
         self.assertEqual(row_ok._badge.text(), "正常")
         self.assertEqual(row_ok._badge._tone, "online")
 
+        from PySide6.QtGui import QTextDocument
+
+        def _tip_text(html_tip: str) -> str:
+            doc = QTextDocument()
+            doc.setHtml(html_tip)
+            return doc.toPlainText()
+
         self.assertEqual(row_warn._badge.text(), "丢帧 4")
         self.assertEqual(row_warn._badge._tone, "busy")
-        self.assertIn("服务端丢帧：4", row_warn.toolTip())
-        self.assertIn("180 ms", row_warn.toolTip())
+        self.assertIn("服务端丢帧：4", _tip_text(row_warn.toolTip()))
+        self.assertIn("180 ms", _tip_text(row_warn.toolTip()))
 
         self.assertIn("卡顿", row_err._badge.text())
         self.assertEqual(row_err._badge._tone, "error")
-        self.assertIn("950 ms", row_err.toolTip())
-        self.assertIn("15.0%", row_err.toolTip())
+        self.assertIn("950 ms", _tip_text(row_err.toolTip()))
+        self.assertIn("15.0%", _tip_text(row_err.toolTip()))
 
     def test_probe_tunnel_rejections_and_net_pill_status_mapping_and_tooltip(self) -> None:
         from PySide6.QtGui import QAccessible, QAccessibleEvent
@@ -605,11 +612,13 @@ class TestHostConsoleLanAndFrp(unittest.TestCase):
         self.assertTrue(win._status_lbl.is_error())
         self.assertIn("公网地址为空", win._status_lbl.text())
 
+        from cooppeek.ui.widgets import plain_tooltip
+
         # 3. _on_poll 映射 unknown -> neutral，fail -> error（含 assertive 播报 + 完整未截断 tooltip）
         rt.set_net_status("unknown", "未运行自检")
         win._on_poll()
         self.assertEqual(win._net_pill._tone, "neutral")
-        self.assertEqual(win._net_pill.toolTip(), "未运行自检")
+        self.assertEqual(win._net_pill.toolTip(), plain_tooltip("未运行自检"))
 
         full_detail = "无法连接 frp.example.com:20001（隧道未就绪或本地端口未指向 5700）"
         recorded: list[tuple[object, QAccessible.Event]] = []
@@ -622,7 +631,7 @@ class TestHostConsoleLanAndFrp(unittest.TestCase):
             win._on_poll()
 
         self.assertEqual(win._net_pill._tone, "error")
-        self.assertEqual(win._net_pill.toolTip(), full_detail)
+        self.assertEqual(win._net_pill.toolTip(), plain_tooltip(full_detail))
         self.assertLessEqual(len(win._net_pill._raw_text), 22)
         self.assertIn((win._net_pill, QAccessible.Event.Alert), recorded)
 
@@ -866,7 +875,10 @@ class TestHostConsoleLanAndFrp(unittest.TestCase):
         self.assertIn("移出房间", win._status_lbl.text())
 
         # 点击「全部踢出」但点取消：剩余观看者不受影响
-        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No):
+        with patch(
+            "cooppeek.ui.host_console.confirm_plain_question",
+            return_value=QMessageBox.StandardButton.No,
+        ):
             win._kick_all_btn.click()
         with rt.clients_lock:
             self.assertEqual(len(rt.clients), 1)
@@ -880,7 +892,10 @@ class TestHostConsoleLanAndFrp(unittest.TestCase):
             return orig_kick_all(reason)
 
         with (
-            patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes),
+            patch(
+                "cooppeek.ui.host_console.confirm_plain_question",
+                return_value=QMessageBox.StandardButton.Yes,
+            ),
             patch.object(rt, "kick_all", side_effect=_spy_kick_all),
         ):
             win._kick_all_btn.click()
@@ -923,7 +938,10 @@ class TestHostConsoleLanAndFrp(unittest.TestCase):
         )
         self.addCleanup(dlg.close)
         dlg._list.setCurrentRow(0)
-        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+        with patch(
+            "cooppeek.ui.dialogs.confirm_plain_question",
+            return_value=QMessageBox.StandardButton.Yes,
+        ):
             dlg._on_delete()
             self.assertTrue(_pump_until(lambda: not dlg._busy))
 
@@ -1335,8 +1353,9 @@ class TestHostConsoleLanAndFrp(unittest.TestCase):
             app = QApplication.instance()
             assert app is not None
             with (
-                patch.object(
-                    QMessageBox, "question", return_value=QMessageBox.StandardButton.No
+                patch(
+                    "cooppeek.ui.host_console.confirm_plain_question",
+                    return_value=QMessageBox.StandardButton.No,
                 ) as mock_q_no,
                 patch.object(app, "quit") as mock_quit_no,
             ):
@@ -1349,8 +1368,9 @@ class TestHostConsoleLanAndFrp(unittest.TestCase):
                 mock_quit_no.assert_not_called()
 
             with (
-                patch.object(
-                    QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes
+                patch(
+                    "cooppeek.ui.host_console.confirm_plain_question",
+                    return_value=QMessageBox.StandardButton.Yes,
                 ) as mock_q_yes,
                 patch.object(app, "quit") as mock_quit_yes,
             ):
@@ -1405,8 +1425,9 @@ class TestHostConsoleLanAndFrp(unittest.TestCase):
             QApplication.processEvents()
             self.assertTrue(win._tray_pill.isHidden())
 
-            with patch.object(
-                QMessageBox, "question", return_value=QMessageBox.StandardButton.No
+            with patch(
+                "cooppeek.ui.host_console.confirm_plain_question",
+                return_value=QMessageBox.StandardButton.No,
             ) as mock_q:
                 win.close()
                 QApplication.processEvents()
@@ -1415,7 +1436,10 @@ class TestHostConsoleLanAndFrp(unittest.TestCase):
                 self.assertTrue(win.isVisible())
                 self.assertFalse(win._shutting_down)
 
-            with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+            with patch(
+                "cooppeek.ui.host_console.confirm_plain_question",
+                return_value=QMessageBox.StandardButton.Yes,
+            ):
                 win.close()
                 QApplication.processEvents()
                 self.assertTrue(win._shutting_down)

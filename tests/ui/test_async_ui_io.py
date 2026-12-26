@@ -185,7 +185,7 @@ class TestAsyncUiIo(unittest.TestCase):
                 vapp.controller, "save_channels", side_effect=lambda: release_evt.wait(timeout=1.0)
             ),
             patch(
-                "cooppeek.ui.viewer_app.QMessageBox.question",
+                "cooppeek.ui.viewer_app.confirm_plain_question",
                 return_value=QMessageBox.StandardButton.Yes,
             ),
             patch.object(
@@ -659,7 +659,7 @@ class TestAsyncUiIo(unittest.TestCase):
             # 2) 删除账号失败（错误回传）< 5ms 返回
             dlg._list.setCurrentRow(0)
             with patch(
-                "cooppeek.ui.dialogs.QMessageBox.question",
+                "cooppeek.ui.dialogs.confirm_plain_question",
                 return_value=QMessageBox.StandardButton.Yes,
             ):
                 t1 = time.perf_counter()
@@ -679,7 +679,7 @@ class TestAsyncUiIo(unittest.TestCase):
             del_started.clear()
             dlg._list.setCurrentRow(0)
             with patch(
-                "cooppeek.ui.dialogs.QMessageBox.question",
+                "cooppeek.ui.dialogs.confirm_plain_question",
                 return_value=QMessageBox.StandardButton.Yes,
             ):
                 dlg._on_delete()

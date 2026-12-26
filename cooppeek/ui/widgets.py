@@ -8,7 +8,7 @@ from collections.abc import Callable
 from typing import Literal
 
 import numpy as np
-from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import (
     QAccessible,
     QAccessibleEvent,
@@ -23,6 +23,7 @@ from PySide6.QtGui import (
     QResizeEvent,
     QShowEvent,
 )
+from PySide6.QtGui import Qt as QtGuiQt
 from PySide6.QtWidgets import (
     QAbstractButton,
     QCheckBox,
@@ -30,6 +31,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPushButton,
     QSizePolicy,
     QStyle,
@@ -166,6 +168,33 @@ def plain_label(
     return lbl
 
 
+def plain_tooltip(text: str) -> str:
+    """将纯文本转为 Qt 安全富文本片段，防止 tooltip 触发未转义 HTML 解析或外部资源加载。"""
+    if not text:
+        return ""
+    return QtGuiQt.convertFromPlainText(text)
+
+
+def confirm_plain_question(
+    parent: QWidget | None,
+    title: str,
+    text: str,
+    buttons: QMessageBox.StandardButton = (
+        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+    ),
+    default_button: QMessageBox.StandardButton = QMessageBox.StandardButton.No,
+) -> QMessageBox.StandardButton:
+    """弹出强制 `Qt.TextFormat.PlainText` 的确认对话框，防止不可信文案触发富文本解析。"""
+    box = QMessageBox(parent)
+    box.setIcon(QMessageBox.Icon.Question)
+    box.setWindowTitle(title)
+    box.setTextFormat(Qt.TextFormat.PlainText)
+    box.setText(text)
+    box.setStandardButtons(buttons)
+    box.setDefaultButton(default_button)
+    return QMessageBox.StandardButton(box.exec())
+
+
 def bind_accessible_label(
     label_text: str,
     widget: QWidget,
@@ -242,7 +271,7 @@ class IconButton(QPushButton):
         self.setAccessibleName(name)
         if description:
             self.setAccessibleDescription(description)
-        self.setToolTip(tooltip or name)
+        self.setToolTip(plain_tooltip(tooltip or name))
         if variant:
             self.setProperty("variant", variant)
         if fixed_size is not None:
@@ -357,6 +386,8 @@ class ValidationBanner(QFrame):
         self._announcer = announcer if announcer is not None else get_announcer()
         self._severity = ""
         self._target: QWidget | None = None
+        self._desc_target: QWidget | None = None
+        self._saved_target_desc: str | None = None
 
         lay = QHBoxLayout(self)
         lay.setContentsMargins(10, 7, 10, 7)
@@ -387,6 +418,19 @@ class ValidationBanner(QFrame):
         self._icon_lbl.setStyleSheet(f"color: {fg}; font-weight: 700; background: transparent;")
         self._text_lbl.setStyleSheet(f"color: {fg}; background: transparent;")
 
+    def _restore_target_description(self) -> None:
+        """恢复先前写入错误描述前的目标控件无障碍说明，避免清除后残留旧错误。"""
+        target = self._desc_target
+        saved = self._saved_target_desc
+        self._desc_target = None
+        self._saved_target_desc = None
+        if target is None or saved is None:
+            return
+        try:
+            target.setAccessibleDescription(saved)
+        except RuntimeError:
+            pass
+
     def _show_message(
         self,
         severity: Literal["error", "success"],
@@ -401,6 +445,10 @@ class ValidationBanner(QFrame):
             self.clear_message()
             return
         is_error = severity == "error"
+        if not is_error:
+            self._restore_target_description()
+        elif self._desc_target is not None and self._desc_target is not target:
+            self._restore_target_description()
         prefix = "[错误]" if is_error else "[成功]"
         formatted = raw if raw.startswith(prefix) else "%s %s" % (prefix, raw)
         self._severity = severity
@@ -411,6 +459,9 @@ class ValidationBanner(QFrame):
         self.setVisible(True)
 
         if target is not None and is_error:
+            if self._desc_target is not target:
+                self._saved_target_desc = target.accessibleDescription()
+                self._desc_target = target
             target.setAccessibleDescription(formatted)
             if focus_target:
                 target.setFocus(Qt.FocusReason.OtherFocusReason)
@@ -443,7 +494,8 @@ class ValidationBanner(QFrame):
         self._show_message("success", message, target=target, announce=announce)
 
     def clear_message(self) -> None:
-        """清空并隐藏校验提示条。"""
+        """清空并隐藏校验提示条，并恢复先前目标控件的无障碍描述。"""
+        self._restore_target_description()
         self._severity = ""
         self._target = None
         self._icon_lbl.setText("")
@@ -786,7 +838,8 @@ class ChannelRailButton(QWidget):
         self.setMinimumSize(T.ICON_RAIL_W - 2, 46)
         self.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Minimum)
         self._tooltip = tooltip
-        self.setToolTip(tooltip)
+        safe_tip = plain_tooltip(tooltip)
+        self.setToolTip(safe_tip)
 
         self._label = label.strip() or "未命名频道"
         self._status = status
@@ -820,7 +873,7 @@ class ChannelRailButton(QWidget):
         self._btn.setMinimumSize(btn_side, btn_side)
         self._btn.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
         self._btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._btn.setToolTip(tooltip)
+        self._btn.setToolTip(safe_tip)
         self._btn.clicked.connect(self._on_btn_clicked)
         lay.addWidget(self._btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
@@ -943,8 +996,9 @@ class ChannelRailButton(QWidget):
 
         if tooltip and tooltip != self._tooltip:
             self._tooltip = tooltip
-            self.setToolTip(tooltip)
-            self._btn.setToolTip(tooltip)
+            safe_tip = plain_tooltip(tooltip)
+            self.setToolTip(safe_tip)
+            self._btn.setToolTip(safe_tip)
 
         if active_changed or status_changed or auth_changed:
             self._refresh_accessible_name()
@@ -1084,6 +1138,7 @@ class MemberRow(QFrame):
         action_text: str = "",
         on_action: Callable[[str], None] | None = None,
         action_enabled: bool = True,
+        action_accessible_name: str = "",
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -1093,6 +1148,7 @@ class MemberRow(QFrame):
         self._state = state
         self._subtitle = subtitle
         self._action_enabled = bool(action_enabled)
+        self._action_accessible_name = action_accessible_name
         self._on_action: Callable[[str], None] | None = None
         self.setProperty("role", "row")
 
@@ -1114,12 +1170,22 @@ class MemberRow(QFrame):
         col.addWidget(self._sub_lbl)
         self._layout.addLayout(col, 1)
 
+        self._sync_row_accessible_name(notify_a11y=False)
         self._sync_action_button(
             action_text=action_text,
             on_action=on_action,
             action_enabled=action_enabled,
+            action_accessible_name=action_accessible_name,
             notify_a11y=False,
         )
+
+    def _sync_row_accessible_name(self, *, notify_a11y: bool) -> None:
+        """同步成员行整体的无障碍名称（含队友名与当前状态副标题）。"""
+        row_acc = "%s，%s" % (self._name, self._subtitle) if self._subtitle else self._name
+        if row_acc != self.accessibleName():
+            self.setAccessibleName(row_acc)
+            if notify_a11y:
+                get_announcer().notify_name_changed(self)
 
     def _invoke_action(self) -> None:
         if self._on_action is not None:
@@ -1131,11 +1197,13 @@ class MemberRow(QFrame):
         action_text: str,
         on_action: Callable[[str], None] | None,
         action_enabled: bool,
+        action_accessible_name: str = "",
         notify_a11y: bool,
     ) -> None:
         has_action = bool(action_text) and on_action is not None
         self._on_action = on_action if has_action else None
         self._action_enabled = bool(action_enabled) if has_action else False
+        self._action_accessible_name = action_accessible_name if has_action else ""
 
         if has_action:
             if self.action_btn is None:
@@ -1153,7 +1221,8 @@ class MemberRow(QFrame):
                 if self.action_btn.isHidden():
                     self.action_btn.setVisible(True)
             self.action_btn.setEnabled(self._action_enabled)
-            acc_name = "%s %s" % (action_text, self._name)
+            override = action_accessible_name.strip()
+            acc_name = override if override else "%s %s" % (action_text, self._name)
             if acc_name != self.action_btn.accessibleName():
                 self.action_btn.setAccessibleName(acc_name)
                 if notify_a11y:
@@ -1163,7 +1232,13 @@ class MemberRow(QFrame):
             if not self.action_btn.isHidden():
                 self.action_btn.setVisible(False)
 
-    def set_action_state(self, action_text: str, *, enabled: bool) -> None:
+    def set_action_state(
+        self,
+        action_text: str,
+        *,
+        enabled: bool,
+        action_accessible_name: str = "",
+    ) -> None:
         """原地更新成员操作按钮文案、启用态与无障碍名称（供邀请冷却切换复用）。"""
         if self.action_btn is None or self._on_action is None:
             return
@@ -1171,6 +1246,7 @@ class MemberRow(QFrame):
             action_text=action_text,
             on_action=self._on_action,
             action_enabled=enabled,
+            action_accessible_name=action_accessible_name,
             notify_a11y=True,
         )
 
@@ -1183,6 +1259,7 @@ class MemberRow(QFrame):
         action_text: str = "",
         on_action: Callable[[str], None] | None = None,
         action_enabled: bool = True,
+        action_accessible_name: str = "",
     ) -> None:
         """原地更新成员名称、状态点、副标题与操作按钮，避免销毁重建导致键盘焦点丢失。"""
         if name != self._name:
@@ -1194,10 +1271,12 @@ class MemberRow(QFrame):
         if subtitle != self._subtitle:
             self._subtitle = subtitle
             self._sub_lbl.setText(subtitle)
+        self._sync_row_accessible_name(notify_a11y=True)
         self._sync_action_button(
             action_text=action_text,
             on_action=on_action,
             action_enabled=action_enabled,
+            action_accessible_name=action_accessible_name,
             notify_a11y=True,
         )
 
@@ -1950,7 +2029,7 @@ class ClientMetricRow(QFrame):
             act_tip = "正在观看房主画面"
         else:
             act_tip = "正在观看 %s" % src
-        self._activity_badge.setToolTip(act_tip)
+        self._activity_badge.setToolTip(plain_tooltip(act_tip))
         self._uptime.setText(uptime)
         self._rate.setText(rate)
         self._total.setText(total)
@@ -1965,8 +2044,9 @@ class ClientMetricRow(QFrame):
         )
         self._dot.set_state(dot_state)
         self._badge.set_tone(resolved_tone)
-        self.setToolTip(tooltip)
-        self._badge.setToolTip(tooltip)
+        safe_tip = plain_tooltip(tooltip)
+        self.setToolTip(safe_tip)
+        self._badge.setToolTip(safe_tip)
         clean_id = member_id.strip() if isinstance(member_id, str) else ""
         self._member_id = clean_id
         has_target = bool(clean_id)
@@ -1976,7 +2056,7 @@ class ClientMetricRow(QFrame):
         target_label = name or addr or clean_id
         if target_label:
             self.kick_btn.setAccessibleName("断开观看者 %s" % target_label)
-            self.kick_btn.setToolTip("断开 %s 的连接" % target_label)
+            self.kick_btn.setToolTip(plain_tooltip("断开 %s 的连接" % target_label))
 
 
 class VideoCanvas(QWidget):
@@ -1997,6 +2077,8 @@ class VideoCanvas(QWidget):
         *,
         keep_aspect: bool = False,
         rounded: bool = False,
+        accessible_name: str = "实时视频画面",
+        announcer: AccessibilityAnnouncer | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -2005,9 +2087,20 @@ class VideoCanvas(QWidget):
         self._placeholder = placeholder
         self._keep_aspect = keep_aspect
         self._rounded = rounded
+        self._accessible_name = accessible_name.strip() or "实时视频画面"
+        self._announcer = announcer if announcer is not None else get_announcer()
         self.has_frame = False
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, not rounded)
+        self.setAccessibleName(self._accessible_name)
+        self.setAccessibleDescription(placeholder.strip() or "等待画面")
+
+    def _sync_live_accessibility(self, w: int, h: int, *, was_live: bool) -> None:
+        """仅在由占位切入实时画面或分辨率变化时同步无障碍描述，避免 60fps 稳态分配。"""
+        desc = "实时画面 %dx%d" % (w, h)
+        self.setAccessibleDescription(desc)
+        if not was_live:
+            self._announcer.announce(self, desc, urgency="polite")
 
     def set_frame(self, frame_bgr: FrameBGR) -> bool:
         """将 (h, w, 3) uint8 BGR 帧安全写入复用 QImage 并触发重绘。"""
@@ -2017,7 +2110,9 @@ class VideoCanvas(QWidget):
         if w <= 0 or h <= 0:
             return False
 
-        if self._image is None or self._img_shape != (w, h):
+        was_live = self.has_frame
+        shape_changed = self._img_shape != (w, h)
+        if self._image is None or shape_changed:
             img = QImage(w, h, QImage.Format.Format_BGR888)
             if img.isNull():
                 return False
@@ -2038,6 +2133,8 @@ class VideoCanvas(QWidget):
         del dst, plane
 
         self.has_frame = True
+        if not was_live or shape_changed:
+            self._sync_live_accessibility(w, h, was_live=was_live)
         self.update()
         return True
 
@@ -2045,18 +2142,26 @@ class VideoCanvas(QWidget):
         """直接复用已有 QImage 引用并触发重绘（零像素字节拷贝）。"""
         if image.isNull() or image.width() <= 0 or image.height() <= 0:
             return False
+        w, h = image.width(), image.height()
+        was_live = self.has_frame
+        shape_changed = self._img_shape != (w, h)
         self._image = image
-        self._img_shape = (image.width(), image.height())
+        self._img_shape = (w, h)
         self.has_frame = True
+        if not was_live or shape_changed:
+            self._sync_live_accessibility(w, h, was_live=was_live)
         self.update()
         return True
 
     def set_placeholder(self, text: str) -> None:
-        """清空视频帧并显示居中提示文字。"""
+        """清空视频帧并显示居中提示文字，同时同步无障碍描述并温和播报状态变化。"""
         changed = self.has_frame or text != self._placeholder
         self.has_frame = False
         self._placeholder = text
         if changed:
+            desc = text.strip() or "等待画面"
+            self.setAccessibleDescription(desc)
+            self._announcer.announce(self, desc, urgency="polite")
             self.update()
 
     def current_image(self) -> QImage | None:
@@ -2383,3 +2488,212 @@ class HotkeyCaptureEdit(QLineEdit):
         self.hotkey_recorded.emit(canonical)
         self.recording_changed.emit(False)
         event.accept()
+
+
+class HotkeyInputRow(QWidget):
+    """共享全局热键输入行：可见伙伴标签 + 标准 QLineEdit + 未保存提示 + 应用/还原按钮 + 冲突徽章。
+
+    无障碍与交互约定：
+    - 保留标准 `QLineEdit` 文本输入，避免键盘陷阱（WCAG 2.2 SC 2.1.2）并兼容读屏、听写与粘贴；
+    - 仅在 `returnPressed` 或显式点击「应用」时触发提交，失焦/Tab 绝不覆盖输入或抢占焦点；
+    - 支持行内「还原」按钮及输入框内按 `Esc` 撤销未保存修改并清除行错误态；
+    - `accessibleDescription` 由三层动态合成：基础用法提示 + 实时系统热键冲突态 + 当前校验错误文本。
+    """
+
+    sig_apply_requested = Signal(str, str)
+    sig_reverted = Signal(str)
+
+    def __init__(
+        self,
+        action: str,
+        action_title: str,
+        initial_hotkey: str = "",
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setProperty("role", "transparent")
+        self.action = action
+        self.action_title = action_title
+        self._saved_value = (initial_hotkey or "").strip()
+        self._base_description = (
+            "全局热键：%s；输入组合键（如 Ctrl+Alt+X）后按回车或点应用保存，按 Esc 还原，留空并应用可清除"
+            % action_title
+        )
+        self._conflict_text = ""
+        self._error_text = ""
+        self._has_conflict = False
+        self._dirty = False
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(6)
+
+        self.edit = QLineEdit(self._saved_value, self)
+        self.edit.setMinimumWidth(120)
+        self.edit.setPlaceholderText("未绑定（例如 Ctrl+Alt+X）")
+        self.edit.setProperty("conflict", False)
+        self.edit.returnPressed.connect(self._on_submit)
+        self.edit.textChanged.connect(self._on_text_changed)
+        self.edit.installEventFilter(self)
+
+        self.label = bind_accessible_label(
+            action_title,
+            self.edit,
+            description=self._base_description,
+            parent=self,
+        )
+        self.label.setMinimumWidth(92)
+
+        self.unsaved_badge = PillBadge("未保存", tone="busy", show_tone_marker=True, parent=self)
+        self.unsaved_badge.setVisible(False)
+
+        self.apply_btn = QPushButton("应用", self)
+        self.apply_btn.setProperty("variant", "pill")
+        self.apply_btn.setAutoDefault(True)
+        self.apply_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.apply_btn.setAccessibleName("应用%s热键" % action_title)
+        self.apply_btn.setToolTip("应用「%s」热键修改" % action_title)
+        self.apply_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.apply_btn.setEnabled(False)
+        self.apply_btn.clicked.connect(self._on_submit)
+
+        self.revert_btn = QPushButton("还原", self)
+        self.revert_btn.setProperty("variant", "ghost")
+        self.revert_btn.setAutoDefault(True)
+        self.revert_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.revert_btn.setAccessibleName("还原%s热键" % action_title)
+        self.revert_btn.setToolTip("还原「%s」为已保存热键（Esc）" % action_title)
+        self.revert_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.revert_btn.setEnabled(False)
+        self.revert_btn.clicked.connect(self.revert)
+
+        self.conflict_badge = PillBadge("冲突", tone="error", show_tone_marker=True, parent=self)
+        self.conflict_badge.setVisible(False)
+
+        lay.addWidget(self.label)
+        lay.addWidget(self.edit, 1)
+        lay.addWidget(self.unsaved_badge)
+        lay.addWidget(self.apply_btn)
+        lay.addWidget(self.revert_btn)
+        lay.addWidget(self.conflict_badge)
+
+    def _repolish_edit(self) -> None:
+        style = self.edit.style()
+        if style is not None:
+            style.unpolish(self.edit)
+            style.polish(self.edit)
+        self.edit.update()
+
+    def _compose_accessible_description(self) -> str:
+        parts = [self._base_description]
+        if self._conflict_text:
+            parts.append(self._conflict_text)
+        if self._error_text:
+            parts.append(self._error_text)
+        return "；".join(parts)
+
+    def _sync_accessible_description(self, *, notify: bool = False) -> None:
+        desc = self._compose_accessible_description()
+        changed = desc != self.edit.accessibleDescription()
+        if changed:
+            self.edit.setAccessibleDescription(desc)
+        if notify and changed:
+            get_announcer().announce(self.edit, desc, urgency="polite")
+
+    def _sync_action_controls(self) -> None:
+        self.unsaved_badge.setVisible(self._dirty)
+        can_act = self._dirty or bool(self._error_text)
+        self.apply_btn.setEnabled(can_act)
+        self.revert_btn.setEnabled(can_act)
+
+    def _on_text_changed(self, _text: str) -> None:
+        self._dirty = self.edit.text().strip() != self._saved_value
+        self._sync_action_controls()
+
+    def _on_submit(self) -> None:
+        self.sig_apply_requested.emit(self.action, self.edit.text())
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if (
+            watched is self.edit
+            and event.type() == QEvent.Type.KeyPress
+            and isinstance(event, QKeyEvent)
+        ):
+            if (
+                event.key() == int(Qt.Key.Key_Escape)
+                and event.modifiers() == Qt.KeyboardModifier.NoModifier
+            ):
+                if self._dirty or self._error_text:
+                    self.revert()
+                    return True
+        return super().eventFilter(watched, event)
+
+    def saved_value(self) -> str:
+        return self._saved_value
+
+    def is_dirty(self) -> bool:
+        return self._dirty
+
+    def has_conflict(self) -> bool:
+        return self._has_conflict
+
+    def validation_error(self) -> str:
+        return self._error_text
+
+    def set_saved_value(self, value: str) -> None:
+        """同步外部已保存热键并清除未保存/错误态（不触发提交信号）。"""
+        self._saved_value = (value or "").strip()
+        self.edit.blockSignals(True)
+        self.edit.setText(self._saved_value)
+        self.edit.blockSignals(False)
+        self._dirty = False
+        self._error_text = ""
+        self._sync_action_controls()
+        self._sync_accessible_description(notify=False)
+
+    def update_saved_reference(self, value: str) -> None:
+        """仅更新底层已保存参照值，保留用户当前未保存草稿。"""
+        self._saved_value = (value or "").strip()
+        self._dirty = self.edit.text().strip() != self._saved_value
+        self._sync_action_controls()
+
+    def set_conflict(
+        self,
+        has_conflict: bool,
+        *,
+        hotkey_label: str = "",
+        notify: bool = True,
+    ) -> None:
+        """同步系统热键冲突徽章、输入框冲突态属性与三层无障碍描述。"""
+        val = bool(has_conflict)
+        label = (hotkey_label or self._saved_value).strip()
+        new_conflict_text = (
+            "系统热键冲突：当前快捷键 %s 已被其他软件占用，请修改后应用" % label
+            if val and label
+            else ("系统热键冲突：当前快捷键已被其他软件占用，请修改后应用" if val else "")
+        )
+        prop_changed = val != self._has_conflict
+        self._has_conflict = val
+        self._conflict_text = new_conflict_text
+        self.conflict_badge.setVisible(val)
+        if prop_changed:
+            self.edit.setProperty("conflict", val)
+            self._repolish_edit()
+        self._sync_accessible_description(notify=notify)
+
+    def set_validation_error(self, error_text: str) -> None:
+        """更新行内校验错误层描述（播报由共享 ValidationBanner 统一负责，避免重复朗读）。"""
+        self._error_text = (error_text or "").strip()
+        self._sync_action_controls()
+        self._sync_accessible_description(notify=False)
+
+    def revert(self) -> None:
+        """恢复为最近一次已保存绑定并清除行错误态，通知宿主清理关联校验横幅。"""
+        self.edit.blockSignals(True)
+        self.edit.setText(self._saved_value)
+        self.edit.blockSignals(False)
+        self._dirty = False
+        self._error_text = ""
+        self._sync_action_controls()
+        self._sync_accessible_description(notify=False)
+        self.sig_reverted.emit(self.action)

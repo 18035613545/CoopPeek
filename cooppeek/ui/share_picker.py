@@ -32,7 +32,12 @@ from cooppeek.media.windows import (
     list_capturable_windows,
 )
 from cooppeek.ui import tokens as T
-from cooppeek.ui.widgets import ValidationBanner, bind_accessible_label, plain_label
+from cooppeek.ui.widgets import (
+    ValidationBanner,
+    bind_accessible_label,
+    plain_label,
+    plain_tooltip,
+)
 
 SHARE_RESOLUTION_PRESETS: tuple[tuple[str, int], ...] = (
     ("480p (854×480)", 854),
@@ -400,8 +405,10 @@ class SharePickerDialog(QDialog):
             item.setTextAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
             item.setData(Qt.ItemDataRole.UserRole, win)
             item.setToolTip(
-                "%s\n进程：%s\n尺寸：%dx%d"
-                % (win.title, win.process_name or "未知", win.rect["width"], win.rect["height"])
+                plain_tooltip(
+                    "%s\n进程：%s\n尺寸：%dx%d"
+                    % (win.title, win.process_name or "未知", win.rect["width"], win.rect["height"])
+                )
             )
             self._win_list.addItem(item)
             if saved_hwnd and win.hwnd == saved_hwnd:
@@ -445,7 +452,7 @@ class SharePickerDialog(QDialog):
             item.setSizeHint(QSize(_THUMB_W + 20, _THUMB_H + 54))
             item.setTextAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
             item.setData(Qt.ItemDataRole.UserRole, mon_idx)
-            item.setToolTip("%s (%dx%d @%d,%d)" % (name, w, h, left, top))
+            item.setToolTip(plain_tooltip("%s (%dx%d @%d,%d)" % (name, w, h, left, top)))
             self._scr_list.addItem(item)
             if mon_idx == saved_mon:
                 selected_row = row_idx
