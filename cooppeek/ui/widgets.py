@@ -357,6 +357,8 @@ class ValidationBanner(QFrame):
         self._announcer = announcer if announcer is not None else get_announcer()
         self._severity = ""
         self._target: QWidget | None = None
+        self._desc_target: QWidget | None = None
+        self._saved_target_desc: str | None = None
 
         lay = QHBoxLayout(self)
         lay.setContentsMargins(10, 7, 10, 7)
@@ -387,6 +389,19 @@ class ValidationBanner(QFrame):
         self._icon_lbl.setStyleSheet(f"color: {fg}; font-weight: 700; background: transparent;")
         self._text_lbl.setStyleSheet(f"color: {fg}; background: transparent;")
 
+    def _restore_target_description(self) -> None:
+        """恢复先前写入错误描述前的目标控件无障碍说明，避免清除后残留旧错误。"""
+        target = self._desc_target
+        saved = self._saved_target_desc
+        self._desc_target = None
+        self._saved_target_desc = None
+        if target is None or saved is None:
+            return
+        try:
+            target.setAccessibleDescription(saved)
+        except RuntimeError:
+            pass
+
     def _show_message(
         self,
         severity: Literal["error", "success"],
@@ -401,6 +416,10 @@ class ValidationBanner(QFrame):
             self.clear_message()
             return
         is_error = severity == "error"
+        if not is_error:
+            self._restore_target_description()
+        elif self._desc_target is not None and self._desc_target is not target:
+            self._restore_target_description()
         prefix = "[错误]" if is_error else "[成功]"
         formatted = raw if raw.startswith(prefix) else "%s %s" % (prefix, raw)
         self._severity = severity
@@ -411,6 +430,9 @@ class ValidationBanner(QFrame):
         self.setVisible(True)
 
         if target is not None and is_error:
+            if self._desc_target is not target:
+                self._saved_target_desc = target.accessibleDescription()
+                self._desc_target = target
             target.setAccessibleDescription(formatted)
             if focus_target:
                 target.setFocus(Qt.FocusReason.OtherFocusReason)
@@ -443,7 +465,8 @@ class ValidationBanner(QFrame):
         self._show_message("success", message, target=target, announce=announce)
 
     def clear_message(self) -> None:
-        """清空并隐藏校验提示条。"""
+        """清空并隐藏校验提示条，并恢复先前目标控件的无障碍描述。"""
+        self._restore_target_description()
         self._severity = ""
         self._target = None
         self._icon_lbl.setText("")
@@ -1084,6 +1107,7 @@ class MemberRow(QFrame):
         action_text: str = "",
         on_action: Callable[[str], None] | None = None,
         action_enabled: bool = True,
+        action_accessible_name: str = "",
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -1093,6 +1117,7 @@ class MemberRow(QFrame):
         self._state = state
         self._subtitle = subtitle
         self._action_enabled = bool(action_enabled)
+        self._action_accessible_name = action_accessible_name
         self._on_action: Callable[[str], None] | None = None
         self.setProperty("role", "row")
 
@@ -1114,12 +1139,22 @@ class MemberRow(QFrame):
         col.addWidget(self._sub_lbl)
         self._layout.addLayout(col, 1)
 
+        self._sync_row_accessible_name(notify_a11y=False)
         self._sync_action_button(
             action_text=action_text,
             on_action=on_action,
             action_enabled=action_enabled,
+            action_accessible_name=action_accessible_name,
             notify_a11y=False,
         )
+
+    def _sync_row_accessible_name(self, *, notify_a11y: bool) -> None:
+        """同步成员行整体的无障碍名称（含队友名与当前状态副标题）。"""
+        row_acc = "%s，%s" % (self._name, self._subtitle) if self._subtitle else self._name
+        if row_acc != self.accessibleName():
+            self.setAccessibleName(row_acc)
+            if notify_a11y:
+                get_announcer().notify_name_changed(self)
 
     def _invoke_action(self) -> None:
         if self._on_action is not None:
@@ -1131,11 +1166,13 @@ class MemberRow(QFrame):
         action_text: str,
         on_action: Callable[[str], None] | None,
         action_enabled: bool,
+        action_accessible_name: str = "",
         notify_a11y: bool,
     ) -> None:
         has_action = bool(action_text) and on_action is not None
         self._on_action = on_action if has_action else None
         self._action_enabled = bool(action_enabled) if has_action else False
+        self._action_accessible_name = action_accessible_name if has_action else ""
 
         if has_action:
             if self.action_btn is None:
@@ -1153,7 +1190,8 @@ class MemberRow(QFrame):
                 if self.action_btn.isHidden():
                     self.action_btn.setVisible(True)
             self.action_btn.setEnabled(self._action_enabled)
-            acc_name = "%s %s" % (action_text, self._name)
+            override = action_accessible_name.strip()
+            acc_name = override if override else "%s %s" % (action_text, self._name)
             if acc_name != self.action_btn.accessibleName():
                 self.action_btn.setAccessibleName(acc_name)
                 if notify_a11y:
@@ -1163,7 +1201,13 @@ class MemberRow(QFrame):
             if not self.action_btn.isHidden():
                 self.action_btn.setVisible(False)
 
-    def set_action_state(self, action_text: str, *, enabled: bool) -> None:
+    def set_action_state(
+        self,
+        action_text: str,
+        *,
+        enabled: bool,
+        action_accessible_name: str = "",
+    ) -> None:
         """原地更新成员操作按钮文案、启用态与无障碍名称（供邀请冷却切换复用）。"""
         if self.action_btn is None or self._on_action is None:
             return
@@ -1171,6 +1215,7 @@ class MemberRow(QFrame):
             action_text=action_text,
             on_action=self._on_action,
             action_enabled=enabled,
+            action_accessible_name=action_accessible_name,
             notify_a11y=True,
         )
 
@@ -1183,6 +1228,7 @@ class MemberRow(QFrame):
         action_text: str = "",
         on_action: Callable[[str], None] | None = None,
         action_enabled: bool = True,
+        action_accessible_name: str = "",
     ) -> None:
         """原地更新成员名称、状态点、副标题与操作按钮，避免销毁重建导致键盘焦点丢失。"""
         if name != self._name:
@@ -1194,10 +1240,12 @@ class MemberRow(QFrame):
         if subtitle != self._subtitle:
             self._subtitle = subtitle
             self._sub_lbl.setText(subtitle)
+        self._sync_row_accessible_name(notify_a11y=True)
         self._sync_action_button(
             action_text=action_text,
             on_action=on_action,
             action_enabled=action_enabled,
+            action_accessible_name=action_accessible_name,
             notify_a11y=True,
         )
 
@@ -1980,6 +2028,8 @@ class VideoCanvas(QWidget):
         *,
         keep_aspect: bool = False,
         rounded: bool = False,
+        accessible_name: str = "实时视频画面",
+        announcer: AccessibilityAnnouncer | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -1988,9 +2038,20 @@ class VideoCanvas(QWidget):
         self._placeholder = placeholder
         self._keep_aspect = keep_aspect
         self._rounded = rounded
+        self._accessible_name = accessible_name.strip() or "实时视频画面"
+        self._announcer = announcer if announcer is not None else get_announcer()
         self.has_frame = False
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, not rounded)
+        self.setAccessibleName(self._accessible_name)
+        self.setAccessibleDescription(placeholder.strip() or "等待画面")
+
+    def _sync_live_accessibility(self, w: int, h: int, *, was_live: bool) -> None:
+        """仅在由占位切入实时画面或分辨率变化时同步无障碍描述，避免 60fps 稳态分配。"""
+        desc = "实时画面 %dx%d" % (w, h)
+        self.setAccessibleDescription(desc)
+        if not was_live:
+            self._announcer.announce(self, desc, urgency="polite")
 
     def set_frame(self, frame_bgr: FrameBGR) -> bool:
         """将 (h, w, 3) uint8 BGR 帧安全写入复用 QImage 并触发重绘。"""
@@ -2000,7 +2061,9 @@ class VideoCanvas(QWidget):
         if w <= 0 or h <= 0:
             return False
 
-        if self._image is None or self._img_shape != (w, h):
+        was_live = self.has_frame
+        shape_changed = self._img_shape != (w, h)
+        if self._image is None or shape_changed:
             img = QImage(w, h, QImage.Format.Format_BGR888)
             if img.isNull():
                 return False
@@ -2021,6 +2084,8 @@ class VideoCanvas(QWidget):
         del dst, plane
 
         self.has_frame = True
+        if not was_live or shape_changed:
+            self._sync_live_accessibility(w, h, was_live=was_live)
         self.update()
         return True
 
@@ -2028,18 +2093,26 @@ class VideoCanvas(QWidget):
         """直接复用已有 QImage 引用并触发重绘（零像素字节拷贝）。"""
         if image.isNull() or image.width() <= 0 or image.height() <= 0:
             return False
+        w, h = image.width(), image.height()
+        was_live = self.has_frame
+        shape_changed = self._img_shape != (w, h)
         self._image = image
-        self._img_shape = (image.width(), image.height())
+        self._img_shape = (w, h)
         self.has_frame = True
+        if not was_live or shape_changed:
+            self._sync_live_accessibility(w, h, was_live=was_live)
         self.update()
         return True
 
     def set_placeholder(self, text: str) -> None:
-        """清空视频帧并显示居中提示文字。"""
+        """清空视频帧并显示居中提示文字，同时同步无障碍描述并温和播报状态变化。"""
         changed = self.has_frame or text != self._placeholder
         self.has_frame = False
         self._placeholder = text
         if changed:
+            desc = text.strip() or "等待画面"
+            self.setAccessibleDescription(desc)
+            self._announcer.announce(self, desc, urgency="polite")
             self.update()
 
     def current_image(self) -> QImage | None:

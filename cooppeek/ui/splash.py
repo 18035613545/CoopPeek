@@ -10,6 +10,7 @@ from PySide6.QtWidgets import QApplication, QLabel, QVBoxLayout, QWidget
 from cooppeek.core.constants import APP_NAME, APP_NAME_EN, APP_VERSION
 from cooppeek.core.paths import find_bundled_asset
 from cooppeek.ui import tokens as T
+from cooppeek.ui.widgets import get_announcer
 
 
 def find_splash_image() -> str | None:
@@ -152,6 +153,7 @@ class SplashWindow(QWidget):
             | Qt.WindowType.SplashScreen
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, False)
+        self.setAccessibleName("%s 启动画面" % APP_NAME)
         self.setMinimumSize(420, 220)
         self.setStyleSheet(
             f"QWidget#splash-window {{ background-color: {T.BG_DEEP}; "
@@ -163,10 +165,17 @@ class SplashWindow(QWidget):
         lay.setSpacing(10)
 
         self._brand_card = _SplashBrandCard(self)
+        self._brand_card.setAccessibleName("%s 品牌标识" % APP_NAME)
+        self._brand_card.setAccessibleDescription(
+            "%s v%s · 低延迟队友同屏 · 硬件编码直连" % (APP_NAME_EN, APP_VERSION)
+        )
         lay.addWidget(self._brand_card, 1)
 
+        self._last_status = subtitle
         self._status = QLabel(subtitle, self)
         self._status.setTextFormat(Qt.TextFormat.PlainText)
+        self._status.setAccessibleName("启动进度")
+        self._status.setAccessibleDescription(subtitle)
         self._status.setProperty("role", "muted")
         self._status.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lay.addWidget(self._status)
@@ -183,7 +192,11 @@ class SplashWindow(QWidget):
         self.move(x, y)
 
     def set_status(self, text: str) -> None:
+        changed = text != self._last_status
+        self._last_status = text
         self._status.setText(text)
+        if changed:
+            get_announcer().announce(self._status, text, urgency="polite")
         app = QApplication.instance()
         if app is not None:
             app.processEvents()

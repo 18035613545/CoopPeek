@@ -480,6 +480,7 @@ class ViewerPanelWindow(QWidget):
             placeholder="连接成功后此处实时预览队友画面",
             keep_aspect=True,
             rounded=True,
+            accessible_name="实时画面预览",
             parent=preview_card,
         )
         self.preview_canvas.setMinimumHeight(210)
