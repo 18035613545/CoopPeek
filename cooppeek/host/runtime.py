@@ -396,6 +396,8 @@ class HostRuntime:
             "quality": safe_int(host.get("jpeg_quality", 80), 80, 1, 100),
             "scale": safe_float(host.get("scale", 1.0), 1.0, 0.05, 4.0),
             "fps": safe_int(host.get("fps", 30), 30, 1, 240),
+            "target_width": safe_int(codec_cfg.get("target_width", 1280) or 0, 1280, 0),
+            "encoder_sel": normalize_encoder_sel(codec_cfg.get("encoder", "auto")),
             "encode_ms": 0.0,
             "bitrate": 0,
             "out_w": 0,
@@ -411,6 +413,7 @@ class HostRuntime:
         self.enc_evt = threading.Event()
         self.local_demand_evt = threading.Event()
         self._local_demand_active = False
+        self._local_paused = False
         self.force_key = False
 
         self.video_encoder: VideoEncoder | None = None
@@ -611,10 +614,28 @@ class HostRuntime:
                     return sock, info
         return None, None
 
-    def sync_local_demand(self) -> bool:
-        """同步本地媒体流订阅需求：无 local 观众时暂停流水线，0→1 上升沿立即请求关键帧并唤醒。"""
+    def is_local_paused(self) -> bool:
+        """返回房主是否已手动暂停本地画面采集与推流。"""
         with self.clients_lock:
-            active = any(info.watch_source == "local" for info in self.clients.values())
+            return self._local_paused
+
+    def set_local_paused(self, paused: bool) -> bool:
+        """切换房主手动暂停状态并同步本地流水线需求，不断开队友连接或影响队友中继。"""
+        want = bool(paused)
+        with self.clients_lock:
+            changed = self._local_paused != want
+            self._local_paused = want
+        if changed:
+            get_logger().info("房主已%s本地画面共享", "暂停" if want else "恢复")
+        self.sync_local_demand()
+        return want
+
+    def sync_local_demand(self) -> bool:
+        """同步本地媒体流订阅需求：房主暂停或无 local 观众时暂停流水线，0→1 上升沿立即请求关键帧并唤醒。"""
+        with self.clients_lock:
+            active = (not self._local_paused) and any(
+                info.watch_source == "local" for info in self.clients.values()
+            )
             if not active:
                 self._local_demand_active = False
                 if not self.stop_event.is_set():
@@ -832,13 +853,14 @@ class HostRuntime:
         *,
         fps: Any = UNSET,
         scale: Any = UNSET,
+        target_width: Any = UNSET,
         encoder: Any = UNSET,
         bitrate_kbps: Any = UNSET,
         adaptive: Any = UNSET,
         persist: bool = True,
         apply_bitrate: bool = True,
     ) -> bool:
-        """线程安全地更新画质与编码配置，热应用帧率/缩放/码率并刷新 ABR 上限。"""
+        """线程安全地更新画质与编码配置，热应用帧率/缩放/分辨率/编码器/码率并刷新 ABR 上限。"""
         host = cfg_section(self.cfg, "host")
         if self.cfg.get("host") is not host:
             self.cfg["host"] = host
@@ -851,6 +873,8 @@ class HostRuntime:
 
         new_fps: int | None = None
         new_scale: float | None = None
+        new_target_width: int | None = None
+        new_encoder: str | None = None
         new_bitrate_bps: int | None = None
 
         if fps is not UNSET:
@@ -859,8 +883,13 @@ class HostRuntime:
         if scale is not UNSET:
             new_scale = round(safe_float(scale, 1.0, 0.05, 4.0), 2)
             host["scale"] = new_scale
+        if target_width is not UNSET:
+            raw_tw = 0 if target_width is None else target_width
+            new_target_width = safe_int(raw_tw, 1280, 0)
+            codec["target_width"] = new_target_width
         if encoder is not UNSET:
-            codec["encoder"] = normalize_encoder_sel(encoder)
+            new_encoder = normalize_encoder_sel(encoder)
+            codec["encoder"] = new_encoder
         if bitrate_kbps is not UNSET:
             kbps = safe_int(bitrate_kbps, 2500, 64)
             codec["bitrate_kbps"] = kbps
@@ -874,18 +903,39 @@ class HostRuntime:
             if not saved:
                 get_logger().warning("画质配置未能落盘：本次运行内已生效，重启后可能恢复旧值")
 
-        if new_fps is not None or new_scale is not None:
+        encoder_changed = False
+        if (
+            new_fps is not None
+            or new_scale is not None
+            or new_target_width is not None
+            or new_encoder is not None
+        ):
             with self.slot_lock:
                 if new_fps is not None:
                     self.slot["fps"] = new_fps
                 if new_scale is not None:
                     self.slot["scale"] = new_scale
+                if new_target_width is not None:
+                    self.slot["target_width"] = new_target_width
+                if new_encoder is not None:
+                    prev_encoder = normalize_encoder_sel(self.slot.get("encoder_sel", "auto"))
+                    self.slot["encoder_sel"] = new_encoder
+                    if new_encoder != prev_encoder:
+                        encoder_changed = True
+                        self.force_key = True
+        if encoder_changed:
+            self.raw_evt.set()
+            if new_encoder == "jpeg":
+                with self.codec_lock:
+                    self.video_encoder = None
+                with self.stats_lock:
+                    self.stats["codec_name"] = "jpeg"
 
         if new_bitrate_bps is not None:
             with self.codec_lock:
                 self.target_bitrate = new_bitrate_bps
                 self.max_bitrate = new_bitrate_bps
-            if apply_bitrate:
+            if apply_bitrate and new_encoder != "jpeg":
                 from cooppeek.host.server import _set_encoder_bitrate
 
                 _set_encoder_bitrate(self, new_bitrate_bps)
@@ -923,6 +973,7 @@ class HostRuntime:
         """线程安全地导出供 Host 控制台渲染的状态快照（统计计算在锁外完成）。"""
         with self.clients_lock:
             infos = list(self.clients.values())
+            local_paused = self._local_paused
         now_mono = time.monotonic()
         client_rows: list[dict[str, Any]] = []
         for info in infos:
@@ -983,6 +1034,7 @@ class HostRuntime:
             "startup_error": self.startup_error,
             "net_status": net_status,
             "cert_fingerprint": self._cert_fp,
+            "local_paused": local_paused,
         }
 
     def shutdown(self) -> None:
