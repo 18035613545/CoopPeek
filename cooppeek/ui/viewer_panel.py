@@ -74,6 +74,8 @@ class ViewerPanelWindow(QWidget):
     sig_switch_share_source = Signal()
     sig_width_changed = Signal(int)
     sig_alpha_changed = Signal(float)
+    sig_audio_muted_toggled = Signal(bool)
+    sig_audio_volume_changed = Signal(float)
     sig_preset_clicked = Signal(str)
     sig_click_through_toggled = Signal(bool)
     sig_panel_topmost_toggled = Signal(bool)
@@ -476,6 +478,31 @@ class ViewerPanelWindow(QWidget):
         a_row.addWidget(self._alpha_val)
         layout_card.body.addLayout(a_row)
         layout_card.body.addWidget(self._alpha_slider)
+
+        self._chk_mute = ToggleSwitch("静音伴音", layout_card)
+        self._chk_mute.setChecked(False)
+        self._chk_mute.toggled.connect(self.sig_audio_muted_toggled.emit)
+        layout_card.body.addWidget(self._chk_mute)
+
+        self._volume_slider = QSlider(Qt.Orientation.Horizontal, layout_card)
+        self._volume_slider.setRange(0, 100)
+        self._volume_slider.setValue(100)
+        self._volume_slider.valueChanged.connect(self._on_volume_slider)
+
+        v_row = QHBoxLayout()
+        v_row.addWidget(
+            bind_accessible_label(
+                "伴音音量",
+                self._volume_slider,
+                description="调节伴音播放音量（百分比）",
+                parent=layout_card,
+            )
+        )
+        self._volume_val = plain_label("100%", layout_card, role="mono")
+        v_row.addStretch(1)
+        v_row.addWidget(self._volume_val)
+        layout_card.body.addLayout(v_row)
+        layout_card.body.addWidget(self._volume_slider)
         layout_card.body.addStretch(1)
         grid.addWidget(layout_card, 1)
 
@@ -884,6 +911,10 @@ class ViewerPanelWindow(QWidget):
     def _on_alpha_slider(self, value: int) -> None:
         self._alpha_val.setText("%d%%" % value)
         self.sig_alpha_changed.emit(value / 100.0)
+
+    def _on_volume_slider(self, value: int) -> None:
+        self._volume_val.setText("%d%%" % value)
+        self.sig_audio_volume_changed.emit(value / 100.0)
 
     def _on_hotkey_edit_finished(self, action: str) -> None:
         edit = self._hotkey_inputs.get(action)
@@ -1570,6 +1601,18 @@ class ViewerPanelWindow(QWidget):
         self._alpha_slider.setValue(pct)
         self._alpha_slider.blockSignals(False)
         self._alpha_val.setText("%d%%" % pct)
+
+    def set_audio_muted_value(self, muted: bool) -> None:
+        self._chk_mute.blockSignals(True)
+        self._chk_mute.setChecked(bool(muted))
+        self._chk_mute.blockSignals(False)
+
+    def set_audio_volume_value(self, volume: float) -> None:
+        pct = max(0, min(100, int(round(float(volume) * 100))))
+        self._volume_slider.blockSignals(True)
+        self._volume_slider.setValue(pct)
+        self._volume_slider.blockSignals(False)
+        self._volume_val.setText("%d%%" % pct)
 
     def set_click_through_value(self, enabled: bool) -> None:
         self._chk_ct.blockSignals(True)

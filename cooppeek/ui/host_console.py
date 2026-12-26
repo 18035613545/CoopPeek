@@ -873,6 +873,11 @@ class HostConsoleWindow(QWidget):
         )
         card.body.addWidget(hint)
 
+        self._audio_en_chk = ToggleSwitch("共享系统音频（WASAPI 环回 · Opus 48kHz 立体声）", card)
+        self._audio_en_chk.setChecked(False)
+        self._audio_en_chk.toggled.connect(self._on_audio_enabled_toggled)
+        card.body.addWidget(self._audio_en_chk)
+
         btn_row = QHBoxLayout()
         apply_btn = QPushButton("立即热切换采集源", card)
         apply_btn.setProperty("variant", "primary")
@@ -1146,6 +1151,7 @@ class HostConsoleWindow(QWidget):
             host = cfg_section(self.runtime.cfg, "host")
             frp = cfg_section(host, "frp")
             cap = cfg_section(host, "capture")
+            audio_cfg = cfg_section(host, "audio")
             codec = cfg_section(host, "codec")
             perf = cfg_section(host, "perf")
             auth = cfg_section(host, "auth")
@@ -1203,6 +1209,7 @@ class HostConsoleWindow(QWidget):
             if cm_idx >= 0:
                 self._capture_mode_combo.setCurrentIndex(cm_idx)
             self._sync_capture_mode_controls()
+            self._audio_en_chk.setChecked(bool(audio_cfg.get("enabled", False)))
 
             self._frp_token_in.setText(decrypt_frp_token(frp))
             self._frp_tunnels_in.setText(str(frp.get("tunnel_ids", "") or ""))
@@ -2141,6 +2148,9 @@ class HostConsoleWindow(QWidget):
         )
         self._capture_warn_frame.setVisible(False)
         self._last_capture_window_status = ""
+        set_audio = getattr(self.runtime, "set_audio_enabled", None)
+        if callable(set_audio):
+            set_audio(bool(self._audio_en_chk.isChecked()), persist=False)
         if window_hwnd is not None:
             self._submit_config_save(
                 "已热切换至窗口采集：%s" % window_title,
@@ -2148,6 +2158,24 @@ class HostConsoleWindow(QWidget):
             )
         else:
             self._submit_config_save("采集源已热切换", "采集源已生效但配置未能写盘")
+
+    def _on_audio_enabled_toggled(self, enabled: bool) -> None:
+        if self._loading_forms or self.runtime is None:
+            return
+        flag = bool(enabled)
+        set_audio = getattr(self.runtime, "set_audio_enabled", None)
+        if callable(set_audio):
+            set_audio(flag, persist=False)
+        else:
+            host = cfg_section(self.runtime.cfg, "host")
+            audio_cfg = cfg_section(host, "audio")
+            audio_cfg["enabled"] = flag
+            host["audio"] = audio_cfg
+            self.runtime.cfg["host"] = host
+        self._submit_config_save(
+            "系统音频共享已%s" % ("开启" if flag else "关闭"),
+            "音频共享设置已生效但配置未能写盘",
+        )
 
     def _on_reset_region(self) -> None:
         midx = self._capture_mode_combo.findData("monitor")

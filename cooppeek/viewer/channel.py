@@ -25,6 +25,7 @@ from cooppeek.core.constants import (
     CODEC_HEVC,
     KDF_SALT_HEX_LEN,
     MAX_USERNAME_LEN,
+    MSG_AUDIO,
     MSG_FRAME,
     MSG_VIDEO,
     PBKDF2_ITERATIONS,
@@ -33,6 +34,7 @@ from cooppeek.core.constants import (
 )
 from cooppeek.core.logging import get_logger
 from cooppeek.core.win32 import dpapi_decrypt, dpapi_encrypt, parse_addr
+from cooppeek.media.audio import AudioPlayer, OpusDecoder
 from cooppeek.media.capture import FrameBGR
 from cooppeek.media.codec import VideoDecoder
 from cooppeek.media.share import ScreenShareSession
@@ -43,6 +45,7 @@ from cooppeek.protocol.framing import (
     client_handshake,
     message_pump,
     pack_msg,
+    parse_audio,
     recv_msg,
     send_msg,
     send_with_timeout,
@@ -177,6 +180,12 @@ class Channel:
 
         self._decoder = VideoDecoder()
         self._dec_lock = threading.Lock()
+        self._audio_decoder = OpusDecoder()
+        self._audio_lock = threading.Lock()
+        audio_muted = bool(viewer_cfg.get("audio_muted", False))
+        audio_volume = safe_float(viewer_cfg.get("audio_volume", 1.0), 1.0, 0.0, 1.0)
+        self._audio_player = AudioPlayer(muted=audio_muted, volume=audio_volume)
+        self.audio_capable = False
         self._got_key = False
         self._resync = False
         self._resync_at = 0.0
@@ -199,6 +208,8 @@ class Channel:
         self._send_cond = threading.Condition(self._send_lock)
         self._ctrl_queue: deque[tuple[bytes, int | None]] = deque()
         self._ctrl_queue_max = _CTRL_QUEUE_MAX
+        self._audio_queue: deque[bytes] = deque()
+        self._audio_queue_max = 16
         self._pending_video: bytes | None = None
         self._sender_sock: socket.socket | None = None
         self._sender_stop = threading.Event()
@@ -286,6 +297,35 @@ class Channel:
             th.join(timeout=2.0)
         with self._dec_lock:
             self._decoder.close()
+        with self._audio_lock:
+            self._audio_player.close()
+            self._audio_decoder.close()
+
+    # ---------- 音频控制 ----------
+
+    def set_audio_muted(self, muted: bool) -> None:
+        self._audio_player.set_muted(bool(muted))
+
+    def set_audio_volume(self, volume: float) -> None:
+        self._audio_player.set_volume(float(volume))
+
+    def flush_audio(self) -> None:
+        """清空观看端音频抖动缓冲并复位 Opus 解码器，切源或停用时杜绝旧源残音。"""
+        with self._audio_lock:
+            self._audio_player.flush()
+            self._audio_decoder.reset()
+
+    def _handle_audio_packet(self, payload: bytes | memoryview) -> None:
+        if not self._active:
+            return
+        try:
+            pkt = parse_audio(payload)
+        except ValueError:
+            return
+        with self._audio_lock:
+            pcm = self._audio_decoder.decode(pkt.data)
+            if pcm:
+                self._audio_player.push_pcm(pcm)
 
     # ---------- 对外状态与控制 ----------
 
@@ -304,6 +344,7 @@ class Channel:
             # 退出追新状态，防止非激活期间 _on_idle 因未解码关键帧而误判超时重连。
             self._resync = False
             self._resync_at = 0.0
+            self.flush_audio()
             return
         self._gen += 1
         self._got_key = False
@@ -533,6 +574,7 @@ class Channel:
         self._gen += 1
         with self._dec_lock:
             self._decoder.reset()
+        self.flush_audio()
         sock = self._active_sock
         if sock is not None:
             try:
@@ -638,6 +680,7 @@ class Channel:
                     cfg,
                     self.name,
                     send_fn=lambda data: self._enqueue_video(sock, data),
+                    audio_send_fn=lambda data: self._enqueue_audio(sock, data),
                     share_config=share_cfg,
                 )
             else:
@@ -874,6 +917,7 @@ class Channel:
         self._stop_sender(join=True)
         with self._send_cond:
             self._ctrl_queue.clear()
+            self._audio_queue.clear()
             self._pending_video = None
             self._sender_stop.clear()
             self._sender_sock = sock
@@ -895,6 +939,7 @@ class Channel:
             self._sender_stop.set()
             self._sender_active = False
             self._ctrl_queue.clear()
+            self._audio_queue.clear()
             self._pending_video = None
             th = self._sender_thread
             self._send_cond.notify_all()
@@ -915,6 +960,21 @@ class Channel:
             ):
                 return False
             self._pending_video = frame
+            self._send_cond.notify()
+            return True
+
+    def _enqueue_audio(self, sock: socket.socket, packet: bytes) -> bool:
+        """向独立有界音频上行队列入队 Opus 包，避免被单槽视频帧覆盖。"""
+        with self._send_cond:
+            if (
+                not self._sender_active
+                or self._sender_sock is not sock
+                or self._sender_stop.is_set()
+            ):
+                return False
+            while len(self._audio_queue) >= self._audio_queue_max:
+                self._audio_queue.popleft()
+            self._audio_queue.append(packet)
             self._send_cond.notify()
             return True
 
@@ -968,14 +1028,21 @@ class Channel:
                 pass
             while self._running and not self._stop_evt.is_set() and not self._sender_stop.is_set():
                 ctrl_item: tuple[bytes, int | None] | None = None
+                audio_pkt: bytes | None = None
                 video_frame: bytes | None = None
                 with self._send_cond:
-                    if not self._ctrl_queue and self._pending_video is None:
+                    if (
+                        not self._ctrl_queue
+                        and not self._audio_queue
+                        and self._pending_video is None
+                    ):
                         self._send_cond.wait(timeout=0.2)
                     if not self._running or self._stop_evt.is_set() or self._sender_stop.is_set():
                         break
                     if self._ctrl_queue:
                         ctrl_item = self._ctrl_queue.popleft()
+                    elif self._audio_queue:
+                        audio_pkt = self._audio_queue.popleft()
                     elif self._pending_video is not None:
                         video_frame = self._pending_video
                         self._pending_video = None
@@ -988,6 +1055,14 @@ class Channel:
                         self._send_all_blocking(sock, raw, send_timeout)
                     except OSError as exc:
                         get_logger().debug("频道[%s] 异步发送控制消息失败: %s", self.name, exc)
+                        self._close_sock(sock)
+                        return
+                    continue
+                if audio_pkt is not None:
+                    try:
+                        self._send_all_blocking(sock, audio_pkt, send_timeout)
+                    except OSError as exc:
+                        get_logger().debug("频道[%s] 异步发送音频包失败: %s", self.name, exc)
                         self._close_sock(sock)
                         return
                     continue
@@ -1004,6 +1079,7 @@ class Channel:
                     self._sender_active = False
                     self._sender_sock = None
                     self._ctrl_queue.clear()
+                    self._audio_queue.clear()
                     self._pending_video = None
                     self._send_cond.notify_all()
 
@@ -1478,6 +1554,7 @@ class Channel:
                 if 0.0 < rtt < 60_000.0:
                     self.round_trip_ms = rtt
         elif action == Act.CAP:
+            self.audio_capable = bool(msg.get("audio"))
             if msg.get("multiview"):
                 self.multiview = True
                 self._cap_event.set()
@@ -1601,13 +1678,21 @@ class Channel:
                     self._decoder.set_codec(self.cur_codec)
                     self._decoder.reset()
                 self.multiview = False
+                self.audio_capable = False
                 self._cap_event.clear()
                 try:
                     if self._active:
                         self._send_locked(
                             sock, {"action": Act.REQ_KEYFRAME.value, "t": time.time_ns()}
                         )
-                    self._send_locked(sock, {"action": Act.CAP_PROBE.value})
+                    self._send_locked(
+                        sock,
+                        {
+                            "action": Act.CAP_PROBE.value,
+                            "audio": True,
+                            "proto": list(PROTOCOL_VERSION),
+                        },
+                    )
                     if self.watch_source != "local":
                         self._send_locked(
                             sock, {"action": Act.WATCH.value, "source": self.watch_source}
@@ -1673,6 +1758,8 @@ class Channel:
                         self._note_video_seq(pkt.seq)
                         self._note_src_fps(pkt.ts)
                         video_batch.append(pkt)
+                    elif kind == MSG_AUDIO:
+                        self._handle_audio_packet(payload)
                     elif kind == MSG_FRAME:
                         if len(payload) >= 8:
                             if not self._active:
@@ -1730,6 +1817,8 @@ class Channel:
                     self.status = "disconnected"
                 self._active_sock = None
                 self.multiview = False
+                self.audio_capable = False
+                self.flush_audio()
                 with self.lock:
                     had_room = self.room_state is not None or self.watch_source != "local"
                     self.room_state = None
