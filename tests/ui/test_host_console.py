@@ -82,10 +82,12 @@ class TestHostConsoleLanAndFrp(unittest.TestCase):
         return rt, win
 
     @staticmethod
-    def _select_mode(win: HostConsoleWindow, mode: str) -> None:
+    def _select_mode(win: HostConsoleWindow, mode: str, *, apply: bool = True) -> None:
         idx = win._conn_mode_combo.findData(mode)
         assert idx >= 0, f"missing mode {mode}"
         win._conn_mode_combo.setCurrentIndex(idx)
+        if apply:
+            win._apply_listen_btn.click()
 
     def test_overview_connection_mode_rebind_lan_ip_dropdown_and_topbar_badges(self) -> None:
         rt, win = self._make_console(lan_ip="192.168.1.42")
@@ -1479,6 +1481,228 @@ class TestHostConsoleLanAndFrp(unittest.TestCase):
             self.assertEqual(win._net_pill._tone, "neutral")
             self.assertEqual(win._net_pill._raw_text, "未自检")
             self.assertEqual(rt.get_snapshot()["net_status"]["state"], "unknown")
+
+    def test_conn_mode_arrow_navigation_previews_without_rebind_until_explicit_apply(self) -> None:
+        """WCAG 2.2 SC 3.2.2：方向键浏览连接模式不得触发热重绑或丢焦点，点击应用按钮才提交。"""
+        rt, win = self._make_console(lan_ip="192.168.1.42")
+        win.show()
+        win.activateWindow()
+        win._conn_mode_combo.setFocus(Qt.FocusReason.TabFocusReason)
+        QApplication.processEvents()
+        self.assertIs(win.focusWidget(), win._conn_mode_combo)
+        self.assertEqual(win._current_connection_mode(), "local")
+        self.assertEqual(win._apply_listen_btn.text(), "应用监听设置")
+        self.assertFalse(win._apply_listen_btn.property("variant"))
+
+        with (
+            patch.object(win, "_apply_listen_target", wraps=win._apply_listen_target) as mock_apply,
+            patch("cooppeek.ui.host_console.detect_lan_ipv4_list", return_value=["192.168.1.42"]),
+        ):
+            # 按 Down 切至 lan：仅更新预览引导与待生效提示，不触发重绑、不禁用、不丢焦点
+            QTest.keyClick(win._conn_mode_combo, Qt.Key.Key_Down)
+            QApplication.processEvents()
+            self.assertEqual(win._current_connection_mode(), "lan")
+            self.assertEqual(mock_apply.call_count, 0)
+            self.assertFalse(win._rebind_in_flight)
+            self.assertTrue(win._conn_mode_combo.isEnabled())
+            self.assertIs(win.focusWidget(), win._conn_mode_combo)
+            self.assertFalse(win._lan_helper_frame.isHidden())
+            self.assertEqual(rt.bound_addr, "127.0.0.1")
+            self.assertIn("未生效", win._apply_listen_btn.text())
+            self.assertEqual(win._apply_listen_btn.property("variant"), "primary")
+
+            # 再按 Down 切至 frp：仍不触发重绑，FRP 引导展开，焦点仍在下拉框
+            QTest.keyClick(win._conn_mode_combo, Qt.Key.Key_Down)
+            QApplication.processEvents()
+            self.assertEqual(win._current_connection_mode(), "frp")
+            self.assertEqual(mock_apply.call_count, 0)
+            self.assertTrue(win._conn_mode_combo.isEnabled())
+            self.assertIs(win.focusWidget(), win._conn_mode_combo)
+            self.assertTrue(win._lan_helper_frame.isHidden())
+            self.assertFalse(win._frp_helper_frame.isHidden())
+
+            # 按两次 Up 回到 local：待生效标记清除
+            QTest.keyClick(win._conn_mode_combo, Qt.Key.Key_Up)
+            QTest.keyClick(win._conn_mode_combo, Qt.Key.Key_Up)
+            QApplication.processEvents()
+            self.assertEqual(win._current_connection_mode(), "local")
+            self.assertEqual(mock_apply.call_count, 0)
+            self.assertEqual(win._apply_listen_btn.text(), "应用监听设置")
+            self.assertEqual(win._apply_listen_btn.property("variant"), "")
+
+        # 显式选择 lan + 新端口并激活“应用监听设置”：先迁移焦点再禁用监听控件，随后完成提交
+        new_port = _free_port()
+        gate = threading.Event()
+        orig_rebind = rt.rebind_listener
+
+        def _gated_rebind(*args: Any, **kwargs: Any) -> tuple[bool, str]:
+            gate.wait(timeout=2.0)
+            return orig_rebind(*args, **kwargs)
+
+        with (
+            patch("cooppeek.host.server.save_config", return_value=True),
+            patch.object(rt, "rebind_listener", side_effect=_gated_rebind),
+        ):
+            self._select_mode(win, "lan", apply=False)
+            win._port_spin.setValue(new_port)
+            self.assertIn("未生效", win._apply_listen_btn.text())
+            win._apply_listen_btn.setFocus(Qt.FocusReason.TabFocusReason)
+            QApplication.processEvents()
+            self.assertIs(win.focusWidget(), win._apply_listen_btn)
+
+            win._apply_listen_btn.click()
+            QApplication.processEvents()
+            self.assertTrue(win._rebind_in_flight)
+            self.assertFalse(win._apply_listen_btn.isEnabled())
+            focused = win.focusWidget()
+            self.assertIsNotNone(focused)
+            assert focused is not None
+            self.assertTrue(focused.isEnabled())
+            self.assertIsNot(focused, win._apply_listen_btn)
+            self.assertIsNot(focused, win._conn_mode_combo)
+
+            gate.set()
+            self.assertTrue(_pump_until(lambda: not win._rebind_in_flight))
+
+        self.assertEqual(rt.bound_addr, "0.0.0.0")
+        self.assertEqual(rt.cfg["host"]["connection_mode"], "lan")
+        self.assertEqual(rt.cfg["host"]["port"], new_port)
+        self.assertEqual(win._apply_listen_btn.text(), "应用监听设置")
+        self.assertEqual(win._apply_listen_btn.property("variant"), "")
+
+    def test_host_console_async_buttons_and_banners_relocate_focus_before_disable_or_hide(
+        self,
+    ) -> None:
+        """WCAG 2.2 SC 2.4.3：异步禁用按钮与折叠横幅在禁用/隐藏前必须安全迁移焦点且不抢外部焦点。"""
+        rt, win = self._make_console(lan_ip="192.168.1.42")
+        win.show()
+        win.activateWindow()
+        QApplication.processEvents()
+
+        # 1) _invite_warn_frame 隐藏时，内部按钮焦点应迁回房卡逻辑控件
+        win._show_invite_warning("测试告警", show_lan_btn=True, show_frp_btn=True)
+        win._warn_enable_lan_btn.setFocus(Qt.FocusReason.TabFocusReason)
+        QApplication.processEvents()
+        self.assertIs(win.focusWidget(), win._warn_enable_lan_btn)
+        win._hide_invite_warning()
+        QApplication.processEvents()
+        focused = win.focusWidget()
+        self.assertIsNotNone(focused)
+        assert focused is not None
+        self.assertTrue(focused.isEnabled())
+        self.assertFalse(win._invite_warn_frame.isAncestorOf(focused))
+
+        # 外部焦点在 _room_name_in 时隐藏横幅不得抢占焦点
+        win._show_invite_warning("测试告警2", show_lan_btn=True)
+        win._room_name_in.setFocus(Qt.FocusReason.TabFocusReason)
+        QApplication.processEvents()
+        win._hide_invite_warning()
+        self.assertIs(win.focusWidget(), win._room_name_in)
+
+        # 2) _lan_helper_frame 隐藏时，内部按钮焦点应迁回房卡逻辑控件
+        self._select_mode(win, "lan", apply=False)
+        QApplication.processEvents()
+        self.assertFalse(win._lan_helper_frame.isHidden())
+        win._fill_lan_btn.setFocus(Qt.FocusReason.TabFocusReason)
+        QApplication.processEvents()
+        self.assertIs(win.focusWidget(), win._fill_lan_btn)
+        self._select_mode(win, "local", apply=False)
+        QApplication.processEvents()
+        self.assertTrue(win._lan_helper_frame.isHidden())
+        focused = win.focusWidget()
+        self.assertIsNotNone(focused)
+        assert focused is not None
+        self.assertTrue(focused.isEnabled())
+        self.assertFalse(win._lan_helper_frame.isAncestorOf(focused))
+
+        # 3) _frp_helper_frame 隐藏时，内部按钮焦点应迁回房卡逻辑控件
+        self._select_mode(win, "frp", apply=False)
+        QApplication.processEvents()
+        self.assertFalse(win._frp_helper_frame.isHidden())
+        win._frp_helper_open_btn.setFocus(Qt.FocusReason.TabFocusReason)
+        QApplication.processEvents()
+        self.assertIs(win.focusWidget(), win._frp_helper_open_btn)
+        self._select_mode(win, "local", apply=False)
+        QApplication.processEvents()
+        self.assertTrue(win._frp_helper_frame.isHidden())
+        focused = win.focusWidget()
+        self.assertIsNotNone(focused)
+        assert focused is not None
+        self.assertTrue(focused.isEnabled())
+        self.assertFalse(win._frp_helper_frame.isAncestorOf(focused))
+
+        # 4) _diag_btn 异步导出禁用前迁移焦点至侧栏相邻控件
+        diag_gate = threading.Event()
+
+        def _gated_diag(*_args: Any, **_kwargs: Any) -> Path:
+            diag_gate.wait(timeout=2.0)
+            return Path("diag.zip")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with (
+                patch(
+                    "cooppeek.ui.host_console.QFileDialog.getExistingDirectory",
+                    return_value=tmpdir,
+                ),
+                patch("cooppeek.ui.host_console.build_report_zip", side_effect=_gated_diag),
+            ):
+                win._diag_btn.setFocus(Qt.FocusReason.TabFocusReason)
+                QApplication.processEvents()
+                self.assertIs(win.focusWidget(), win._diag_btn)
+                win._on_export_diag()
+                QApplication.processEvents()
+                self.assertFalse(win._diag_btn.isEnabled())
+                focused = win.focusWidget()
+                self.assertIsNotNone(focused)
+                assert focused is not None
+                self.assertTrue(focused.isEnabled())
+                self.assertIsNot(focused, win._diag_btn)
+                diag_gate.set()
+                self.assertTrue(_pump_until(lambda: not win._diag_export_in_flight))
+
+        # 5) 切到内网穿透页：_frp_port_warn_frame 隐藏与 _frp_toggle_btn 禁用前迁移焦点
+        win._select_page(3)
+        QApplication.processEvents()
+        win._frp_port_warn_frame.setVisible(True)
+        win._frp_align_port_btn.setFocus(Qt.FocusReason.TabFocusReason)
+        QApplication.processEvents()
+        self.assertIs(win.focusWidget(), win._frp_align_port_btn)
+        win._set_frp_port_warn_visible(False)
+        QApplication.processEvents()
+        focused = win.focusWidget()
+        self.assertIsNotNone(focused)
+        assert focused is not None
+        self.assertTrue(focused.isEnabled())
+        self.assertFalse(win._frp_port_warn_frame.isAncestorOf(focused))
+
+        frp_gate = threading.Event()
+
+        def _gated_frp_start() -> tuple[bool, str]:
+            frp_gate.wait(timeout=2.0)
+            return False, "cancelled"
+
+        with (
+            patch.object(rt.frp, "is_running", return_value=False),
+            patch.object(rt.frp, "start", side_effect=_gated_frp_start),
+            patch("cooppeek.ui.host_console.save_config", return_value=True),
+        ):
+            win._frp_toggle_btn.setFocus(Qt.FocusReason.TabFocusReason)
+            QApplication.processEvents()
+            self.assertIs(win.focusWidget(), win._frp_toggle_btn)
+            win._on_toggle_frp()
+            QApplication.processEvents()
+            self.assertFalse(win._frp_toggle_btn.isEnabled())
+            focused = win.focusWidget()
+            self.assertIsNotNone(focused)
+            assert focused is not None
+            self.assertTrue(focused.isEnabled())
+            self.assertIsNot(focused, win._frp_toggle_btn)
+            frp_gate.set()
+            self.assertTrue(
+                _pump_until(
+                    lambda: not win._frp_toggle_in_flight and win._pending_config_saves == 0
+                )
+            )
 
 
 if __name__ == "__main__":

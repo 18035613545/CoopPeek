@@ -1392,5 +1392,144 @@ class TestVideoCanvasSharingAndPainting(unittest.TestCase):
         self.assertIn("最新", win._status_lbl.text())
 
 
+class TestFocusGuardAndDialogFocusOrder(unittest.TestCase):
+    """共享 FocusGuard 与 AccountsDialog / AboutDialog WCAG 2.2 SC 2.4.3 焦点保护回归测试。"""
+
+    def test_focus_guard_relocates_only_when_focus_within_and_respects_fallbacks(self) -> None:
+        from PySide6.QtWidgets import QFrame, QVBoxLayout
+
+        from cooppeek.ui.widgets import FocusGuard
+
+        root = QWidget()
+        self.addCleanup(root.close)
+        lay = QVBoxLayout(root)
+        banner = QFrame(root)
+        b_lay = QVBoxLayout(banner)
+        inner_btn = QPushButton("横幅动作", banner)
+        b_lay.addWidget(inner_btn)
+        sibling_btn = QPushButton("相邻按钮", root)
+        default_btn = QPushButton("默认兜底", root)
+        lay.addWidget(banner)
+        lay.addWidget(sibling_btn)
+        lay.addWidget(default_btn)
+        root.show()
+        root.activateWindow()
+
+        guard = FocusGuard(root, default_fallbacks=lambda: [default_btn])
+
+        # 焦点在外部控件时，隐藏或禁用横幅绝不抢占焦点
+        default_btn.setFocus(Qt.FocusReason.TabFocusReason)
+        QApplication.processEvents()
+        self.assertIs(root.focusWidget(), default_btn)
+        guard.safe_set_visible(banner, False, (sibling_btn,))
+        self.assertTrue(banner.isHidden())
+        self.assertIs(root.focusWidget(), default_btn)
+
+        # 焦点在横幅子按钮上时，隐藏横幅应迁移焦点至逻辑相邻按钮
+        banner.setVisible(True)
+        inner_btn.setFocus(Qt.FocusReason.TabFocusReason)
+        QApplication.processEvents()
+        self.assertIs(root.focusWidget(), inner_btn)
+        guard.safe_set_visible(banner, False, (sibling_btn,))
+        QApplication.processEvents()
+        self.assertTrue(banner.isHidden())
+        self.assertIs(root.focusWidget(), sibling_btn)
+
+        # 禁用相邻按钮时，焦点应自动回落至默认兜底按钮
+        guard.safe_set_enabled(sibling_btn, False)
+        QApplication.processEvents()
+        self.assertFalse(sibling_btn.isEnabled())
+        self.assertIs(root.focusWidget(), default_btn)
+
+    def test_accounts_dialog_busy_and_delete_preserve_focus_and_restore_selection(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = AccountStore(os.path.join(tmp.name, "accounts.json"))
+        store.register("alice", "pass1234")
+        store.register("bob", "pass1234")
+
+        dlg = AccountsDialog(store)
+        self.addCleanup(dlg.close)
+        dlg.show()
+        dlg.activateWindow()
+        QApplication.processEvents()
+        self.assertEqual(dlg._list.count(), 2)
+
+        # 1) _set_busy(True) 禁用 _add_btn 前必须迁移焦点，不得留在禁用控件上
+        dlg._add_btn.setFocus(Qt.FocusReason.TabFocusReason)
+        QApplication.processEvents()
+        self.assertIs(dlg.focusWidget(), dlg._add_btn)
+        dlg._set_busy(True)
+        QApplication.processEvents()
+        self.assertFalse(dlg._add_btn.isEnabled())
+        focused = dlg.focusWidget()
+        self.assertIsNotNone(focused)
+        assert focused is not None
+        self.assertTrue(focused.isEnabled())
+        self.assertIsNot(focused, dlg._add_btn)
+        dlg._set_busy(False)
+
+        # 2) 删除首行账号（剩余 1 个账号）：busy 期间安全迁移焦点，完成后选中下一行并聚焦列表
+        dlg._list.setCurrentRow(0)
+        dlg._del_btn.setFocus(Qt.FocusReason.TabFocusReason)
+        QApplication.processEvents()
+        self.assertIs(dlg.focusWidget(), dlg._del_btn)
+
+        with patch(
+            "cooppeek.ui.dialogs.confirm_plain_question",
+            return_value=QMessageBox.StandardButton.Yes,
+        ):
+            dlg._on_delete()
+            QApplication.processEvents()
+            focused_during_busy = dlg.focusWidget()
+            self.assertIsNotNone(focused_during_busy)
+            assert focused_during_busy is not None
+            self.assertTrue(focused_during_busy.isEnabled())
+            self.assertTrue(_pump_until(lambda: not dlg._busy))
+
+        self.assertEqual(dlg._list.count(), 1)
+        self.assertEqual(dlg._list.currentRow(), 0)
+        self.assertIs(dlg.focusWidget(), dlg._list)
+
+        # 3) 删除最后一个账号：列表变空后焦点回落至用户名输入框 _user_in
+        dlg._del_btn.setFocus(Qt.FocusReason.TabFocusReason)
+        QApplication.processEvents()
+        with patch(
+            "cooppeek.ui.dialogs.confirm_plain_question",
+            return_value=QMessageBox.StandardButton.Yes,
+        ):
+            dlg._on_delete()
+            self.assertTrue(_pump_until(lambda: not dlg._busy))
+
+        self.assertEqual(dlg._list.count(), 0)
+        self.assertIs(dlg.focusWidget(), dlg._user_in)
+
+    def test_about_dialog_check_update_relocates_focus_before_disabling(self) -> None:
+        from cooppeek.ui.dialogs import AboutDialog
+
+        dlg = AboutDialog(
+            "3.0.0",
+            auto_update_enabled=False,
+            on_check_update=lambda _cb: True,
+        )
+        self.addCleanup(dlg.close)
+        dlg.show()
+        dlg.activateWindow()
+        QApplication.processEvents()
+        assert dlg._check_update_btn is not None
+        dlg._check_update_btn.setFocus(Qt.FocusReason.TabFocusReason)
+        QApplication.processEvents()
+        self.assertIs(dlg.focusWidget(), dlg._check_update_btn)
+
+        dlg._on_check_update_clicked()
+        QApplication.processEvents()
+        self.assertFalse(dlg._check_update_btn.isEnabled())
+        focused = dlg.focusWidget()
+        self.assertIsNotNone(focused)
+        assert focused is not None
+        self.assertTrue(focused.isEnabled())
+        self.assertIsNot(focused, dlg._check_update_btn)
+
+
 if __name__ == "__main__":
     unittest.main()

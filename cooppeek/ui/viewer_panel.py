@@ -37,6 +37,7 @@ from cooppeek.ui.widgets import (
     AuthBanner,
     ChannelRailButton,
     EmptyStateCard,
+    FocusGuard,
     HotkeyConflictBanner,
     HotkeyInputRow,
     IconButton,
@@ -163,6 +164,11 @@ class ViewerPanelWindow(QWidget):
         self._member_order: list[str] = []
         self._members_empty_label: QLabel | None = None
         self._last_announced_status_key: tuple[str, str] | None = None
+        self._focus_guard = FocusGuard(
+            self,
+            default_fallbacks=self._default_focus_fallbacks,
+            unwrap_target=self._focus_target_for,
+        )
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -868,12 +874,7 @@ class ViewerPanelWindow(QWidget):
     # ------------------------- 焦点保持与 Tab 顺序同步 -------------------------
 
     def _is_focus_within(self, widget: QWidget | None) -> bool:
-        if widget is None:
-            return False
-        focused = self.focusWidget()
-        if focused is None:
-            return False
-        return focused is widget or widget.isAncestorOf(focused)
+        return self._focus_guard.is_focus_within(widget)
 
     @staticmethod
     def _focus_target_for(widget: QWidget | None) -> QWidget | None:
@@ -885,21 +886,8 @@ class ViewerPanelWindow(QWidget):
             return widget.action_btn
         return widget
 
-    @staticmethod
-    def _is_excluded(widget: QWidget, exclude: set[QWidget]) -> bool:
-        for ex in exclude:
-            if widget is ex or ex.isAncestorOf(widget):
-                return True
-        return False
-
     def _is_focusable_target(self, widget: QWidget | None, *, exclude: set[QWidget]) -> bool:
-        if widget is None:
-            return False
-        if self._is_excluded(widget, exclude):
-            return False
-        if not widget.isEnabled() or widget.isHidden() or not widget.isVisibleTo(self):
-            return False
-        return widget.focusPolicy() != Qt.FocusPolicy.NoFocus
+        return self._focus_guard.is_focusable_target(widget, exclude=exclude)
 
     def _default_focus_fallbacks(self) -> list[QWidget | None]:
         if self._stage_stack.currentIndex() == 0:
@@ -912,11 +900,7 @@ class ViewerPanelWindow(QWidget):
         *,
         exclude: set[QWidget],
     ) -> QWidget | None:
-        for cand in (*candidates, *self._default_focus_fallbacks()):
-            target = self._focus_target_for(cand)
-            if self._is_focusable_target(target, exclude=exclude):
-                return target
-        return None
+        return self._focus_guard.pick_target(candidates, exclude=exclude)
 
     def _relocate_focus_if_within(
         self,
@@ -924,14 +908,7 @@ class ViewerPanelWindow(QWidget):
         candidates: Sequence[QWidget | None] = (),
     ) -> bool:
         """焦点位于即将移除、隐藏或禁用的控件内时，将焦点迁移至逻辑相邻或兜底控件。"""
-        losing_list = [losing] if isinstance(losing, QWidget) else list(losing)
-        if not any(self._is_focus_within(w) for w in losing_list):
-            return False
-        target = self._pick_focus_target(candidates, exclude=set(losing_list))
-        if target is not None:
-            target.setFocus(Qt.FocusReason.OtherFocusReason)
-            return True
-        return False
+        return self._focus_guard.relocate_focus_if_within(losing, candidates)
 
     def _sidebar_fallback_candidates(self, *, exclude_share: bool = False) -> list[QWidget | None]:
         cands: list[QWidget | None] = []
