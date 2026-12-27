@@ -90,6 +90,7 @@ from cooppeek.ui.viewer_app import ensure_qt_app, load_app_icon
 from cooppeek.ui.widgets import (
     ClientMetricRow,
     CollapsibleSection,
+    InlineNoticeBanner,
     LabeledField,
     PillBadge,
     SectionCard,
@@ -717,6 +718,7 @@ class HostConsoleWindow(QWidget):
         lan_row.setSpacing(10)
         self._responsive_rows.append(lan_row)
         self._lan_ip_lbl = plain_label("", self._lan_helper_frame, role="mono")
+        self._lan_ip_lbl.setAccessibleName("局域网 IP 检测状态")
         self._lan_ip_combo = QComboBox(self._lan_helper_frame)
         self._lan_ip_combo.setMinimumWidth(180)
         self._lan_ip_combo.setToolTip("检测到的本机局域网 IPv4 地址（已附加当前监听端口）")
@@ -745,18 +747,21 @@ class HostConsoleWindow(QWidget):
         room_card.body.addWidget(self._lan_helper_frame)
         self._refresh_detected_lan_ip()
 
-        self._frp_helper_frame = QFrame(room_card)
-        self._frp_helper_frame.setProperty("role", "warning-banner")
-        self._frp_helper_frame.setVisible(False)
-        frp_h_lay = QHBoxLayout(self._frp_helper_frame)
-        frp_h_lay.setContentsMargins(12, 8, 12, 8)
-        frp_h_lay.setSpacing(10)
-        self._frp_helper_lbl = plain_label("", self._frp_helper_frame, word_wrap=True)
-        self._frp_helper_open_btn = QPushButton("前往内网穿透 (SakuraFrp)", self._frp_helper_frame)
-        self._frp_helper_open_btn.setProperty("variant", "primary")
-        self._frp_helper_open_btn.clicked.connect(self._make_nav_handler(3))
-        frp_h_lay.addWidget(self._frp_helper_lbl, 1)
-        frp_h_lay.addWidget(self._frp_helper_open_btn)
+        self._frp_helper_frame = InlineNoticeBanner(
+            role="warning-banner",
+            accessible_name="SakuraFrp 穿透配置引导",
+            badge_text="待配置",
+            badge_tone="busy",
+            title="SakuraFrp 隧道尚未就绪",
+            parent=room_card,
+        )
+        self._frp_helper_lbl = self._frp_helper_frame._body_lbl
+        self._frp_helper_open_btn = self._frp_helper_frame._add_action_button(
+            "前往内网穿透 (SakuraFrp)",
+            accessible_name="前往内网穿透页面配置 SakuraFrp 隧道",
+            on_click=self._make_nav_handler(3),
+            variant="primary",
+        )
         room_card.body.addWidget(self._frp_helper_frame)
 
         self._invite_warn_frame = QFrame(room_card)
@@ -1020,14 +1025,15 @@ class HostConsoleWindow(QWidget):
         rw.addWidget(self._win_combo, 1)
         card.body.addLayout(rw)
 
-        self._capture_warn_frame = QFrame(card)
-        self._capture_warn_frame.setProperty("role", "warning-banner")
-        self._capture_warn_frame.setVisible(False)
-        cw_lay = QHBoxLayout(self._capture_warn_frame)
-        cw_lay.setContentsMargins(12, 8, 12, 8)
-        cw_lay.setSpacing(8)
-        self._capture_warn_lbl = plain_label("", self._capture_warn_frame, word_wrap=True)
-        cw_lay.addWidget(self._capture_warn_lbl, 1)
+        self._capture_warn_frame = InlineNoticeBanner(
+            role="warning-banner",
+            accessible_name="采集窗口状态提示",
+            badge_text="采集提示",
+            badge_tone="busy",
+            title="目标窗口状态异常",
+            parent=card,
+        )
+        self._capture_warn_lbl = self._capture_warn_frame._body_lbl
         card.body.addWidget(self._capture_warn_frame)
 
         self._capture_adv_section = CollapsibleSection(
@@ -1195,18 +1201,21 @@ class HostConsoleWindow(QWidget):
         irow.addStretch(1)
         import_card.body.addLayout(irow)
 
-        self._frp_port_warn_frame = QFrame(import_card)
-        self._frp_port_warn_frame.setProperty("role", "auth-banner")
-        self._frp_port_warn_frame.setVisible(False)
-        pw_lay = QHBoxLayout(self._frp_port_warn_frame)
-        pw_lay.setContentsMargins(12, 8, 12, 8)
-        pw_lay.setSpacing(10)
-        self._frp_port_warn_lbl = plain_label("", self._frp_port_warn_frame, word_wrap=True)
-        self._frp_align_port_btn = QPushButton("一键对齐监听端口", self._frp_port_warn_frame)
-        self._frp_align_port_btn.setProperty("variant", "primary")
-        self._frp_align_port_btn.clicked.connect(self._on_align_frp_port)
-        pw_lay.addWidget(self._frp_port_warn_lbl, 1)
-        pw_lay.addWidget(self._frp_align_port_btn)
+        self._frp_port_warn_frame = InlineNoticeBanner(
+            role="auth-banner",
+            accessible_name="SakuraFrp 端口不一致警告",
+            badge_text="端口冲突",
+            badge_tone="error",
+            title="隧道本地端口与监听端口不一致",
+            parent=import_card,
+        )
+        self._frp_port_warn_lbl = self._frp_port_warn_frame._body_lbl
+        self._frp_align_port_btn = self._frp_port_warn_frame._add_action_button(
+            "一键对齐监听端口",
+            accessible_name="将监听端口对齐为 frpc 配置中的本地端口",
+            on_click=self._on_align_frp_port,
+            variant="primary",
+        )
         import_card.body.addWidget(self._frp_port_warn_frame)
         lay.addWidget(import_card)
 
@@ -1746,8 +1755,8 @@ class HostConsoleWindow(QWidget):
     def append_log(self, line: str) -> None:
         self._log_view.appendPlainText(line)
 
-    def set_status(self, msg: str, *, error: bool = False) -> None:
-        self._status_lbl.set_message(msg, error=error)
+    def set_status(self, msg: str, *, error: bool = False, announce: bool = True) -> None:
+        self._status_lbl.set_message(msg, error=error, announce=announce)
 
     # ------------------------- 定时同步 HostRuntime -------------------------
 
@@ -1806,14 +1815,21 @@ class HostConsoleWindow(QWidget):
         self._refresh_connection_guidance(snap=snap)
 
         cap_status = str(perf.get("capture_status") or "")
-        self._capture_warn_lbl.setText(cap_status)
-        self._capture_warn_frame.setVisible(bool(cap_status))
+        win_state = str(perf.get("capture_window_state") or "")
+        is_cap_error = win_state in ("closed", "invalid")
+        if cap_status:
+            self._capture_warn_frame.set_message(
+                cap_status,
+                urgency="assertive" if is_cap_error else "polite",
+            )
+        else:
+            self._capture_warn_frame.clear()
         if cap_status != self._last_capture_window_status:
             prev_cap_status = self._last_capture_window_status
             self._last_capture_window_status = cap_status
             if cap_status:
-                win_state = str(perf.get("capture_window_state") or "")
-                self.set_status(cap_status, error=(win_state in ("closed", "invalid")))
+                # 采集异常横幅已直接向读屏播报，此处仅同步状态栏视觉文本避免重复朗读。
+                self.set_status(cap_status, error=is_cap_error, announce=False)
             elif prev_cap_status:
                 self.set_status("目标窗口已恢复，采集继续运行")
 
@@ -1965,7 +1981,10 @@ class HostConsoleWindow(QWidget):
             return self._detected_lan_ip
         self._lan_probe_in_flight = True
         if not self._detected_lan_ips:
-            self._lan_ip_lbl.setText("正在检测本机局域网 IP…")
+            probing_text = "正在检测本机局域网 IP…"
+            self._lan_ip_lbl.setText(probing_text)
+            if self._current_connection_mode() == "lan":
+                get_announcer().announce(self._lan_ip_lbl, probing_text, urgency="polite")
 
         def _work() -> None:
             ips: list[str] = []
@@ -2004,30 +2023,39 @@ class HostConsoleWindow(QWidget):
         self._refresh_lan_ip_options()
         if self._detected_lan_ip:
             if len(ips) > 1:
-                self._lan_ip_lbl.setText("检测到 %d 个局域网 IP：" % len(ips))
+                status_text = "检测到 %d 个局域网 IP：" % len(ips)
             else:
-                self._lan_ip_lbl.setText("检测到本机局域网 IP：%s" % self._detected_lan_ip)
+                status_text = "检测到本机局域网 IP：%s" % self._detected_lan_ip
+            self._lan_ip_lbl.setText(status_text)
             self._fill_lan_btn.setEnabled(True)
         else:
-            self._lan_ip_lbl.setText("未检测到局域网 IPv4（可手动填写）")
+            status_text = "未检测到局域网 IPv4（可手动填写）"
+            self._lan_ip_lbl.setText(status_text)
             self._fill_lan_btn.setEnabled(True)
 
         want_fill = self._pending_fill_lan
         want_fill_save = self._pending_fill_lan_and_save
         self._pending_fill_lan = False
         self._pending_fill_lan_and_save = False
+        emitted_status = False
         if want_fill or want_fill_save:
             if not self._detected_lan_ip:
                 if want_fill:
                     self.set_status("未检测到可用的局域网 IPv4 地址，请手动填写", error=True)
-                return
-            addr = "%s:%d" % (self._detected_lan_ip, int(self._port_spin.value()))
-            self._public_addr_in.setText(addr)
-            self._hide_invite_warning()
-            if want_fill_save and self.runtime is not None:
-                self._save_room_info(update_status_on_ok=False)
-            if want_fill:
-                self.set_status("已填入局域网地址：%s" % addr)
+                    emitted_status = True
+            else:
+                addr = "%s:%d" % (self._detected_lan_ip, int(self._port_spin.value()))
+                self._public_addr_in.setText(addr)
+                self._hide_invite_warning()
+                if want_fill_save and self.runtime is not None:
+                    self._save_room_info(update_status_on_ok=False)
+                if want_fill:
+                    self.set_status("已填入局域网地址：%s" % addr)
+                    emitted_status = True
+
+        # 仅在局域网模式激活且无待填入动作已触发状态栏播报时，温和播报异步检测结果。
+        if not emitted_status and self._current_connection_mode() == "lan":
+            get_announcer().announce(self._lan_ip_lbl, status_text, urgency="polite")
 
     def _sync_listen_controls(self) -> None:
         if self.runtime is None:
@@ -2146,7 +2174,7 @@ class HostConsoleWindow(QWidget):
                 and self._pending_frp_local_port == target_port
             ):
                 self._pending_frp_local_port = None
-                self._frp_port_warn_frame.setVisible(False)
+                self._frp_port_warn_frame.clear()
             if target_host in ("0.0.0.0", "::"):
                 self._hide_invite_warning()
             self._refresh_connection_guidance(snap=snap)
@@ -2242,8 +2270,9 @@ class HostConsoleWindow(QWidget):
                 msg = "当前为 SakuraFrp 穿透模式，但隧道尚未启动。请前往「内网穿透」页启动隧道后再邀请好友。"
             else:
                 msg = "当前为 SakuraFrp 穿透模式，但尚未填写公网地址。请前往「内网穿透」页导入或填写公网地址。"
-            self._frp_helper_lbl.setText(msg)
-        self._frp_helper_frame.setVisible(show_frp_helper)
+            self._frp_helper_frame.set_message(msg, urgency="polite")
+        else:
+            self._frp_helper_frame.clear()
 
         mismatch = bool(
             addr and is_private_lan_addr(addr) and is_loopback_host(bound_addr) and not frp_running
@@ -2612,7 +2641,7 @@ class HostConsoleWindow(QWidget):
             window_title=window_title,
             persist=False,
         )
-        self._capture_warn_frame.setVisible(False)
+        self._capture_warn_frame.clear()
         self._last_capture_window_status = ""
         set_audio = getattr(self.runtime, "set_audio_enabled", None)
         if callable(set_audio):
@@ -2741,21 +2770,23 @@ class HostConsoleWindow(QWidget):
 
         if parsed.local_port != current_port:
             self._pending_frp_local_port = parsed.local_port
-            self._frp_port_warn_lbl.setText(
+            warn_msg = (
                 "检测到 frpc 本地端口为 %d，与当前监听端口 %d 不一致，隧道将无法转发流量。"
                 % (parsed.local_port, current_port)
             )
             self._frp_align_port_btn.setText("一键改为监听端口 %d 并生效" % parsed.local_port)
-            self._frp_port_warn_frame.setVisible(True)
+            self._frp_port_warn_frame.set_message(warn_msg, urgency="assertive")
+            # 端口冲突横幅已以 assertive 级别直接播报，状态栏仅同步展示文本避免连续重复播报。
             self.set_status(
                 "已导入 frpc 配置，但本地端口 %d 与当前监听端口 %d 不一致"
                 % (parsed.local_port, current_port),
                 error=True,
+                announce=False,
             )
             return
 
         self._pending_frp_local_port = None
-        self._frp_port_warn_frame.setVisible(False)
+        self._frp_port_warn_frame.clear()
         parts: list[str] = []
         if parsed.tunnel_ids:
             parts.append("隧道 %s" % parsed.tunnel_ids)
@@ -2779,7 +2810,7 @@ class HostConsoleWindow(QWidget):
 
         def _after_align() -> None:
             self._pending_frp_local_port = None
-            self._frp_port_warn_frame.setVisible(False)
+            self._frp_port_warn_frame.clear()
 
         self._apply_listen_target(
             "127.0.0.1",

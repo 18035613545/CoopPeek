@@ -20,6 +20,7 @@ from cooppeek.ui.splash import SplashWindow
 from cooppeek.ui.viewer_panel import ViewerPanelWindow
 from cooppeek.ui.widgets import (
     AccessibilityAnnouncer,
+    InlineNoticeBanner,
     MemberRow,
     ValidationBanner,
     VideoCanvas,
@@ -329,6 +330,63 @@ class TestAccessibleMetadata(unittest.TestCase):
             # 再次设置相同文本不重复播报
             events.clear()
             sp.set_status("正在加载解码器…")
+            self.assertEqual(events, [])
+
+    def test_inline_notice_banner_accessible_name_dedup_and_non_focus_stealing(self) -> None:
+        clock_now = [0.0]
+        ann = AccessibilityAnnouncer(min_interval_s=1.0, clock=lambda: clock_now[0])
+        host = QWidget()
+        host.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        self.addCleanup(host.close)
+        focus_input = QLineEdit(host)
+        banner = InlineNoticeBanner(
+            role="warning-banner",
+            accessible_name="测试内联提示",
+            badge_text="提示",
+            badge_tone="busy",
+            title="状态变更",
+            parent=host,
+            announcer=ann,
+        )
+        host.show()
+        focus_input.setFocus()
+        QApplication.processEvents()
+
+        self.assertTrue(banner.isHidden())
+        self.assertEqual(banner.accessibleName(), "测试内联提示")
+
+        with _capture_a11y_events() as events:
+            # 1. 首次显示温和提示：更新 accessibleName 并仅播报 1 次 DescriptionChanged
+            banner.set_message("请先启动隧道", urgency="polite")
+            self.assertFalse(banner.isHidden())
+            self.assertEqual(banner.message_text(), "请先启动隧道")
+            self.assertEqual(banner.accessibleName(), "测试内联提示：请先启动隧道")
+            self.assertEqual(events, [(banner, QAccessible.Event.DescriptionChanged)])
+            self.assertIs(host.focusWidget(), focus_input)
+
+            # 2. 即使时间超过 announcer 去重窗口，重复同文本仍零事件
+            events.clear()
+            clock_now[0] += 5.0
+            banner.set_message("请先启动隧道", urgency="polite")
+            self.assertEqual(events, [])
+
+            # 3. 切换为 assertive 告警文案：仅播报 1 次 Alert，不抢占焦点
+            banner.set_message("端口冲突，无法转发", urgency="assertive")
+            self.assertEqual(banner.accessibleName(), "测试内联提示：端口冲突，无法转发")
+            self.assertEqual(events, [(banner, QAccessible.Event.Alert)])
+            self.assertIs(host.focusWidget(), focus_input)
+
+            # 4. announce=False 仅更新文本不触发播报
+            events.clear()
+            banner.set_message("静默更新文案", urgency="polite", announce=False)
+            self.assertEqual(banner.message_text(), "静默更新文案")
+            self.assertEqual(events, [])
+
+            # 5. clear() 隐藏横幅并恢复基础 accessibleName
+            banner.clear()
+            self.assertTrue(banner.isHidden())
+            self.assertEqual(banner.message_text(), "")
+            self.assertEqual(banner.accessibleName(), "测试内联提示")
             self.assertEqual(events, [])
 
 
