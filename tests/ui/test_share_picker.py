@@ -12,7 +12,7 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QKeyEvent
+from PySide6.QtGui import QAccessible, QAccessibleEvent, QKeyEvent
 from PySide6.QtWidgets import QApplication, QBoxLayout, QComboBox, QListWidget
 
 from cooppeek.core.constants import DEFAULT_CONFIG
@@ -26,6 +26,7 @@ from cooppeek.ui.share_picker import (
     bgr_to_qpixmap,
 )
 from cooppeek.ui.viewer_app import ViewerApp
+from cooppeek.ui.widgets import get_announcer
 
 
 def setUpModule() -> None:
@@ -398,6 +399,198 @@ class SharePickerDialogTests(unittest.TestCase):
         dlg_esc.keyPressEvent(esc_ev)
         self.assertIsNone(dlg_esc.result_selection)
         self.assertEqual(dlg_esc.result(), SharePickerDialog.DialogCode.Rejected)
+
+    def test_accessible_item_roles_and_full_summary_name_for_long_titles(self) -> None:
+        long_title = "Very Long Cooperative Tactical Strategy Game Window Title Edition"
+        long_proc = "super_long_game_launcher_process_name.exe"
+        win1 = WindowInfo(
+            hwnd=5001,
+            title=long_title,
+            process_name=long_proc,
+            pid=8100,
+            rect={"left": 0, "top": 0, "width": 2560, "height": 1440},
+            minimized=False,
+        )
+        win2 = WindowInfo(
+            hwnd=5002,
+            title="Plain Title Without Process",
+            process_name="",
+            pid=8101,
+            rect={"left": 10, "top": 20, "width": 1280, "height": 720},
+            minimized=False,
+        )
+        monitors = [
+            {"left": -1920, "top": 0, "width": 3840, "height": 1080},
+            {"left": 0, "top": 0, "width": 1920, "height": 1080},
+            {"left": -1920, "top": 120, "width": 1920, "height": 1080},
+        ]
+        dlg = SharePickerDialog(
+            initial_settings={"source_type": "window"},
+            windows_provider=lambda: [win1, win2],
+            monitors_provider=lambda: monitors,
+            window_thumb_provider=lambda _w: None,
+            monitor_thumb_provider=lambda _r: None,
+        )
+        self.addCleanup(dlg.close)
+
+        self.assertTrue(
+            _pump_until(
+                lambda: (
+                    dlg._win_list.count() == 2
+                    and dlg._scr_list.count() == 3
+                    and not dlg._refresh_loading
+                )
+            )
+        )
+
+        # 1. 窗口项：视觉卡片保持紧凑截断，无障碍角色提供完整标题、进程与尺寸
+        w_item0 = dlg._win_list.item(0)
+        assert w_item0 is not None
+        self.assertIn("…", w_item0.text())
+        self.assertNotIn(long_title, w_item0.text())
+        w_a11y_name = str(w_item0.data(Qt.ItemDataRole.AccessibleTextRole) or "")
+        w_a11y_desc = str(w_item0.data(Qt.ItemDataRole.AccessibleDescriptionRole) or "")
+        self.assertIn(long_title, w_a11y_name)
+        self.assertIn(long_proc, w_a11y_name)
+        self.assertIn(long_proc, w_a11y_desc)
+        self.assertIn("2560x1440", w_a11y_desc)
+
+        w_item1 = dlg._win_list.item(1)
+        assert w_item1 is not None
+        self.assertEqual(
+            str(w_item1.data(Qt.ItemDataRole.AccessibleTextRole) or ""),
+            "Plain Title Without Process",
+        )
+        self.assertIn(
+            "1280x720", str(w_item1.data(Qt.ItemDataRole.AccessibleDescriptionRole) or "")
+        )
+
+        # 2. 屏幕项：无障碍角色包含显示器名称、尺寸与坐标
+        # 顺序为显示器 1、显示器 2、全部屏幕
+        m_item1 = dlg._scr_list.item(1)
+        assert m_item1 is not None
+        m_a11y_name = str(m_item1.data(Qt.ItemDataRole.AccessibleTextRole) or "")
+        m_a11y_desc = str(m_item1.data(Qt.ItemDataRole.AccessibleDescriptionRole) or "")
+        self.assertIn("显示器 2", m_a11y_name)
+        self.assertIn("1920x1080", m_a11y_name)
+        self.assertIn("1920x1080", m_a11y_desc)
+        self.assertIn("-1920", m_a11y_desc)
+        self.assertIn("120", m_a11y_desc)
+
+        # 3. 选中摘要标签：视觉文本截断，但 accessibleName 与 tooltip 完整，且切选触发 NameChanged
+        expected_full = "已选：%s (%s)" % (long_title, long_proc)
+        self.assertIn("…", dlg._summary_lbl.text())
+        self.assertEqual(dlg._summary_lbl.accessibleName(), expected_full)
+        summary_tip_plain = dlg._summary_lbl.toolTip().replace("\xa0", " ")
+        self.assertIn(long_title, summary_tip_plain)
+        self.assertIn(long_proc, summary_tip_plain)
+
+        events: list[tuple[object, QAccessible.Event]] = []
+
+        def _record(ev: QAccessibleEvent) -> None:
+            events.append((ev.object(), ev.type()))
+
+        with patch.object(QAccessible, "updateAccessibility", side_effect=_record):
+            dlg._win_list.setCurrentRow(1)
+        self.assertEqual(dlg._summary_lbl.accessibleName(), "已选：Plain Title Without Process")
+        self.assertIn((dlg._summary_lbl, QAccessible.Event.NameChanged), events)
+
+    def test_manual_refresh_announces_counts_empty_guidance_and_preserves_tab_and_selection(
+        self,
+    ) -> None:
+        get_announcer().reset()
+        win1 = WindowInfo(
+            hwnd=6001,
+            title="Hades",
+            process_name="Hades.exe",
+            pid=9100,
+            rect={"left": 0, "top": 0, "width": 1920, "height": 1080},
+            minimized=False,
+        )
+        win2 = WindowInfo(
+            hwnd=6002,
+            title="Stardew Valley",
+            process_name="StardewValley.exe",
+            pid=9101,
+            rect={"left": 50, "top": 50, "width": 1600, "height": 900},
+            minimized=False,
+        )
+        monitors = [
+            {"left": 0, "top": 0, "width": 1920, "height": 1080},
+            {"left": 0, "top": 0, "width": 1920, "height": 1080},
+        ]
+        state: dict[str, list[WindowInfo]] = {"windows": [win1, win2]}
+
+        announcer = get_announcer()
+        recorded_announcements: list[tuple[object, str, str, bool, bool]] = []
+        orig_announce = announcer.announce
+
+        def _spy_announce(
+            target: Any,
+            message: str,
+            *,
+            urgency: Any = "polite",
+            force: bool = False,
+        ) -> bool:
+            ok = orig_announce(target, message, urgency=urgency, force=force)
+            recorded_announcements.append((target, message, str(urgency), bool(force), bool(ok)))
+            return ok
+
+        with patch.object(announcer, "announce", side_effect=_spy_announce):
+            # 1. 首次初始化（initial=True）不应提前播报状态
+            dlg = SharePickerDialog(
+                initial_settings={"source_type": "window"},
+                windows_provider=lambda: list(state["windows"]),
+                monitors_provider=lambda: list(monitors),
+                window_thumb_provider=lambda _w: None,
+                monitor_thumb_provider=lambda _r: None,
+            )
+            self.addCleanup(dlg.close)
+            self.assertTrue(
+                _pump_until(lambda: dlg._win_list.count() == 2 and not dlg._refresh_loading)
+            )
+            self.assertEqual(recorded_announcements, [])
+
+            # 2. 选中第二个窗口后点击刷新：保留选中窗口并温和播报计数
+            dlg._win_list.setCurrentRow(1)
+            dlg._refresh_btn.click()
+            self.assertTrue(
+                _pump_until(lambda: len(recorded_announcements) == 1 and not dlg._refresh_loading)
+            )
+            sel = dlg.current_selection()
+            self.assertIsNotNone(sel)
+            assert sel is not None
+            self.assertEqual(sel.window_hwnd, 6002)
+            target, msg, urgency, force, ok = recorded_announcements[0]
+            self.assertIs(target, dlg)
+            self.assertEqual(urgency, "polite")
+            self.assertTrue(force)
+            self.assertTrue(ok)
+            self.assertIn("2", msg)
+
+            # 3. 1 秒内再次点击刷新且计数不变：force=True 仍应再次成功播报
+            dlg._refresh_btn.click()
+            self.assertTrue(
+                _pump_until(lambda: len(recorded_announcements) == 2 and not dlg._refresh_loading)
+            )
+            self.assertTrue(recorded_announcements[1][3])
+            self.assertTrue(recorded_announcements[1][4])
+
+            # 4. 窗口清空后手动刷新：保留当前「应用窗口」选项卡并播报空窗口引导文案
+            state["windows"] = []
+            dlg._refresh_btn.click()
+            self.assertTrue(
+                _pump_until(lambda: len(recorded_announcements) == 3 and not dlg._refresh_loading)
+            )
+            self.assertEqual(dlg._tabs.currentIndex(), 0)
+            self.assertFalse(dlg._win_empty_lbl.isHidden())
+            _, empty_msg, empty_urgency, empty_force, empty_ok = recorded_announcements[2]
+            self.assertEqual(empty_urgency, "polite")
+            self.assertTrue(empty_force)
+            self.assertTrue(empty_ok)
+            self.assertIn("0", empty_msg)
+            self.assertIn("2", empty_msg)
+            self.assertIn(dlg._win_empty_lbl.text(), empty_msg)
 
 
 class ViewerSharePickerIntegrationTests(unittest.TestCase):
