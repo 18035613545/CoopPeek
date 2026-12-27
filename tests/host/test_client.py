@@ -61,6 +61,14 @@ class TestClientInfo(unittest.TestCase):
         self.assertFalse(info.allow_ctrl_broadcast(now=t0, burst=3, window=10.0))
         self.assertTrue(info.allow_ctrl_broadcast(now=t0 + 10.5, burst=3, window=10.0))
 
+    def test_standby_watch_rate_limit_allows_rapid_switches(self) -> None:
+        info = ClientInfo(("127.0.0.1", 10013))
+        t0 = 2500.0
+        for _ in range(20):
+            self.assertTrue(info.allow_standby_watch(now=t0))
+        self.assertFalse(info.allow_standby_watch(now=t0))
+        self.assertTrue(info.allow_standby_watch(now=t0 + 10.5))
+
     def test_ping_token_bucket_allows_keepalive_and_drops_flood(self) -> None:
         info = ClientInfo(("127.0.0.1", 10011))
         t0 = 3000.0

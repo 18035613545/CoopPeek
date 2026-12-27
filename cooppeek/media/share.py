@@ -71,6 +71,7 @@ class ScreenShareSession:
             else None
         )
         self._window_title = str(eff_share.get("window_title", "") or "")
+        self._process_name = str(eff_share.get("process_name", "") or "").strip()
 
         if "backend" in eff_share:
             self._backend = str(eff_share.get("backend", "mss") or "mss")
@@ -189,9 +190,11 @@ class ScreenShareSession:
 
     @property
     def source_label(self) -> str:
-        """返回当前共享采集源的可读标签（窗口标题或显示器编号）。"""
+        """返回当前共享采集源的可读标签（与 ShareSelection.display_label 保持一致）。"""
         if self._window_hwnd is not None:
             title = self._window_title.strip()
+            if title and self._process_name:
+                return "%s (%s)" % (title, self._process_name)
             return title if title else "应用窗口"
         if self._monitor == 0:
             return "全部屏幕"

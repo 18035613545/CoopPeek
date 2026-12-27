@@ -832,7 +832,18 @@ def _dispatch_ctrl(
         return None
     if action == Act.WATCH:
         src = _sanitize_watch_source(msg.get("source"))
-        if not info.allow_ctrl_broadcast():
+        with runtime.clients_lock:
+            cur_source = info.watch_source
+            src_is_valid_target = src in ("local", "none") or (
+                src is not None
+                and src != info.share_id
+                and any(c.share_id == src for c in runtime.clients.values())
+            )
+        is_standby_transition = src == "none" or (cur_source == "none" and src_is_valid_target)
+        allowed = (
+            info.allow_standby_watch() if is_standby_transition else info.allow_ctrl_broadcast()
+        )
+        if not allowed:
             if not info.allow_watch_reject():
                 return None
             if not _reply_ctrl(
@@ -856,7 +867,7 @@ def _dispatch_ctrl(
             ):
                 return "控制消息写入失败"
             return None
-        if src != "local" and src == info.share_id:
+        if src not in ("local", "none") and src == info.share_id:
             if not _reply_ctrl(
                 sock,
                 info,
@@ -868,21 +879,23 @@ def _dispatch_ctrl(
         accepted = False
         switched = False
         with runtime.clients_lock:
-            if src == "local" or any(c.share_id == src for c in runtime.clients.values()):
+            if src in ("local", "none") or any(c.share_id == src for c in runtime.clients.values()):
                 switched = info.watch_source != src
                 info.watch_source = src
-                info.need_key = True
+                info.need_key = src != "none"
                 accepted = True
         if accepted:
             if switched:
                 info.clear_feedback()
                 info.clear_audio_queue()
+                if src == "none":
+                    info.consume_frame()
             runtime.sync_local_demand()
             # 先同步队友按需共享状态再请求关键帧，避免处于暂停态的共享端先收到 REQ_KEYFRAME 仅重发旧帧。
             runtime.sync_peer_demand()
             if src == "local":
                 _request_local_keyframe(runtime)
-            else:
+            elif src != "none":
                 _request_peer_keyframe(runtime, src)
             return None
         if not _reply_ctrl(
@@ -902,12 +915,16 @@ def _dispatch_ctrl(
             runtime.unregister_sharer(info)
         return None
     if action == Act.REQ_KEYFRAME:
+        if info.watch_source == "none":
+            return None
         if info.watch_source.startswith("peer:"):
             _request_peer_keyframe(runtime, info.watch_source)
         else:
             _request_local_keyframe(runtime)
         return None
     if action == Act.FEEDBACK:
+        if info.watch_source == "none":
+            return None
         if not info.allow_feedback():
             return None
         fb = parse_feedback(msg)
