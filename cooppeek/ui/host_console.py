@@ -12,7 +12,15 @@ from collections.abc import Callable, Sequence
 from typing import Any, cast
 
 from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QCloseEvent, QGuiApplication, QIcon, QResizeEvent
+from PySide6.QtGui import (
+    QAction,
+    QCloseEvent,
+    QGuiApplication,
+    QIcon,
+    QKeySequence,
+    QResizeEvent,
+    QShortcut,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QBoxLayout,
@@ -411,6 +419,21 @@ class HostConsoleWindow(QWidget):
         self._about_btn = about_btn
         self._nav_lay.addWidget(about_btn)
 
+        self._quit_btn = QPushButton("退出共享端", nav)
+        self._quit_btn.setProperty("variant", "ghost")
+        self._quit_btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self._quit_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._quit_btn.setToolTip("退出共享端并停止后台共享服务（快捷键 Ctrl+Q）")
+        self._quit_btn.setAccessibleName("退出共享端")
+        self._quit_btn.setAccessibleDescription("退出共享端并停止后台共享服务，快捷键 Ctrl+Q")
+        self._quit_btn.clicked.connect(self.quit_app)
+        self._nav_lay.addWidget(self._quit_btn)
+
+        # Windows 上 QKeySequence.StandardKey.Quit 为空，显式绑定窗口级 Ctrl+Q 供键盘用户直接退出
+        self._quit_shortcut = QShortcut(QKeySequence("Ctrl+Q"), self)
+        self._quit_shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
+        self._quit_shortcut.activated.connect(self.quit_app)
+
         self._nav_scroll.setWidget(nav)
         self._body_lay.addWidget(self._nav_scroll)
 
@@ -552,14 +575,24 @@ class HostConsoleWindow(QWidget):
             self._nav_lay.setContentsMargins(10, 6, 10, 6)
             self._nav_scroll.setMinimumWidth(0)
             self._nav_scroll.setMaximumWidth(16777215)
+            self._nav.setMinimumWidth(0)
+            self._nav_lay.activate()
+            nav_hint = self._nav.sizeHint()
+            self._nav.setMinimumWidth(nav_hint.width())
             self._nav.adjustSize()
-            nav_h = max(44, self._nav.sizeHint().height() + 8)
+            hbar_h = (
+                self._nav_scroll.horizontalScrollBar().sizeHint().height()
+                if nav_hint.width() > width
+                else 0
+            )
+            nav_h = max(44, nav_hint.height() + hbar_h + 8)
             self._nav_scroll.setMinimumHeight(nav_h)
             self._nav_scroll.setMaximumHeight(nav_h + 4)
         else:
             self._nav_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
             self._nav_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
             self._nav_lay.setContentsMargins(10, 14, 10, 12)
+            self._nav.setMinimumWidth(0)
             nav_w = max(T.HOST_SIDEBAR_W, min(int(round(T.HOST_SIDEBAR_W * text_scale)), 280))
             self._nav_scroll.setMinimumWidth(nav_w)
             self._nav_scroll.setMaximumWidth(nav_w)
@@ -3183,7 +3216,6 @@ class HostConsoleWindow(QWidget):
         self._pause_btn.blockSignals(True)
         self._pause_btn.setChecked(flag)
         self._pause_btn.blockSignals(False)
-        self._pause_btn.setText("恢复画面" if flag else "暂停画面")
         self._pause_btn.setProperty("variant", "danger" if flag else "")
         self._pause_btn.style().unpolish(self._pause_btn)
         self._pause_btn.style().polish(self._pause_btn)
@@ -3271,7 +3303,6 @@ class HostConsoleWindow(QWidget):
         if self._act_toggle_pause is not None:
             self._act_toggle_pause.blockSignals(True)
             self._act_toggle_pause.setChecked(self._local_paused)
-            self._act_toggle_pause.setText("恢复画面共享" if self._local_paused else "暂停画面共享")
             self._act_toggle_pause.blockSignals(False)
 
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
@@ -3295,8 +3326,8 @@ class HostConsoleWindow(QWidget):
         """在显示与隐藏到托盘之间切换共享端控制台窗口。"""
         if self.isVisible() and not self.isMinimized():
             if self.is_tray_available():
-                self.hide()
                 self._notify_hidden_to_tray()
+                self.hide()
                 self.sig_hidden_to_tray.emit()
             else:
                 self.showMinimized()
@@ -3305,14 +3336,18 @@ class HostConsoleWindow(QWidget):
             self.show_console()
 
     def _notify_hidden_to_tray(self) -> None:
-        """首次隐藏至系统托盘时弹出一次性气泡提示，说明共享服务仍在后台运行。"""
-        if self._tray_notice_shown or not self.is_tray_available():
+        """隐藏至系统托盘前播报无障碍状态，并仅在首次隐藏时弹出一次性气泡提示。"""
+        if not self.is_tray_available():
+            return
+        msg = "共享端已隐藏到系统托盘，房间与队友连接仍在后台运行；点击托盘图标可重新打开控制台。"
+        get_announcer().announce(self._status_lbl, msg, urgency="assertive", force=True)
+        if self._tray_notice_shown:
             return
         assert self._tray is not None
         self._tray_notice_shown = True
         self._tray.showMessage(
             "%s 共享端" % APP_NAME,
-            "共享端已隐藏到系统托盘，房间与队友连接仍在后台运行；点击托盘图标可重新打开控制台。",
+            msg,
             QSystemTrayIcon.MessageIcon.Information,
             4000,
         )
@@ -3336,8 +3371,8 @@ class HostConsoleWindow(QWidget):
     def closeEvent(self, event: QCloseEvent) -> None:
         if self._hide_to_tray_enabled and not self._force_close and self.is_tray_available():
             event.ignore()
-            self.hide()
             self._notify_hidden_to_tray()
+            self.hide()
             self._sync_tray_menu()
             self.sig_hidden_to_tray.emit()
             return
