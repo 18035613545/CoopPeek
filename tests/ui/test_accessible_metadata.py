@@ -267,6 +267,7 @@ class TestAccessibleMetadata(unittest.TestCase):
             on_toggle_visible=lambda: None,
             on_open_stage=lambda: None,
             on_toggle_stage_fullscreen=lambda: None,
+            on_toggle_mute=lambda: None,
         )
         ov.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
         self.addCleanup(ov.close)
@@ -276,13 +277,39 @@ class TestAccessibleMetadata(unittest.TestCase):
         self.assertTrue(bool(ov.status_label.accessibleName()))
 
         btns = ov._quick_box.findChildren(QPushButton)
-        self.assertEqual(len(btns), 6)
+        self.assertEqual(len(btns), 7)
         for btn in btns:
             self.assertLessEqual(len(btn.text()), 2)
             self.assertTrue(bool(btn.accessibleName()))
             self.assertGreater(len(btn.accessibleName()), len(btn.text()))
+            # WCAG 2.2 SC 2.5.3 (G208)：无障碍名称必须以可见标签为前缀
+            self.assertTrue(
+                btn.accessibleName().startswith(btn.text()),
+                "快捷按钮无障碍名称未以可见文本开头: text=%r, acc=%r"
+                % (btn.text(), btn.accessibleName()),
+            )
+        self.assertTrue(ov._overflow_btn.accessibleName().startswith(ov._overflow_btn.text()))
+
+        self.assertIsNotNone(ov._mute_btn)
+        assert ov._mute_btn is not None
+        self.assertEqual(ov._mute_btn.accessibleName(), "静音，点击静音")
 
         with _capture_a11y_events() as events:
+            # 静音状态切换必须同步可见文本、无障碍名称并派发 NameChanged
+            ov.set_audio_muted(True)
+            self.assertEqual(ov._mute_btn.text(), "已静音")
+            self.assertEqual(ov._mute_btn.accessibleName(), "已静音，点击恢复伴音")
+            self.assertTrue(ov._mute_btn.accessibleName().startswith(ov._mute_btn.text()))
+            self.assertIn((ov._mute_btn, QAccessible.Event.NameChanged), events)
+
+            events.clear()
+            ov.set_audio_muted(False)
+            self.assertEqual(ov._mute_btn.text(), "静音")
+            self.assertEqual(ov._mute_btn.accessibleName(), "静音，点击静音")
+            self.assertTrue(ov._mute_btn.accessibleName().startswith(ov._mute_btn.text()))
+            self.assertIn((ov._mute_btn, QAccessible.Event.NameChanged), events)
+
+            events.clear()
             ov.show_text("重连中…")
             self.assertIn((ov, QAccessible.Event.DescriptionChanged), events)
             self.assertIn((ov.canvas, QAccessible.Event.DescriptionChanged), events)
@@ -291,6 +318,13 @@ class TestAccessibleMetadata(unittest.TestCase):
             events.clear()
             ov.show_text("重连中…")
             self.assertEqual(events, [])
+
+            # announce=False 仅同步显示文本与无障碍描述，不触发读屏播报
+            events.clear()
+            ov.update_status("59 fps · 18 ms", "H.264", announce=False)
+            self.assertEqual(ov.status_label.text(), "59 fps · 18 ms")
+            self.assertEqual(ov.status_label.accessibleDescription(), "59 fps · 18 ms")
+            self.assertEqual([ev for ev in events if ev[0] is ov.status_label], [])
 
             ov.update_status("60 fps · 14 ms", "H.264")
             self.assertIn((ov.status_label, QAccessible.Event.DescriptionChanged), events)

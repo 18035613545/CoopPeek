@@ -871,6 +871,20 @@ QPushButton[variant="overlay-quick"]:pressed {{
     border-color: {T.BORDER_CONTROL};
 }}
 
+QPushButton[variant="overlay-quick"]:checked {{
+    background-color: {T.ACCENT_MUTED};
+    color: {T.ACCENT_TEXT};
+    border: 1px solid {T.BORDER_FOCUS};
+    font-weight: 600;
+}}
+
+QPushButton[variant="overlay-quick"]:checked:hover {{
+    background-color: {T.ACCENT_MUTED};
+    color: {T.ACCENT_TEXT};
+    border: 1px solid {T.BORDER_FOCUS};
+    font-weight: 600;
+}}
+
 QPushButton[variant="overlay-quick"]:focus {{
     border: {T.FOCUS_RING_WIDTH}px solid {T.FOCUS_RING_COLOR};
     padding: 0px 5px;
