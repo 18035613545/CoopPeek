@@ -9,15 +9,19 @@ from PySide6.QtCore import QEvent, QObject, QPoint, QRect, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QCloseEvent,
     QEnterEvent,
+    QFocusEvent,
     QGuiApplication,
     QImage,
     QKeyEvent,
     QMouseEvent,
     QMoveEvent,
+    QPainter,
+    QPaintEvent,
     QResizeEvent,
     QShowEvent,
 )
 from PySide6.QtWidgets import (
+    QApplication,
     QFrame,
     QHBoxLayout,
     QPushButton,
@@ -29,7 +33,7 @@ from PySide6.QtWidgets import (
 from cooppeek.core.constants import APP_NAME
 from cooppeek.media.capture import FrameBGR
 from cooppeek.ui import tokens as T
-from cooppeek.ui.widgets import PillBadge, VideoCanvas, plain_label
+from cooppeek.ui.widgets import PillBadge, VideoCanvas, get_announcer, paint_focus_ring, plain_label
 
 #: 独立舞台窗口最小宽高（px）
 STAGE_MIN_W = 320
@@ -92,6 +96,34 @@ def clamp_stage_geometry(
     return clamped_x, clamped_y, clamped_w, clamped_h
 
 
+class _StageFocusRing(QWidget):
+    """独立舞台窗口外缘高对比度键盘焦点环叠层（仅在窗口持焦且 HUD 隐藏时显示）。"""
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setVisible(False)
+
+    def paintEvent(self, _event: QPaintEvent) -> None:
+        inset = T.FOCUS_RING_WIDTH + 1
+        if self.width() <= inset * 2 or self.height() <= inset * 2:
+            return
+        painter = QPainter(self)
+        ring_base = self.rect().adjusted(inset, inset, -inset, -inset)
+        paint_focus_ring(
+            painter,
+            ring_base,
+            radius=2.0,
+            color=T.FOCUS_RING_COLOR,
+            width=T.FOCUS_RING_WIDTH,
+            offset=0,
+            inner_color=T.BG_DEEP,
+        )
+
+
 class StageWindow(QWidget):
     """独立可缩放与原生全屏舞台窗口：标准 OS 窗口边框、保持纵横比画布与自动隐藏悬停 HUD。"""
 
@@ -145,6 +177,9 @@ class StageWindow(QWidget):
         self.canvas.installEventFilter(self)
         root.addWidget(self.canvas, 1)
 
+        # 键盘焦点环叠层：位于画布之上、HUD 之下，避免全出血画布遮挡窗口级焦点指示器
+        self._focus_ring = _StageFocusRing(self)
+
         # 悬浮于视频画布底部的自动隐藏 HUD 控制条
         self.hud_bar = QFrame(self)
         self.hud_bar.setObjectName("stage-hud")
@@ -178,7 +213,7 @@ class StageWindow(QWidget):
         self.btn_next_source.setMinimumSize(T.MIN_TARGET_SIZE, T.MIN_TARGET_SIZE)
         self.btn_next_source.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_next_source.setToolTip("切换到下一个队友画面源")
-        self.btn_next_source.setAccessibleName("切换画面源")
+        self.btn_next_source.setAccessibleName("切源：切换下一个画面源")
         self.btn_next_source.clicked.connect(self._handle_next_source)
         hud_lay.addWidget(self.btn_next_source)
 
@@ -187,7 +222,7 @@ class StageWindow(QWidget):
         self.btn_topmost.setCheckable(True)
         self.btn_topmost.setMinimumSize(T.MIN_TARGET_SIZE, T.MIN_TARGET_SIZE)
         self.btn_topmost.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_topmost.setToolTip("切换独立舞台窗口始终置顶")
+        self.btn_topmost.setToolTip("切换独立舞台窗口始终置顶（快捷键 T）")
         self.btn_topmost.setAccessibleName("独立舞台始终置顶")
         self.btn_topmost.toggled.connect(self.set_topmost)
         hud_lay.addWidget(self.btn_topmost)
@@ -197,7 +232,7 @@ class StageWindow(QWidget):
         self.btn_fullscreen.setMinimumSize(T.MIN_TARGET_SIZE, T.MIN_TARGET_SIZE)
         self.btn_fullscreen.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_fullscreen.setToolTip("切换原生全屏（双击画面或按 F11 / Esc）")
-        self.btn_fullscreen.setAccessibleName("切换全屏")
+        self.btn_fullscreen.setAccessibleName("全屏")
         self.btn_fullscreen.clicked.connect(self.toggle_fullscreen)
         hud_lay.addWidget(self.btn_fullscreen)
 
@@ -209,6 +244,19 @@ class StageWindow(QWidget):
         self.btn_close.setAccessibleName("关闭独立舞台窗口")
         self.btn_close.clicked.connect(self.close)
         hud_lay.addWidget(self.btn_close)
+
+        self._hud_buttons: tuple[QPushButton, ...] = (
+            self.btn_next_source,
+            self.btn_topmost,
+            self.btn_fullscreen,
+            self.btn_close,
+        )
+        for btn in self._hud_buttons:
+            btn.installEventFilter(self)
+        QWidget.setTabOrder(self, self.btn_next_source)
+        QWidget.setTabOrder(self.btn_next_source, self.btn_topmost)
+        QWidget.setTabOrder(self.btn_topmost, self.btn_fullscreen)
+        QWidget.setTabOrder(self.btn_fullscreen, self.btn_close)
 
         self.hud_bar.setVisible(False)
 
@@ -247,12 +295,14 @@ class StageWindow(QWidget):
         self._last_text = text
         self.has_frame = False
         self.canvas.set_placeholder(text)
+        get_announcer().announce(self, text, urgency="polite")
 
     def update_status(self, text: str, codec: str = "—", *, warn: bool = False) -> None:
         if text != self._last_status_text:
             self._last_status_text = text
             self.status_label.setText(text)
             self.setWindowTitle("%s · %s" % (APP_NAME, text) if text and text != "—" else APP_NAME)
+            get_announcer().announce(self.status_label, text, urgency="polite")
         self.codec_badge.setText(codec or "—")
         if warn:
             self.codec_badge.set_tone("busy")
@@ -262,6 +312,28 @@ class StageWindow(QWidget):
             self.codec_badge.set_tone("neutral")
 
     # ------------------------- 置顶、全屏与几何 -------------------------
+
+    def _current_stage_focus_widget(self) -> QWidget | None:
+        fw = QApplication.focusWidget()
+        if fw is not None and (fw is self or self.isAncestorOf(fw)):
+            return fw
+        if self.testAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen):
+            local_fw = self.focusWidget()
+            if local_fw is not None and (local_fw is self or self.isAncestorOf(local_fw)):
+                return local_fw
+        return None
+
+    def _restore_focus_widget(self, target: QWidget | None) -> None:
+        if target is None:
+            return
+        try:
+            if not self.isVisible() or not target.isVisible():
+                return
+            self.activateWindow()
+            target.setFocus(Qt.FocusReason.OtherFocusReason)
+            self._sync_focus_ring()
+        except RuntimeError:
+            pass
 
     def is_topmost(self) -> bool:
         return self._topmost
@@ -274,6 +346,7 @@ class StageWindow(QWidget):
                 self.btn_topmost.setChecked(flag)
                 self.btn_topmost.blockSignals(False)
             return
+        prior_focus = self._current_stage_focus_widget()
         self._topmost = flag
         if self.btn_topmost.isChecked() != flag:
             self.btn_topmost.blockSignals(True)
@@ -293,6 +366,14 @@ class StageWindow(QWidget):
                 self.show()
                 self.setGeometry(geo)
             self.raise_()
+            if prior_focus is not None:
+                self._restore_focus_widget(prior_focus)
+                QTimer.singleShot(0, lambda t=prior_focus: self._restore_focus_widget(t))
+        get_announcer().announce(
+            self.btn_topmost,
+            "已开启独立舞台始终置顶" if flag else "已取消独立舞台始终置顶",
+            urgency="polite",
+        )
 
     def is_fullscreen(self) -> bool:
         return self._is_fullscreen_state or self.isFullScreen()
@@ -342,6 +423,14 @@ class StageWindow(QWidget):
         self._windowed_geometry = clamped
         return clamped
 
+    def _sync_fullscreen_button(self, is_fullscreen: bool) -> None:
+        text = "退出全屏" if is_fullscreen else "全屏"
+        if self.btn_fullscreen.text() != text:
+            self.btn_fullscreen.setText(text)
+        if self.btn_fullscreen.accessibleName() != text:
+            self.btn_fullscreen.setAccessibleName(text)
+            get_announcer().notify_name_changed(self.btn_fullscreen)
+
     def enter_fullscreen(self) -> None:
         if self.is_fullscreen() and self.isVisible():
             self.raise_()
@@ -351,18 +440,19 @@ class StageWindow(QWidget):
         if not self._was_maximized_before_fullscreen and not self.isFullScreen():
             self._capture_windowed_geometry()
         self._is_fullscreen_state = True
-        self.btn_fullscreen.setText("退出全屏")
+        self._sync_fullscreen_button(True)
         self.showFullScreen()
         self.raise_()
         self.activateWindow()
         self._position_hud_bar()
         self._emit_fullscreen_changed(True)
+        get_announcer().announce(self, "已进入独立舞台全屏模式", urgency="polite")
 
     def exit_fullscreen(self) -> None:
         if not self.is_fullscreen():
             return
         self._is_fullscreen_state = False
-        self.btn_fullscreen.setText("全屏")
+        self._sync_fullscreen_button(False)
         if self._was_maximized_before_fullscreen:
             self.showMaximized()
         else:
@@ -376,6 +466,7 @@ class StageWindow(QWidget):
                     self._restoring_geometry = False
         self._position_hud_bar()
         self._emit_fullscreen_changed(False)
+        get_announcer().announce(self, "已退出独立舞台全屏模式", urgency="polite")
 
     def toggle_fullscreen(self) -> None:
         if self.is_fullscreen():
@@ -394,6 +485,8 @@ class StageWindow(QWidget):
         h = max(0, self.height())
         if w <= 0 or h <= 0:
             return
+        self._focus_ring.setGeometry(0, 0, w, h)
+        self._focus_ring.raise_()
         margin_x = min(HUD_MARGIN_X, max(4, w // 16))
         bar_w = max(min(w - 2 * margin_x, 860), min(w - 2 * margin_x, 280))
         bar_w = max(0, min(bar_w, w - 2 * margin_x))
@@ -403,20 +496,75 @@ class StageWindow(QWidget):
         self.hud_bar.setGeometry(bx, by, bar_w, bar_h)
         self.hud_bar.raise_()
 
+    def _has_window_focus(self) -> bool:
+        if self.hasFocus():
+            return True
+        if self.testAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen):
+            return self.focusWidget() is self
+        return False
+
+    def _has_hud_focus(self) -> bool:
+        if not self.hud_bar.isVisible():
+            return False
+        fw = QApplication.focusWidget()
+        if fw is not None:
+            return fw is self.hud_bar or self.hud_bar.isAncestorOf(fw)
+        if self.testAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen):
+            local_fw = self.focusWidget()
+            return local_fw is not None and (
+                local_fw is self.hud_bar or self.hud_bar.isAncestorOf(local_fw)
+            )
+        return False
+
+    def _sync_focus_ring(self) -> None:
+        show_ring = self._has_window_focus() and not self.hud_bar.isVisible()
+        if self._focus_ring.isVisible() != show_ring:
+            self._focus_ring.setVisible(show_ring)
+        if show_ring:
+            self._focus_ring.setGeometry(self.rect())
+            self._focus_ring.raise_()
+            self._focus_ring.update()
+
+    def is_focus_ring_visible(self) -> bool:
+        """返回窗口级焦点环当前是否处于可见状态。"""
+        return self._focus_ring.isVisible()
+
+    def reveal_hud_for_keyboard(self, *, reverse: bool = False) -> None:
+        """键盘显式呼出 HUD 并聚焦首/末控制按钮，停用空闲自动隐藏。"""
+        self.show_hud(auto_hide=False)
+        target = self.btn_close if reverse else self.btn_next_source
+        reason = Qt.FocusReason.BacktabFocusReason if reverse else Qt.FocusReason.TabFocusReason
+        target.setFocus(reason)
+        self._sync_focus_ring()
+
+    def _on_hud_focus_changed(self) -> None:
+        try:
+            if (
+                self.hud_bar.isVisible()
+                and not self._has_hud_focus()
+                and not self._is_cursor_over_hud()
+            ):
+                self._hud_hide_timer.start()
+            self._sync_focus_ring()
+        except RuntimeError:
+            pass
+
     def show_hud(self, *, auto_hide: bool = True) -> None:
         self._position_hud_bar()
         if not self.hud_bar.isVisible():
             self.hud_bar.setVisible(True)
             self.hud_bar.raise_()
-        if auto_hide:
+        if auto_hide and not self._has_hud_focus():
             self._hud_hide_timer.start()
         else:
             self._hud_hide_timer.stop()
+        self._sync_focus_ring()
 
     def hide_hud(self) -> None:
         self._hud_hide_timer.stop()
         if self.hud_bar.isVisible():
             self.hud_bar.setVisible(False)
+        self._sync_focus_ring()
 
     def _is_cursor_over_hud(self) -> bool:
         if not self.hud_bar.isVisible():
@@ -424,10 +572,14 @@ class StageWindow(QWidget):
         return self.hud_bar.underMouse()
 
     def _on_hud_hide_timeout(self) -> None:
+        if self._has_hud_focus():
+            self._hud_hide_timer.stop()
+            return
         if self._is_cursor_over_hud():
             self._hud_hide_timer.start()
             return
         self.hud_bar.setVisible(False)
+        self._sync_focus_ring()
 
     # ------------------------- 回调分发 -------------------------
 
@@ -464,7 +616,13 @@ class StageWindow(QWidget):
             if etype in (QEvent.Type.Enter, QEvent.Type.MouseMove):
                 self.show_hud(auto_hide=False)
             elif etype == QEvent.Type.Leave:
-                self._hud_hide_timer.start()
+                if not self._has_hud_focus():
+                    self._hud_hide_timer.start()
+        elif watched in self._hud_buttons:
+            if etype == QEvent.Type.FocusIn:
+                self.show_hud(auto_hide=False)
+            elif etype == QEvent.Type.FocusOut:
+                QTimer.singleShot(0, self._on_hud_focus_changed)
         return super().eventFilter(watched, event)
 
     def enterEvent(self, event: QEnterEvent) -> None:
@@ -476,18 +634,61 @@ class StageWindow(QWidget):
         super().mouseMoveEvent(event)
 
     def leaveEvent(self, event: object) -> None:
-        self.hide_hud()
+        if not self._has_hud_focus():
+            self.hide_hud()
         super().leaveEvent(event)  # type: ignore[arg-type]
+
+    def focusInEvent(self, event: QFocusEvent) -> None:
+        super().focusInEvent(event)
+        if event.reason() in (
+            Qt.FocusReason.TabFocusReason,
+            Qt.FocusReason.BacktabFocusReason,
+        ):
+            self.reveal_hud_for_keyboard(
+                reverse=event.reason() == Qt.FocusReason.BacktabFocusReason
+            )
+        else:
+            self._sync_focus_ring()
+
+    def focusOutEvent(self, event: QFocusEvent) -> None:
+        super().focusOutEvent(event)
+        self._sync_focus_ring()
+
+    def focusNextPrevChild(self, next: bool) -> bool:
+        if not self.hud_bar.isVisible():
+            self.reveal_hud_for_keyboard(reverse=not next)
+            return True
+        return super().focusNextPrevChild(next)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         key = event.key()
+        mods = event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier
         if key == Qt.Key.Key_Escape:
             if self.is_fullscreen():
                 self.exit_fullscreen()
                 event.accept()
                 return
+            if self.hud_bar.isVisible():
+                if self._has_hud_focus():
+                    self.setFocus(Qt.FocusReason.OtherFocusReason)
+                self.hide_hud()
+                event.accept()
+                return
         elif key == Qt.Key.Key_F11:
             self.toggle_fullscreen()
+            event.accept()
+            return
+        elif key == Qt.Key.Key_H and mods == Qt.KeyboardModifier.NoModifier:
+            if not self.hud_bar.isVisible():
+                self.reveal_hud_for_keyboard(reverse=False)
+            else:
+                if self._has_hud_focus():
+                    self.setFocus(Qt.FocusReason.OtherFocusReason)
+                self.hide_hud()
+            event.accept()
+            return
+        elif key == Qt.Key.Key_T and mods == Qt.KeyboardModifier.NoModifier:
+            self.set_topmost(not self.is_topmost())
             event.accept()
             return
         super().keyPressEvent(event)
@@ -528,7 +729,7 @@ class StageWindow(QWidget):
         was_fs = self.is_fullscreen()
         if was_fs:
             self._is_fullscreen_state = False
-            self.btn_fullscreen.setText("全屏")
+            self._sync_fullscreen_button(False)
             self.showNormal()
             self._emit_fullscreen_changed(False)
         else:
