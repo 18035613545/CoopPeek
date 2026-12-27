@@ -587,6 +587,8 @@ class AccountsDialog(QDialog):
             max_workers=1,
             thread_name_prefix="cooppeek-accounts-ui",
         )
+        # 预热单工作线程，避免首次点击添加/删除时在主线程承担 OS 线程创建耗时
+        self._worker_pool.submit(lambda: None)
         self.setWindowTitle("账户管理")
         self.setMinimumSize(460, 380)
 

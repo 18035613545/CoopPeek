@@ -140,6 +140,7 @@ class ViewerPanelWindow(QWidget):
         self._share_pending = False
         self._share_channel_connected = True
         self._last_share_state: tuple[bool, bool, bool, str, str, bool, bool] | None = None
+        self._last_share_warning: tuple[str, str] = ("", "")
         self._member_request_cooldown_s = self.MEMBER_REQUEST_COOLDOWN_S
         self._member_request_cooldowns: dict[tuple[int, str], float] = {}
         self._member_request_buttons: dict[str, QPushButton] = {}
@@ -292,21 +293,22 @@ class ViewerPanelWindow(QWidget):
         dock = QFrame(sidebar)
         dock.setProperty("role", "dock")
         dock_lay = QVBoxLayout(dock)
-        dock_lay.setContentsMargins(12, 10, 12, 10)
+        dock_lay.setContentsMargins(10, 10, 10, 10)
         dock_lay.setSpacing(6)
-        self._share_btn = QPushButton("共享我的屏幕", dock)
-        self._share_btn.setProperty("variant", "primary")
-        self._share_btn.setMinimumHeight(34)
-        self._share_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._share_btn.clicked.connect(self._on_share_clicked)
-        dock_lay.addWidget(self._share_btn)
-        self._switch_share_btn = QPushButton("切换共享源", dock)
-        self._switch_share_btn.setProperty("variant", "ghost")
-        self._switch_share_btn.setMinimumHeight(30)
-        self._switch_share_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._switch_share_btn.clicked.connect(self._on_switch_share_clicked)
-        self._switch_share_btn.setVisible(False)
-        dock_lay.addWidget(self._switch_share_btn)
+
+        self._share_status_row = QWidget(dock)
+        self._share_status_row.setProperty("role", "transparent")
+        st_row_lay = QHBoxLayout(self._share_status_row)
+        st_row_lay.setContentsMargins(0, 0, 0, 0)
+        st_row_lay.setSpacing(6)
+        self._share_live_badge = PillBadge("共享中", tone="online", parent=self._share_status_row)
+        st_row_lay.addWidget(self._share_live_badge, 0, Qt.AlignmentFlag.AlignLeft)
+        st_row_lay.addStretch(1)
+        self._share_quality_lbl = plain_label("", self._share_status_row, role="hint")
+        st_row_lay.addWidget(self._share_quality_lbl, 0, Qt.AlignmentFlag.AlignRight)
+        self._share_status_row.setVisible(False)
+        dock_lay.addWidget(self._share_status_row)
+
         self._share_hint = plain_label(
             "开启后房间内队友可直接切到你的视角",
             dock,
@@ -314,6 +316,43 @@ class ViewerPanelWindow(QWidget):
             word_wrap=True,
         )
         dock_lay.addWidget(self._share_hint)
+
+        # 共享窗口状态内联警告条（最小化 / 离屏 / 已关闭 / 句柄无效）
+        self._share_warn_box = QFrame(dock)
+        self._share_warn_box.setProperty("role", "share-warn")
+        warn_lay = QVBoxLayout(self._share_warn_box)
+        warn_lay.setContentsMargins(8, 6, 8, 6)
+        warn_lay.setSpacing(4)
+        self._share_warn_lbl = plain_label("", self._share_warn_box, word_wrap=True)
+        warn_lay.addWidget(self._share_warn_lbl)
+        self._share_warn_action_btn = QPushButton("重新选择源", self._share_warn_box)
+        self._share_warn_action_btn.setProperty("variant", "row-action")
+        self._share_warn_action_btn.setMinimumHeight(T.MIN_TARGET_SIZE)
+        self._share_warn_action_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._share_warn_action_btn.setToolTip("打开共享源选择器重新选择窗口或屏幕")
+        self._share_warn_action_btn.clicked.connect(self._on_share_warn_action_clicked)
+        warn_lay.addWidget(self._share_warn_action_btn, 0, Qt.AlignmentFlag.AlignLeft)
+        self._share_warn_box.setVisible(False)
+        dock_lay.addWidget(self._share_warn_box)
+
+        self._share_actions_lay = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        self._share_actions_lay.setContentsMargins(0, 0, 0, 0)
+        self._share_actions_lay.setSpacing(6)
+        self._switch_share_btn = QPushButton("更换源", dock)
+        self._switch_share_btn.setMinimumHeight(30)
+        self._switch_share_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._switch_share_btn.setToolTip("直接更换共享的窗口或屏幕，无需先停止")
+        self._switch_share_btn.clicked.connect(self._on_switch_share_clicked)
+        self._switch_share_btn.setVisible(False)
+        self._share_actions_lay.addWidget(self._switch_share_btn, 1)
+
+        self._share_btn = QPushButton("共享我的屏幕", dock)
+        self._share_btn.setProperty("variant", "primary")
+        self._share_btn.setMinimumHeight(32)
+        self._share_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._share_btn.clicked.connect(self._on_share_clicked)
+        self._share_actions_lay.addWidget(self._share_btn, 1)
+        dock_lay.addLayout(self._share_actions_lay)
         sb_lay.addWidget(dock)
 
         body.addWidget(sidebar)
@@ -780,6 +819,14 @@ class ViewerPanelWindow(QWidget):
             self._sidebar.setMinimumWidth(target_sb_w)
             self._sidebar.setMaximumWidth(target_sb_w)
 
+        dock_dir = (
+            QBoxLayout.Direction.TopToBottom
+            if target_sb_w < 210
+            else QBoxLayout.Direction.LeftToRight
+        )
+        if self._share_actions_lay.direction() != dock_dir:
+            self._share_actions_lay.setDirection(dock_dir)
+
         compact_stage = width < 840
         target_dir = (
             QBoxLayout.Direction.TopToBottom if compact_stage else QBoxLayout.Direction.LeftToRight
@@ -916,8 +963,9 @@ class ViewerPanelWindow(QWidget):
             for k in self._member_order
             if k in self._member_rows and self._member_rows[k].action_btn is not None
         )
-        widgets.append(self._share_btn)
+        widgets.append(self._share_warn_action_btn)
         widgets.append(self._switch_share_btn)
+        widgets.append(self._share_btn)
         self._chain_tab_order(widgets)
 
     def _on_rail_button_clicked(self, btn: ChannelRailButton) -> None:
@@ -943,6 +991,14 @@ class ViewerPanelWindow(QWidget):
         if self._share_pending or not self._share_enabled:
             return
         self.sig_switch_share_source.emit()
+
+    def _on_share_warn_action_clicked(self) -> None:
+        if self._share_pending:
+            return
+        if self._share_enabled:
+            self.sig_switch_share_source.emit()
+        else:
+            self.sig_toggle_share.emit(True)
 
     def _on_member_share_requested(self, member_id: str) -> None:
         """为单个成员的「请他共享」按钮施加短冷却，防止连续点击触发邀请刷屏。"""
@@ -1022,9 +1078,9 @@ class ViewerPanelWindow(QWidget):
         if text == self._hotkey_values.get(action, ""):
             row = self._hotkey_rows.get(action)
             if row is not None:
-                row.set_saved_value(text)
                 if self.hotkey_validation_banner.target_widget() is row.edit:
                     self.hotkey_validation_banner.clear_message()
+                row.set_saved_value(text)
             return
         self.sig_hotkey_changed.emit(action, text)
 
@@ -1032,6 +1088,8 @@ class ViewerPanelWindow(QWidget):
         row = self._hotkey_rows.get(action)
         if row is not None and self.hotkey_validation_banner.target_widget() is row.edit:
             self.hotkey_validation_banner.clear_message()
+            # clear_message() 会恢复 show_error 前的旧描述，此处重新合成三层描述以保留最新冲突态
+            row.set_validation_error("")
 
     def show_hotkey_error(
         self,
@@ -1057,20 +1115,19 @@ class ViewerPanelWindow(QWidget):
     def show_hotkey_success(self, action: str, message: str) -> None:
         """在热键卡片内联展示保存确认提示并清除该行错误态。"""
         row = self._hotkey_rows.get(action)
-        if row is not None:
-            row.set_validation_error("")
         self.hotkey_validation_banner.show_success(
             message,
             target=row.edit if row is not None else None,
             announce=True,
         )
+        if row is not None:
+            row.set_validation_error("")
 
     def clear_hotkey_validation(self) -> None:
         """清空热键校验横幅与所有行的校验错误态。"""
         self.hotkey_validation_banner.clear_message()
         for row in self._hotkey_rows.values():
-            if row.validation_error():
-                row.set_validation_error("")
+            row.set_validation_error("")
 
     def _on_preset_button_clicked(self, key: str) -> None:
         # 重复点击当前已选预设时保持其选中态，避免非互斥按钮组本地反选
@@ -1195,6 +1252,8 @@ class ViewerPanelWindow(QWidget):
             self._share_btn.setEnabled(False)
             self._switch_share_btn.setEnabled(False)
             self._switch_share_btn.setVisible(False)
+            self._share_status_row.setVisible(False)
+            self.set_share_warning("")
             self._last_share_state = None
             self._room_title.setText("未加入房间")
             self._last_announced_status_key = None
@@ -1491,6 +1550,7 @@ class ViewerPanelWindow(QWidget):
             self._share_channel_connected = can_share
             self._share_btn.setEnabled(False)
             self._switch_share_btn.setEnabled(False)
+            self._share_warn_action_btn.setEnabled(False)
 
     def set_room(
         self,
@@ -1744,6 +1804,47 @@ class ViewerPanelWindow(QWidget):
         if sources_order_changed or members_order_changed or action_btn_structure_changed:
             self._sync_sidebar_tab_order()
 
+    def set_share_warning(self, message: str, *, severity: str = "warn") -> None:
+        """在侧栏共享控制坞内联展示或清除窗口状态警告（最小化/离屏/关闭/无效）。"""
+        msg = str(message or "").strip()
+        sev = "error" if severity == "error" else "warn"
+        key = (msg, sev) if msg else ("", "")
+        if key == self._last_share_warning:
+            return
+        self._last_share_warning = key
+        if not msg:
+            if not self._share_warn_box.isHidden():
+                self._relocate_focus_if_within(
+                    self._share_warn_box,
+                    [
+                        self._switch_share_btn,
+                        self._share_btn,
+                        *self._sidebar_fallback_candidates(exclude_share=True),
+                    ],
+                )
+            self._share_warn_box.setVisible(False)
+            self._share_warn_lbl.setText("")
+            self._share_warn_box.setAccessibleName("")
+            return
+
+        if sev == "error":
+            bg, fg, prefix = T.TONE_ERROR_BG, T.STATUS_ERROR, "✕ "
+        else:
+            bg, fg, prefix = T.TONE_BUSY_BG, T.STATUS_BUSY, "⚠ "
+        self._share_warn_box.setStyleSheet(
+            f'QFrame[role="share-warn"] {{ background-color: {bg}; '
+            f"border: 1px solid {fg}; border-radius: {T.RADIUS_SM}px; }}"
+        )
+        self._share_warn_lbl.setStyleSheet(
+            f"color: {fg}; font-size: {T.FS_SMALL}px; background: transparent;"
+        )
+        self._share_warn_lbl.setText(prefix + msg)
+        self._share_warn_box.setAccessibleName(msg)
+        self._share_warn_action_btn.setEnabled(
+            not self._share_pending and self._share_channel_connected
+        )
+        self._share_warn_box.setVisible(True)
+
     def set_share_state(
         self,
         enabled: bool,
@@ -1780,20 +1881,24 @@ class ViewerPanelWindow(QWidget):
         self._share_channel_connected = connected_flag
         if pending_flag:
             self._relocate_focus_if_within(
-                [self._share_btn, self._switch_share_btn],
+                [self._share_btn, self._switch_share_btn, self._share_warn_action_btn],
                 self._sidebar_fallback_candidates(exclude_share=True),
             )
             self._share_btn.setEnabled(False)
             self._switch_share_btn.setEnabled(False)
+            self._share_warn_action_btn.setEnabled(False)
             if switching_flag:
+                self._share_status_row.setVisible(True)
                 self._switch_share_btn.setVisible(True)
                 self._share_btn.setText("正在切换共享源…")
                 self._share_hint.setText("正在切换共享采集源，请稍候…")
             elif enabled_flag:
+                self._share_status_row.setVisible(False)
                 self._switch_share_btn.setVisible(False)
                 self._share_btn.setText("正在开启共享…")
                 self._share_hint.setText("正在与服务端确认共享能力，请稍候…")
             else:
+                self._share_status_row.setVisible(False)
                 self._share_btn.setText("正在停止共享…")
                 self._share_hint.setText("正在停止本机屏幕共享…")
             self._share_btn.setToolTip("")
@@ -1803,7 +1908,11 @@ class ViewerPanelWindow(QWidget):
             self._share_enabled = enabled_flag
             if self._share_enabled:
                 self._share_btn.setEnabled(True)
-                self._share_btn.setText("停止共享我的屏幕")
+                self._share_warn_action_btn.setEnabled(True)
+                self._share_status_row.setVisible(True)
+                self._share_quality_lbl.setText(qual_text)
+                self._share_quality_lbl.setVisible(bool(qual_text))
+                self._share_btn.setText("停止共享")
                 self._share_btn.setProperty("variant", "danger")
                 self._share_btn.setToolTip("")
                 self._switch_share_btn.setVisible(True)
@@ -1827,7 +1936,7 @@ class ViewerPanelWindow(QWidget):
             else:
                 if not connected_flag:
                     self._relocate_focus_if_within(
-                        [self._share_btn, self._switch_share_btn],
+                        [self._share_btn, self._switch_share_btn, self._share_warn_action_btn],
                         self._sidebar_fallback_candidates(exclude_share=True),
                     )
                 elif not self._switch_share_btn.isHidden():
@@ -1835,9 +1944,12 @@ class ViewerPanelWindow(QWidget):
                         self._switch_share_btn,
                         [self._share_btn, *self._sidebar_fallback_candidates(exclude_share=True)],
                     )
+                self._share_status_row.setVisible(False)
+                self._share_quality_lbl.setText("")
                 self._switch_share_btn.setVisible(False)
                 self._switch_share_btn.setEnabled(False)
                 self._share_btn.setEnabled(connected_flag)
+                self._share_warn_action_btn.setEnabled(connected_flag)
                 self._share_btn.setText("共享我的屏幕")
                 self._share_btn.setProperty("variant", "primary")
                 if connected_flag:
