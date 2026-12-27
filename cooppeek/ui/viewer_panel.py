@@ -486,6 +486,16 @@ class ViewerPanelWindow(QWidget):
         self.reconnect_banner.reconnect_clicked.connect(self.sig_reconnect.emit)
         st_lay.addWidget(self.reconnect_banner)
 
+        for banner in (
+            self.invite_banner,
+            self.hotkey_banner,
+            self.auth_banner,
+            self.kick_banner,
+            self.tls_banner,
+            self.reconnect_banner,
+        ):
+            banner.set_focus_fallback_provider(self._banner_focus_fallbacks)
+
         content_scroll = QScrollArea(stage_page)
         content_scroll.setWidgetResizable(True)
         content_inner = QWidget(content_scroll)
@@ -943,6 +953,23 @@ class ViewerPanelWindow(QWidget):
         cands.extend((self._remove_btn, self._add_btn, self._about_btn))
         return cands
 
+    def _banner_focus_fallbacks(self) -> list[QWidget | None]:
+        """为内联横幅隐藏提供与当前页面一致的焦点回退目标序列。"""
+        if self._stage_stack.currentIndex() == 0:
+            raw: list[QWidget | None] = [
+                self._empty_cta_btn,
+                self._add_btn,
+                self._about_btn,
+                self._toggle_panel_btn,
+            ]
+        else:
+            raw = [
+                *self._sidebar_fallback_candidates(),
+                *self._default_focus_fallbacks(),
+                self._toggle_panel_btn,
+            ]
+        return [self._focus_target_for(cand) for cand in raw]
+
     @staticmethod
     def _chain_tab_order(widgets: Sequence[QWidget | None]) -> None:
         ordered = [w for w in widgets if w is not None]
@@ -1381,24 +1408,10 @@ class ViewerPanelWindow(QWidget):
             and (cur.auth_pending or cur.status == "auth" or bool(cur.auth_msg))
         )
         if is_kicked:
-            if not self.auth_banner.isHidden():
-                self._relocate_focus_if_within(
-                    self.auth_banner,
-                    [self.kick_banner.reconnect_btn, *self._sidebar_fallback_candidates()],
-                )
-            self.auth_banner.hide_banner()
-            if not self.tls_banner.isHidden():
-                self._relocate_focus_if_within(
-                    self.tls_banner,
-                    [self.kick_banner.reconnect_btn, *self._sidebar_fallback_candidates()],
-                )
-            self.tls_banner.hide_banner()
-            if not self.reconnect_banner.isHidden():
-                self._relocate_focus_if_within(
-                    self.reconnect_banner,
-                    [self.kick_banner.reconnect_btn, *self._sidebar_fallback_candidates()],
-                )
-            self.reconnect_banner.hide_banner()
+            kick_focus_targets = (self.kick_banner.reconnect_btn,)
+            self.auth_banner.hide_banner(fallback_targets=kick_focus_targets)
+            self.tls_banner.hide_banner(fallback_targets=kick_focus_targets)
+            self.reconnect_banner.hide_banner(fallback_targets=kick_focus_targets)
             self.kick_banner.show_kicked(cur.name, cur.kick_reason, code=cur.kick_code)
             if not self._switch_account_btn.isHidden():
                 self._relocate_focus_if_within(
@@ -1407,16 +1420,10 @@ class ViewerPanelWindow(QWidget):
                 )
                 self._switch_account_btn.setVisible(False)
         elif is_tls_blocked:
-            tls_focus_targets = [self.tls_banner.action_btn, *self._sidebar_fallback_candidates()]
-            if not self.kick_banner.isHidden():
-                self._relocate_focus_if_within(self.kick_banner, tls_focus_targets)
-            self.kick_banner.hide_banner()
-            if not self.auth_banner.isHidden():
-                self._relocate_focus_if_within(self.auth_banner, tls_focus_targets)
-            self.auth_banner.hide_banner()
-            if not self.reconnect_banner.isHidden():
-                self._relocate_focus_if_within(self.reconnect_banner, tls_focus_targets)
-            self.reconnect_banner.hide_banner()
+            tls_focus_targets = (self.tls_banner.action_btn,)
+            self.kick_banner.hide_banner(fallback_targets=tls_focus_targets)
+            self.auth_banner.hide_banner(fallback_targets=tls_focus_targets)
+            self.reconnect_banner.hide_banner(fallback_targets=tls_focus_targets)
             self.tls_banner.show_tls_blocked(
                 cur.name,
                 cur.tls_reason,
@@ -1424,29 +1431,18 @@ class ViewerPanelWindow(QWidget):
                 has_peer_fp=bool(cur.observed_peer_fp),
             )
             if not self._switch_account_btn.isHidden():
-                self._relocate_focus_if_within(self._switch_account_btn, tls_focus_targets)
+                self._relocate_focus_if_within(
+                    self._switch_account_btn,
+                    [self.tls_banner.action_btn, *self._sidebar_fallback_candidates()],
+                )
                 self._switch_account_btn.setVisible(False)
         elif needs_auth:
-            if not self.kick_banner.isHidden():
-                self._relocate_focus_if_within(
-                    self.kick_banner,
-                    [self.auth_banner.retry_btn, *self._sidebar_fallback_candidates()],
-                )
-            self.kick_banner.hide_banner()
-            if not self.tls_banner.isHidden():
-                self._relocate_focus_if_within(
-                    self.tls_banner,
-                    [self.auth_banner.retry_btn, *self._sidebar_fallback_candidates()],
-                )
-            self.tls_banner.hide_banner()
+            auth_focus_targets = (self.auth_banner.retry_btn,)
+            self.kick_banner.hide_banner(fallback_targets=auth_focus_targets)
+            self.tls_banner.hide_banner(fallback_targets=auth_focus_targets)
             banner_msg = cur.auth_error or cur.auth_msg or "该频道需要登录后观看"
             self.auth_banner.show_auth(cur.name, banner_msg)
-            if not self.reconnect_banner.isHidden():
-                self._relocate_focus_if_within(
-                    self.reconnect_banner,
-                    [self.auth_banner.retry_btn, *self._sidebar_fallback_candidates()],
-                )
-            self.reconnect_banner.hide_banner()
+            self.reconnect_banner.hide_banner(fallback_targets=auth_focus_targets)
             if not self._switch_account_btn.isHidden():
                 self._relocate_focus_if_within(
                     self._switch_account_btn,
@@ -1454,23 +1450,8 @@ class ViewerPanelWindow(QWidget):
                 )
                 self._switch_account_btn.setVisible(False)
         else:
-            if not self.kick_banner.isHidden():
-                self._relocate_focus_if_within(
-                    self.kick_banner,
-                    self._sidebar_fallback_candidates(),
-                )
             self.kick_banner.hide_banner()
-            if not self.tls_banner.isHidden():
-                self._relocate_focus_if_within(
-                    self.tls_banner,
-                    self._sidebar_fallback_candidates(),
-                )
             self.tls_banner.hide_banner()
-            if not self.auth_banner.isHidden():
-                self._relocate_focus_if_within(
-                    self.auth_banner,
-                    self._sidebar_fallback_candidates(),
-                )
             self.auth_banner.hide_banner()
             if cur.status == "disconnected":
                 remaining_s = (
@@ -1484,11 +1465,6 @@ class ViewerPanelWindow(QWidget):
                     remaining_s,
                 )
             else:
-                if not self.reconnect_banner.isHidden():
-                    self._relocate_focus_if_within(
-                        self.reconnect_banner,
-                        self._sidebar_fallback_candidates(),
-                    )
                 self.reconnect_banner.hide_banner()
             can_switch = bool(cur.username) or cur.has_saved_auth or cur.status == "receiving"
             if self._switch_account_btn.isHidden() == can_switch:
