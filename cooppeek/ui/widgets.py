@@ -2625,6 +2625,17 @@ class HotkeyInputRow(QWidget):
     def _sync_action_controls(self) -> None:
         self.unsaved_badge.setVisible(self._dirty)
         can_act = self._dirty or bool(self._error_text)
+        win = self.window()
+        focused = win.focusWidget() if win is not None else None
+        had_action_focus = (
+            self.apply_btn.hasFocus()
+            or self.revert_btn.hasFocus()
+            or focused is self.apply_btn
+            or focused is self.revert_btn
+        )
+        if not can_act and had_action_focus and self.edit.isEnabled() and self.edit.isVisible():
+            # 在禁用当前持有焦点的操作按钮前将焦点迁回输入框，避免焦点丢失（WCAG 2.2 SC 2.4.3 / 2.4.7）
+            self.edit.setFocus(Qt.FocusReason.OtherFocusReason)
         self.apply_btn.setEnabled(can_act)
         self.revert_btn.setEnabled(can_act)
 
