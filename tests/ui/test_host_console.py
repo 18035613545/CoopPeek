@@ -16,7 +16,7 @@ from typing import Any
 from unittest.mock import patch
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QAccessible, QAccessibleEvent, QGuiApplication
+from PySide6.QtGui import QAccessible, QAccessibleEvent, QGuiApplication, QKeySequence
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 
@@ -1087,15 +1087,16 @@ class TestHostConsoleLanAndFrp(unittest.TestCase):
     def test_topbar_pause_button_toggles_runtime_and_perf_pill(self) -> None:
         rt, win = self._make_console()
         self.assertFalse(rt.is_local_paused())
+        self.assertTrue(win._pause_btn.isCheckable())
         self.assertFalse(win._pause_btn.isChecked())
         self.assertEqual(win._pause_btn.text(), "暂停画面")
 
-        # 点击顶栏暂停按钮：更新 HostRuntime、按钮状态与性能徽章
+        # 点击顶栏暂停按钮：更新 HostRuntime、勾选状态与性能徽章，保持按钮标签不变
         win._pause_btn.click()
         QApplication.processEvents()
         self.assertTrue(rt.is_local_paused())
         self.assertTrue(win._pause_btn.isChecked())
-        self.assertEqual(win._pause_btn.text(), "恢复画面")
+        self.assertEqual(win._pause_btn.text(), "暂停画面")
         self.assertEqual(win._pause_btn.property("variant"), "danger")
         self.assertEqual(win._perf_pill._raw_text, "已暂停共享")
         self.assertEqual(win._perf_pill._tone, "busy")
@@ -1104,8 +1105,9 @@ class TestHostConsoleLanAndFrp(unittest.TestCase):
         win._on_poll()
         self.assertEqual(win._perf_pill._raw_text, "已暂停共享")
         self.assertEqual(win._perf_pill._tone, "busy")
+        self.assertEqual(win._pause_btn.text(), "暂停画面")
 
-        # 外部恢复 runtime 后，_on_poll 自动同步按钮与性能徽章
+        # 外部恢复 runtime 后，_on_poll 自动同步按钮勾选态与性能徽章，标签保持固定
         rt.set_local_paused(False)
         win._on_poll()
         self.assertFalse(win._pause_btn.isChecked())
@@ -1147,12 +1149,37 @@ class TestHostConsoleLanAndFrp(unittest.TestCase):
         assert win._act_toggle_pause is not None
         assert win._act_quit is not None
 
+        # 窗口内退出按钮与 Ctrl+Q 快捷键均具备无障碍元数据
+        self.assertEqual(win._quit_btn.text(), "退出共享端")
+        self.assertNotEqual(win._quit_btn.focusPolicy(), Qt.FocusPolicy.NoFocus)
+        self.assertIn("Ctrl+Q", win._quit_btn.toolTip())
+        self.assertIn("Ctrl+Q", win._quit_btn.accessibleDescription())
+        self.assertEqual(win._quit_shortcut.key(), QKeySequence("Ctrl+Q"))
+        self.assertEqual(win._quit_shortcut.context(), Qt.ShortcutContext.WindowShortcut)
+
+        announce_calls: list[tuple[object, str, str, bool, bool]] = []
+
+        def _record_announce(
+            target: object,
+            message: str,
+            *,
+            urgency: str = "polite",
+            force: bool = False,
+        ) -> bool:
+            announce_calls.append((target, message, urgency, force, win.isVisible()))
+            return True
+
         with patch.object(QSystemTrayIcon, "isSystemTrayAvailable", return_value=True):
             win.show()
             QApplication.processEvents()
 
-            with patch.object(win._tray, "showMessage") as mock_msg:
-                # 1. 关闭窗口时隐藏到托盘，弹出一次性提示，不关闭 HostRuntime
+            with (
+                patch.object(win._tray, "showMessage") as mock_msg,
+                patch("cooppeek.ui.host_console.get_announcer") as mock_get_announcer,
+            ):
+                mock_get_announcer.return_value.announce.side_effect = _record_announce
+
+                # 1. 关闭窗口时隐藏到托盘：在窗口隐藏前播报无障碍状态，弹出一次性气泡提示，不关闭 HostRuntime
                 win.close()
                 QApplication.processEvents()
                 self.assertFalse(win.isVisible())
@@ -1160,6 +1187,13 @@ class TestHostConsoleLanAndFrp(unittest.TestCase):
                 self.assertFalse(rt.stop_event.is_set())
                 self.assertEqual(mock_msg.call_count, 1)
                 self.assertEqual(win._act_toggle_window.text(), "显示共享控制台")
+                self.assertEqual(len(announce_calls), 1)
+                target, msg, urgency, force, was_visible = announce_calls[0]
+                self.assertIs(target, win._status_lbl)
+                self.assertIn("系统托盘", msg)
+                self.assertEqual(urgency, "assertive")
+                self.assertTrue(force)
+                self.assertTrue(was_visible)
 
                 # 2. 单击托盘图标恢复控制台窗口
                 win._on_tray_activated(QSystemTrayIcon.ActivationReason.Trigger)
@@ -1167,33 +1201,51 @@ class TestHostConsoleLanAndFrp(unittest.TestCase):
                 self.assertTrue(win.isVisible())
                 self.assertEqual(win._act_toggle_window.text(), "隐藏共享控制台")
 
-                # 3. 再次关闭隐藏到托盘，不重复弹出气泡提示
+                # 3. 再次关闭隐藏到托盘：不重复弹出视觉气泡，但每次均在隐藏前播报无障碍状态
                 win.close()
                 QApplication.processEvents()
                 self.assertFalse(win.isVisible())
                 self.assertEqual(mock_msg.call_count, 1)
+                self.assertEqual(len(announce_calls), 2)
+                self.assertIs(announce_calls[1][0], win._status_lbl)
+                self.assertEqual(announce_calls[1][2], "assertive")
+                self.assertTrue(announce_calls[1][3])
+                self.assertTrue(announce_calls[1][4])
 
-                # 4. 双击托盘图标恢复控制台窗口
+                # 4. 双击托盘图标恢复，再经 toggle_console 隐藏到托盘同样触发播报
                 win._on_tray_activated(QSystemTrayIcon.ActivationReason.DoubleClick)
                 QApplication.processEvents()
                 self.assertTrue(win.isVisible())
 
-                # 5. 托盘菜单暂停/恢复与顶栏按钮及 HostRuntime 双向同步
+                win.toggle_console()
+                QApplication.processEvents()
+                self.assertFalse(win.isVisible())
+                self.assertEqual(mock_msg.call_count, 1)
+                self.assertEqual(len(announce_calls), 3)
+                self.assertTrue(announce_calls[2][4])
+
+                win.show_console()
+                QApplication.processEvents()
+                self.assertTrue(win.isVisible())
+
+                # 5. 托盘菜单暂停/恢复与顶栏按钮及 HostRuntime 双向同步，且勾选控件标签保持固定
                 win._act_toggle_pause.trigger()
                 QApplication.processEvents()
                 self.assertTrue(rt.is_local_paused())
                 self.assertTrue(win._pause_btn.isChecked())
+                self.assertEqual(win._pause_btn.text(), "暂停画面")
                 self.assertTrue(win._act_toggle_pause.isChecked())
-                self.assertEqual(win._act_toggle_pause.text(), "恢复画面共享")
+                self.assertEqual(win._act_toggle_pause.text(), "暂停画面共享")
 
                 win._act_toggle_pause.trigger()
                 QApplication.processEvents()
                 self.assertFalse(rt.is_local_paused())
                 self.assertFalse(win._pause_btn.isChecked())
+                self.assertEqual(win._pause_btn.text(), "暂停画面")
                 self.assertFalse(win._act_toggle_pause.isChecked())
                 self.assertEqual(win._act_toggle_pause.text(), "暂停画面共享")
 
-                # 6. 显式点击托盘「退出」放行关闭、隐藏托盘并调用 app.quit()
+                # 6. 显式点击托盘「退出」放行关闭、隐藏托盘并调用 app.quit()，重复触发保持幂等
                 app = QApplication.instance()
                 assert app is not None
                 with (
@@ -1201,12 +1253,77 @@ class TestHostConsoleLanAndFrp(unittest.TestCase):
                     patch.object(app, "quit") as mock_quit,
                 ):
                     win._act_quit.trigger()
+                    win._quit_btn.click()
+                    win._quit_shortcut.activated.emit()
                     QApplication.processEvents()
                     self.assertTrue(win._force_close)
                     self.assertTrue(win._shutting_down)
                     self.assertFalse(win.isVisible())
                     self.assertGreaterEqual(mock_tray_hide.call_count, 1)
                     mock_quit.assert_called_once()
+
+    def test_in_window_quit_button_ctrl_q_shortcut_and_compact_layout(self) -> None:
+        for trigger_kind in ("button", "shortcut"):
+            with self.subTest(trigger=trigger_kind):
+                cfg = copy.deepcopy(DEFAULT_CONFIG)
+                cfg["host"]["port"] = _free_port()
+                rt = HostRuntime(cfg, accounts=None)
+                self.addCleanup(rt.shutdown)
+                self.assertIsNotNone(bind_listener(rt))
+
+                with (
+                    patch.object(QSystemTrayIcon, "isSystemTrayAvailable", return_value=True),
+                    patch("cooppeek.ui.host_console.detect_lan_ipv4", return_value="192.168.1.25"),
+                ):
+                    win = HostConsoleWindow(
+                        runtime=rt,
+                        monitors=["0: 全部屏幕 (1920x1080)"],
+                        enable_tray=True,
+                    )
+                    self.assertTrue(_pump_until(lambda: not win._lan_probe_in_flight))
+                win.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+
+                def _cleanup(w: HostConsoleWindow = win) -> None:
+                    w.allow_close()
+                    w.close()
+
+                self.addCleanup(_cleanup)
+
+                with patch.object(QSystemTrayIcon, "isSystemTrayAvailable", return_value=True):
+                    win.show()
+                    # 验证紧凑横向导航模式下退出按钮可见且无裁切
+                    win.resize(640, 480)
+                    QApplication.processEvents()
+                    self.assertTrue(win._quit_btn.isVisibleTo(win))
+                    self.assertGreaterEqual(
+                        win._quit_btn.width(),
+                        win._quit_btn.fontMetrics().horizontalAdvance(win._quit_btn.text()),
+                    )
+
+                    app = QApplication.instance()
+                    assert app is not None
+                    assert win._tray is not None
+                    with (
+                        patch.object(win._tray, "hide") as mock_tray_hide,
+                        patch.object(app, "quit") as mock_quit,
+                    ):
+                        if trigger_kind == "button":
+                            win._quit_btn.click()
+                        else:
+                            self.assertTrue(win._quit_shortcut.isEnabled())
+                            self.assertIs(win._quit_shortcut.parent(), win)
+                            self.assertEqual(win._quit_shortcut.key(), QKeySequence("Ctrl+Q"))
+                            self.assertEqual(
+                                win._quit_shortcut.context(),
+                                Qt.ShortcutContext.WindowShortcut,
+                            )
+                            win._quit_shortcut.activated.emit()
+                        QApplication.processEvents()
+                        self.assertTrue(win._force_close)
+                        self.assertTrue(win._shutting_down)
+                        self.assertFalse(win.isVisible())
+                        self.assertGreaterEqual(mock_tray_hide.call_count, 1)
+                        mock_quit.assert_called_once()
 
     def test_no_tray_environment_closes_normally(self) -> None:
         cfg = copy.deepcopy(DEFAULT_CONFIG)
