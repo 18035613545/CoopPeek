@@ -36,6 +36,7 @@ from cooppeek.ui import tokens as T
 from cooppeek.ui.widgets import (
     ValidationBanner,
     bind_accessible_label,
+    get_announcer,
     plain_label,
     plain_tooltip,
 )
@@ -178,7 +179,7 @@ def _truncate_text(text: str, max_chars: int = 24) -> str:
 class SharePickerDialog(QDialog):
     """统一预共享选择器：后台异步枚举与缩略图采集、选项卡保活、画质预设与窗口提示。"""
 
-    _sig_sources_ready = Signal(int, object, object, str, str)
+    _sig_sources_ready = Signal(int, object, object, str, str, bool)
     _sig_thumb_ready = Signal(int, str, int, object)
     _sig_refresh_done = Signal(int)
 
@@ -258,7 +259,9 @@ class SharePickerDialog(QDialog):
         self._refresh_btn = QPushButton("刷新列表", self)
         self._refresh_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._refresh_btn.setToolTip("重新扫描当前打开的应用窗口与显示器")
-        self._refresh_btn.clicked.connect(self.refresh_sources)
+        self._refresh_btn.clicked.connect(
+            lambda _checked=False: self.refresh_sources(initial=False)
+        )
         hdr_row.addWidget(self._refresh_btn, 0, Qt.AlignmentFlag.AlignTop)
         lay.addLayout(hdr_row)
 
@@ -403,7 +406,7 @@ class SharePickerDialog(QDialog):
         lay.addLayout(btns)
 
         self._apply_initial_quality()
-        self.refresh_sources()
+        self.refresh_sources(initial=True)
 
     @staticmethod
     def _make_card_list(parent: QWidget) -> QListWidget:
@@ -492,12 +495,13 @@ class SharePickerDialog(QDialog):
         ordered.append(0)
         return ordered
 
-    def refresh_sources(self) -> None:
+    def refresh_sources(self, *, initial: bool = False) -> None:
         """在后台线程重新扫描可见应用窗口与显示器，并异步增量回填缩略图。"""
         if self._closed:
             return
         self._cancel_active_refresh()
         gen = self._refresh_gen
+        is_initial = bool(initial)
         cancel_evt = threading.Event()
         self._cancel_event = cancel_evt
 
@@ -532,7 +536,15 @@ class SharePickerDialog(QDialog):
                 if cancel_evt.is_set():
                     return
 
-                self._safe_emit(self._sig_sources_ready, gen, windows, monitors, win_err, mon_err)
+                self._safe_emit(
+                    self._sig_sources_ready,
+                    gen,
+                    windows,
+                    monitors,
+                    win_err,
+                    mon_err,
+                    is_initial,
+                )
 
                 def _capture_windows() -> None:
                     for win in windows:
@@ -578,6 +590,7 @@ class SharePickerDialog(QDialog):
         monitors_obj: object,
         win_err: str,
         mon_err: str,
+        initial: bool,
     ) -> None:
         if self._closed or gen != self._refresh_gen:
             return
@@ -587,8 +600,8 @@ class SharePickerDialog(QDialog):
         self._populate_windows()
         self._populate_monitors()
 
-        # 仅首次打开按 initial_settings["source_type"] 选择初始选项卡；手动刷新保留当前选项卡
-        if not self._initial_tab_applied:
+        # 仅首次打开（initial=True）按 initial_settings["source_type"] 选择初始选项卡；手动刷新保留当前选项卡
+        if initial and not self._initial_tab_applied:
             self._initial_tab_applied = True
             if not self._user_switched_tab:
                 pref_type = str(self._initial.get("source_type", "window") or "window").lower()
@@ -613,6 +626,19 @@ class SharePickerDialog(QDialog):
             self._err.clear_message()
 
         self._on_selection_changed()
+
+        # 仅在手动刷新完成且无错误横幅抢占时温和播报最新计数与空窗口引导（WCAG 2.2 SC 4.1.3）
+        if not initial and not err_parts:
+            win_count = len(self._windows)
+            mon_count = self._scr_list.count()
+            if win_count > 0:
+                status_msg = "列表已刷新：共 %d 个可共享窗口、%d 个屏幕" % (win_count, mon_count)
+            else:
+                status_msg = "列表已刷新：共 0 个可共享窗口、%d 个屏幕。%s" % (
+                    mon_count,
+                    self._win_empty_lbl.text(),
+                )
+            get_announcer().announce(self, status_msg, urgency="polite", force=True)
 
     def _on_thumb_ready(self, gen: int, kind: str, key: int, thumb_obj: object) -> None:
         if self._closed or gen != self._refresh_gen:
@@ -655,21 +681,26 @@ class SharePickerDialog(QDialog):
         selected_row = 0
         loading_icon = QIcon(_make_loading_pixmap())
         for idx, win in enumerate(self._windows):
-            sub = win.process_name or ("%dx%d" % (win.rect["width"], win.rect["height"]))
+            w = int(win.rect["width"])
+            h = int(win.rect["height"])
+            sub = win.process_name or ("%dx%d" % (w, h))
             text = "%s\n%s · %dx%d" % (
                 _truncate_text(win.title, 22),
                 _truncate_text(sub, 16),
-                int(win.rect["width"]),
-                int(win.rect["height"]),
+                w,
+                h,
             )
             item = QListWidgetItem(loading_icon, text)
             item.setSizeHint(QSize(_THUMB_W + 20, _THUMB_H + 54))
             item.setTextAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
             item.setData(Qt.ItemDataRole.UserRole, win)
+            a11y_name = "%s (%s)" % (win.title, win.process_name) if win.process_name else win.title
+            a11y_desc = "进程：%s，尺寸：%dx%d" % (win.process_name or "未知", w, h)
+            item.setData(Qt.ItemDataRole.AccessibleTextRole, a11y_name)
+            item.setData(Qt.ItemDataRole.AccessibleDescriptionRole, a11y_desc)
             item.setToolTip(
                 plain_tooltip(
-                    "%s\n进程：%s\n尺寸：%dx%d"
-                    % (win.title, win.process_name or "未知", win.rect["width"], win.rect["height"])
+                    "%s\n进程：%s\n尺寸：%dx%d" % (win.title, win.process_name or "未知", w, h)
                 )
             )
             self._win_list.addItem(item)
@@ -709,6 +740,11 @@ class SharePickerDialog(QDialog):
             item.setSizeHint(QSize(_THUMB_W + 20, _THUMB_H + 54))
             item.setTextAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
             item.setData(Qt.ItemDataRole.UserRole, mon_idx)
+            item.setData(Qt.ItemDataRole.AccessibleTextRole, "%s，%dx%d" % (name, w, h))
+            item.setData(
+                Qt.ItemDataRole.AccessibleDescriptionRole,
+                "尺寸：%dx%d，位置：(%d, %d)" % (w, h, left, top),
+            )
             item.setToolTip(plain_tooltip("%s (%dx%d @%d,%d)" % (name, w, h, left, top)))
             self._scr_list.addItem(item)
             self._scr_items_by_idx[int(mon_idx)] = item
@@ -768,9 +804,17 @@ class SharePickerDialog(QDialog):
         if hasattr(self, "_start_btn"):
             self._start_btn.setEnabled(sel is not None)
         if sel is None:
-            self._summary_lbl.setText("未选择共享源")
+            compact_text = "未选择共享源"
+            full_text = compact_text
         else:
-            self._summary_lbl.setText("已选：%s" % _truncate_text(sel.display_label(), 26))
+            full_label = sel.display_label()
+            compact_text = "已选：%s" % _truncate_text(full_label, 26)
+            full_text = "已选：%s" % full_label
+        self._summary_lbl.setText(compact_text)
+        self._summary_lbl.setToolTip(plain_tooltip(full_text))
+        if self._summary_lbl.accessibleName() != full_text:
+            self._summary_lbl.setAccessibleName(full_text)
+            get_announcer().notify_name_changed(self._summary_lbl)
 
     def _on_confirm(self) -> None:
         sel = self.current_selection()
