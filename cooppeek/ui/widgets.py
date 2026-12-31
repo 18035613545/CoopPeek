@@ -2066,6 +2066,9 @@ class ClientMetricRow(QFrame):
         self._addr = plain_label("", self, role="mono")
         lay.addWidget(self._addr, 1)
 
+        self._activity_badge = PillBadge("观看中", tone="neutral", parent=self)
+        lay.addWidget(self._activity_badge)
+
         self._uptime = plain_label("", self, role="mono")
         lay.addWidget(self._uptime)
 
@@ -2082,10 +2085,11 @@ class ClientMetricRow(QFrame):
         self._badge = PillBadge("正常", tone="online", parent=self)
         lay.addWidget(self._badge)
 
-        self.kick_btn = QPushButton("踢出", self)
+        self.kick_btn = QPushButton("断开", self)
         self.kick_btn.setProperty("variant", "danger")
+        self.kick_btn.setMinimumHeight(T.MIN_TARGET_SIZE)
         self.kick_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.kick_btn.setAccessibleName("踢出观看者")
+        self.kick_btn.setAccessibleName("断开观看者")
         self.kick_btn.setVisible(False)
         self.kick_btn.clicked.connect(self._on_kick_clicked)
         lay.addWidget(self.kick_btn)
@@ -2117,23 +2121,23 @@ class ClientMetricRow(QFrame):
                 get_announcer().notify_name_changed(self)
 
     def _sync_kick_button(self, *, kick_pending: bool, notify_a11y: bool) -> None:
-        """同步踢出按钮文案、启用态与无障碍名称，并在变更后通知辅助技术。"""
+        """同步断开按钮文案、启用态与无障碍名称，并在变更后通知辅助技术。"""
         self._kick_pending = bool(kick_pending)
         has_target = bool(self._member_id)
         self.kick_btn.setVisible(has_target)
         self.kick_btn.setEnabled(has_target and not self._kick_pending)
-        btn_text = "踢出中…" if self._kick_pending else "踢出"
+        btn_text = "断开中…" if self._kick_pending else "断开"
         if self.kick_btn.text() != btn_text:
             self.kick_btn.setText(btn_text)
         target_label = self._target_label or self._member_id
         if target_label:
             acc_name = (
-                "正在踢出观看者 %s" % target_label
+                "正在断开观看者 %s" % target_label
                 if self._kick_pending
-                else "踢出观看者 %s" % target_label
+                else "断开观看者 %s" % target_label
             )
         else:
-            acc_name = "正在踢出观看者" if self._kick_pending else "踢出观看者"
+            acc_name = "正在断开观看者" if self._kick_pending else "断开观看者"
         if acc_name != self.kick_btn.accessibleName():
             self.kick_btn.setAccessibleName(acc_name)
             if notify_a11y and has_target:
@@ -2157,9 +2161,22 @@ class ClientMetricRow(QFrame):
         tooltip: str = "",
         member_id: str = "",
         kick_pending: bool = False,
+        sharing: bool = False,
+        watch_source: str = "local",
     ) -> None:
         self._name.setText(name)
         self._addr.setText(addr)
+        is_sharing = bool(sharing)
+        self._activity_badge.setText("共享中" if is_sharing else "观看中")
+        self._activity_badge.set_tone("accent" if is_sharing else "neutral")
+        src = watch_source.strip() if isinstance(watch_source, str) else ""
+        if is_sharing:
+            act_tip = "正在向房间共享画面"
+        elif not src or src == "local":
+            act_tip = "正在观看房主画面"
+        else:
+            act_tip = "正在观看 %s" % src
+        self._activity_badge.setToolTip(plain_tooltip(act_tip))
         self._uptime.setText(uptime)
         self._rate.setText(rate)
         self._total.setText(total)

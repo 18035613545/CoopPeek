@@ -1397,6 +1397,217 @@ class TestHostConsoleLanAndFrp(unittest.TestCase):
                 self.assertTrue(created_wins[0]._shutting_down)
                 self.assertTrue(rt.stop_event.is_set())
 
+    def test_tray_protection_pill_server_actions_viewer_badges_and_quit_confirmation(self) -> None:
+        import socket as _socket
+
+        from PySide6.QtWidgets import QMessageBox
+
+        from cooppeek.host.client import ClientInfo
+
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["host"]["port"] = _free_port()
+        rt = HostRuntime(cfg, accounts=None)
+        self.addCleanup(rt.shutdown)
+        self.assertIsNotNone(bind_listener(rt))
+
+        s1, c1 = _socket.socketpair()
+        s2, c2 = _socket.socketpair()
+        for sk in (s1, c1, s2, c2):
+            self.addCleanup(sk.close)
+        i1 = ClientInfo(("127.0.0.1", 5801), username="Alice")
+        i1.viewer_id = "viewer:1"
+        i1.share_id = "peer:1"
+        i2 = ClientInfo(("127.0.0.1", 5802), username="Bob")
+        i2.viewer_id = "viewer:2"
+        i2.watch_source = "peer:1"
+        with rt.clients_lock:
+            rt.clients[s1] = i1
+            rt.clients[s2] = i2
+
+        with (
+            patch.object(QSystemTrayIcon, "isSystemTrayAvailable", return_value=True),
+            patch("cooppeek.ui.host_console.detect_lan_ipv4", return_value="192.168.1.25"),
+        ):
+            win = HostConsoleWindow(
+                runtime=rt,
+                monitors=["0: 全部屏幕 (1920x1080)"],
+                enable_tray=True,
+            )
+            self.assertTrue(_pump_until(lambda: not win._lan_probe_in_flight))
+        win.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+
+        def _cleanup() -> None:
+            win.allow_close()
+            win.close()
+
+        self.addCleanup(_cleanup)
+
+        with patch.object(QSystemTrayIcon, "isSystemTrayAvailable", return_value=True):
+            win.show()
+            win._on_poll()
+            QApplication.processEvents()
+
+            # 1. 托盘保护徽章可见，且托盘菜单具备服务启停与重启入口
+            self.assertFalse(win._tray_pill.isHidden())
+            self.assertEqual(win._tray_pill.text(), "托盘保护已开启")
+            self.assertIsNotNone(win._act_toggle_server)
+            self.assertIsNotNone(win._act_restart_server)
+            assert win._act_toggle_server is not None
+            assert win._act_restart_server is not None
+            assert win._act_quit is not None
+            self.assertEqual(win._act_toggle_server.text(), "停止服务")
+            self.assertEqual(win._act_restart_server.text(), "重启服务")
+
+            # 2. 在线观看者行展示「共享中 / 观看中」活动徽章与内联「断开」按钮
+            self.assertEqual(win._client_rows[0]._activity_badge.text(), "共享中")
+            self.assertEqual(win._client_rows[0]._activity_badge._tone, "accent")
+            self.assertEqual(win._client_rows[1]._activity_badge.text(), "观看中")
+            self.assertEqual(win._client_rows[1]._activity_badge._tone, "neutral")
+            self.assertEqual(win._client_rows[0].kick_btn.text(), "断开")
+            self.assertGreaterEqual(win._client_rows[0].kick_btn.minimumHeight(), 24)
+
+            # 3. 存在在线观看者时点击托盘「退出」弹出人数确认；取消则保持运行，确认则退出
+            app = QApplication.instance()
+            assert app is not None
+            with (
+                patch(
+                    "cooppeek.ui.host_console.confirm_plain_question",
+                    return_value=QMessageBox.StandardButton.No,
+                ) as mock_q_no,
+                patch.object(app, "quit") as mock_quit_no,
+            ):
+                win._act_quit.trigger()
+                QApplication.processEvents()
+                mock_q_no.assert_called_once()
+                self.assertIn("2", mock_q_no.call_args.args[2])
+                self.assertFalse(win._shutting_down)
+                self.assertFalse(win._quitting)
+                mock_quit_no.assert_not_called()
+
+            with (
+                patch(
+                    "cooppeek.ui.host_console.confirm_plain_question",
+                    return_value=QMessageBox.StandardButton.Yes,
+                ) as mock_q_yes,
+                patch.object(app, "quit") as mock_quit_yes,
+            ):
+                win._act_quit.trigger()
+                QApplication.processEvents()
+                mock_q_yes.assert_called_once()
+                self.assertIn("2", mock_q_yes.call_args.args[2])
+                self.assertTrue(win._shutting_down)
+                mock_quit_yes.assert_called_once()
+
+    def test_no_tray_close_prompts_confirmation_with_active_viewers(self) -> None:
+        import socket as _socket
+
+        from PySide6.QtWidgets import QMessageBox
+
+        from cooppeek.host.client import ClientInfo
+
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["host"]["port"] = _free_port()
+        rt = HostRuntime(cfg, accounts=None)
+        self.addCleanup(rt.shutdown)
+        self.assertIsNotNone(bind_listener(rt))
+
+        s1, c1 = _socket.socketpair()
+        self.addCleanup(s1.close)
+        self.addCleanup(c1.close)
+        i1 = ClientInfo(("127.0.0.1", 5803), username="Alice")
+        i1.viewer_id = "viewer:1"
+        with rt.clients_lock:
+            rt.clients[s1] = i1
+
+        with (
+            patch.object(QSystemTrayIcon, "isSystemTrayAvailable", return_value=False),
+            patch("cooppeek.ui.host_console.detect_lan_ipv4", return_value="192.168.1.25"),
+        ):
+            win = HostConsoleWindow(
+                runtime=rt,
+                monitors=["0: 全部屏幕 (1920x1080)"],
+                enable_tray=True,
+            )
+            self.assertTrue(_pump_until(lambda: not win._lan_probe_in_flight))
+        win.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+
+        def _cleanup() -> None:
+            win.allow_close()
+            win.close()
+
+        self.addCleanup(_cleanup)
+
+        with patch.object(QSystemTrayIcon, "isSystemTrayAvailable", return_value=False):
+            win.show()
+            QApplication.processEvents()
+            self.assertTrue(win._tray_pill.isHidden())
+
+            with patch(
+                "cooppeek.ui.host_console.confirm_plain_question",
+                return_value=QMessageBox.StandardButton.No,
+            ) as mock_q:
+                win.close()
+                QApplication.processEvents()
+                mock_q.assert_called_once()
+                self.assertIn("1", mock_q.call_args.args[2])
+                self.assertTrue(win.isVisible())
+                self.assertFalse(win._shutting_down)
+
+            with patch(
+                "cooppeek.ui.host_console.confirm_plain_question",
+                return_value=QMessageBox.StandardButton.Yes,
+            ):
+                win.close()
+                QApplication.processEvents()
+                self.assertTrue(win._shutting_down)
+                self.assertFalse(win.isVisible())
+
+    def test_topbar_server_stop_start_restart_and_retry_on_startup_error(self) -> None:
+        import socket as _socket
+
+        rt, win = self._make_console()
+        port = rt.cfg["host"]["port"]
+        ok, msg = rt.restart_server()
+        self.assertTrue(ok, msg)
+        win._on_poll()
+        self.assertEqual(win._srv_toggle_btn.text(), "停止服务")
+        self.assertEqual(win._srv_restart_btn.text(), "重启服务")
+
+        # 1. 点击顶栏「停止服务」
+        win._srv_toggle_btn.click()
+        self.assertTrue(_pump_until(lambda: not win._srv_lifecycle_in_flight, timeout=4.0))
+        self.assertFalse(rt.get_snapshot()["server_up"])
+        self.assertEqual(win._srv_toggle_btn.text(), "启动服务")
+        self.assertIn("服务已停止", win._srv_lbl.text())
+
+        # 2. 点击顶栏「启动服务」并验证修改后的编码器偏好在进程内生效
+        rt.cfg["host"]["codec"]["encoder"] = "x264"
+        win._srv_toggle_btn.click()
+        self.assertTrue(_pump_until(lambda: not win._srv_lifecycle_in_flight, timeout=4.0))
+        self.assertTrue(rt.get_snapshot()["server_up"])
+        self.assertEqual(rt.startup_encoder, "x264")
+        self.assertEqual(win._srv_toggle_btn.text(), "停止服务")
+
+        # 3. 模拟端口冲突导致 startup_error -> 顶栏切换为「重试启动」，释放端口后一键恢复
+        rt.stop_server()
+        blocker = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+        blocker.bind(("127.0.0.1", port))
+        blocker.listen(1)
+        self.addCleanup(blocker.close)
+
+        win._srv_restart_btn.click()
+        self.assertTrue(_pump_until(lambda: not win._srv_lifecycle_in_flight, timeout=4.0))
+        self.assertTrue(bool(rt.startup_error))
+        self.assertEqual(win._srv_restart_btn.text(), "重试启动")
+        self.assertEqual(win._srv_restart_btn.property("variant"), "primary")
+
+        blocker.close()
+        win._srv_restart_btn.click()
+        self.assertTrue(_pump_until(lambda: not win._srv_lifecycle_in_flight, timeout=4.0))
+        self.assertIsNone(rt.startup_error)
+        self.assertTrue(rt.get_snapshot()["server_up"])
+        self.assertEqual(win._srv_restart_btn.text(), "重启服务")
+
     def test_frp_controls_scoped_visibility_and_reset_on_mode_switch(self) -> None:
         rt, win = self._make_console(
             listen_host="127.0.0.1",
@@ -1625,7 +1836,7 @@ class TestHostConsoleLanAndFrp(unittest.TestCase):
                 member_id="viewer:1",
             )
         self.assertEqual(row.accessibleName(), "小明，10.0.0.1:5001，2.4 Mbps，正常")
-        self.assertEqual(row.kick_btn.accessibleName(), "踢出观看者 小明")
+        self.assertEqual(row.kick_btn.accessibleName(), "断开观看者 小明")
         self.assertEqual(recorded, [])
 
         # 2) 1 秒定时轮询数据未变时，严禁重复派发 NameChanged
@@ -1665,16 +1876,16 @@ class TestHostConsoleLanAndFrp(unittest.TestCase):
         with patch.object(QAccessible, "updateAccessibility", side_effect=_fake_update):
             row.set_kick_pending(True)
         self.assertFalse(row.kick_btn.isEnabled())
-        self.assertEqual(row.kick_btn.text(), "踢出中…")
-        self.assertEqual(row.kick_btn.accessibleName(), "正在踢出观看者 小明")
+        self.assertEqual(row.kick_btn.text(), "断开中…")
+        self.assertEqual(row.kick_btn.accessibleName(), "正在断开观看者 小明")
         self.assertEqual(recorded, [(row.kick_btn, QAccessible.Event.NameChanged)])
 
         recorded.clear()
         with patch.object(QAccessible, "updateAccessibility", side_effect=_fake_update):
             row.set_kick_pending(False)
         self.assertTrue(row.kick_btn.isEnabled())
-        self.assertEqual(row.kick_btn.text(), "踢出")
-        self.assertEqual(row.kick_btn.accessibleName(), "踢出观看者 小明")
+        self.assertEqual(row.kick_btn.text(), "断开")
+        self.assertEqual(row.kick_btn.accessibleName(), "断开观看者 小明")
         self.assertEqual(recorded, [(row.kick_btn, QAccessible.Event.NameChanged)])
 
     def test_client_rows_keyed_identity_focus_stability_and_tab_order(self) -> None:
@@ -1735,7 +1946,7 @@ class TestHostConsoleLanAndFrp(unittest.TestCase):
         self.assertEqual([r.member_id for r in win._client_rows], ["v:2", "v:3"])
         self.assertIs(win._client_rows[0], target_row)
         self.assertIs(win.focusWidget(), target_row.kick_btn)
-        self.assertEqual(target_row.kick_btn.accessibleName(), "踢出观看者 小红")
+        self.assertEqual(target_row.kick_btn.accessibleName(), "断开观看者 小红")
 
         # 校验 _kick_all_btn -> v:2.kick_btn -> v:3.kick_btn 的 Tab 顺序（WCAG G59）
         win._kick_all_btn.setFocus()
@@ -1838,7 +2049,7 @@ class TestHostConsoleLanAndFrp(unittest.TestCase):
                 win._on_kick_client("v:1")
                 QApplication.processEvents()
                 self.assertFalse(r1.kick_btn.isEnabled())
-                self.assertEqual(r1.kick_btn.accessibleName(), "正在踢出观看者 小明")
+                self.assertEqual(r1.kick_btn.accessibleName(), "正在断开观看者 小明")
                 self.assertIn((r1.kick_btn, QAccessible.Event.NameChanged), recorded)
                 self.assertIs(win.focusWidget(), r2.kick_btn)
         finally:

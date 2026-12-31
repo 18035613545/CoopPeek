@@ -908,5 +908,92 @@ class TestRegistrationRateLimiter(unittest.TestCase):
         self.assertLessEqual(len(limiter._ip_attempts), 4)
 
 
+class TestHostRuntimeServerLifecycle(unittest.TestCase):
+    def test_stop_and_restart_server_reloads_encoder_and_preserves_frp(self) -> None:
+        import copy
+        from unittest.mock import patch
+
+        from cooppeek.core.constants import DEFAULT_CONFIG
+        from cooppeek.host.client import ClientInfo
+
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+        probe.close()
+
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["host"]["listen_host"] = "127.0.0.1"
+        cfg["host"]["port"] = port
+        cfg["host"]["codec"]["encoder"] = "auto"
+        rt = HostRuntime(cfg, accounts=None)
+        self.addCleanup(rt.shutdown)
+
+        s1, c1 = socket.socketpair()
+        self.addCleanup(s1.close)
+        self.addCleanup(c1.close)
+
+        with patch.object(rt.frp, "stop") as mock_frp_stop:
+            ok, msg = rt.restart_server()
+            self.assertTrue(ok, msg)
+            snap = rt.get_snapshot()
+            self.assertTrue(snap["server_up"])
+            self.assertFalse(snap["server_stopped"])
+            self.assertEqual(rt.startup_encoder, "auto")
+
+            info = ClientInfo(("127.0.0.1", 5901), username="alice")
+            info.viewer_id = "viewer:1"
+            with rt.clients_lock:
+                rt.clients[s1] = info
+
+            self.assertTrue(rt.stop_server())
+            snap_stopped = rt.get_snapshot()
+            self.assertFalse(snap_stopped["server_up"])
+            self.assertTrue(snap_stopped["server_stopped"])
+            self.assertEqual(snap_stopped["clients"], [])
+            mock_frp_stop.assert_not_called()
+
+            # 修改编码器与码率后进程内重启，必须重载 startup_encoder 且不停止 frpc
+            rt.cfg["host"]["codec"]["encoder"] = "x264"
+            rt.cfg["host"]["codec"]["bitrate_kbps"] = 3200
+            ok2, msg2 = rt.restart_server()
+            self.assertTrue(ok2, msg2)
+            self.assertEqual(rt.startup_encoder, "x264")
+            self.assertEqual(rt.slot["encoder_sel"], "x264")
+            self.assertEqual(rt.target_bitrate, 3200 * 1000)
+            self.assertFalse(rt.stop_event.is_set())
+            snap_restarted = rt.get_snapshot()
+            self.assertTrue(snap_restarted["server_up"])
+            self.assertFalse(snap_restarted["server_stopped"])
+            mock_frp_stop.assert_not_called()
+
+    def test_restart_server_recovers_after_port_conflict(self) -> None:
+        import copy
+
+        from cooppeek.core.constants import DEFAULT_CONFIG
+
+        blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        blocker.bind(("127.0.0.1", 0))
+        blocker.listen(1)
+        port = blocker.getsockname()[1]
+        self.addCleanup(blocker.close)
+
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["host"]["listen_host"] = "127.0.0.1"
+        cfg["host"]["port"] = port
+        rt = HostRuntime(cfg, accounts=None)
+        self.addCleanup(rt.shutdown)
+
+        ok_fail, msg_fail = rt.restart_server()
+        self.assertFalse(ok_fail)
+        self.assertTrue(bool(rt.startup_error))
+        self.assertIn(str(port), msg_fail)
+
+        blocker.close()
+        ok_retry, msg_retry = rt.restart_server()
+        self.assertTrue(ok_retry, msg_retry)
+        self.assertIsNone(rt.startup_error)
+        self.assertTrue(rt.get_snapshot()["server_up"])
+
+
 if __name__ == "__main__":
     unittest.main()

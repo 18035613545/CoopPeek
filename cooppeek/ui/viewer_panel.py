@@ -1117,7 +1117,8 @@ class ViewerPanelWindow(QWidget):
             return
         if self.hotkey_validation_banner.target_widget() is row.edit:
             self.hotkey_validation_banner.clear_message()
-            # clear_message() 会恢复 show_error 前的旧描述，此处重新合成三层描述以保留最新冲突态
+            # ValidationBanner.clear_message() 会回写其缓存的旧描述，
+            # 需由 HotkeyInputRow 按当前基础提示与系统热键冲突态重新合成。
             row.set_validation_error("")
         saved = row.saved_value() or "未绑定"
         revert_msg = "已还原「%s」热键为 %s" % (row.action_title, saved)
@@ -1134,12 +1135,18 @@ class ViewerPanelWindow(QWidget):
         """在热键卡片内联展示校验错误，保留用户输入并同步三层无障碍描述。"""
         row = self._hotkey_rows.get(action)
         target = row.edit if row is not None else None
+        prev_target = self.hotkey_validation_banner.target_widget()
         self.hotkey_validation_banner.show_error(
             message,
             target=target,
             focus_target=focus_target,
             announce=True,
         )
+        if prev_target is not None and prev_target is not target:
+            for prev_row in self._hotkey_rows.values():
+                if prev_row.edit is prev_target:
+                    prev_row.set_validation_error("")
+                    break
         if row is not None:
             # 复用 ValidationBanner 格式化后的文本重新合成三层 accessibleDescription，
             # 防止基础用法提示与系统热键冲突层被单层错误文本覆盖。
@@ -1148,13 +1155,15 @@ class ViewerPanelWindow(QWidget):
     def show_hotkey_success(self, action: str, message: str) -> None:
         """在热键卡片内联展示保存确认提示并清除该行错误态。"""
         row = self._hotkey_rows.get(action)
+        prev_target = self.hotkey_validation_banner.target_widget()
         self.hotkey_validation_banner.show_success(
             message,
             target=row.edit if row is not None else None,
             announce=True,
         )
-        if row is not None:
-            row.set_validation_error("")
+        for candidate in self._hotkey_rows.values():
+            if candidate is row or candidate.edit is prev_target:
+                candidate.set_validation_error("")
 
     def clear_hotkey_validation(self) -> None:
         """清空热键校验横幅与所有行的校验错误态。"""

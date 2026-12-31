@@ -56,6 +56,9 @@ def _save(widget: object, path: str, dpr: int = 2) -> bool:
             Qt.TransformationMode.SmoothTransformation,
         )
     ok = bool(img.save(path, "PNG"))
+    allow_close = getattr(widget, "allow_close", None)
+    if callable(allow_close):
+        allow_close()
     widget.close()
     return ok
 
@@ -209,9 +212,48 @@ def shot_host_console(out_dir: str) -> bool:
     c.set_room_fields("周末开黑小队", "frp.example.com:20001")
     c.set_clients(
         [
-            ("小明", "10.0.0.7", "12m", "1.2 MB/s", "860 MB", "正常", True),
-            ("小红", "10.0.0.9", "8m", "820 KB/s", "410 MB", "正常", True),
-            ("阿杰", "10.0.0.12", "3m", "410 KB/s", "72 MB", "丢帧 2", False),
+            (
+                "小明",
+                "10.0.0.7",
+                "12m",
+                "1.2 MB/s",
+                "860 MB",
+                "正常",
+                True,
+                "online",
+                "服务端丢帧：0",
+                "peer:1",
+                True,
+                "local",
+            ),
+            (
+                "小红",
+                "10.0.0.9",
+                "8m",
+                "820 KB/s",
+                "410 MB",
+                "正常",
+                True,
+                "online",
+                "服务端丢帧：0",
+                "viewer:2",
+                False,
+                "peer:1",
+            ),
+            (
+                "阿杰",
+                "10.0.0.12",
+                "3m",
+                "410 KB/s",
+                "72 MB",
+                "丢帧 2",
+                False,
+                "busy",
+                "服务端丢帧：2",
+                "viewer:3",
+                False,
+                "local",
+            ),
         ]
     )
     for line in (

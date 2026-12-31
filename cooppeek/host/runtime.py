@@ -472,9 +472,11 @@ class HostRuntime:
         self._server: socket.socket | None = None
         self._servers: list[socket.socket] = []
         self._listener_lock = threading.Lock()
+        self._lifecycle_lock = threading.Lock()
         self._listener_gen = 0
         self._rebind_event = threading.Event()
         self._server_thread: threading.Thread | None = None
+        self._server_stopped = False
         self._selfcheck_thread: threading.Thread | None = None
         self._selfcheck_lock = threading.Lock()
         self._selfcheck_wake = threading.Event()
@@ -502,11 +504,22 @@ class HostRuntime:
         _ctx, fp = self.ensure_tls()
         return fp
 
-    def start_server(self) -> None:
+    def _start_server_locked(self) -> None:
         from cooppeek.host.server import run_server
 
         if self._server_thread is not None and self._server_thread.is_alive():
             return
+        self.stop_event.clear()
+        self._selfcheck_wake.clear()
+        self._rebind_event.clear()
+        self.raw_evt.clear()
+        self.enc_evt.clear()
+        if self.audio_enabled:
+            self.audio_enabled_evt.set()
+        else:
+            self.audio_enabled_evt.clear()
+        self._server_stopped = False
+        self.startup_error = None
         self._server_thread = threading.Thread(
             target=run_server,
             args=(self,),
@@ -514,6 +527,213 @@ class HostRuntime:
             daemon=True,
         )
         self._server_thread.start()
+
+    def start_server(self) -> None:
+        with self._lifecycle_lock:
+            self._start_server_locked()
+
+    def _reload_runtime_config_locked(self) -> None:
+        """在服务停止后从 self.cfg 重载运行参数与编码器偏好，不重建 HostRuntime 实例。"""
+        host = cfg_section(self.cfg, "host")
+        net_cfg = cfg_section(host, "net")
+        codec_cfg = cfg_section(host, "codec")
+        capture_cfg = cfg_section(host, "capture")
+        audio_cfg = cfg_section(host, "audio")
+
+        self.max_clients = safe_int(net_cfg.get("max_clients", 32), 32, 1, 4096)
+        self.msg_timeout = safe_float(net_cfg.get("msg_timeout_s", 15.0), 15.0, 1.0, 600.0)
+        self.max_pending_auth = max(4, self.max_clients // 4)
+        self.max_pending_auth_per_ip = min(MAX_PENDING_AUTH_PER_IP, self.max_pending_auth)
+
+        base_kbps = safe_int(codec_cfg.get("bitrate_kbps", 2500), 2500, 64)
+        self.up_max_kbps = safe_int(net_cfg.get("upstream_max_kbps", 0), 0, 0) or max(
+            600, 2 * base_kbps
+        )
+        self.up_max_fps = safe_int(net_cfg.get("upstream_max_fps", 0), 0, 0) or max(
+            8, 2 * safe_int(host.get("fps", 30), 30, 1, 240)
+        )
+        self.audio_enabled = bool(audio_cfg.get("enabled", False))
+        self.audio_bitrate_bps = safe_int(audio_cfg.get("bitrate_kbps", 64), 64, 16, 128) * 1000
+        if self.audio_enabled:
+            self.audio_enabled_evt.set()
+        else:
+            self.audio_enabled_evt.clear()
+
+        encoder_sel = normalize_encoder_sel(codec_cfg.get("encoder", "auto"))
+        with self.slot_lock:
+            self.slot["raw"] = None
+            self.slot["raw_ts"] = 0
+            self.slot["jpeg"] = None
+            self.slot["ts"] = 0
+            self.slot["video"] = None
+            self.slot["video_ts"] = 0
+            self.slot["is_key"] = False
+            self.slot["quality"] = safe_int(host.get("jpeg_quality", 80), 80, 1, 100)
+            self.slot["scale"] = safe_float(host.get("scale", 1.0), 1.0, 0.05, 4.0)
+            self.slot["fps"] = safe_int(host.get("fps", 30), 30, 1, 240)
+            self.slot["target_width"] = safe_int(codec_cfg.get("target_width", 1280) or 0, 1280, 0)
+            self.slot["encoder_sel"] = encoder_sel
+            self.slot["monitor"] = safe_int(capture_cfg.get("monitor", 1), 1, 0)
+            self.slot["region"] = normalize_region(capture_cfg.get("region"))
+            self.slot["backend"] = "dxgi" if capture_cfg.get("backend") == "dxgi" else "mss"
+            self.slot["window_hwnd"] = (
+                safe_int(capture_cfg.get("window_hwnd", 0), 0, 0, warn=False) or None
+            )
+            self.slot["window_title"] = str(capture_cfg.get("window_title", "") or "")
+            self.force_key = True
+
+        with self.codec_lock:
+            old_enc = self.video_encoder
+            self.video_encoder = None
+            self.target_bitrate = base_kbps * 1000
+            max_kbps = safe_int(codec_cfg.get("max_bitrate_kbps", 6000), 6000, 64)
+            self.max_bitrate = max(base_kbps, max_kbps) * 1000
+        if old_enc is not None:
+            try:
+                old_enc.close()
+            except Exception:
+                pass
+        self.startup_encoder = encoder_sel
+        self.startup_error = None
+        with self._room_state_lock:
+            self._room_state_key = None
+        with self._demand_lock:
+            self._demand_state.clear()
+
+    def _stop_server_locked(
+        self,
+        *,
+        drop_clients: bool = True,
+        stop_frp: bool = False,
+        timeout: float = 3.0,
+    ) -> bool:
+        self._server_stopped = True
+        self.stop_event.set()
+        self._selfcheck_wake.set()
+        self.audio_enabled_evt.set()
+        self.local_demand_evt.set()
+        self.raw_evt.set()
+        self.enc_evt.set()
+        self._rebind_event.set()
+
+        with self._listener_lock:
+            listeners = list(self._servers)
+            if self._server is not None and self._server not in listeners:
+                listeners.append(self._server)
+            self._servers = []
+            self._server = None
+            self._listener_gen += 1
+        for srv in listeners:
+            try:
+                srv.close()
+            except OSError:
+                pass
+
+        if drop_clients:
+            with self.clients_lock:
+                pairs = list(self.clients.items())
+                self.clients.clear()
+                self._sharers_by_id.clear()
+                self._local_demand_active = False
+            with self._demand_lock:
+                self._demand_state.clear()
+            with self._room_state_lock:
+                self._room_state_key = None
+            for sock, info in pairs:
+                info.signal_stop_sender()
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+            for _sock, info in pairs:
+                info.join_sender(timeout=2.0)
+
+        with self.codec_lock:
+            old_enc = self.video_encoder
+            self.video_encoder = None
+        if old_enc is not None:
+            try:
+                old_enc.close()
+            except Exception:
+                pass
+
+        if stop_frp:
+            self.frp.stop()
+
+        cur_thread = threading.current_thread()
+        stopped_ok = True
+        srv_th = self._server_thread
+        if srv_th is not None and srv_th is not cur_thread:
+            srv_th.join(timeout=max(0.1, float(timeout)))
+            if srv_th.is_alive():
+                stopped_ok = False
+            else:
+                self._server_thread = None
+        elif srv_th is None:
+            self._server_thread = None
+
+        sc_th = self._selfcheck_thread
+        if sc_th is not None and sc_th is not cur_thread:
+            sc_th.join(timeout=1.0)
+            if not sc_th.is_alive():
+                with self._selfcheck_lock:
+                    if self._selfcheck_thread is sc_th:
+                        self._selfcheck_thread = None
+
+        with self.stats_lock:
+            self.stats["capture_fps"] = 0.0
+            self.stats["encode_fps"] = 0.0
+            self.stats["send_fps"] = 0.0
+            self.stats["egress_bps"] = 0
+        return stopped_ok
+
+    def stop_server(
+        self,
+        *,
+        drop_clients: bool = True,
+        stop_frp: bool = False,
+        timeout: float = 3.0,
+    ) -> bool:
+        """线程安全地停止监听与工作线程（默认保留 frpc 隧道状态，支持后续进程内重启）。"""
+        with self._lifecycle_lock:
+            return self._stop_server_locked(
+                drop_clients=drop_clients,
+                stop_frp=stop_frp,
+                timeout=timeout,
+            )
+
+    def restart_server(self, *, timeout: float = 3.0) -> tuple[bool, str]:
+        """线程安全地在进程内停止服务、重载配置与编码器偏好并重新启动监听。"""
+        from cooppeek.host.server import listen_target
+
+        with self._lifecycle_lock:
+            stopped = self._stop_server_locked(
+                drop_clients=True,
+                stop_frp=False,
+                timeout=timeout,
+            )
+            if not stopped:
+                return False, "旧服务线程未能及时退出，请稍后重试"
+            self._reload_runtime_config_locked()
+            self._start_server_locked()
+            srv_th = self._server_thread
+
+        deadline = time.monotonic() + min(2.0, max(0.2, float(timeout)))
+        while time.monotonic() < deadline:
+            if self.startup_error:
+                return False, str(self.startup_error)
+            if self._server is not None:
+                _host, port, _all = listen_target(self.cfg)
+                return True, "服务已重启，监听 %s:%d" % (self.bound_addr or "127.0.0.1", port)
+            if srv_th is not None and not srv_th.is_alive():
+                break
+            time.sleep(0.02)
+        if self.startup_error:
+            return False, str(self.startup_error)
+        if self._server is not None:
+            _host, port, _all = listen_target(self.cfg)
+            return True, "服务已重启，监听 %s:%d" % (self.bound_addr or "127.0.0.1", port)
+        return False, "服务重启超时，请检查监听端口或日志"
 
     def rebind_listener(
         self,
@@ -1173,6 +1393,7 @@ class HostRuntime:
             "capture": capture,
             "frp_running": self.frp.is_running(),
             "server_up": self._server is not None,
+            "server_stopped": bool(self._server_stopped),
             "bound_addr": self.bound_addr or "0.0.0.0",
             "startup_error": self.startup_error,
             "net_status": net_status,
@@ -1181,34 +1402,5 @@ class HostRuntime:
         }
 
     def shutdown(self) -> None:
-        self.stop_event.set()
-        self._selfcheck_wake.set()
-        self.local_demand_evt.set()
-        self.raw_evt.set()
-        self.enc_evt.set()
-        self._rebind_event.set()
-        with self._listener_lock:
-            listeners = list(self._servers)
-            if self._server is not None and self._server not in listeners:
-                listeners.append(self._server)
-            self._servers = []
-            self._server = None
-            self._listener_gen += 1
-        for srv in listeners:
-            try:
-                srv.close()
-            except OSError:
-                pass
-        with self.clients_lock:
-            pairs = list(self.clients.items())
-        for sock, info in pairs:
-            info.signal_stop_sender()
-            try:
-                sock.close()
-            except OSError:
-                pass
-        for _sock, info in pairs:
-            info.join_sender(timeout=2.0)
-        self.frp.stop()
-        if self._server_thread is not None:
-            self._server_thread.join(timeout=3.0)
+        with self._lifecycle_lock:
+            self._stop_server_locked(drop_clients=True, stop_frp=True, timeout=3.0)
