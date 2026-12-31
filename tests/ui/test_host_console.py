@@ -9,13 +9,14 @@ import tempfile
 import threading
 import time
 import unittest
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QGuiApplication, QKeySequence
+from PySide6.QtGui import QAccessible, QAccessibleEvent, QGuiApplication, QKeySequence
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 
@@ -24,6 +25,7 @@ from cooppeek.host.runtime import HostRuntime
 from cooppeek.host.server import bind_listener
 from cooppeek.protocol.invite import parse_invite
 from cooppeek.ui.host_console import HostConsoleWindow, run_host_gui
+from cooppeek.ui.widgets import InlineNoticeBanner, get_announcer
 
 
 def setUpModule() -> None:
@@ -48,6 +50,17 @@ def _free_port() -> int:
     port = probe.getsockname()[1]
     probe.close()
     return port
+
+
+@contextmanager
+def _capture_a11y_events() -> Iterator[list[tuple[object, QAccessible.Event]]]:
+    events: list[tuple[object, QAccessible.Event]] = []
+
+    def _record(ev: QAccessibleEvent) -> None:
+        events.append((ev.object(), ev.type()))
+
+    with patch.object(QAccessible, "updateAccessibility", side_effect=_record):
+        yield events
 
 
 class TestHostConsoleLanAndFrp(unittest.TestCase):
@@ -587,8 +600,6 @@ class TestHostConsoleLanAndFrp(unittest.TestCase):
         self.assertIn("15.0%", _tip_text(row_err.toolTip()))
 
     def test_probe_tunnel_rejections_and_net_pill_status_mapping_and_tooltip(self) -> None:
-        from PySide6.QtGui import QAccessible, QAccessibleEvent
-
         rt, win = self._make_console()
 
         # 1. frpc 未运行时点击自检，状态栏必须报错误而非声称已发起
@@ -1597,9 +1608,180 @@ class TestHostConsoleLanAndFrp(unittest.TestCase):
             self.assertEqual(win._net_pill._raw_text, "未自检")
             self.assertEqual(rt.get_snapshot()["net_status"]["state"], "unknown")
 
-    def test_client_metric_row_accessible_names_and_name_changed_notifications(self) -> None:
-        from PySide6.QtGui import QAccessible, QAccessibleEvent
+    def test_host_inline_banners_accessibility_dedup_and_no_double_announce(self) -> None:
+        get_announcer().reset()
+        start_port = _free_port()
+        mismatch_port = _free_port()
+        rt, win = self._make_console(port=start_port, lan_ip="192.168.1.50")
 
+        # 三个内联横幅均已迁移至 InlineNoticeBanner 并具备显式无障碍名称
+        self.assertIsInstance(win._frp_helper_frame, InlineNoticeBanner)
+        self.assertIsInstance(win._capture_warn_frame, InlineNoticeBanner)
+        self.assertIsInstance(win._frp_port_warn_frame, InlineNoticeBanner)
+        self.assertTrue(bool(win._frp_helper_frame.accessibleName()))
+        self.assertTrue(bool(win._capture_warn_frame.accessibleName()))
+        self.assertTrue(bool(win._frp_port_warn_frame.accessibleName()))
+        self.assertIs(win._frp_helper_lbl, win._frp_helper_frame._body_lbl)
+        self.assertIs(win._capture_warn_lbl, win._capture_warn_frame._body_lbl)
+        self.assertIs(win._frp_port_warn_lbl, win._frp_port_warn_frame._body_lbl)
+
+        # 1) SakuraFrp 引导横幅：切换至 frp 模式温和播报 1 次，连续 _on_poll 稳态零事件
+        with patch("cooppeek.host.server.save_config", return_value=True):
+            with _capture_a11y_events() as events:
+                self._select_mode(win, "frp")
+                self.assertTrue(_pump_until(lambda: not win._rebind_in_flight))
+        frp_events = [ev for ev in events if ev[0] is win._frp_helper_frame]
+        self.assertEqual(
+            frp_events, [(win._frp_helper_frame, QAccessible.Event.DescriptionChanged)]
+        )
+        self.assertIn("SakuraFrp", win._frp_helper_frame.accessibleName())
+
+        with _capture_a11y_events() as steady_events:
+            win._on_poll()
+            win._on_poll()
+            win._on_poll()
+        self.assertEqual([ev for ev in steady_events if ev[0] is win._frp_helper_frame], [])
+
+        # 2) 采集窗口异常横幅：closed/invalid 使用 assertive Alert，且不与状态栏重复播报；重复 poll 零事件
+        snap_closed = rt.get_snapshot()
+        snap_closed["perf"] = dict(snap_closed.get("perf", {}))
+        snap_closed["perf"]["capture_status"] = "目标窗口已关闭，请重新选择采集源"
+        snap_closed["perf"]["capture_window_state"] = "closed"
+        with patch.object(rt, "get_snapshot", return_value=snap_closed):
+            with _capture_a11y_events() as events:
+                win._on_poll()
+        self.assertEqual(
+            [ev for ev in events if ev[0] is win._capture_warn_frame],
+            [(win._capture_warn_frame, QAccessible.Event.Alert)],
+        )
+        self.assertEqual([ev for ev in events if ev[0] is win._status_lbl], [])
+        self.assertTrue(win._status_lbl.is_error())
+        self.assertIn("目标窗口已关闭", win._capture_warn_frame.accessibleName())
+
+        with patch.object(rt, "get_snapshot", return_value=snap_closed):
+            with _capture_a11y_events() as steady_events:
+                win._on_poll()
+                win._on_poll()
+        self.assertEqual(steady_events, [])
+
+        # 窗口最小化（非错误态）使用 polite DescriptionChanged
+        snap_min = rt.get_snapshot()
+        snap_min["perf"] = dict(snap_min.get("perf", {}))
+        snap_min["perf"]["capture_status"] = "目标窗口已最小化，画面暂时冻结"
+        snap_min["perf"]["capture_window_state"] = "minimized"
+        with patch.object(rt, "get_snapshot", return_value=snap_min):
+            with _capture_a11y_events() as events:
+                win._on_poll()
+        self.assertEqual(
+            [ev for ev in events if ev[0] is win._capture_warn_frame],
+            [(win._capture_warn_frame, QAccessible.Event.DescriptionChanged)],
+        )
+        self.assertEqual([ev for ev in events if ev[0] is win._status_lbl], [])
+
+        # 恢复正常后隐藏横幅并温和播报恢复状态
+        snap_ok = rt.get_snapshot()
+        snap_ok["perf"] = dict(snap_ok.get("perf", {}))
+        snap_ok["perf"]["capture_status"] = ""
+        snap_ok["perf"]["capture_window_state"] = "ok"
+        with patch.object(rt, "get_snapshot", return_value=snap_ok):
+            with _capture_a11y_events() as events:
+                win._on_poll()
+        self.assertTrue(win._capture_warn_frame.isHidden())
+        self.assertEqual(
+            [ev for ev in events if ev[0] is win._status_lbl],
+            [(win._status_lbl, QAccessible.Event.DescriptionChanged)],
+        )
+
+        # 3) frpc 端口不一致横幅：assertive Alert 仅播报 1 次且不与状态栏重复播报
+        snippet = f"""
+            serverAddr = "frp.a11y.test"
+            [auth]
+            token = "token-a11y-123"
+            [[proxies]]
+            name = "3001"
+            localPort = {mismatch_port}
+            remotePort = 25009
+        """
+        win._frp_paste_in.setPlainText(snippet)
+        with patch("cooppeek.ui.host_console.save_config", return_value=True):
+            with _capture_a11y_events() as events:
+                win._on_import_frpc_config()
+                self.assertTrue(_pump_until(lambda: win._pending_config_saves == 0))
+        self.assertEqual(
+            [ev for ev in events if ev[0] is win._frp_port_warn_frame],
+            [(win._frp_port_warn_frame, QAccessible.Event.Alert)],
+        )
+        self.assertEqual([ev for ev in events if ev[0] is win._status_lbl], [])
+        self.assertTrue(win._status_lbl.is_error())
+        self.assertIn(str(mismatch_port), win._frp_port_warn_frame.accessibleName())
+
+    def test_lan_ip_detection_accessible_name_and_mode_gated_announcements(self) -> None:
+        get_announcer().reset()
+        # 1) 本机模式下启动探针与异步回调均保持静默（避免隐藏区域打扰读屏）
+        with _capture_a11y_events() as startup_events:
+            _rt, win = self._make_console(listen_host="127.0.0.1", lan_ip="192.168.1.88")
+        self.assertEqual(win._lan_ip_lbl.accessibleName(), "局域网 IP 检测状态")
+        self.assertEqual([ev for ev in startup_events if ev[0] is win._lan_ip_lbl], [])
+
+        with _capture_a11y_events() as local_events:
+            win._on_lan_ip_detected(["192.168.1.99"])
+        self.assertEqual([ev for ev in local_events if ev[0] is win._lan_ip_lbl], [])
+
+        # 2) 切换至局域网模式：异步检测结果应以 polite 级别播报
+        with patch("cooppeek.host.server.save_config", return_value=True):
+            self._select_mode(win, "lan")
+            self.assertTrue(
+                _pump_until(lambda: not win._rebind_in_flight and not win._lan_probe_in_flight)
+            )
+        get_announcer().reset()
+
+        with _capture_a11y_events() as lan_events:
+            win._on_lan_ip_detected(["192.168.1.77"])
+        self.assertEqual(
+            [ev for ev in lan_events if ev[0] is win._lan_ip_lbl],
+            [(win._lan_ip_lbl, QAccessible.Event.DescriptionChanged)],
+        )
+        self.assertIn("192.168.1.77", win._lan_ip_lbl.accessibleDescription())
+
+        # 无可用局域网 IP 时也以 polite 级别播报提示
+        with _capture_a11y_events() as empty_events:
+            win._on_lan_ip_detected([])
+        self.assertEqual(
+            [ev for ev in empty_events if ev[0] is win._lan_ip_lbl],
+            [(win._lan_ip_lbl, QAccessible.Event.DescriptionChanged)],
+        )
+
+        # 3) 当存在 _pending_fill_lan 时由 set_status() 统一播报，不重复播报 _lan_ip_lbl
+        get_announcer().reset()
+        win._pending_fill_lan = True
+        with _capture_a11y_events() as fill_events:
+            win._on_lan_ip_detected(["192.168.1.66"])
+        self.assertEqual([ev for ev in fill_events if ev[0] is win._lan_ip_lbl], [])
+        self.assertEqual(
+            [ev for ev in fill_events if ev[0] is win._status_lbl],
+            [(win._status_lbl, QAccessible.Event.DescriptionChanged)],
+        )
+
+        # 4) 局域网模式下重新发起探测（尚无已缓存 IP）时，探测中提示应温和播报
+        get_announcer().reset()
+        win._detected_lan_ips = []
+        win._detected_lan_ip = None
+        with (
+            patch("cooppeek.ui.host_console.detect_lan_ipv4_list", return_value=["192.168.1.55"]),
+            _capture_a11y_events() as probe_events,
+        ):
+            win._refresh_detected_lan_ip()
+            self.assertTrue(_pump_until(lambda: not win._lan_probe_in_flight))
+        lan_probe_events = [ev for ev in probe_events if ev[0] is win._lan_ip_lbl]
+        self.assertEqual(
+            lan_probe_events,
+            [
+                (win._lan_ip_lbl, QAccessible.Event.DescriptionChanged),
+                (win._lan_ip_lbl, QAccessible.Event.DescriptionChanged),
+            ],
+        )
+
+    def test_client_metric_row_accessible_names_and_name_changed_notifications(self) -> None:
         from cooppeek.ui.widgets import ClientMetricRow
 
         row = ClientMetricRow()
@@ -1758,7 +1940,6 @@ class TestHostConsoleLanAndFrp(unittest.TestCase):
         self.assertEqual(win._client_rows[1]._rate.text(), "600 KB/s")
 
     def test_client_rows_focus_relocation_on_remove_kick_and_no_focus_steal(self) -> None:
-        from PySide6.QtGui import QAccessible, QAccessibleEvent
         from PySide6.QtWidgets import QMessageBox
 
         rt, win = self._make_console()

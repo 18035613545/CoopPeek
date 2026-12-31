@@ -1981,6 +1981,72 @@ class HotkeyConflictBanner(_InlineBannerBase):
         return self._body_lbl.text()
 
 
+class InlineNoticeBanner(_InlineBannerBase):
+    """可复用内联提示/告警横幅：支持状态去重、同步无障碍名称与不抢焦点读屏播报。"""
+
+    def __init__(
+        self,
+        *,
+        role: str = "warning-banner",
+        accessible_name: str,
+        badge_text: str,
+        badge_tone: str = "busy",
+        title: str,
+        show_tone_marker: bool = True,
+        parent: QWidget | None = None,
+        announcer: AccessibilityAnnouncer | None = None,
+    ) -> None:
+        super().__init__(
+            role=role,
+            accessible_name=accessible_name,
+            badge_text=badge_text,
+            badge_tone=badge_tone,
+            title=title,
+            show_tone_marker=show_tone_marker,
+            parent=parent,
+        )
+        self._base_accessible_name = accessible_name
+        self._announcer = announcer if announcer is not None else get_announcer()
+        self._render_state: tuple[bool, str] = (False, "")
+
+    def set_message(
+        self,
+        text: str,
+        *,
+        urgency: Urgency = "polite",
+        announce: bool = True,
+    ) -> None:
+        """设置正文并显示横幅；仅在可见性或文案真正变化时更新并按需向读屏播报。"""
+        clean = text.strip()
+        if not clean:
+            self.clear()
+            return
+        next_state = (True, clean)
+        if next_state == self._render_state and not self.isHidden():
+            return
+        self._render_state = next_state
+        self._body_lbl.setText(clean)
+        full_name = (
+            "%s：%s" % (self._base_accessible_name, clean) if self._base_accessible_name else clean
+        )
+        self.setAccessibleName(full_name)
+        self.setVisible(True)
+        if announce:
+            self._announcer.announce(self, full_name, urgency=urgency)
+
+    def clear(self) -> None:
+        """清空正文并隐藏横幅，同时恢复基础无障碍名称。"""
+        if not self._render_state[0] and self.isHidden() and not self._body_lbl.text():
+            return
+        self._render_state = (False, "")
+        self._body_lbl.setText("")
+        self.setAccessibleName(self._base_accessible_name)
+        self.setVisible(False)
+
+    def message_text(self) -> str:
+        return self._body_lbl.text()
+
+
 class EmptyStateCard(QFrame):
     """无频道时的首屏引导卡：一眼看懂怎么粘贴邀请码或输入地址加入房间。"""
 
