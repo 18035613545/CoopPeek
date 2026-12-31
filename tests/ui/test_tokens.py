@@ -343,6 +343,33 @@ class TestTokensAndTheme(unittest.TestCase):
             self.assertIn(f"width: {px};", block)
             self.assertIn(f"height: {px};", block)
 
+    def test_overlay_quick_checked_qss_rules_and_focus_order(self) -> None:
+        qss = build_qss()
+
+        def _rule_block(selector: str) -> str:
+            m = re.search(rf"{re.escape(selector)}\s*\{{([^}}]*)\}}", qss)
+            self.assertIsNotNone(m, "QSS 缺少规则块: %s" % selector)
+            assert m is not None
+            return m.group(1)
+
+        checked_sel = 'QPushButton[variant="overlay-quick"]:checked'
+        checked_hover_sel = 'QPushButton[variant="overlay-quick"]:checked:hover'
+        focus_sel = 'QPushButton[variant="overlay-quick"]:focus'
+
+        for sel in (checked_sel, checked_hover_sel):
+            block = _rule_block(sel)
+            self.assertIn(f"background-color: {T.ACCENT_MUTED};", block)
+            self.assertIn(f"color: {T.ACCENT_TEXT};", block)
+            self.assertIn(f"border: 1px solid {T.BORDER_FOCUS};", block)
+            self.assertIn("font-weight: 600;", block)
+
+        # :checked 必须在 :focus 之前，确保勾选按钮获得焦点时 2px 焦点环不被覆盖
+        checked_pos = qss.index(f"{checked_sel} {{")
+        focus_pos = qss.index(f"{focus_sel} {{")
+        self.assertLess(checked_pos, focus_pos)
+        self.assertGreaterEqual(T.ui_contrast_ratio(T.BORDER_FOCUS, T.BG_DEEP), 3.0)
+        self.assertGreaterEqual(T.ui_contrast_ratio(T.ACCENT_TEXT, T.ACCENT_MUTED), 4.5)
+
 
 if __name__ == "__main__":
     unittest.main()

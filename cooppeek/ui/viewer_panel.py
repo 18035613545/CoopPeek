@@ -1086,10 +1086,16 @@ class ViewerPanelWindow(QWidget):
 
     def _on_hotkey_reverted(self, action: str) -> None:
         row = self._hotkey_rows.get(action)
-        if row is not None and self.hotkey_validation_banner.target_widget() is row.edit:
+        if row is None:
+            return
+        if self.hotkey_validation_banner.target_widget() is row.edit:
             self.hotkey_validation_banner.clear_message()
             # clear_message() 会恢复 show_error 前的旧描述，此处重新合成三层描述以保留最新冲突态
             row.set_validation_error("")
+        saved = row.saved_value() or "未绑定"
+        revert_msg = "已还原「%s」热键为 %s" % (row.action_title, saved)
+        # 目标设为整行控件而非 row.edit，避免覆盖输入框的三层无障碍描述（WCAG 2.2 SC 4.1.3）
+        get_announcer().announce(row, revert_msg, urgency="polite")
 
     def show_hotkey_error(
         self,
