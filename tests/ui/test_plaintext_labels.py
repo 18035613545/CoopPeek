@@ -462,6 +462,39 @@ class TestPlainTextTooltipsAndDialogs(unittest.TestCase):
         self.assertEqual(box.text(), "<b>INERT</b>\n" + UNC_MARKER)
         self.assertEqual(box.standardButton(box.defaultButton()), QMessageBox.StandardButton.No)
 
+    def test_login_dialog_register_tab_tooltip_escapes_html(self) -> None:
+        marker = "<b>cooppeek-marker</b>"
+        raw_reason = f"{marker} & {UNC_MARKER}"
+        dlg = LoginDialog(
+            "引导房",
+            "127.0.0.1:5700",
+            allow_register=False,
+            register_reason=raw_reason,
+        )
+        self.addCleanup(dlg.close)
+
+        tip = dlg._tabs.tabToolTip(1)
+        self.assertEqual(tip, plain_tooltip(raw_reason))
+        self.assertFalse(_html_tags_interpreted(tip, marker))
+        self.assertFalse(_html_tags_interpreted(tip, UNC_MARKER))
+        rendered = _tooltip_plain_text(tip)
+        self.assertEqual(rendered, raw_reason)
+        self.assertNotIn("&lt;", rendered)
+        self.assertNotIn("&amp;", rendered)
+
+        # 空白 register_reason 回退到默认中文提示并同样经 plain_tooltip 包装
+        default_note = "服务端已关闭自助注册，请联系共享端添加账户"
+        dlg_fallback = LoginDialog(
+            "引导房",
+            "127.0.0.1:5700",
+            allow_register=False,
+            register_reason="  \r\n\t ",
+        )
+        self.addCleanup(dlg_fallback.close)
+        fallback_tip = dlg_fallback._tabs.tabToolTip(1)
+        self.assertEqual(fallback_tip, plain_tooltip(default_note))
+        self.assertEqual(_tooltip_plain_text(fallback_tip), default_note)
+
     def test_all_five_sinks_and_audited_helpers_render_inert_html_literally(self) -> None:
         room_marker = "<b>INERT_ROOM</b>"
         user_marker = "<b>INERT_USER</b>"
