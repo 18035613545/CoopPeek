@@ -52,7 +52,7 @@ from cooppeek.ui.splash import SplashWindow
 from cooppeek.ui.stage_window import StageWindow
 from cooppeek.ui.theme import apply_theme
 from cooppeek.ui.viewer_panel import ViewerPanelWindow
-from cooppeek.ui.widgets import channel_status_label, confirm_plain_question
+from cooppeek.ui.widgets import channel_status_label, confirm_plain_question, get_announcer
 from cooppeek.viewer.channel import Channel, ChannelSnapshot
 from cooppeek.viewer.controller import ViewerController, compute_panel_geometry
 from cooppeek.viewer.hotkeys import HOTKEY_ACTION_LABELS, HotkeyManager
@@ -263,6 +263,7 @@ class ViewerApp(QObject):
         self.panel.sig_closing.connect(self._on_panel_closing)
 
         # 低频遥测定时器（仅用于刷新 FPS/延迟/共享健康，非画面轮询）
+        self._last_playback_announce_key: tuple[int, str, str, str, bool] | None = None
         self._telemetry_timer = QTimer(self)
         self._telemetry_timer.setInterval(500)
         self._telemetry_timer.timeout.connect(self._on_telemetry_tick)
@@ -1129,6 +1130,7 @@ class ViewerApp(QObject):
             self.panel.set_channels(snaps, self.controller.active_idx)
         active = self.controller.active_channel
         if active is None:
+            self._last_playback_announce_key = None
             self.overlay.show_text("请先在控制面板加入一个房间")
             self.overlay.update_status("未加入房间", "—")
             if stage_active:
@@ -1152,10 +1154,27 @@ class ViewerApp(QObject):
                 p95_txt,
             )
             warn = snap.backlog_ms >= 200.0
-            self.overlay.update_status(status_str, snap.codec_name, warn=warn)
+            playback_key = (id(active), snap.name, snap.watch_source, src_name, warn)
+            prev_key = getattr(self, "_last_playback_announce_key", None)
+            self._last_playback_announce_key = playback_key
+            # 稳态 FPS/延迟刷新仅同步文本与无障碍描述，不每 500ms 重复播报；仅在播放态/频道/源/积压告警变化时温和播报。
+            self.overlay.update_status(status_str, snap.codec_name, warn=warn, announce=False)
+            if playback_key != prev_key:
+                announce_msg = (
+                    "%s · %s · 画面延迟积压" % (snap.name, src_name)
+                    if warn
+                    else "%s · %s · 播放中" % (snap.name, src_name)
+                )
+                get_announcer().announce(
+                    self.overlay.status_label,
+                    announce_msg,
+                    urgency="polite",
+                    force=True,
+                )
             if stage_active:
                 self.stage.update_status(status_str, snap.codec_name, warn=warn)
         else:
+            self._last_playback_announce_key = None
             is_kicked = snap.kicked or snap.status == "kicked"
             is_tls_blocked = (not is_kicked) and snap.status == "tls_blocked"
             if is_kicked:

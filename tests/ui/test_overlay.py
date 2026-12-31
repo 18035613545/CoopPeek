@@ -10,7 +10,7 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, Qt
-from PySide6.QtGui import QEnterEvent, QGuiApplication, QMouseEvent
+from PySide6.QtGui import QAccessible, QEnterEvent, QGuiApplication, QMouseEvent
 from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton, QSystemTrayIcon
 
 from cooppeek.core.config import load_config
@@ -21,7 +21,7 @@ from cooppeek.ui.dialogs import QuickJoinDialog
 from cooppeek.ui.overlay import EDGE_MARGIN, OverlayWindow, clamp_overlay_pos
 from cooppeek.ui.theme import build_qss
 from cooppeek.ui.viewer_app import ViewerApp
-from cooppeek.ui.widgets import VideoCanvas
+from cooppeek.ui.widgets import VideoCanvas, get_announcer
 from cooppeek.viewer.controller import WIDTH_MAX, WIDTH_MIN, compute_panel_geometry
 
 
@@ -798,6 +798,108 @@ class TestViewerAppOverlayVisibility(unittest.TestCase):
         vapp._on_source_switched(active, 1, "peer:2", True, "已切换画面源：", "")
         self.assertIn("小明", vapp.panel._status_bar_label.text())
         self.assertNotIn("peer:2", vapp.panel._status_bar_label.text())
+
+    def test_telemetry_ticks_gate_overlay_announcements_and_preserve_state_transitions(
+        self,
+    ) -> None:
+        get_announcer().reset()
+        vapp = self._make_viewer_app(addr_override="127.0.0.1:5799")
+        active = vapp.controller.active_channel
+        self.assertIsNotNone(active)
+        assert active is not None
+        active.room_state = RoomState(
+            room_name="小队",
+            self_id="viewer:1",
+            members=[
+                RoomMember(
+                    id="peer:2",
+                    name="小明",
+                    addr="10.0.0.2",
+                    sharing=True,
+                    watching="local",
+                    stale=False,
+                )
+            ],
+        )
+        active.watch_source = "local"
+        active.status = "receiving"
+        active.video_mode = True
+        active.fps = 60.0
+        active.latency_ms = 14.0
+        active.latency_p95 = 20.0
+        active._fb_backlog_ms = 20.0
+
+        status_events: list[tuple[object, object]] = []
+
+        def _record(ev: object) -> None:
+            obj = getattr(ev, "object", lambda: None)()
+            ev_type = getattr(ev, "type", lambda: None)()
+            if obj is vapp.overlay.status_label:
+                status_events.append((obj, ev_type))
+
+        with patch.object(QAccessible, "updateAccessibility", side_effect=_record):
+            # 1. 进入播放态：温和播报一次
+            vapp._refresh_channels_and_overlay_text()
+            self.assertEqual(len(status_events), 1)
+            self.assertEqual(status_events[0][1], QAccessible.Event.DescriptionChanged)
+
+            # 2. 稳态 500ms 遥测抖动（FPS / 延迟 / P95 连续变化）：0 次播报，但文案与描述同步更新
+            status_events.clear()
+            for fps, lat, p95 in ((59.0, 16.0, 22.0), (58.0, 19.0, 25.0), (60.0, 13.0, 18.0)):
+                active.fps = fps
+                active.latency_ms = lat
+                active.latency_p95 = p95
+                vapp._refresh_channels_and_overlay_text()
+            self.assertEqual(status_events, [])
+            self.assertIn("60fps", vapp.overlay.status_label.text())
+            self.assertEqual(
+                vapp.overlay.status_label.accessibleDescription(),
+                vapp.overlay.status_label.text(),
+            )
+
+            # 3. 积压告警（warn）触发与恢复：即使 FPS/延迟不变也应播报
+            status_events.clear()
+            active._fb_backlog_ms = 260.0
+            vapp._refresh_channels_and_overlay_text()
+            self.assertEqual(len(status_events), 1)
+            self.assertIn("积压", vapp.overlay.status_label.accessibleDescription())
+
+            status_events.clear()
+            active._fb_backlog_ms = 40.0
+            vapp._refresh_channels_and_overlay_text()
+            self.assertEqual(len(status_events), 1)
+
+            # 4. 切换画面源：播报一次
+            status_events.clear()
+            active.watch_source = "peer:2"
+            vapp._refresh_channels_and_overlay_text()
+            self.assertEqual(len(status_events), 1)
+            self.assertIn("小明", vapp.overlay.status_label.accessibleDescription())
+
+            # 5. 进入非播放态（断线）继续温和播报，并重置播放追踪态；恢复播放后再次播报一次
+            status_events.clear()
+            active.fps = 0.0
+            active.status = "disconnected"
+            active.disconnect_reason = "网络断开"
+            vapp._refresh_channels_and_overlay_text()
+            self.assertEqual(len(status_events), 1)
+            self.assertIn("网络断开", vapp.overlay.status_label.text())
+
+            status_events.clear()
+            active.fps = 60.0
+            active.status = "receiving"
+            active.disconnect_reason = ""
+            vapp._refresh_channels_and_overlay_text()
+            self.assertEqual(len(status_events), 1)
+
+            # 6. 无活跃频道（未加入房间）：继续温和播报并重置播放追踪态
+            status_events.clear()
+            vapp.controller.channels.clear()
+            vapp.controller.active_idx = -1
+            vapp._refresh_channels_and_overlay_text()
+            self.assertEqual(len(status_events), 1)
+            self.assertEqual(vapp.overlay.status_label.text(), "未加入房间")
+            self.assertIsNone(vapp._last_playback_announce_key)
 
     def test_hotkey_rebind_validation_and_conflict_badge(self) -> None:
         vapp = self._make_viewer_app(addr_override="127.0.0.1:5799")
