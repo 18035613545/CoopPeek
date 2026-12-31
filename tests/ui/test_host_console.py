@@ -1597,6 +1597,298 @@ class TestHostConsoleLanAndFrp(unittest.TestCase):
             self.assertEqual(win._net_pill._raw_text, "未自检")
             self.assertEqual(rt.get_snapshot()["net_status"]["state"], "unknown")
 
+    def test_client_metric_row_accessible_names_and_name_changed_notifications(self) -> None:
+        from PySide6.QtGui import QAccessible, QAccessibleEvent
+
+        from cooppeek.ui.widgets import ClientMetricRow
+
+        row = ClientMetricRow()
+        row.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        self.addCleanup(row.close)
+
+        recorded: list[tuple[object, QAccessible.Event]] = []
+
+        def _fake_update(ev: QAccessibleEvent) -> None:
+            recorded.append((ev.object(), ev.type()))
+
+        # 1) 首次初始化填充不应向辅助技术刷屏 NameChanged，但应设置完整的行与按钮无障碍名
+        with patch.object(QAccessible, "updateAccessibility", side_effect=_fake_update):
+            row.update_data(
+                "小明",
+                "10.0.0.1:5001",
+                "01:12",
+                "2.4 Mbps",
+                "12.5 MB",
+                "正常",
+                True,
+                tone="online",
+                member_id="viewer:1",
+            )
+        self.assertEqual(row.accessibleName(), "小明，10.0.0.1:5001，2.4 Mbps，正常")
+        self.assertEqual(row.kick_btn.accessibleName(), "踢出观看者 小明")
+        self.assertEqual(recorded, [])
+
+        # 2) 1 秒定时轮询数据未变时，严禁重复派发 NameChanged
+        with patch.object(QAccessible, "updateAccessibility", side_effect=_fake_update):
+            row.update_data(
+                "小明",
+                "10.0.0.1:5001",
+                "01:13",
+                "2.4 Mbps",
+                "12.8 MB",
+                "正常",
+                True,
+                tone="online",
+                member_id="viewer:1",
+            )
+        self.assertEqual(recorded, [])
+
+        # 3) 码率/连接质量变化时，仅派发行级 NameChanged（不误触发未变的 kick_btn）
+        with patch.object(QAccessible, "updateAccessibility", side_effect=_fake_update):
+            row.update_data(
+                "小明",
+                "10.0.0.1:5001",
+                "01:14",
+                "0.8 Mbps",
+                "13.0 MB",
+                "卡顿",
+                False,
+                tone="error",
+                member_id="viewer:1",
+            )
+        self.assertEqual(row.accessibleName(), "小明，10.0.0.1:5001，0.8 Mbps，卡顿")
+        row_and_btn_events = [item for item in recorded if item[0] in (row, row.kick_btn)]
+        self.assertEqual(row_and_btn_events, [(row, QAccessible.Event.NameChanged)])
+
+        # 4) set_kick_pending 切换踢出中/恢复态时同步按钮文案、启用态、无障碍名并派发 NameChanged
+        recorded.clear()
+        with patch.object(QAccessible, "updateAccessibility", side_effect=_fake_update):
+            row.set_kick_pending(True)
+        self.assertFalse(row.kick_btn.isEnabled())
+        self.assertEqual(row.kick_btn.text(), "踢出中…")
+        self.assertEqual(row.kick_btn.accessibleName(), "正在踢出观看者 小明")
+        self.assertEqual(recorded, [(row.kick_btn, QAccessible.Event.NameChanged)])
+
+        recorded.clear()
+        with patch.object(QAccessible, "updateAccessibility", side_effect=_fake_update):
+            row.set_kick_pending(False)
+        self.assertTrue(row.kick_btn.isEnabled())
+        self.assertEqual(row.kick_btn.text(), "踢出")
+        self.assertEqual(row.kick_btn.accessibleName(), "踢出观看者 小明")
+        self.assertEqual(recorded, [(row.kick_btn, QAccessible.Event.NameChanged)])
+
+    def test_client_rows_keyed_identity_focus_stability_and_tab_order(self) -> None:
+        from PySide6.QtTest import QTest
+
+        _rt, win = self._make_console()
+        win.show()
+        QApplication.processEvents()
+
+        row1 = (
+            "小明",
+            "10.0.0.1:5001",
+            "01:00",
+            "2.0 Mbps",
+            "10 MB",
+            "正常",
+            True,
+            "online",
+            "",
+            "v:1",
+        )
+        row2 = (
+            "小红",
+            "10.0.0.2:5002",
+            "01:00",
+            "1.8 Mbps",
+            "9 MB",
+            "正常",
+            True,
+            "online",
+            "",
+            "v:2",
+        )
+        row3 = (
+            "阿杰",
+            "10.0.0.3:5003",
+            "01:00",
+            "1.5 Mbps",
+            "8 MB",
+            "正常",
+            True,
+            "online",
+            "",
+            "v:3",
+        )
+
+        win.set_clients([row1, row2, row3])
+        QApplication.processEvents()
+        self.assertEqual([r.member_id for r in win._client_rows], ["v:1", "v:2", "v:3"])
+        target_row = win._client_rows[1]
+        target_row.kick_btn.setFocus()
+        QApplication.processEvents()
+        self.assertIs(win.focusWidget(), target_row.kick_btn)
+
+        # 前序观看者离开后，已聚焦的「小红」行控件实例与焦点必须保持不变，不得错绑到「阿杰」
+        win.set_clients([row2, row3])
+        QApplication.processEvents()
+        self.assertEqual([r.member_id for r in win._client_rows], ["v:2", "v:3"])
+        self.assertIs(win._client_rows[0], target_row)
+        self.assertIs(win.focusWidget(), target_row.kick_btn)
+        self.assertEqual(target_row.kick_btn.accessibleName(), "踢出观看者 小红")
+
+        # 校验 _kick_all_btn -> v:2.kick_btn -> v:3.kick_btn 的 Tab 顺序（WCAG G59）
+        win._kick_all_btn.setFocus()
+        QApplication.processEvents()
+        self.assertIs(win.focusWidget(), win._kick_all_btn)
+        QTest.keyClick(win._kick_all_btn, Qt.Key.Key_Tab)
+        QApplication.processEvents()
+        self.assertIs(win.focusWidget(), win._client_rows[0].kick_btn)
+        QTest.keyClick(win._client_rows[0].kick_btn, Qt.Key.Key_Tab)
+        QApplication.processEvents()
+        self.assertIs(win.focusWidget(), win._client_rows[1].kick_btn)
+
+        # 兼容无 member_id 的旧 7 元组与重复 (name, addr)，不得发生键碰撞
+        legacy_a = ("访客", "10.0.0.9:6001", "00:10", "500 KB/s", "1 MB", "正常", True)
+        legacy_b = ("访客", "10.0.0.9:6001", "00:12", "600 KB/s", "2 MB", "正常", True)
+        win.set_clients([legacy_a, legacy_b])
+        QApplication.processEvents()
+        self.assertEqual(len(win._client_rows), 2)
+        self.assertEqual(win._client_rows[0]._rate.text(), "500 KB/s")
+        self.assertEqual(win._client_rows[1]._rate.text(), "600 KB/s")
+
+    def test_client_rows_focus_relocation_on_remove_kick_and_no_focus_steal(self) -> None:
+        from PySide6.QtGui import QAccessible, QAccessibleEvent
+        from PySide6.QtWidgets import QMessageBox
+
+        rt, win = self._make_console()
+        win.show()
+        QApplication.processEvents()
+
+        row1 = (
+            "小明",
+            "10.0.0.1:5001",
+            "01:00",
+            "2.0 Mbps",
+            "10 MB",
+            "正常",
+            True,
+            "online",
+            "",
+            "v:1",
+        )
+        row2 = (
+            "小红",
+            "10.0.0.2:5002",
+            "01:00",
+            "1.8 Mbps",
+            "9 MB",
+            "正常",
+            True,
+            "online",
+            "",
+            "v:2",
+        )
+
+        # 1) 移除当前聚焦的行：焦点迁至相邻可见启用 kick_btn
+        win.set_clients([row1, row2])
+        QApplication.processEvents()
+        row1_widget, row2_widget = win._client_rows
+        row1_widget.kick_btn.setFocus()
+        QApplication.processEvents()
+        self.assertIs(win.focusWidget(), row1_widget.kick_btn)
+
+        win.set_clients([row2])
+        QApplication.processEvents()
+        self.assertIs(win.focusWidget(), row2_widget.kick_btn)
+
+        # 2) 移除最后一名观看者：_kick_all_btn 随之禁用，焦点必须迁至概览页兜底按钮而非已禁用控件
+        win.set_clients([])
+        QApplication.processEvents()
+        self.assertFalse(win._kick_all_btn.isEnabled())
+        focused = win.focusWidget()
+        self.assertIsNotNone(focused)
+        assert focused is not None
+        self.assertTrue(focused.isEnabled())
+        self.assertIsNot(focused, win._kick_all_btn)
+
+        # 3) _on_kick_client 发起踢出前先迁移焦点，并同步踢出中无障碍名与 NameChanged
+        win.set_clients([row1, row2])
+        QApplication.processEvents()
+        r1, r2 = win._client_rows
+        r1.kick_btn.setFocus()
+        QApplication.processEvents()
+        self.assertIs(win.focusWidget(), r1.kick_btn)
+
+        gate = threading.Event()
+        recorded: list[tuple[object, QAccessible.Event]] = []
+
+        def _fake_update(ev: QAccessibleEvent) -> None:
+            recorded.append((ev.object(), ev.type()))
+
+        def _blocking_kick(_mid: str, *_args: object, **_kw: object) -> bool:
+            gate.wait(timeout=2.0)
+            return True
+
+        try:
+            with (
+                patch.object(rt, "kick_client", side_effect=_blocking_kick),
+                patch.object(QAccessible, "updateAccessibility", side_effect=_fake_update),
+            ):
+                win._on_kick_client("v:1")
+                QApplication.processEvents()
+                self.assertFalse(r1.kick_btn.isEnabled())
+                self.assertEqual(r1.kick_btn.accessibleName(), "正在踢出观看者 小明")
+                self.assertIn((r1.kick_btn, QAccessible.Event.NameChanged), recorded)
+                self.assertIs(win.focusWidget(), r2.kick_btn)
+        finally:
+            gate.set()
+            self.assertTrue(_pump_until(lambda: not win._kicking_members))
+
+        # 4) _on_kick_all 确认后在禁用 _kick_all_btn 前先迁移焦点
+        win.set_clients([row1, row2])
+        QApplication.processEvents()
+        win._kick_all_btn.setFocus()
+        QApplication.processEvents()
+        self.assertIs(win.focusWidget(), win._kick_all_btn)
+
+        gate_all = threading.Event()
+
+        def _blocking_kick_all(*_args: object, **_kw: object) -> int:
+            gate_all.wait(timeout=2.0)
+            return 2
+
+        try:
+            with (
+                patch(
+                    "cooppeek.ui.host_console.confirm_plain_question",
+                    return_value=QMessageBox.StandardButton.Yes,
+                ),
+                patch.object(rt, "kick_all", side_effect=_blocking_kick_all),
+            ):
+                win._on_kick_all()
+                QApplication.processEvents()
+                self.assertFalse(win._kick_all_btn.isEnabled())
+                focused_after_all = win.focusWidget()
+                self.assertIsNotNone(focused_after_all)
+                assert focused_after_all is not None
+                self.assertIsNot(focused_after_all, win._kick_all_btn)
+                self.assertTrue(focused_after_all.isEnabled())
+        finally:
+            gate_all.set()
+            self.assertTrue(_pump_until(lambda: not win._kick_all_in_flight))
+
+        # 5) 焦点位于观看者列表外时，列表更新与清空严禁抢走焦点
+        win.set_clients([row1, row2])
+        QApplication.processEvents()
+        win._room_name_in.setFocus()
+        QApplication.processEvents()
+        self.assertIs(win.focusWidget(), win._room_name_in)
+        win.set_clients([row2])
+        win.set_clients([])
+        QApplication.processEvents()
+        self.assertIs(win.focusWidget(), win._room_name_in)
+
 
 if __name__ == "__main__":
     unittest.main()
