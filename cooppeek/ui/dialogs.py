@@ -46,6 +46,7 @@ from cooppeek.ui.widgets import (
     confirm_plain_question,
     get_announcer,
     plain_label,
+    plain_tooltip,
 )
 from cooppeek.viewer.hotkeys import HOTKEY_ACTION_LABELS, HOTKEY_SPECS
 
@@ -176,7 +177,7 @@ class LoginDialog(QDialog):
         if not self._allow_register:
             note = self._register_reason or "服务端已关闭自助注册，请联系共享端添加账户"
             self._tabs.setTabEnabled(1, False)
-            self._tabs.setTabToolTip(1, note)
+            self._tabs.setTabToolTip(1, plain_tooltip(note))
             self._register_note.setText(note)
             self._register_note.setVisible(True)
             active_tab_idx = 0

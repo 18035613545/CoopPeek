@@ -16,7 +16,7 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QAccessible, QAccessibleEvent
+from PySide6.QtGui import QAccessible, QAccessibleEvent, QTextDocument
 from PySide6.QtWidgets import QApplication
 
 from cooppeek.core.constants import DEFAULT_CONFIG, PROTOCOL_VERSION
@@ -33,7 +33,7 @@ from cooppeek.protocol.tls import (
 from cooppeek.ui.dialogs import LoginDialog
 from cooppeek.ui.viewer_app import ViewerApp
 from cooppeek.ui.viewer_panel import ViewerPanelWindow
-from cooppeek.ui.widgets import get_announcer
+from cooppeek.ui.widgets import get_announcer, plain_tooltip
 from cooppeek.viewer.channel import Channel, ChannelSnapshot, classify_disconnect_error
 
 
@@ -782,6 +782,14 @@ class TestProbeRegistrationPolicyAndLoginDialog(unittest.TestCase):
         self.assertEqual(dlg._register_note.textFormat(), Qt.TextFormat.PlainText)
         self.assertNotIn("\n", dlg._register_note.text())
         self.assertIn("<b>自助注册已关闭</b>", dlg._register_note.text())
+
+        expected_note = "<b>自助注册已关闭</b> 请联系房主添加账号"
+        tip = dlg._tabs.tabToolTip(1)
+        self.assertEqual(tip, plain_tooltip(expected_note))
+        doc = QTextDocument()
+        doc.setHtml(tip)
+        self.assertIn("<b>自助注册已关闭</b>", doc.toPlainText())
+        self.assertEqual(doc.toPlainText(), expected_note)
 
         # 即使强行切到注册页并提交，也会被拦回登录页
         dlg._tabs.setCurrentIndex(1)
