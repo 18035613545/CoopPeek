@@ -98,6 +98,7 @@ from cooppeek.ui.viewer_app import ensure_qt_app, load_app_icon
 from cooppeek.ui.widgets import (
     ClientMetricRow,
     CollapsibleSection,
+    FocusGuard,
     LabeledField,
     PillBadge,
     SectionCard,
@@ -267,10 +268,14 @@ class HostConsoleWindow(QWidget):
         self._last_frp_running: bool | None = None
         self._loading_forms = False
         self._syncing_public_addr = False
+        self._applied_connection_mode = "local"
+        self._applied_listen_port = 5700
+        self._listen_pending_changes = False
         self._detected_lan_ip: str | None = None
         self._detected_lan_ips: list[str] = []
         self._warn_banner_source = ""
         self._pending_frp_local_port: int | None = None
+        self._focus_guard = FocusGuard(self, default_fallbacks=self._default_focus_fallbacks)
         self._shutting_down = False
         self._quitting = False
         self._hide_to_tray_enabled = False
@@ -358,6 +363,7 @@ class HostConsoleWindow(QWidget):
         copy_inv_btn.setProperty("variant", "primary")
         copy_inv_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         copy_inv_btn.clicked.connect(self._on_copy_invite)
+        self._copy_inv_btn = copy_inv_btn
         tb_head.addWidget(copy_inv_btn)
 
         tb_badges = QHBoxLayout()
@@ -667,6 +673,7 @@ class HostConsoleWindow(QWidget):
         )
         save_room_btn = QPushButton("保存并同步", room_card)
         save_room_btn.clicked.connect(self._on_save_room_info)
+        self._save_room_btn = save_room_btn
         self._probe_btn = QPushButton("连通性自检", room_card)
         self._probe_btn.clicked.connect(self._on_probe_tunnel)
         row1_btns = QHBoxLayout()
@@ -714,6 +721,10 @@ class HostConsoleWindow(QWidget):
         )
         listen_row.addWidget(self._port_spin)
         self._apply_listen_btn = QPushButton("应用监听设置", room_card)
+        self._apply_listen_btn.setAccessibleName("应用监听设置")
+        self._apply_listen_btn.setAccessibleDescription(
+            "将当前选择的连接模式和监听端口应用到共享服务"
+        )
         self._apply_listen_btn.clicked.connect(self._on_apply_listen)
         listen_row.addWidget(self._apply_listen_btn)
         listen_row.addStretch(1)
@@ -1316,6 +1327,7 @@ class HostConsoleWindow(QWidget):
         brow = QHBoxLayout()
         save_frp = QPushButton("保存隧道配置", card)
         save_frp.clicked.connect(self._on_save_frp)
+        self._save_frp_btn = save_frp
         self._frp_toggle_btn = QPushButton("启动隧道", card)
         self._frp_toggle_btn.setProperty("variant", "primary")
         self._frp_toggle_btn.clicked.connect(self._on_toggle_frp)
@@ -1522,6 +1534,8 @@ class HostConsoleWindow(QWidget):
             self._frp_public_addr_in.setText(public_addr)
             _listen_host, listen_port, _bind_all = listen_target(self.runtime.cfg)
             mode = normalize_connection_mode(self.runtime.cfg)
+            self._applied_connection_mode = mode
+            self._applied_listen_port = listen_port
             midx = self._conn_mode_combo.findData(mode)
             if midx >= 0:
                 self._conn_mode_combo.setCurrentIndex(midx)
@@ -1656,7 +1670,11 @@ class HostConsoleWindow(QWidget):
         tone = {"ok": "online", "busy": "busy", "error": "error"}.get(norm_state, "neutral")
         self._net_pill.set_tone(tone)
         is_busy = norm_state == "busy"
-        self._probe_btn.setEnabled(not is_busy)
+        self._focus_guard.safe_set_enabled(
+            self._probe_btn,
+            not is_busy,
+            self._room_card_focus_fallbacks(),
+        )
         self._probe_btn.setText("自检中…" if is_busy else "连通性自检")
         get_announcer().announce(
             self._net_pill,
@@ -2153,12 +2171,88 @@ class HostConsoleWindow(QWidget):
         if idx >= 0 and self._conn_mode_combo.currentIndex() != idx:
             self._conn_mode_combo.setCurrentIndex(idx)
 
+    def _default_focus_fallbacks(self) -> list[QWidget | None]:
+        return [self._copy_inv_btn, *self._nav_buttons, self._about_btn]
+
+    def _room_card_focus_fallbacks(self) -> list[QWidget | None]:
+        return [
+            self._save_room_btn,
+            self._public_addr_in,
+            self._room_name_in,
+            self._overview_copy_fp_btn,
+            self._copy_inv_btn,
+        ]
+
+    def _frp_import_focus_fallbacks(self) -> list[QWidget | None]:
+        return [
+            self._frp_import_btn,
+            self._frp_paste_clip_btn,
+            self._frp_paste_in,
+            self._save_frp_btn,
+        ]
+
+    def _frp_card_focus_fallbacks(self) -> list[QWidget | None]:
+        return [
+            self._save_frp_btn,
+            self._frp_auto_chk,
+            self._frp_path_in,
+            self._frp_import_btn,
+        ]
+
+    def _has_pending_listen_changes(self) -> bool:
+        return (
+            self._current_connection_mode() != self._applied_connection_mode
+            or int(self._port_spin.value()) != self._applied_listen_port
+        )
+
+    def _sync_apply_listen_pending_state(self) -> None:
+        pending = self._has_pending_listen_changes()
+        changed = pending != self._listen_pending_changes
+        self._listen_pending_changes = pending
+        text = "应用监听设置（未生效）" if pending else "应用监听设置"
+        variant = "primary" if pending else ""
+        acc_name = "应用监听设置（有未生效更改）" if pending else "应用监听设置"
+        acc_desc = (
+            "当前连接模式或监听端口尚未生效，激活此按钮以应用并重新绑定监听"
+            if pending
+            else "将当前选择的连接模式和监听端口应用到共享服务"
+        )
+        if self._apply_listen_btn.text() != text:
+            self._apply_listen_btn.setText(text)
+        if self._apply_listen_btn.property("variant") != variant:
+            self._apply_listen_btn.setProperty("variant", variant)
+            self._apply_listen_btn.style().unpolish(self._apply_listen_btn)
+            self._apply_listen_btn.style().polish(self._apply_listen_btn)
+        if self._apply_listen_btn.accessibleName() != acc_name:
+            self._apply_listen_btn.setAccessibleName(acc_name)
+            if changed:
+                get_announcer().notify_name_changed(self._apply_listen_btn)
+        self._apply_listen_btn.setAccessibleDescription(acc_desc)
+
+    def _set_frp_port_warn_visible(self, visible: bool) -> None:
+        self._focus_guard.safe_set_visible(
+            self._frp_port_warn_frame,
+            visible,
+            self._frp_import_focus_fallbacks(),
+        )
+
     def _set_listen_controls_enabled(self, enabled: bool) -> None:
-        self._conn_mode_combo.setEnabled(enabled)
-        self._port_spin.setEnabled(enabled)
-        self._apply_listen_btn.setEnabled(enabled)
-        self._warn_enable_lan_btn.setEnabled(enabled)
-        self._frp_align_port_btn.setEnabled(enabled)
+        controls = (
+            self._conn_mode_combo,
+            self._port_spin,
+            self._apply_listen_btn,
+            self._warn_enable_lan_btn,
+            self._frp_align_port_btn,
+        )
+        fallbacks: list[QWidget | None] = [
+            *self._room_card_focus_fallbacks(),
+            *self._frp_import_focus_fallbacks(),
+            self._frp_toggle_btn,
+        ]
+        if not enabled:
+            self._focus_guard.relocate_focus_if_within(controls, fallbacks)
+        for ctrl in controls:
+            self._focus_guard.safe_set_enabled(ctrl, enabled, fallbacks)
 
     def _submit_config_save(
         self,
@@ -2230,11 +2324,17 @@ class HostConsoleWindow(QWidget):
         finally:
             self._lan_ip_combo.blockSignals(False)
         has_ips = bool(self._detected_lan_ips)
-        self._lan_ip_combo.setVisible(has_ips)
+        self._focus_guard.safe_set_visible(
+            self._lan_ip_combo,
+            has_ips,
+            (self._fill_lan_btn, self._conn_mode_combo, *self._room_card_focus_fallbacks()),
+        )
         self._lan_ip_combo_lbl.setVisible(has_ips)
 
     def _on_port_spin_changed(self, _value: int) -> None:
         self._refresh_lan_ip_options()
+        if not self._loading_forms:
+            self._sync_apply_listen_pending_state()
 
     def _on_public_addr_changed(self, text: str) -> None:
         if not self._syncing_public_addr and self._frp_public_addr_in.text() != text:
@@ -2344,10 +2444,13 @@ class HostConsoleWindow(QWidget):
         try:
             _listen_host, listen_port, _bind_all = listen_target(self.runtime.cfg)
             mode = normalize_connection_mode(self.runtime.cfg)
+            self._applied_connection_mode = mode
+            self._applied_listen_port = listen_port
             self._set_connection_mode_ui(mode)
             self._port_spin.setValue(listen_port)
         finally:
             self._loading_forms = False
+        self._sync_apply_listen_pending_state()
         self._refresh_lan_ip_options()
         self._refresh_connection_guidance()
 
@@ -2361,12 +2464,16 @@ class HostConsoleWindow(QWidget):
         announce_status: bool = True,
     ) -> bool:
         if self.runtime is None:
+            applied_mode = connection_mode or self._current_connection_mode()
+            self._applied_connection_mode = applied_mode
+            self._applied_listen_port = target_port
+            self._sync_apply_listen_pending_state()
             fake_snap = {
                 "server_up": True,
                 "bound_addr": target_host,
                 "port": target_port,
                 "frp_running": bool(self._last_frp_running),
-                "connection_mode": connection_mode or self._current_connection_mode(),
+                "connection_mode": applied_mode,
             }
             text, state = self._format_server_status(fake_snap)
             self.set_server_status(text, state)
@@ -2454,7 +2561,7 @@ class HostConsoleWindow(QWidget):
                 and self._pending_frp_local_port == target_port
             ):
                 self._pending_frp_local_port = None
-                self._frp_port_warn_frame.setVisible(False)
+                self._set_frp_port_warn_visible(False)
             if target_host in ("0.0.0.0", "::"):
                 self._hide_invite_warning()
             self._refresh_connection_guidance(snap=snap)
@@ -2467,16 +2574,22 @@ class HostConsoleWindow(QWidget):
         mode = self._current_connection_mode()
         if mode == "lan":
             self._refresh_detected_lan_ip()
-        if mode != "frp":
-            self._reset_net_status()
-        self._hide_invite_warning()
-        self._on_apply_listen()
         self._refresh_connection_guidance()
+        self._sync_apply_listen_pending_state()
+        if self._listen_pending_changes:
+            get_announcer().announce(
+                self._apply_listen_btn,
+                "已选择%s，点击「应用监听设置」后生效" % self._conn_mode_combo.currentText(),
+                urgency="polite",
+            )
 
     def _on_apply_listen(self) -> None:
         mode = self._current_connection_mode()
         target_host = "0.0.0.0" if mode == "lan" else "127.0.0.1"
         target_port = int(self._port_spin.value())
+        if mode != "frp":
+            self._reset_net_status()
+        self._hide_invite_warning()
         self._apply_listen_target(target_host, target_port, connection_mode=mode)
 
     def _on_fill_lan_addr(self) -> None:
@@ -2497,8 +2610,13 @@ class HostConsoleWindow(QWidget):
 
     def _hide_invite_warning(self) -> None:
         self._warn_banner_source = ""
-        self._invite_warn_frame.setVisible(False)
-        self._warn_copy_local_btn.setVisible(False)
+        fallbacks: list[QWidget | None] = [
+            self._conn_mode_combo,
+            self._apply_listen_btn,
+            *self._room_card_focus_fallbacks(),
+        ]
+        self._focus_guard.safe_set_visible(self._invite_warn_frame, False, fallbacks)
+        self._focus_guard.safe_set_visible(self._warn_copy_local_btn, False, fallbacks)
 
     def _show_invite_warning(
         self,
@@ -2512,9 +2630,18 @@ class HostConsoleWindow(QWidget):
     ) -> None:
         self._warn_banner_source = source
         self._invite_warn_lbl.setText(message)
-        self._warn_enable_lan_btn.setVisible(show_lan_btn)
-        self._warn_open_frp_btn.setVisible(show_frp_btn)
-        self._warn_copy_local_btn.setVisible(show_local_copy_btn)
+        warn_fallbacks: list[QWidget | None] = [
+            self._warn_enable_lan_btn if show_lan_btn else None,
+            self._warn_open_frp_btn if show_frp_btn else None,
+            self._warn_copy_local_btn if show_local_copy_btn else None,
+            self._conn_mode_combo,
+            *self._room_card_focus_fallbacks(),
+        ]
+        self._focus_guard.safe_set_visible(self._warn_enable_lan_btn, show_lan_btn, warn_fallbacks)
+        self._focus_guard.safe_set_visible(self._warn_open_frp_btn, show_frp_btn, warn_fallbacks)
+        self._focus_guard.safe_set_visible(
+            self._warn_copy_local_btn, show_local_copy_btn, warn_fallbacks
+        )
         self._invite_warn_frame.setVisible(True)
         get_announcer().announce(self._invite_warn_lbl, message, urgency="assertive")
         if switch_to_overview:
@@ -2536,12 +2663,18 @@ class HostConsoleWindow(QWidget):
             bound_addr = "0.0.0.0" if mode == "lan" else "127.0.0.1"
             frp_running = bool(self._last_frp_running)
 
+        helper_fallbacks: list[QWidget | None] = [
+            self._conn_mode_combo,
+            self._port_spin,
+            self._apply_listen_btn,
+            *self._room_card_focus_fallbacks(),
+        ]
         show_frp_controls = (mode == "frp") or frp_running
-        self._probe_btn.setVisible(show_frp_controls)
+        self._focus_guard.safe_set_visible(self._probe_btn, show_frp_controls, helper_fallbacks)
         self._net_pill.setVisible(show_frp_controls)
         self._frp_pill.setVisible(show_frp_controls)
 
-        self._lan_helper_frame.setVisible(mode == "lan")
+        self._focus_guard.safe_set_visible(self._lan_helper_frame, mode == "lan", helper_fallbacks)
         show_frp_helper = mode == "frp" and (not frp_running or not addr)
         if show_frp_helper:
             if not frp_running and not addr:
@@ -2551,7 +2684,9 @@ class HostConsoleWindow(QWidget):
             else:
                 msg = "当前为 SakuraFrp 穿透模式，但尚未填写公网地址。请前往「内网穿透」页导入或填写公网地址。"
             self._frp_helper_lbl.setText(msg)
-        self._frp_helper_frame.setVisible(show_frp_helper)
+        self._focus_guard.safe_set_visible(
+            self._frp_helper_frame, show_frp_helper, helper_fallbacks
+        )
 
         mismatch = bool(
             addr and is_private_lan_addr(addr) and is_loopback_host(bound_addr) and not frp_running
@@ -3006,7 +3141,7 @@ class HostConsoleWindow(QWidget):
         if parsed.public_addr:
             self._frp_public_addr_in.setText(parsed.public_addr)
             self._public_addr_in.setText(parsed.public_addr)
-            self._invite_warn_frame.setVisible(False)
+            self._hide_invite_warning()
 
         prev_mode = self._current_connection_mode()
         prev_host, current_port = (
@@ -3035,6 +3170,9 @@ class HostConsoleWindow(QWidget):
                 connection_mode="frp",
                 announce_status=False,
             )
+        else:
+            self._applied_connection_mode = "frp"
+            self._sync_apply_listen_pending_state()
 
         if self.runtime is not None:
             self._submit_config_save(
@@ -3063,7 +3201,7 @@ class HostConsoleWindow(QWidget):
             return
 
         self._pending_frp_local_port = None
-        self._frp_port_warn_frame.setVisible(False)
+        self._set_frp_port_warn_visible(False)
         parts: list[str] = []
         if parsed.tunnel_ids:
             parts.append("隧道 %s" % parsed.tunnel_ids)
@@ -3087,7 +3225,7 @@ class HostConsoleWindow(QWidget):
 
         def _after_align() -> None:
             self._pending_frp_local_port = None
-            self._frp_port_warn_frame.setVisible(False)
+            self._set_frp_port_warn_visible(False)
 
         self._apply_listen_target(
             "127.0.0.1",
@@ -3134,7 +3272,11 @@ class HostConsoleWindow(QWidget):
         save_future = self._submit_config_save("", "")
 
         self._frp_toggle_in_flight = True
-        self._frp_toggle_btn.setEnabled(False)
+        self._focus_guard.safe_set_enabled(
+            self._frp_toggle_btn,
+            False,
+            self._frp_card_focus_fallbacks(),
+        )
         self.set_status(
             "正在停止内网穿透隧道…" if self._last_frp_running else "正在启动内网穿透隧道…"
         )
@@ -3351,7 +3493,15 @@ class HostConsoleWindow(QWidget):
         pid = os.getpid()
 
         self._diag_export_in_flight = True
-        self._diag_btn.setEnabled(False)
+        guard = getattr(self, "_focus_guard", None)
+        if guard is not None:
+            guard.safe_set_enabled(
+                self._diag_btn,
+                False,
+                (getattr(self, "_about_btn", None), *getattr(self, "_nav_buttons", ())),
+            )
+        else:
+            self._diag_btn.setEnabled(False)
         self.set_status("正在导出诊断包…")
 
         def _work() -> None:
@@ -3417,7 +3567,11 @@ class HostConsoleWindow(QWidget):
         if self._update_check_in_flight or self._shutting_down:
             return False
         self._update_check_in_flight = True
-        self._check_update_btn.setEnabled(False)
+        self._focus_guard.safe_set_enabled(
+            self._check_update_btn,
+            False,
+            (self._update_en_chk, *self._room_card_focus_fallbacks()),
+        )
 
         def _work() -> None:
             info: ReleaseInfo

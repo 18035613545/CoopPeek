@@ -374,6 +374,113 @@ def get_announcer() -> AccessibilityAnnouncer:
     return _DEFAULT_ANNOUNCER
 
 
+class FocusGuard:
+    """共享键盘焦点保护工具：在控件移除、隐藏或禁用前将焦点安全迁移至逻辑相邻控件。
+
+    遵循 WCAG 2.2 SC 2.4.3（焦点顺序）Technique G59：
+    - 仅当当前窗口焦点位于目标控件或其子树内时才迁移，绝不抢占外部焦点；
+    - 支持可选的默认兜底候选生成器与复合控件焦点目标解包函数；
+    - 轻量无全局状态，可在顶层窗口与弹窗之间直接复用，不引入循环导入。
+    """
+
+    def __init__(
+        self,
+        root: QWidget,
+        *,
+        default_fallbacks: Callable[[], Sequence[QWidget | None]] | None = None,
+        unwrap_target: Callable[[QWidget | None], QWidget | None] | None = None,
+    ) -> None:
+        self._root = root
+        self._default_fallbacks = default_fallbacks
+        self._unwrap_target = unwrap_target
+
+    def is_focus_within(self, widget: QWidget | None) -> bool:
+        """判断当前窗口焦点是否位于指定控件或其子控件内。"""
+        if widget is None:
+            return False
+        focused = self._root.focusWidget()
+        if focused is None:
+            return False
+        return focused is widget or widget.isAncestorOf(focused)
+
+    def _resolve_target(self, widget: QWidget | None) -> QWidget | None:
+        if widget is None:
+            return None
+        if self._unwrap_target is not None:
+            return self._unwrap_target(widget)
+        return widget
+
+    @staticmethod
+    def _is_excluded(widget: QWidget, exclude: set[QWidget]) -> bool:
+        for ex in exclude:
+            if widget is ex or ex.isAncestorOf(widget):
+                return True
+        return False
+
+    def is_focusable_target(self, widget: QWidget | None, *, exclude: set[QWidget]) -> bool:
+        """判断候选控件当前是否可见、可用、可接收键盘焦点且不在排除集合内。"""
+        if widget is None:
+            return False
+        if self._is_excluded(widget, exclude):
+            return False
+        if not widget.isEnabled() or widget.isHidden() or not widget.isVisibleTo(self._root):
+            return False
+        return widget.focusPolicy() != Qt.FocusPolicy.NoFocus
+
+    def pick_target(
+        self,
+        candidates: Sequence[QWidget | None],
+        *,
+        exclude: set[QWidget],
+    ) -> QWidget | None:
+        """按候选列表与默认兜底列表顺序挑出首个可聚焦目标。"""
+        fallbacks: Sequence[QWidget | None] = (
+            self._default_fallbacks() if self._default_fallbacks is not None else ()
+        )
+        for cand in (*candidates, *fallbacks):
+            target = self._resolve_target(cand)
+            if self.is_focusable_target(target, exclude=exclude):
+                return target
+        return None
+
+    def relocate_focus_if_within(
+        self,
+        losing: QWidget | Sequence[QWidget],
+        candidates: Sequence[QWidget | None] = (),
+    ) -> bool:
+        """焦点位于即将移除、隐藏或禁用的控件内时，将焦点迁移至逻辑相邻或兜底控件。"""
+        losing_list = [losing] if isinstance(losing, QWidget) else list(losing)
+        if not any(self.is_focus_within(w) for w in losing_list):
+            return False
+        target = self.pick_target(candidates, exclude=set(losing_list))
+        if target is not None:
+            target.setFocus(Qt.FocusReason.OtherFocusReason)
+            return True
+        return False
+
+    def safe_set_enabled(
+        self,
+        widget: QWidget,
+        enabled: bool,
+        fallbacks: Sequence[QWidget | None] = (),
+    ) -> None:
+        """在禁用控件前先检查并迁移焦点，避免焦点滞留在被禁用的控件上。"""
+        if not enabled:
+            self.relocate_focus_if_within(widget, fallbacks)
+        widget.setEnabled(enabled)
+
+    def safe_set_visible(
+        self,
+        widget: QWidget,
+        visible: bool,
+        fallbacks: Sequence[QWidget | None] = (),
+    ) -> None:
+        """在隐藏控件或其容器前先检查并迁移焦点，避免焦点丢失。"""
+        if not visible:
+            self.relocate_focus_if_within(widget, fallbacks)
+        widget.setVisible(visible)
+
+
 class ValidationBanner(QFrame):
     """可复用表单校验与结果提示条：提供非颜色前缀/图标、目标聚焦与读屏播报。"""
 

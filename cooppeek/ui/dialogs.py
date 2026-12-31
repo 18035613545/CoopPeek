@@ -38,6 +38,7 @@ from cooppeek.ui.share_picker import (
     ShareSelection as ShareSelection,
 )
 from cooppeek.ui.widgets import (
+    FocusGuard,
     LabeledField,
     PillBadge,
     ToggleSwitch,
@@ -582,6 +583,7 @@ class AccountsDialog(QDialog):
         self._on_account_deleted = on_account_deleted
         self._closed = False
         self._busy = False
+        self._pending_delete_row: int | None = None
         self._worker_shutdown = False
         self._worker_pool = concurrent.futures.ThreadPoolExecutor(
             max_workers=1,
@@ -643,10 +645,16 @@ class AccountsDialog(QDialog):
         self._del_btn.clicked.connect(self._on_delete)
         close_btn = QPushButton("完成", self)
         close_btn.clicked.connect(self.accept)
+        self._close_btn = close_btn
         foot.addWidget(self._del_btn)
         foot.addStretch(1)
         foot.addWidget(close_btn)
         lay.addLayout(foot)
+
+        self._focus_guard = FocusGuard(
+            self,
+            default_fallbacks=lambda: [self._list, self._user_in, self._close_btn],
+        )
 
         self.sig_add_done.connect(self._on_add_done, Qt.ConnectionType.QueuedConnection)
         self.sig_delete_done.connect(self._on_delete_done, Qt.ConnectionType.QueuedConnection)
@@ -655,8 +663,20 @@ class AccountsDialog(QDialog):
 
     def _set_busy(self, busy: bool) -> None:
         self._busy = busy
-        self._add_btn.setEnabled(not busy)
-        self._del_btn.setEnabled(not busy)
+        if busy:
+            self._focus_guard.safe_set_enabled(
+                self._add_btn,
+                False,
+                (self._list, self._user_in, self._close_btn),
+            )
+            self._focus_guard.safe_set_enabled(
+                self._del_btn,
+                False,
+                (self._list, self._close_btn, self._user_in),
+            )
+        else:
+            self._focus_guard.safe_set_enabled(self._add_btn, True)
+            self._focus_guard.safe_set_enabled(self._del_btn, True)
 
     def _shutdown_worker(self) -> None:
         self._closed = True
@@ -665,13 +685,40 @@ class AccountsDialog(QDialog):
         self._worker_shutdown = True
         self._worker_pool.shutdown(wait=True, cancel_futures=False)
 
-    def refresh(self) -> None:
+    def refresh(
+        self,
+        *,
+        select_row: int | None = None,
+        restore_focus: bool = False,
+    ) -> None:
+        prev_row = self._list.currentRow()
+        prev_item = self._list.currentItem()
+        prev_user = (
+            str(prev_item.data(Qt.ItemDataRole.UserRole) or "") if prev_item is not None else ""
+        )
         self._list.clear()
-        for user, created, last_login in self._store.list_users():
+        matched_row = -1
+        for idx, (user, created, last_login) in enumerate(self._store.list_users()):
             sub = "创建 %s · 最近登录 %s" % (created or "-", last_login or "从未")
             item = QListWidgetItem("%s   (%s)" % (user, sub))
             item.setData(Qt.ItemDataRole.UserRole, user)
             self._list.addItem(item)
+            if prev_user and user == prev_user:
+                matched_row = idx
+
+        count = self._list.count()
+        if count > 0:
+            if select_row is not None:
+                target_row = max(0, min(select_row, count - 1))
+                self._list.setCurrentRow(target_row)
+            elif matched_row >= 0:
+                self._list.setCurrentRow(matched_row)
+            elif prev_row >= 0:
+                self._list.setCurrentRow(min(prev_row, count - 1))
+            if restore_focus:
+                self._list.setFocus(Qt.FocusReason.OtherFocusReason)
+        elif restore_focus:
+            self._user_in.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def _on_add(self) -> None:
         if self._busy or self._closed:
@@ -737,6 +784,7 @@ class AccountsDialog(QDialog):
         )
         if reply != QMessageBox.StandardButton.Yes:
             return
+        self._pending_delete_row = self._list.currentRow()
         self._set_busy(True)
 
         def _work() -> None:
@@ -763,14 +811,20 @@ class AccountsDialog(QDialog):
         try:
             self._worker_pool.submit(_work)
         except RuntimeError:
+            self._pending_delete_row = None
             self._set_busy(False)
 
     def _on_delete_done(self, user: str, ok: bool, msg: str) -> None:
         if self._closed:
             return
+        deleted_row = self._pending_delete_row
+        self._pending_delete_row = None
         self._set_busy(False)
         if ok:
-            self.refresh()
+            self.refresh(
+                select_row=0 if deleted_row is None else deleted_row,
+                restore_focus=True,
+            )
             self._msg.show_success("已删除账号「%s」：%s" % (user, msg))
             return
         self._msg.show_error("删除账号「%s」失败：%s" % (user, msg), target=self._list)
@@ -912,15 +966,25 @@ class AboutDialog(QDialog):
         close_btn = QPushButton("关闭", self)
         close_btn.setProperty("variant", "primary")
         close_btn.clicked.connect(self.accept)
+        self._close_btn = close_btn
         foot.addWidget(close_btn)
         lay.addLayout(foot)
+
+        self._focus_guard = FocusGuard(
+            self,
+            default_fallbacks=lambda: [self._auto_update_switch, self._close_btn],
+        )
 
     def _on_check_update_clicked(self) -> None:
         if self._check_in_flight or self._closed or self._on_check_update is None:
             return
         self._check_in_flight = True
         if self._check_update_btn is not None:
-            self._check_update_btn.setEnabled(False)
+            self._focus_guard.safe_set_enabled(
+                self._check_update_btn,
+                False,
+                (self._auto_update_switch, self._close_btn),
+            )
             self._check_update_btn.setText("正在检查…")
         self._update_status_lbl.setText("正在检查 GitHub Releases…")
         self._update_status_lbl.setVisible(True)
