@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Literal
 
 import numpy as np
@@ -26,6 +26,7 @@ from PySide6.QtGui import (
 from PySide6.QtGui import Qt as QtGuiQt
 from PySide6.QtWidgets import (
     QAbstractButton,
+    QApplication,
     QCheckBox,
     QFrame,
     QHBoxLayout,
@@ -1428,6 +1429,59 @@ class _InlineBannerBase(QFrame):
         text_col.addWidget(self._body_lbl)
         self._lay.addLayout(text_col, 1)
 
+        self._focus_fallback_provider: (
+            Callable[[], QWidget | Sequence[QWidget | None] | None] | None
+        ) = None
+        self.setVisible(False)
+
+    def set_focus_fallback_provider(
+        self,
+        provider: Callable[[], QWidget | Sequence[QWidget | None] | None] | None,
+    ) -> None:
+        """注册横幅隐藏时的焦点兜底解析器，避免键盘焦点随横幅隐藏丢失。"""
+        self._focus_fallback_provider = provider
+
+    def _focused_widget(self) -> QWidget | None:
+        win = self.window()
+        focused = win.focusWidget() if win is not None else None
+        if focused is None:
+            focused = QApplication.focusWidget()
+        return focused
+
+    def _has_focus_within(self) -> bool:
+        focused = self._focused_widget()
+        if focused is None:
+            return False
+        return focused is self or self.isAncestorOf(focused)
+
+    def _is_valid_focus_fallback(self, widget: QWidget | None) -> bool:
+        if widget is None or widget is self or self.isAncestorOf(widget):
+            return False
+        if not widget.isEnabled() or widget.isHidden():
+            return False
+        win = self.window()
+        if win is not None:
+            if not widget.isVisibleTo(win):
+                return False
+        elif not widget.isVisible():
+            return False
+        return widget.focusPolicy() != Qt.FocusPolicy.NoFocus
+
+    def _hide_preserving_focus(self, fallback_targets: Sequence[QWidget | None] = ()) -> None:
+        """在隐藏横幅前，若键盘焦点位于横幅内部，先将焦点迁移到首个可用兜底控件。"""
+        if self._has_focus_within():
+            candidates: list[QWidget | None] = list(fallback_targets)
+            if self._focus_fallback_provider is not None:
+                provided = self._focus_fallback_provider()
+                if isinstance(provided, QWidget):
+                    candidates.append(provided)
+                elif provided is not None:
+                    candidates.extend(provided)
+            for cand in candidates:
+                if self._is_valid_focus_fallback(cand):
+                    assert cand is not None
+                    cand.setFocus(Qt.FocusReason.OtherFocusReason)
+                    break
         self.setVisible(False)
 
     def _add_action_button(
@@ -1509,7 +1563,7 @@ class ShareInviteBanner(_InlineBannerBase):
             prev = self._announced_state
             self._announced_state = None
             self.setAccessibleName("待处理共享邀请")
-            self.setVisible(False)
+            self._hide_preserving_focus()
             if prev is not None:
                 prev_ch = prev[2]
                 close_msg = (
@@ -1522,7 +1576,7 @@ class ShareInviteBanner(_InlineBannerBase):
         extra = "（另有 %d 条）" % (count - 1) if count > 1 else ""
         self._badge.setText("共享邀请%s" % extra)
         self._body_lbl.setText(
-            "%s 在频道「%s」中邀请你开启屏幕共享（Enter 确认，Esc 婉拒）。"
+            "%s 在频道「%s」中邀请你开启屏幕共享（聚焦按钮后按 Enter/Space 执行，按 Esc 婉拒）。"
             % (requester, channel_name)
         )
         summary = "共享邀请（共 %d 条待处理）：%s 在频道「%s」中邀请你开启屏幕共享" % (
@@ -1551,7 +1605,7 @@ class ShareInviteBanner(_InlineBannerBase):
         self._resolve_current_invite(accept=False)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
-        if event.key() == Qt.Key.Key_Escape and self._invites:
+        if event.key() == Qt.Key.Key_Escape and self._invites and self._has_focus_within():
             self._on_decline_clicked()
             event.accept()
             return
@@ -1604,12 +1658,12 @@ class AuthBanner(_InlineBannerBase):
             urgency="assertive",
         )
 
-    def hide_banner(self) -> None:
+    def hide_banner(self, *, fallback_targets: Sequence[QWidget | None] = ()) -> None:
         if not self._state_key[0]:
             return
         prev_name = self._state_key[1]
         self._state_key = (False, "", "")
-        self.setVisible(False)
+        self._hide_preserving_focus(fallback_targets)
         get_announcer().announce(
             self,
             "频道「%s」认证提示已关闭" % prev_name if prev_name else "频道认证提示已关闭",
@@ -1674,12 +1728,12 @@ class KickBanner(_InlineBannerBase):
         self.setVisible(True)
         get_announcer().announce(self, summary, urgency="assertive")
 
-    def hide_banner(self) -> None:
+    def hide_banner(self, *, fallback_targets: Sequence[QWidget | None] = ()) -> None:
         if not self._state_key[0]:
             return
         prev_name = self._state_key[1]
         self._state_key = (False, "", "", "")
-        self.setVisible(False)
+        self._hide_preserving_focus(fallback_targets)
         get_announcer().announce(
             self,
             "频道「%s」断开提示已关闭" % prev_name if prev_name else "会话断开提示已关闭",
@@ -1794,13 +1848,13 @@ class TlsTrustBanner(_InlineBannerBase):
         self.setVisible(True)
         get_announcer().announce(self, summary, urgency="assertive")
 
-    def hide_banner(self) -> None:
+    def hide_banner(self, *, fallback_targets: Sequence[QWidget | None] = ()) -> None:
         if not self._state_key[0]:
             return
         prev_name = self._state_key[1]
         self._state_key = (False, "", "", "", False)
         self._is_pin_mismatch = False
-        self.setVisible(False)
+        self._hide_preserving_focus(fallback_targets)
         get_announcer().announce(
             self,
             "频道「%s」证书提示已关闭" % prev_name if prev_name else "主机证书提示已关闭",
@@ -1868,13 +1922,13 @@ class ReconnectBanner(_InlineBannerBase):
                 urgency="polite",
             )
 
-    def hide_banner(self) -> None:
+    def hide_banner(self, *, fallback_targets: Sequence[QWidget | None] = ()) -> None:
         if not self._render_key[0]:
             return
         prev_name = self._announced_key[1]
         self._announced_key = (False, "", "")
         self._render_key = (False, "", "", -1)
-        self.setVisible(False)
+        self._hide_preserving_focus(fallback_targets)
         get_announcer().announce(
             self,
             "频道「%s」重连提示已关闭" % prev_name if prev_name else "频道重连提示已关闭",
@@ -1906,7 +1960,9 @@ class HotkeyConflictBanner(_InlineBannerBase):
         self._failed = cleaned
         if not cleaned:
             self._body_lbl.setText("")
-            self.setVisible(False)
+            self.setAccessibleName("全局热键冲突提示")
+            self._hide_preserving_focus()
+            get_announcer().announce(self, "全局热键冲突提示已关闭", urgency="polite")
             return
         joined = "、".join(cleaned)
         msg = (
