@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from PySide6.QtCore import QPoint, QRect, Qt
-from PySide6.QtGui import QAccessible, QColor, QPalette
+from PySide6.QtGui import QAccessible, QAccessibleEvent, QColor, QPalette
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QAbstractButton,
@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QLineEdit,
     QProxyStyle,
+    QPushButton,
     QScrollBar,
     QSpinBox,
     QStyle,
@@ -1373,6 +1374,144 @@ class TestKeyboardAccessibility(unittest.TestCase):
         self.assertFalse(overlay_row.apply_btn.isEnabled())
         self.assertFalse(overlay_row.revert_btn.isEnabled())
 
+    def test_hotkey_input_row_keyboard_apply_and_revert_restore_focus_and_announce(self) -> None:
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["viewer"]["channels"] = []
+        vapp = ViewerApp(cfg, auto_start_channels=False, enable_hotkeys=False)
+        vapp.panel.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        vapp.overlay.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        self.addCleanup(vapp.shutdown)
+        self.addCleanup(vapp.panel.close)
+        self.addCleanup(vapp.overlay.close)
+
+        vapp.panel.set_channels([_sample_snapshot()], 0)
+        vapp.panel.show()
+        QApplication.processEvents()
+
+        overlay_row = vapp.panel._hotkey_rows["toggle_overlay"]
+        overlay_edit = overlay_row.edit
+        panel_row = vapp.panel._hotkey_rows["toggle_panel"]
+        panel_edit = panel_row.edit
+        banner = vapp.panel.hotkey_validation_banner
+
+        # 1. 键盘聚焦「应用」按钮并按空格保存有效热键 -> 按钮禁用后焦点迁回行内输入框
+        overlay_edit.setFocus()
+        overlay_edit.setText("Ctrl+Shift+F9")
+        QApplication.processEvents()
+        self.assertTrue(overlay_row.apply_btn.isEnabled())
+        overlay_row.apply_btn.setFocus(Qt.FocusReason.TabFocusReason)
+        QApplication.processEvents()
+        self.assertIs(vapp.panel.focusWidget(), overlay_row.apply_btn)
+
+        QTest.keyClick(overlay_row.apply_btn, Qt.Key.Key_Space)
+        QApplication.processEvents()
+        self.assertEqual(
+            vapp.controller.effective_hotkey_bindings()["toggle_overlay"], "Ctrl+Shift+F9"
+        )
+        self.assertFalse(overlay_row.apply_btn.isEnabled())
+        self.assertFalse(overlay_row.revert_btn.isEnabled())
+        self.assertIs(vapp.panel.focusWidget(), overlay_edit)
+
+        # 2. 键盘聚焦「还原」按钮并按空格还原 -> 焦点迁回输入框、横幅隐藏、整行发出礼貌播报
+        get_announcer().reset()
+        vapp.panel.clear_hotkey_validation()
+        overlay_edit.setText("Ctrl+Shift+Z")
+        QApplication.processEvents()
+        overlay_row.revert_btn.setFocus(Qt.FocusReason.TabFocusReason)
+        QApplication.processEvents()
+        self.assertIs(vapp.panel.focusWidget(), overlay_row.revert_btn)
+
+        with patch("cooppeek.ui.widgets.QAccessible.updateAccessibility") as mock_a11y:
+            QTest.keyClick(overlay_row.revert_btn, Qt.Key.Key_Space)
+            QApplication.processEvents()
+
+        self.assertEqual(overlay_edit.text(), "Ctrl+Shift+F9")
+        self.assertFalse(overlay_row.apply_btn.isEnabled())
+        self.assertFalse(overlay_row.revert_btn.isEnabled())
+        self.assertIs(vapp.panel.focusWidget(), overlay_edit)
+        self.assertFalse(banner.isVisible())
+        desc_targets = [
+            call.args[0].object()
+            for call in mock_a11y.call_args_list
+            if call.args[0].type() == QAccessible.Event.DescriptionChanged
+        ]
+        alert_targets = [
+            call.args[0].object()
+            for call in mock_a11y.call_args_list
+            if call.args[0].type() == QAccessible.Event.Alert
+        ]
+        self.assertIn(overlay_row, desc_targets)
+        self.assertNotIn(overlay_edit, desc_targets)
+        self.assertEqual(alert_targets, [])
+        self.assertIn(overlay_row.action_title, overlay_row.accessibleDescription())
+        self.assertIn("Ctrl+Shift+F9", overlay_row.accessibleDescription())
+
+        # 3. 存在系统热键冲突与校验错误时按 Esc 还原 -> 整行礼貌播报、横幅隐藏、保留输入框冲突描述
+        get_announcer().reset()
+        vapp.panel.set_hotkey_conflicts(["Ctrl+Alt+P"])
+        panel_edit.setFocus()
+        panel_edit.setText("X")
+        QTest.keyClick(panel_edit, Qt.Key.Key_Return)
+        QApplication.processEvents()
+        self.assertTrue(banner.isVisible())
+        self.assertIn("系统热键冲突", panel_edit.accessibleDescription())
+        self.assertIn("[错误]", panel_edit.accessibleDescription())
+
+        with patch("cooppeek.ui.widgets.QAccessible.updateAccessibility") as mock_a11y:
+            QTest.keyClick(panel_edit, Qt.Key.Key_Escape)
+            QApplication.processEvents()
+
+        self.assertEqual(panel_edit.text(), "Ctrl+Alt+P")
+        self.assertFalse(banner.isVisible())
+        self.assertIs(vapp.panel.focusWidget(), panel_edit)
+        self.assertNotIn("[错误]", panel_edit.accessibleDescription())
+        self.assertIn("系统热键冲突", panel_edit.accessibleDescription())
+        self.assertIn(panel_row.action_title, panel_edit.accessibleDescription())
+        esc_desc_targets = [
+            call.args[0].object()
+            for call in mock_a11y.call_args_list
+            if call.args[0].type() == QAccessible.Event.DescriptionChanged
+        ]
+        self.assertIn(panel_row, esc_desc_targets)
+        self.assertIn(panel_row.action_title, panel_row.accessibleDescription())
+        self.assertIn("Ctrl+Alt+P", panel_row.accessibleDescription())
+
+        # 4. 已保存热键为空时还原 -> 礼貌播报包含「未绑定」
+        get_announcer().reset()
+        share_row = vapp.panel._hotkey_rows["toggle_share"]
+        share_row.set_saved_value("")
+        share_row.edit.setFocus()
+        share_row.edit.setText("Ctrl+Shift+K")
+        QApplication.processEvents()
+        with patch("cooppeek.ui.widgets.QAccessible.updateAccessibility") as mock_a11y:
+            QTest.keyClick(share_row.edit, Qt.Key.Key_Escape)
+            QApplication.processEvents()
+        unbound_desc_targets = [
+            call.args[0].object()
+            for call in mock_a11y.call_args_list
+            if call.args[0].type() == QAccessible.Event.DescriptionChanged
+        ]
+        self.assertIn(share_row, unbound_desc_targets)
+        self.assertIn("未绑定", share_row.accessibleDescription())
+
+        # 5. 其他控件持有焦点时，程序化调用 set_saved_value() 与 revert() 不得抢占焦点
+        panel_edit.setFocus()
+        QApplication.processEvents()
+        self.assertIs(vapp.panel.focusWidget(), panel_edit)
+
+        overlay_edit.setText("Ctrl+Shift+M")
+        QApplication.processEvents()
+        self.assertIs(vapp.panel.focusWidget(), panel_edit)
+        overlay_row.set_saved_value("Ctrl+Shift+F9")
+        QApplication.processEvents()
+        self.assertIs(vapp.panel.focusWidget(), panel_edit)
+
+        overlay_edit.setText("Ctrl+Shift+N")
+        QApplication.processEvents()
+        overlay_row.revert()
+        QApplication.processEvents()
+        self.assertIs(vapp.panel.focusWidget(), panel_edit)
+
     def test_viewer_app_dispatch_hotkey_toggle_share_uses_saved_settings(self) -> None:
         cfg = copy.deepcopy(DEFAULT_CONFIG)
         cfg["viewer"]["channels"] = []
@@ -1473,6 +1612,314 @@ class TestKeyboardAccessibility(unittest.TestCase):
                 break
             time.sleep(0.005)
         self.assertIn("共享窗口已关闭", vapp.panel._status_bar_label.text())
+
+    def test_share_invite_banner_hide_paths_restore_focus_to_visible_fallback(self) -> None:
+        panel = ViewerPanelWindow()
+        self.addCleanup(panel.close)
+        panel.set_channels([_sample_snapshot()], 0)
+        panel.show()
+        panel.activateWindow()
+        QApplication.processEvents()
+
+        hide_actions = (
+            "accept_click",
+            "decline_click",
+            "escape_key",
+            "dismiss_share_invite",
+            "clear_share_invites",
+        )
+        for btn_attr in ("accept_btn", "decline_btn"):
+            for action in hide_actions:
+                with self.subTest(focused=btn_attr, action=action):
+                    accepted: list[str] = []
+                    declined: list[str] = []
+                    panel.add_share_invite(
+                        "inv-1",
+                        "小明",
+                        "主房",
+                        lambda: accepted.append("ok"),
+                        lambda: declined.append("no"),
+                    )
+                    QApplication.processEvents()
+                    self.assertTrue(panel.invite_banner.isVisible())
+
+                    btn = getattr(panel.invite_banner, btn_attr)
+                    btn.setFocus()
+                    QApplication.processEvents()
+                    self.assertIs(panel.focusWidget(), btn)
+
+                    if action == "accept_click":
+                        panel.invite_banner.accept_btn.click()
+                        self.assertEqual(accepted, ["ok"])
+                    elif action == "decline_click":
+                        panel.invite_banner.decline_btn.click()
+                        self.assertEqual(declined, ["no"])
+                    elif action == "escape_key":
+                        QTest.keyClick(btn, Qt.Key.Key_Escape)
+                        self.assertEqual(declined, ["no"])
+                    elif action == "dismiss_share_invite":
+                        panel.dismiss_share_invite("inv-1")
+                    else:
+                        panel.clear_share_invites()
+                    QApplication.processEvents()
+
+                    self.assertFalse(panel.invite_banner.isVisible())
+                    focused = panel.focusWidget()
+                    self.assertIsNotNone(focused)
+                    assert focused is not None
+                    self.assertFalse(panel.invite_banner.isAncestorOf(focused))
+                    self.assertTrue(focused.isEnabled())
+                    self.assertTrue(focused.isVisibleTo(panel))
+
+        # 焦点不在邀请横幅内时，隐藏横幅不得抢夺外部焦点
+        panel._add_btn.setFocus()
+        QApplication.processEvents()
+        panel.add_share_invite("inv-outside", "小红", "主房", lambda: None, lambda: None)
+        QApplication.processEvents()
+        self.assertIs(panel.focusWidget(), panel._add_btn)
+        panel.clear_share_invites()
+        QApplication.processEvents()
+        self.assertFalse(panel.invite_banner.isVisible())
+        self.assertIs(panel.focusWidget(), panel._add_btn)
+
+    def test_share_invite_banner_prompt_and_key_behavior_parity(self) -> None:
+        panel = ViewerPanelWindow()
+        self.addCleanup(panel.close)
+        panel.set_channels([_sample_snapshot()], 0)
+        panel.show()
+        panel.activateWindow()
+        QApplication.processEvents()
+
+        cases = (
+            ("accept_btn", Qt.Key.Key_Return, "accept"),
+            ("accept_btn", Qt.Key.Key_Enter, "accept"),
+            ("accept_btn", Qt.Key.Key_Space, "accept"),
+            ("accept_btn", Qt.Key.Key_Escape, "decline"),
+            ("decline_btn", Qt.Key.Key_Return, "decline"),
+            ("decline_btn", Qt.Key.Key_Enter, "decline"),
+            ("decline_btn", Qt.Key.Key_Space, "decline"),
+            ("decline_btn", Qt.Key.Key_Escape, "decline"),
+        )
+        for btn_attr, key, expected in cases:
+            with self.subTest(button=btn_attr, key=key, expected=expected):
+                events: list[str] = []
+                panel.add_share_invite(
+                    "inv-key",
+                    "小明",
+                    "主房",
+                    lambda: events.append("accept"),
+                    lambda: events.append("decline"),
+                )
+                QApplication.processEvents()
+                prompt = panel.invite_banner._body_lbl.text()
+                self.assertNotIn("Enter 确认", prompt)
+                self.assertIn("Enter/Space", prompt)
+                self.assertIn("Esc 婉拒", prompt)
+
+                btn = getattr(panel.invite_banner, btn_attr)
+                btn.setFocus()
+                QApplication.processEvents()
+                self.assertIs(panel.focusWidget(), btn)
+
+                QTest.keyClick(btn, key)
+                QApplication.processEvents()
+                self.assertEqual(events, [expected])
+                self.assertFalse(panel.invite_banner.isVisible())
+
+        # Esc 仅在焦点位于 ShareInviteBanner 内部时生效，窗口其他控件按 Esc 不得关闭邀请横幅
+        declined: list[str] = []
+        panel.add_share_invite(
+            "inv-scope",
+            "小红",
+            "主房",
+            lambda: None,
+            lambda: declined.append("decline"),
+        )
+        QApplication.processEvents()
+        panel._add_btn.setFocus()
+        QApplication.processEvents()
+        self.assertIs(panel.focusWidget(), panel._add_btn)
+        QTest.keyClick(panel._add_btn, Qt.Key.Key_Escape)
+        QApplication.processEvents()
+        self.assertTrue(panel.invite_banner.isVisible())
+        self.assertEqual(declined, [])
+
+    def test_all_inline_banners_restore_focus_via_shared_base_when_hidden(self) -> None:
+        panel = ViewerPanelWindow()
+        self.addCleanup(panel.close)
+        panel.set_channels([_sample_snapshot()], 0)
+        panel.show()
+        panel.activateWindow()
+        QApplication.processEvents()
+
+        # 1. AuthBanner / KickBanner / TlsTrustBanner / ReconnectBanner 直接隐藏时均由基类恢复焦点
+        banner_cases = (
+            (
+                panel.auth_banner,
+                lambda: panel.auth_banner.show_auth("主房", "需要登录"),
+                lambda: panel.auth_banner.retry_btn,
+                lambda: panel.auth_banner.hide_banner(),
+            ),
+            (
+                panel.kick_banner,
+                lambda: panel.kick_banner.show_kicked("主房", "已被移出"),
+                lambda: panel.kick_banner.reconnect_btn,
+                lambda: panel.kick_banner.hide_banner(),
+            ),
+            (
+                panel.tls_banner,
+                lambda: panel.tls_banner.show_tls_blocked("主房", "tofu_rejected"),
+                lambda: panel.tls_banner.action_btn,
+                lambda: panel.tls_banner.hide_banner(),
+            ),
+            (
+                panel.reconnect_banner,
+                lambda: panel.reconnect_banner.show_disconnect("主房", "网络中断", 5),
+                lambda: panel.reconnect_banner.reconnect_btn,
+                lambda: panel.reconnect_banner.hide_banner(),
+            ),
+        )
+        for banner, show_fn, focus_fn, hide_fn in banner_cases:
+            with self.subTest(banner=type(banner).__name__):
+                show_fn()
+                QApplication.processEvents()
+                target_child = focus_fn()
+                target_child.setFocus()
+                QApplication.processEvents()
+                self.assertIs(panel.focusWidget(), target_child)
+
+                hide_fn()
+                QApplication.processEvents()
+                self.assertFalse(banner.isVisible())
+                focused = panel.focusWidget()
+                self.assertIsNotNone(focused)
+                assert focused is not None
+                self.assertFalse(banner.isAncestorOf(focused))
+                self.assertTrue(focused.isEnabled())
+                self.assertTrue(focused.isVisibleTo(panel))
+
+        # 2. HotkeyConflictBanner 子控件获焦时清空冲突同样通过基类恢复焦点
+        child_btn = QPushButton("临时按钮", panel.hotkey_banner)
+        panel.hotkey_banner._lay.addWidget(child_btn)
+        panel.set_hotkey_conflicts(["Ctrl+Shift+P"])
+        QApplication.processEvents()
+        self.assertTrue(panel.hotkey_banner.isVisible())
+        child_btn.setFocus()
+        QApplication.processEvents()
+        self.assertIs(panel.focusWidget(), child_btn)
+
+        panel.set_hotkey_conflicts([])
+        QApplication.processEvents()
+        self.assertFalse(panel.hotkey_banner.isVisible())
+        focused = panel.focusWidget()
+        self.assertIsNotNone(focused)
+        assert focused is not None
+        self.assertIsNot(focused, child_btn)
+        self.assertFalse(panel.hotkey_banner.isAncestorOf(focused))
+        self.assertTrue(focused.isEnabled())
+
+        # 3. 横幅间切换（ReconnectBanner -> AuthBanner）保留显式目标焦点（auth_banner.retry_btn）
+        disconnected_snap = ChannelSnapshot(
+            name="主房",
+            addr="127.0.0.1:5700",
+            status="disconnected",
+            auth_msg="",
+            fps=0.0,
+            latency_ms=0.0,
+            latency_p50=0.0,
+            latency_p95=0.0,
+            video_mode=True,
+            codec_name="H.264",
+            watch_source="local",
+            sharing=False,
+            backlog_ms=0.0,
+            drop_pct=0.0,
+            room_name="小队",
+            disconnect_reason="网络断开",
+        )
+        auth_snap = ChannelSnapshot(
+            name="主房",
+            addr="127.0.0.1:5700",
+            status="auth",
+            auth_msg="需要重新登录",
+            fps=0.0,
+            latency_ms=0.0,
+            latency_p50=0.0,
+            latency_p95=0.0,
+            video_mode=True,
+            codec_name="H.264",
+            watch_source="local",
+            sharing=False,
+            backlog_ms=0.0,
+            drop_pct=0.0,
+            room_name="小队",
+            auth_pending=True,
+        )
+        panel.set_channels([disconnected_snap], 0)
+        QApplication.processEvents()
+        panel.reconnect_banner.reconnect_btn.setFocus()
+        QApplication.processEvents()
+        self.assertIs(panel.focusWidget(), panel.reconnect_banner.reconnect_btn)
+
+        panel.set_channels([auth_snap], 0)
+        QApplication.processEvents()
+        self.assertFalse(panel.reconnect_banner.isVisible())
+        self.assertTrue(panel.auth_banner.isVisible())
+        self.assertIs(panel.focusWidget(), panel.auth_banner.retry_btn)
+
+    def test_hotkey_conflict_banner_clear_announces_once_and_resets_accessible_name(self) -> None:
+        get_announcer().reset()
+        panel = ViewerPanelWindow()
+        self.addCleanup(panel.close)
+        panel.show()
+        panel.activateWindow()
+        QApplication.processEvents()
+
+        captured: list[tuple[object, QAccessible.Event, str]] = []
+
+        def _capture(ev: QAccessibleEvent) -> None:
+            obj = ev.object()
+            desc = obj.accessibleDescription() if hasattr(obj, "accessibleDescription") else ""
+            captured.append((obj, ev.type(), desc))
+
+        def _banner_events() -> list[tuple[QAccessible.Event, str]]:
+            return [
+                (ev, desc)
+                for obj, ev, desc in captured
+                if obj is panel.hotkey_banner
+                and ev in (QAccessible.Event.DescriptionChanged, QAccessible.Event.Alert)
+            ]
+
+        with patch.object(QAccessible, "updateAccessibility", side_effect=_capture):
+            # 1. 初始无冲突时调用 set_conflicts([]) 不播报
+            panel.hotkey_banner.set_conflicts([])
+            self.assertEqual(_banner_events(), [])
+
+            # 2. 报告热键冲突：显示横幅并发出一次 polite 播报
+            panel.hotkey_banner.set_conflicts(["Ctrl+Shift+P"])
+            QApplication.processEvents()
+            self.assertTrue(panel.hotkey_banner.isVisible())
+            self.assertIn("Ctrl+Shift+P", panel.hotkey_banner.accessibleName())
+            show_events = _banner_events()
+            self.assertEqual(len(show_events), 1)
+            self.assertEqual(show_events[0][0], QAccessible.Event.DescriptionChanged)
+
+            # 3. 清除冲突：重置 accessibleName、隐藏并发出一次 polite 关闭播报
+            captured.clear()
+            panel.hotkey_banner.set_conflicts([])
+            QApplication.processEvents()
+            self.assertFalse(panel.hotkey_banner.isVisible())
+            self.assertEqual(panel.hotkey_banner.accessibleName(), "全局热键冲突提示")
+            clear_events = _banner_events()
+            self.assertEqual(len(clear_events), 1)
+            self.assertEqual(clear_events[0][0], QAccessible.Event.DescriptionChanged)
+            self.assertIn("已关闭", clear_events[0][1])
+
+            # 4. 重复调用 set_conflicts([]) 不再发出额外播报
+            captured.clear()
+            panel.hotkey_banner.set_conflicts([])
+            panel.hotkey_banner.set_conflicts([])
+            self.assertEqual(_banner_events(), [])
 
 
 if __name__ == "__main__":
