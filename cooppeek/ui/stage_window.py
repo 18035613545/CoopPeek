@@ -8,6 +8,7 @@ from collections.abc import Callable
 from PySide6.QtCore import QEvent, QObject, QPoint, QRect, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QCloseEvent,
+    QCursor,
     QEnterEvent,
     QFocusEvent,
     QGuiApplication,
@@ -162,6 +163,8 @@ class StageWindow(QWidget):
         self._was_maximized_before_fullscreen = False
         self._is_fullscreen_state = False
         self._restoring_geometry = False
+        self._recreating_window = False
+        self._ignore_hover_cursor_pos: QPoint | None = None
         self._windowed_geometry: tuple[int, int, int, int] | None = None
         self._last_text: str | None = None
         self._last_status_text: str | None = None
@@ -353,22 +356,31 @@ class StageWindow(QWidget):
             self.btn_topmost.setChecked(flag)
             self.btn_topmost.blockSignals(False)
         was_visible = self.isVisible()
+        was_hud_visible = self.hud_bar.isVisible()
         was_fullscreen = self.is_fullscreen()
         was_maximized = self.isMaximized()
         geo = self.geometry()
-        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, flag)
-        if was_visible:
-            if was_fullscreen:
-                self.showFullScreen()
-            elif was_maximized:
-                self.showMaximized()
-            else:
-                self.show()
-                self.setGeometry(geo)
-            self.raise_()
-            if prior_focus is not None:
-                self._restore_focus_widget(prior_focus)
-                QTimer.singleShot(0, lambda t=prior_focus: self._restore_focus_widget(t))
+        if was_visible and not was_hud_visible:
+            self._ignore_hover_cursor_pos = QCursor.pos()
+        self._recreating_window = True
+        try:
+            self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, flag)
+            if was_visible:
+                if was_fullscreen:
+                    self.showFullScreen()
+                elif was_maximized:
+                    self.showMaximized()
+                else:
+                    self.setGeometry(geo)
+                    self.show()
+                    if self.geometry() != geo:
+                        self.setGeometry(geo)
+                self.raise_()
+                if prior_focus is not None:
+                    self._restore_focus_widget(prior_focus)
+                    QTimer.singleShot(0, lambda t=prior_focus: self._restore_focus_widget(t))
+        finally:
+            self._recreating_window = False
         get_announcer().announce(
             self.btn_topmost,
             "已开启独立舞台始终置顶" if flag else "已取消独立舞台始终置顶",
@@ -549,7 +561,15 @@ class StageWindow(QWidget):
         except RuntimeError:
             pass
 
+    def _handle_pointer_hover(self) -> None:
+        if self._ignore_hover_cursor_pos is not None:
+            if QCursor.pos() == self._ignore_hover_cursor_pos:
+                return
+            self._ignore_hover_cursor_pos = None
+        self.show_hud(auto_hide=True)
+
     def show_hud(self, *, auto_hide: bool = True) -> None:
+        self._ignore_hover_cursor_pos = None
         self._position_hud_bar()
         if not self.hud_bar.isVisible():
             self.hud_bar.setVisible(True)
@@ -611,7 +631,7 @@ class StageWindow(QWidget):
             QEvent.Type.MouseMove,
             QEvent.Type.Enter,
         ):
-            self.show_hud(auto_hide=True)
+            self._handle_pointer_hover()
         elif watched is self.hud_bar:
             if etype in (QEvent.Type.Enter, QEvent.Type.MouseMove):
                 self.show_hud(auto_hide=False)
@@ -626,14 +646,16 @@ class StageWindow(QWidget):
         return super().eventFilter(watched, event)
 
     def enterEvent(self, event: QEnterEvent) -> None:
-        self.show_hud(auto_hide=True)
+        self._handle_pointer_hover()
         super().enterEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
-        self.show_hud(auto_hide=True)
+        self._handle_pointer_hover()
         super().mouseMoveEvent(event)
 
     def leaveEvent(self, event: object) -> None:
+        if not self._recreating_window and QCursor.pos() != self._ignore_hover_cursor_pos:
+            self._ignore_hover_cursor_pos = None
         if not self._has_hud_focus():
             self.hide_hud()
         super().leaveEvent(event)  # type: ignore[arg-type]

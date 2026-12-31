@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 import numpy as np
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, Qt
-from PySide6.QtGui import QAccessible, QAccessibleEvent, QColor, QFocusEvent, QMouseEvent
+from PySide6.QtGui import QAccessible, QAccessibleEvent, QColor, QCursor, QFocusEvent, QMouseEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QPushButton, QWidget
 
@@ -361,6 +361,23 @@ class TestStageWindowWidget(unittest.TestCase):
         self.assertTrue(stage.btn_topmost.isChecked())
         self.assertFalse(stage.hud_bar.isVisible())
         self.assertIs(stage.focusWidget(), stage)
+
+        # Windows 置顶重建 HWND 后若系统向静止指针投递合成 Leave/Enter/MouseMove，不得误展开 HUD
+        stationary_pos = QCursor.pos()
+        QApplication.sendEvent(stage, QEvent(QEvent.Type.Leave))
+        QApplication.sendEvent(stage, QEvent(QEvent.Type.Enter))
+        QApplication.sendEvent(stage.canvas, QEvent(QEvent.Type.Enter))
+        QApplication.processEvents()
+        self.assertFalse(stage.hud_bar.isVisible())
+
+        # 指针实际移动后，悬停自动呼出 HUD 恢复正常
+        moved_pos = QPoint(stationary_pos.x() + 12, stationary_pos.y() + 8)
+        with patch.object(QCursor, "pos", return_value=moved_pos):
+            QApplication.sendEvent(stage.canvas, QEvent(QEvent.Type.Enter))
+            QApplication.processEvents()
+        self.assertTrue(stage.hud_bar.isVisible())
+        stage.hide_hud()
+        QApplication.processEvents()
 
         # HUD 中 btn_topmost 持焦时按 Space 切换置顶，保持焦点仍在 btn_topmost
         stage.reveal_hud_for_keyboard()
