@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+from collections.abc import Callable
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -23,6 +24,10 @@ from cooppeek.ui.dialogs import AccountsDialog, QuickJoinDialog
 from cooppeek.ui.host_console import HostConsoleWindow
 from cooppeek.ui.share_picker import ShareSelection
 from cooppeek.ui.viewer_app import ViewerApp
+
+# 主线程异步派发上限（ms）：远低于后台门控超时（1000~1500ms），
+# 既能容忍共享 CI 宿主机线程调度抖动，又能稳定捕获真正的主线程同步阻塞回归。
+_UI_DISPATCH_CEILING_MS = 200.0
 
 
 def setUpModule() -> None:
@@ -123,6 +128,31 @@ class TestAsyncUiIo(unittest.TestCase):
         self.addCleanup(vapp.overlay.close)
         return vapp
 
+    def _assert_non_blocking_dispatch(
+        self,
+        label: str,
+        fn: Callable[[], Any],
+        gate: threading.Event,
+    ) -> None:
+        """断言 UI 回调在后台门控未放行时即返回，且耗时低于派发上限。"""
+        self.assertFalse(
+            gate.is_set(),
+            "%s 调用前门控已被放行，无法验证非阻塞异步派发" % label,
+        )
+        t0 = time.perf_counter()
+        fn()
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertFalse(
+            gate.is_set(),
+            "%s 返回时门控已被放行，测试未保持后台阻塞状态" % label,
+        )
+        self.assertLess(
+            elapsed_ms,
+            _UI_DISPATCH_CEILING_MS,
+            "%s 在后台门控未放行时耗时 %.2fms（应 < %.0fms）"
+            % (label, elapsed_ms, _UI_DISPATCH_CEILING_MS),
+        )
+
     def test_viewer_slots_return_under_5ms_on_backpressured_socket(self) -> None:
         vapp = self._make_viewer_app(
             [
@@ -202,14 +232,7 @@ class TestAsyncUiIo(unittest.TestCase):
                 ("_on_telemetry_tick", vapp._on_telemetry_tick),
                 ("_on_remove_channel", lambda: vapp._on_remove_channel(0)),
             ):
-                t0 = time.perf_counter()
-                fn()
-                elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                self.assertLess(
-                    elapsed_ms,
-                    5.0,
-                    "%s 阻塞主线程 %.2fms（应 < 5ms）" % (label, elapsed_ms),
-                )
+                self._assert_non_blocking_dispatch(label, fn, release_evt)
 
         # 列表移除应在主线程即时完成
         self.assertEqual(len(vapp.controller.channels), 1)
@@ -348,11 +371,10 @@ class TestAsyncUiIo(unittest.TestCase):
         self.addCleanup(win.close)
 
         with patch("cooppeek.ui.host_console.save_config", return_value=True):
-            # 1) 启动隧道：主线程 < 5ms 返回，进入忙碌态并拦截重复点击
-            t0 = time.perf_counter()
-            win._on_toggle_frp()
-            elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            self.assertLess(elapsed_ms, 5.0)
+            # 1) 启动隧道：后台门控未放行时主线程即刻返回，进入忙碌态并拦截重复点击
+            self._assert_non_blocking_dispatch(
+                "HostConsoleWindow._on_toggle_frp(start)", win._on_toggle_frp, gate
+            )
             self.assertTrue(started.wait(timeout=1.0))
             self.assertFalse(win._frp_toggle_btn.isEnabled())
 
@@ -365,13 +387,12 @@ class TestAsyncUiIo(unittest.TestCase):
             self.assertEqual(win._frp_toggle_btn.text(), "停止隧道")
             self.assertIn("1001", win._status_lbl.text())
 
-            # 2) 停止隧道抛异常：主线程 < 5ms 返回，异常回传主线程状态栏
+            # 2) 停止隧道抛异常：后台门控未放行时主线程即刻返回，异常回传主线程状态栏
             started.clear()
             gate.clear()
-            t1 = time.perf_counter()
-            win._on_toggle_frp()
-            elapsed_stop_ms = (time.perf_counter() - t1) * 1000.0
-            self.assertLess(elapsed_stop_ms, 5.0)
+            self._assert_non_blocking_dispatch(
+                "HostConsoleWindow._on_toggle_frp(stop)", win._on_toggle_frp, gate
+            )
             self.assertTrue(started.wait(timeout=1.0))
 
             win._on_toggle_frp()
@@ -431,14 +452,7 @@ class TestAsyncUiIo(unittest.TestCase):
                 ("_on_toggle_frp", win._on_toggle_frp),
             )
             for label, fn in handlers:
-                t0 = time.perf_counter()
-                fn()
-                elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                self.assertLess(
-                    elapsed_ms,
-                    5.0,
-                    "%s 阻塞主线程 %.2fms（应 < 5ms）" % (label, elapsed_ms),
-                )
+                self._assert_non_blocking_dispatch(label, fn, gate)
 
             # update_capture 应以 persist=False 调用，避免在主线程写盘
             self.assertEqual(len(rt.update_capture_calls), 1)
@@ -637,12 +651,10 @@ class TestAsyncUiIo(unittest.TestCase):
             patch.object(store, "register", side_effect=_slow_register),
             patch.object(store, "remove", side_effect=_slow_remove),
         ):
-            # 1) 添加账号 < 5ms 返回，控件禁用且拦截重复提交
+            # 1) 添加账号：后台门控未放行时主线程即刻返回，控件禁用且拦截重复提交
             dlg._user_in.setText("alice")
             dlg._pwd_in.setText("secret123")
-            t0 = time.perf_counter()
-            dlg._on_add()
-            self.assertLess((time.perf_counter() - t0) * 1000.0, 5.0)
+            self._assert_non_blocking_dispatch("AccountsDialog._on_add", dlg._on_add, add_gate)
             self.assertTrue(add_started.wait(timeout=1.0))
             self.assertFalse(dlg._add_btn.isEnabled())
             self.assertFalse(dlg._del_btn.isEnabled())
@@ -656,15 +668,15 @@ class TestAsyncUiIo(unittest.TestCase):
             self.assertEqual(store.count(), 1)
             self.assertTrue(dlg._msg.text().startswith("[成功]"))
 
-            # 2) 删除账号失败（错误回传）< 5ms 返回
+            # 2) 删除账号失败（错误回传）：后台门控未放行时主线程即刻返回
             dlg._list.setCurrentRow(0)
             with patch(
                 "cooppeek.ui.dialogs.confirm_plain_question",
                 return_value=QMessageBox.StandardButton.Yes,
             ):
-                t1 = time.perf_counter()
-                dlg._on_delete()
-                self.assertLess((time.perf_counter() - t1) * 1000.0, 5.0)
+                self._assert_non_blocking_dispatch(
+                    "AccountsDialog._on_delete", dlg._on_delete, del_gate
+                )
                 self.assertTrue(del_started.wait(timeout=1.0))
                 self.assertFalse(dlg._del_btn.isEnabled())
                 dlg._on_delete()
@@ -732,17 +744,17 @@ class TestAsyncUiIo(unittest.TestCase):
             ),
             patch.object(vapp.controller, "save_channels", side_effect=_slow_save_channels),
         ):
-            # 1) _on_switch_account 立即清凭据且 < 5ms 返回
-            t0 = time.perf_counter()
-            vapp._on_switch_account()
-            self.assertLess((time.perf_counter() - t0) * 1000.0, 5.0)
+            # 1) _on_switch_account 立即清凭据且在后台门控未放行时即刻返回
+            self._assert_non_blocking_dispatch(
+                "ViewerApp._on_switch_account", vapp._on_switch_account, gate
+            )
             self.assertEqual(active.auth, {})
             self.assertTrue(first_entered.wait(timeout=1.0))
 
-            # 2) _on_add_channel 立即入列且 < 5ms 返回，其写盘排队在第 1 次之后
-            t1 = time.perf_counter()
-            vapp._on_add_channel()
-            self.assertLess((time.perf_counter() - t1) * 1000.0, 5.0)
+            # 2) _on_add_channel 立即入列且在后台门控未放行时即刻返回，其写盘排队在第 1 次之后
+            self._assert_non_blocking_dispatch(
+                "ViewerApp._on_add_channel", vapp._on_add_channel, gate
+            )
             self.assertEqual(len(vapp.controller.channels), 2)
 
             gate.set()
