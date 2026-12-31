@@ -890,6 +890,11 @@ QPushButton[variant="overlay-quick"]:focus {{
     padding: 0px 5px;
 }}
 
+QPushButton[variant="overlay-quick"]:checked:focus {{
+    border: {T.FOCUS_RING_WIDTH}px solid {T.FOCUS_RING_ON_FILL};
+    padding: 0px 5px;
+}}
+
 QPushButton[variant="pill"] {{
     background-color: {T.BG_INPUT};
     color: {T.FG_SECONDARY};
