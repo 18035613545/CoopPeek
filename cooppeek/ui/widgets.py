@@ -2097,6 +2097,9 @@ class ClientMetricRow(QFrame):
         super().__init__(parent)
         self.setProperty("role", "row")
         self._member_id = ""
+        self._target_label = ""
+        self._kick_pending = False
+        self._initialized = False
         lay = QHBoxLayout(self)
         lay.setContentsMargins(10, 7, 10, 7)
         lay.setSpacing(10)
@@ -2138,9 +2141,58 @@ class ClientMetricRow(QFrame):
         self.kick_btn.clicked.connect(self._on_kick_clicked)
         lay.addWidget(self.kick_btn)
 
+    @property
+    def member_id(self) -> str:
+        """返回该行绑定的观看者标识（兼容无标识的旧元组行返回空串）。"""
+        return self._member_id
+
     def _on_kick_clicked(self) -> None:
         if self._member_id:
             self.kick_requested.emit(self._member_id)
+
+    def _sync_row_accessible_name(
+        self,
+        name: str,
+        addr: str,
+        rate: str,
+        quality: str,
+        *,
+        notify_a11y: bool,
+    ) -> None:
+        """同步观看者行整体的无障碍名称（含姓名、地址、码率与连接质量）。"""
+        parts = [p for p in (name.strip(), addr.strip(), rate.strip(), quality.strip()) if p]
+        row_acc = "，".join(parts)
+        if row_acc != self.accessibleName():
+            self.setAccessibleName(row_acc)
+            if notify_a11y:
+                get_announcer().notify_name_changed(self)
+
+    def _sync_kick_button(self, *, kick_pending: bool, notify_a11y: bool) -> None:
+        """同步踢出按钮文案、启用态与无障碍名称，并在变更后通知辅助技术。"""
+        self._kick_pending = bool(kick_pending)
+        has_target = bool(self._member_id)
+        self.kick_btn.setVisible(has_target)
+        self.kick_btn.setEnabled(has_target and not self._kick_pending)
+        btn_text = "踢出中…" if self._kick_pending else "踢出"
+        if self.kick_btn.text() != btn_text:
+            self.kick_btn.setText(btn_text)
+        target_label = self._target_label or self._member_id
+        if target_label:
+            acc_name = (
+                "正在踢出观看者 %s" % target_label
+                if self._kick_pending
+                else "踢出观看者 %s" % target_label
+            )
+        else:
+            acc_name = "正在踢出观看者" if self._kick_pending else "踢出观看者"
+        if acc_name != self.kick_btn.accessibleName():
+            self.kick_btn.setAccessibleName(acc_name)
+            if notify_a11y and has_target:
+                get_announcer().notify_name_changed(self.kick_btn)
+
+    def set_kick_pending(self, pending: bool) -> None:
+        """原地切换踢出中状态并同步踢出按钮的无障碍名称与辅助技术通知。"""
+        self._sync_kick_button(kick_pending=bool(pending), notify_a11y=True)
 
     def update_data(
         self,
@@ -2178,14 +2230,13 @@ class ClientMetricRow(QFrame):
         self._badge.setToolTip(safe_tip)
         clean_id = member_id.strip() if isinstance(member_id, str) else ""
         self._member_id = clean_id
-        has_target = bool(clean_id)
-        self.kick_btn.setVisible(has_target)
-        self.kick_btn.setEnabled(has_target and not kick_pending)
-        self.kick_btn.setText("踢出中…" if kick_pending else "踢出")
-        target_label = name or addr or clean_id
-        if target_label:
-            self.kick_btn.setAccessibleName("踢出观看者 %s" % target_label)
-            self.kick_btn.setToolTip(plain_tooltip("断开 %s 的连接" % target_label))
+        self._target_label = name or addr or clean_id
+        notify_a11y = self._initialized
+        self._sync_row_accessible_name(name, addr, rate, quality, notify_a11y=notify_a11y)
+        self._sync_kick_button(kick_pending=kick_pending, notify_a11y=notify_a11y)
+        if self._target_label:
+            self.kick_btn.setToolTip(plain_tooltip("断开 %s 的连接" % self._target_label))
+        self._initialized = True
 
 
 class VideoCanvas(QWidget):
@@ -2732,6 +2783,17 @@ class HotkeyInputRow(QWidget):
     def _sync_action_controls(self) -> None:
         self.unsaved_badge.setVisible(self._dirty)
         can_act = self._dirty or bool(self._error_text)
+        win = self.window()
+        focused = win.focusWidget() if win is not None else None
+        had_action_focus = (
+            self.apply_btn.hasFocus()
+            or self.revert_btn.hasFocus()
+            or focused is self.apply_btn
+            or focused is self.revert_btn
+        )
+        if not can_act and had_action_focus and self.edit.isEnabled() and self.edit.isVisible():
+            # 在禁用当前持有焦点的操作按钮前将焦点迁回输入框，避免焦点丢失（WCAG 2.2 SC 2.4.3 / 2.4.7）
+            self.edit.setFocus(Qt.FocusReason.OtherFocusReason)
         self.apply_btn.setEnabled(can_act)
         self.revert_btn.setEnabled(can_act)
 

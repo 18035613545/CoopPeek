@@ -1373,6 +1373,144 @@ class TestKeyboardAccessibility(unittest.TestCase):
         self.assertFalse(overlay_row.apply_btn.isEnabled())
         self.assertFalse(overlay_row.revert_btn.isEnabled())
 
+    def test_hotkey_input_row_keyboard_apply_and_revert_restore_focus_and_announce(self) -> None:
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["viewer"]["channels"] = []
+        vapp = ViewerApp(cfg, auto_start_channels=False, enable_hotkeys=False)
+        vapp.panel.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        vapp.overlay.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        self.addCleanup(vapp.shutdown)
+        self.addCleanup(vapp.panel.close)
+        self.addCleanup(vapp.overlay.close)
+
+        vapp.panel.set_channels([_sample_snapshot()], 0)
+        vapp.panel.show()
+        QApplication.processEvents()
+
+        overlay_row = vapp.panel._hotkey_rows["toggle_overlay"]
+        overlay_edit = overlay_row.edit
+        panel_row = vapp.panel._hotkey_rows["toggle_panel"]
+        panel_edit = panel_row.edit
+        banner = vapp.panel.hotkey_validation_banner
+
+        # 1. 键盘聚焦「应用」按钮并按空格保存有效热键 -> 按钮禁用后焦点迁回行内输入框
+        overlay_edit.setFocus()
+        overlay_edit.setText("Ctrl+Shift+F9")
+        QApplication.processEvents()
+        self.assertTrue(overlay_row.apply_btn.isEnabled())
+        overlay_row.apply_btn.setFocus(Qt.FocusReason.TabFocusReason)
+        QApplication.processEvents()
+        self.assertIs(vapp.panel.focusWidget(), overlay_row.apply_btn)
+
+        QTest.keyClick(overlay_row.apply_btn, Qt.Key.Key_Space)
+        QApplication.processEvents()
+        self.assertEqual(
+            vapp.controller.effective_hotkey_bindings()["toggle_overlay"], "Ctrl+Shift+F9"
+        )
+        self.assertFalse(overlay_row.apply_btn.isEnabled())
+        self.assertFalse(overlay_row.revert_btn.isEnabled())
+        self.assertIs(vapp.panel.focusWidget(), overlay_edit)
+
+        # 2. 键盘聚焦「还原」按钮并按空格还原 -> 焦点迁回输入框、横幅隐藏、整行发出礼貌播报
+        get_announcer().reset()
+        vapp.panel.clear_hotkey_validation()
+        overlay_edit.setText("Ctrl+Shift+Z")
+        QApplication.processEvents()
+        overlay_row.revert_btn.setFocus(Qt.FocusReason.TabFocusReason)
+        QApplication.processEvents()
+        self.assertIs(vapp.panel.focusWidget(), overlay_row.revert_btn)
+
+        with patch("cooppeek.ui.widgets.QAccessible.updateAccessibility") as mock_a11y:
+            QTest.keyClick(overlay_row.revert_btn, Qt.Key.Key_Space)
+            QApplication.processEvents()
+
+        self.assertEqual(overlay_edit.text(), "Ctrl+Shift+F9")
+        self.assertFalse(overlay_row.apply_btn.isEnabled())
+        self.assertFalse(overlay_row.revert_btn.isEnabled())
+        self.assertIs(vapp.panel.focusWidget(), overlay_edit)
+        self.assertFalse(banner.isVisible())
+        desc_targets = [
+            call.args[0].object()
+            for call in mock_a11y.call_args_list
+            if call.args[0].type() == QAccessible.Event.DescriptionChanged
+        ]
+        alert_targets = [
+            call.args[0].object()
+            for call in mock_a11y.call_args_list
+            if call.args[0].type() == QAccessible.Event.Alert
+        ]
+        self.assertIn(overlay_row, desc_targets)
+        self.assertNotIn(overlay_edit, desc_targets)
+        self.assertEqual(alert_targets, [])
+        self.assertIn(overlay_row.action_title, overlay_row.accessibleDescription())
+        self.assertIn("Ctrl+Shift+F9", overlay_row.accessibleDescription())
+
+        # 3. 存在系统热键冲突与校验错误时按 Esc 还原 -> 整行礼貌播报、横幅隐藏、保留输入框冲突描述
+        get_announcer().reset()
+        vapp.panel.set_hotkey_conflicts(["Ctrl+Alt+P"])
+        panel_edit.setFocus()
+        panel_edit.setText("X")
+        QTest.keyClick(panel_edit, Qt.Key.Key_Return)
+        QApplication.processEvents()
+        self.assertTrue(banner.isVisible())
+        self.assertIn("系统热键冲突", panel_edit.accessibleDescription())
+        self.assertIn("[错误]", panel_edit.accessibleDescription())
+
+        with patch("cooppeek.ui.widgets.QAccessible.updateAccessibility") as mock_a11y:
+            QTest.keyClick(panel_edit, Qt.Key.Key_Escape)
+            QApplication.processEvents()
+
+        self.assertEqual(panel_edit.text(), "Ctrl+Alt+P")
+        self.assertFalse(banner.isVisible())
+        self.assertIs(vapp.panel.focusWidget(), panel_edit)
+        self.assertNotIn("[错误]", panel_edit.accessibleDescription())
+        self.assertIn("系统热键冲突", panel_edit.accessibleDescription())
+        self.assertIn(panel_row.action_title, panel_edit.accessibleDescription())
+        esc_desc_targets = [
+            call.args[0].object()
+            for call in mock_a11y.call_args_list
+            if call.args[0].type() == QAccessible.Event.DescriptionChanged
+        ]
+        self.assertIn(panel_row, esc_desc_targets)
+        self.assertIn(panel_row.action_title, panel_row.accessibleDescription())
+        self.assertIn("Ctrl+Alt+P", panel_row.accessibleDescription())
+
+        # 4. 已保存热键为空时还原 -> 礼貌播报包含「未绑定」
+        get_announcer().reset()
+        share_row = vapp.panel._hotkey_rows["toggle_share"]
+        share_row.set_saved_value("")
+        share_row.edit.setFocus()
+        share_row.edit.setText("Ctrl+Shift+K")
+        QApplication.processEvents()
+        with patch("cooppeek.ui.widgets.QAccessible.updateAccessibility") as mock_a11y:
+            QTest.keyClick(share_row.edit, Qt.Key.Key_Escape)
+            QApplication.processEvents()
+        unbound_desc_targets = [
+            call.args[0].object()
+            for call in mock_a11y.call_args_list
+            if call.args[0].type() == QAccessible.Event.DescriptionChanged
+        ]
+        self.assertIn(share_row, unbound_desc_targets)
+        self.assertIn("未绑定", share_row.accessibleDescription())
+
+        # 5. 其他控件持有焦点时，程序化调用 set_saved_value() 与 revert() 不得抢占焦点
+        panel_edit.setFocus()
+        QApplication.processEvents()
+        self.assertIs(vapp.panel.focusWidget(), panel_edit)
+
+        overlay_edit.setText("Ctrl+Shift+M")
+        QApplication.processEvents()
+        self.assertIs(vapp.panel.focusWidget(), panel_edit)
+        overlay_row.set_saved_value("Ctrl+Shift+F9")
+        QApplication.processEvents()
+        self.assertIs(vapp.panel.focusWidget(), panel_edit)
+
+        overlay_edit.setText("Ctrl+Shift+N")
+        QApplication.processEvents()
+        overlay_row.revert()
+        QApplication.processEvents()
+        self.assertIs(vapp.panel.focusWidget(), panel_edit)
+
     def test_viewer_app_dispatch_hotkey_toggle_share_uses_saved_settings(self) -> None:
         cfg = copy.deepcopy(DEFAULT_CONFIG)
         cfg["viewer"]["channels"] = []

@@ -12,7 +12,15 @@ from collections.abc import Callable, Sequence
 from typing import Any, cast
 
 from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QCloseEvent, QGuiApplication, QIcon, QResizeEvent
+from PySide6.QtGui import (
+    QAction,
+    QCloseEvent,
+    QGuiApplication,
+    QIcon,
+    QKeySequence,
+    QResizeEvent,
+    QShortcut,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QBoxLayout,
@@ -244,6 +252,8 @@ class HostConsoleWindow(QWidget):
         self._nav_group = QButtonGroup(self)
         self._nav_group.setExclusive(True)
         self._client_rows: list[ClientMetricRow] = []
+        self._client_rows_by_key: dict[tuple[str, str, str, int], ClientMetricRow] = {}
+        self._client_row_order: list[tuple[str, str, str, int]] = []
         self._client_labels: dict[str, str] = {}
         self._kicking_members: set[str] = set()
         self._kick_all_in_flight = False
@@ -417,6 +427,21 @@ class HostConsoleWindow(QWidget):
         self._about_btn = about_btn
         self._nav_lay.addWidget(about_btn)
 
+        self._quit_btn = QPushButton("退出共享端", nav)
+        self._quit_btn.setProperty("variant", "ghost")
+        self._quit_btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self._quit_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._quit_btn.setToolTip("退出共享端并停止后台共享服务（快捷键 Ctrl+Q）")
+        self._quit_btn.setAccessibleName("退出共享端")
+        self._quit_btn.setAccessibleDescription("退出共享端并停止后台共享服务，快捷键 Ctrl+Q")
+        self._quit_btn.clicked.connect(self.quit_app)
+        self._nav_lay.addWidget(self._quit_btn)
+
+        # Windows 上 QKeySequence.StandardKey.Quit 为空，显式绑定窗口级 Ctrl+Q 供键盘用户直接退出
+        self._quit_shortcut = QShortcut(QKeySequence("Ctrl+Q"), self)
+        self._quit_shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
+        self._quit_shortcut.activated.connect(self.quit_app)
+
         self._nav_scroll.setWidget(nav)
         self._body_lay.addWidget(self._nav_scroll)
 
@@ -558,14 +583,24 @@ class HostConsoleWindow(QWidget):
             self._nav_lay.setContentsMargins(10, 6, 10, 6)
             self._nav_scroll.setMinimumWidth(0)
             self._nav_scroll.setMaximumWidth(16777215)
+            self._nav.setMinimumWidth(0)
+            self._nav_lay.activate()
+            nav_hint = self._nav.sizeHint()
+            self._nav.setMinimumWidth(nav_hint.width())
             self._nav.adjustSize()
-            nav_h = max(44, self._nav.sizeHint().height() + 8)
+            hbar_h = (
+                self._nav_scroll.horizontalScrollBar().sizeHint().height()
+                if nav_hint.width() > width
+                else 0
+            )
+            nav_h = max(44, nav_hint.height() + hbar_h + 8)
             self._nav_scroll.setMinimumHeight(nav_h)
             self._nav_scroll.setMaximumHeight(nav_h + 4)
         else:
             self._nav_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
             self._nav_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
             self._nav_lay.setContentsMargins(10, 14, 10, 12)
+            self._nav.setMinimumWidth(0)
             nav_w = max(T.HOST_SIDEBAR_W, min(int(round(T.HOST_SIDEBAR_W * text_scale)), 280))
             self._nav_scroll.setMinimumWidth(nav_w)
             self._nav_scroll.setMaximumWidth(nav_w)
@@ -1694,6 +1729,111 @@ class HostConsoleWindow(QWidget):
         if self._frp_public_addr_in.text() != public_addr:
             self._frp_public_addr_in.setText(public_addr)
 
+    # ------------------------- 焦点保持与 Tab 顺序同步 -------------------------
+
+    def _is_focus_within(self, widget: QWidget | None) -> bool:
+        if widget is None:
+            return False
+        focused = self.focusWidget()
+        if focused is None:
+            return False
+        return focused is widget or widget.isAncestorOf(focused)
+
+    @staticmethod
+    def _focus_target_for(widget: QWidget | None) -> QWidget | None:
+        if widget is None:
+            return None
+        if isinstance(widget, ClientMetricRow):
+            return widget.kick_btn
+        return widget
+
+    @staticmethod
+    def _is_excluded(widget: QWidget, exclude: set[QWidget]) -> bool:
+        for ex in exclude:
+            if widget is ex or ex.isAncestorOf(widget):
+                return True
+        return False
+
+    def _is_focusable_target(self, widget: QWidget | None, *, exclude: set[QWidget]) -> bool:
+        if widget is None:
+            return False
+        if self._is_excluded(widget, exclude):
+            return False
+        if not widget.isEnabled() or widget.isHidden() or not widget.isVisibleTo(self):
+            return False
+        return widget.focusPolicy() != Qt.FocusPolicy.NoFocus
+
+    def _overview_focus_fallbacks(self) -> list[QWidget | None]:
+        fallbacks: list[QWidget | None] = [
+            self._kick_all_btn,
+            self._apply_listen_btn,
+            self._probe_btn,
+            self._check_update_btn,
+        ]
+        if self._nav_buttons:
+            fallbacks.append(self._nav_buttons[0])
+        return fallbacks
+
+    def _pick_focus_target(
+        self,
+        candidates: Sequence[QWidget | None],
+        *,
+        exclude: set[QWidget],
+    ) -> QWidget | None:
+        for cand in (*candidates, *self._overview_focus_fallbacks()):
+            target = self._focus_target_for(cand)
+            if self._is_focusable_target(target, exclude=exclude):
+                return target
+        return None
+
+    def _relocate_focus_if_within(
+        self,
+        losing: QWidget | Sequence[QWidget],
+        candidates: Sequence[QWidget | None] = (),
+        *,
+        extra_exclude: Sequence[QWidget] = (),
+    ) -> bool:
+        """焦点位于即将移除、隐藏或禁用的控件内时，将焦点迁移至逻辑相邻或概览页兜底控件。"""
+        losing_list = [losing] if isinstance(losing, QWidget) else list(losing)
+        if not any(self._is_focus_within(w) for w in losing_list):
+            return False
+        exclude: set[QWidget] = set(losing_list)
+        exclude.update(extra_exclude)
+        target = self._pick_focus_target(candidates, exclude=exclude)
+        if target is not None:
+            target.setFocus(Qt.FocusReason.OtherFocusReason)
+            return True
+        return False
+
+    @staticmethod
+    def _reorder_layout_widgets(
+        layout: QVBoxLayout,
+        widgets: Sequence[QWidget],
+        *,
+        start_idx: int = 0,
+    ) -> None:
+        """按目标顺序原地重排垂直布局中的控件，避免销毁重建导致键盘焦点丢失。"""
+        for offset, widget in enumerate(widgets):
+            target_idx = start_idx + offset
+            cur_idx = layout.indexOf(widget)
+            if cur_idx != target_idx:
+                if cur_idx != -1:
+                    layout.removeWidget(widget)
+                layout.insertWidget(target_idx, widget)
+
+    @staticmethod
+    def _chain_tab_order(widgets: Sequence[QWidget | None]) -> None:
+        ordered = [w for w in widgets if w is not None]
+        for prev, curr in zip(ordered, ordered[1:], strict=False):
+            if prev is not curr:
+                QWidget.setTabOrder(prev, curr)
+
+    def _sync_clients_tab_order(self) -> None:
+        """保持「全部踢出」与可见观看者踢出按钮的 Tab 顺序与视觉顺序一致（WCAG G59）。"""
+        widgets: list[QWidget | None] = [self._kick_all_btn]
+        widgets.extend(row.kick_btn for row in self._client_rows if not row.kick_btn.isHidden())
+        self._chain_tab_order(widgets)
+
     def set_clients(
         self,
         rows: Sequence[
@@ -1705,70 +1845,229 @@ class HostConsoleWindow(QWidget):
         self._clients_count_pill.setText("%d 人在线" % len(rows))
         self._clients_count_pill.set_tone("online" if rows else "neutral")
         self._empty_clients_lbl.setVisible(not rows)
-        self._focus_guard.safe_set_enabled(
-            self._kick_all_btn,
-            bool(rows) and not self._kick_all_in_flight,
-            self._room_card_focus_fallbacks(),
-        )
+        will_enable_kick_all = bool(rows) and not self._kick_all_in_flight
         self._client_labels.clear()
 
-        while len(self._client_rows) < len(rows):
-            row = ClientMetricRow(self)
-            row.kick_requested.connect(self._on_kick_client)
-            self._clients_box.addWidget(row)
-            self._client_rows.append(row)
-        for idx, widget in enumerate(self._client_rows):
-            if idx < len(rows):
-                item = rows[idx]
-                if len(item) == 10:
-                    ext10 = cast(tuple[str, str, str, str, str, str, bool, str, str, str], item)
-                    mid = ext10[9]
-                    if mid:
-                        self._client_labels[mid] = ext10[0] or ext10[1] or mid
-                    widget.update_data(
-                        ext10[0],
-                        ext10[1],
-                        ext10[2],
-                        ext10[3],
-                        ext10[4],
-                        ext10[5],
-                        ext10[6],
-                        tone=ext10[7],
-                        tooltip=ext10[8],
-                        member_id=mid,
-                        kick_pending=(mid in self._kicking_members),
-                    )
-                elif len(item) == 9:
-                    ext = cast(tuple[str, str, str, str, str, str, bool, str, str], item)
-                    widget.update_data(
-                        ext[0],
-                        ext[1],
-                        ext[2],
-                        ext[3],
-                        ext[4],
-                        ext[5],
-                        ext[6],
-                        tone=ext[7],
-                        tooltip=ext[8],
-                    )
-                else:
-                    widget.update_data(
-                        item[0],
-                        item[1],
-                        item[2],
-                        item[3],
-                        item[4],
-                        item[5],
-                        item[6],
-                    )
-                widget.setVisible(True)
+        # 规范化每条观看者元组并按身份（member_id 或 legacy (name, addr)）分配无碰撞键
+        specs: list[
+            tuple[
+                tuple[str, str, str, int],
+                str,
+                str,
+                str,
+                str,
+                str,
+                str,
+                bool,
+                str | None,
+                str,
+                str,
+                bool,
+            ]
+        ] = []
+        seen_counts: dict[tuple[str, str, str], int] = {}
+        for item in rows:
+            if len(item) == 10:
+                ext10 = cast(tuple[str, str, str, str, str, str, bool, str, str, str], item)
+                name, addr, uptime, rate, total, quality, quality_ok = ext10[:7]
+                tone: str | None = ext10[7]
+                tooltip = ext10[8]
+                mid = ext10[9].strip() if isinstance(ext10[9], str) else ""
+                if mid:
+                    self._client_labels[mid] = name or addr or mid
+                kick_pending = bool(mid and mid in self._kicking_members)
+            elif len(item) == 9:
+                ext9 = cast(tuple[str, str, str, str, str, str, bool, str, str], item)
+                name, addr, uptime, rate, total, quality, quality_ok = ext9[:7]
+                tone = ext9[7]
+                tooltip = ext9[8]
+                mid = ""
+                kick_pending = False
             else:
-                sib_fallbacks: list[QWidget | None] = [
-                    r.kick_btn for i, r in enumerate(self._client_rows) if i < len(rows)
+                name, addr, uptime, rate, total, quality, quality_ok = item[:7]
+                tone = None
+                tooltip = ""
+                mid = ""
+                kick_pending = False
+
+            base_key = ("id", mid, "") if mid else ("legacy", name, addr)
+            occ = seen_counts.get(base_key, 0)
+            seen_counts[base_key] = occ + 1
+            row_key = (base_key[0], base_key[1], base_key[2], occ)
+            specs.append(
+                (
+                    row_key,
+                    name,
+                    addr,
+                    uptime,
+                    rate,
+                    total,
+                    quality,
+                    quality_ok,
+                    tone,
+                    tooltip,
+                    mid,
+                    kick_pending,
+                )
+            )
+
+        new_keys = [spec[0] for spec in specs]
+        new_key_set = set(new_keys)
+        stale_keys = [k for k in self._client_row_order if k not in new_key_set]
+        stale_rows = [
+            self._client_rows_by_key[k] for k in stale_keys if k in self._client_rows_by_key
+        ]
+
+        # 阶段 1：创建新观看者行并先初始化/排布，保证后续焦点迁移时相邻兄弟控件已可见且可用
+        new_rows: list[ClientMetricRow] = []
+        created_keys: set[tuple[str, str, str, int]] = set()
+        for spec in specs:
+            (
+                row_key,
+                name,
+                addr,
+                uptime,
+                rate,
+                total,
+                quality,
+                quality_ok,
+                tone,
+                tooltip,
+                mid,
+                kick_pending,
+            ) = spec
+            existing = self._client_rows_by_key.get(row_key)
+            if existing is None:
+                widget = ClientMetricRow(self)
+                widget.kick_requested.connect(self._on_kick_client)
+                widget.update_data(
+                    name,
+                    addr,
+                    uptime,
+                    rate,
+                    total,
+                    quality,
+                    quality_ok,
+                    tone=tone,
+                    tooltip=tooltip,
+                    member_id=mid,
+                    kick_pending=kick_pending,
+                )
+                widget.setVisible(True)
+                self._client_rows_by_key[row_key] = widget
+                created_keys.add(row_key)
+            else:
+                widget = existing
+                if widget.isHidden():
+                    widget.setVisible(True)
+            new_rows.append(widget)
+
+        order_changed = new_keys != self._client_row_order
+        if order_changed:
+            # 索引 0 保留给 self._empty_clients_lbl，在线观看者行紧随其后排列
+            self._reorder_layout_widgets(self._clients_box, new_rows, start_idx=1)
+
+        # 预计算本次更新中即将禁用/隐藏踢出按钮的行与 _kick_all_btn，避免把焦点迁入即将失焦控件
+        will_disable_targets: list[QWidget] = []
+        if not will_enable_kick_all:
+            will_disable_targets.append(self._kick_all_btn)
+        for row_widget, spec in zip(new_rows, specs, strict=True):
+            mid = spec[10]
+            kick_pending = spec[11]
+            if not (bool(mid) and not kick_pending):
+                will_disable_targets.append(row_widget)
+
+        # 阶段 2：原地更新已有行；若聚焦行的踢出按钮即将禁用或隐藏，先迁移焦点
+        kick_btn_structure_changed = bool(created_keys)
+        for idx, spec in enumerate(specs):
+            (
+                row_key,
+                name,
+                addr,
+                uptime,
+                rate,
+                total,
+                quality,
+                quality_ok,
+                tone,
+                tooltip,
+                mid,
+                kick_pending,
+            ) = spec
+            if row_key in created_keys:
+                continue
+            widget = self._client_rows_by_key[row_key]
+            had_visible_kick = not widget.kick_btn.isHidden()
+            will_have_enabled_kick = bool(mid) and not kick_pending
+            if not will_have_enabled_kick and self._is_focus_within(widget):
+                sib_candidates: list[QWidget | None] = [
+                    *new_rows[idx + 1 :],
+                    *reversed(new_rows[:idx]),
+                    self._kick_all_btn,
                 ]
-                sib_fallbacks.append(self._kick_all_btn)
-                sib_fallbacks.extend(self._room_card_focus_fallbacks())
-                self._focus_guard.safe_set_visible(widget, False, sib_fallbacks)
+                self._relocate_focus_if_within(
+                    widget,
+                    sib_candidates,
+                    extra_exclude=will_disable_targets,
+                )
+            widget.update_data(
+                name,
+                addr,
+                uptime,
+                rate,
+                total,
+                quality,
+                quality_ok,
+                tone=tone,
+                tooltip=tooltip,
+                member_id=mid,
+                kick_pending=kick_pending,
+            )
+            if had_visible_kick != (not widget.kick_btn.isHidden()):
+                kick_btn_structure_changed = True
+
+        # 阶段 3：淘汰已离开的观看者行；若焦点在待移除行内，先按原位置迁移至相邻可用行或兜底按钮
+        if stale_rows:
+            focused_old_idx: int | None = None
+            for stale_key in stale_keys:
+                stale_row = self._client_rows_by_key.get(stale_key)
+                if stale_row is not None and self._is_focus_within(stale_row):
+                    try:
+                        focused_old_idx = self._client_row_order.index(stale_key)
+                    except ValueError:
+                        focused_old_idx = 0
+                    break
+            if focused_old_idx is not None:
+                stale_candidates: list[QWidget | None] = [
+                    *new_rows[focused_old_idx:],
+                    *reversed(new_rows[:focused_old_idx]),
+                    self._kick_all_btn,
+                ]
+                self._relocate_focus_if_within(
+                    stale_rows,
+                    stale_candidates,
+                    extra_exclude=will_disable_targets,
+                )
+            for stale_key in stale_keys:
+                stale_row = self._client_rows_by_key.pop(stale_key, None)
+                if stale_row is not None:
+                    stale_row.setVisible(False)
+                    self._clients_box.removeWidget(stale_row)
+                    stale_row.deleteLater()
+
+        # 阶段 4：若「全部踢出」即将禁用且正持有焦点，先迁移焦点再禁用
+        if not will_enable_kick_all and self._is_focus_within(self._kick_all_btn):
+            self._relocate_focus_if_within(
+                self._kick_all_btn,
+                new_rows,
+                extra_exclude=will_disable_targets,
+            )
+        self._kick_all_btn.setEnabled(will_enable_kick_all)
+
+        self._client_row_order = new_keys
+        self._client_rows = new_rows
+        if order_changed or kick_btn_structure_changed or stale_rows:
+            self._sync_clients_tab_order()
 
     def append_log(self, line: str) -> None:
         self._log_view.appendPlainText(line)
@@ -3067,15 +3366,18 @@ class HostConsoleWindow(QWidget):
         runtime = self.runtime
         label = self._client_labels.get(member_id, member_id)
         self._kicking_members.add(member_id)
-        for row in self._client_rows:
+        affected_rows: list[ClientMetricRow] = []
+        for idx, row in enumerate(self._client_rows):
             if row.isVisible() and row._member_id == member_id:
-                sibs: list[QWidget | None] = [
-                    r.kick_btn for r in self._client_rows if r is not row and r.isVisible()
-                ]
-                sibs.append(self._kick_all_btn)
-                sibs.extend(self._room_card_focus_fallbacks())
-                self._focus_guard.safe_set_enabled(row.kick_btn, False, sibs)
-                row.kick_btn.setText("踢出中…")
+                affected_rows.append(row)
+                if self._is_focus_within(row):
+                    candidates: list[QWidget | None] = [
+                        *self._client_rows[idx + 1 :],
+                        *reversed(self._client_rows[:idx]),
+                        self._kick_all_btn,
+                    ]
+                    self._relocate_focus_if_within(row, candidates)
+                row.set_kick_pending(True)
         self.set_status("正在将「%s」移出房间…" % label)
 
         def _work() -> None:
@@ -3095,6 +3397,8 @@ class HostConsoleWindow(QWidget):
             self._worker_pool.submit(_work)
         except RuntimeError:
             self._kicking_members.discard(member_id)
+            for row in affected_rows:
+                row.set_kick_pending(False)
 
     def _on_kick_done(self, member_id: str, label: str, ok: bool, err_msg: str) -> None:
         self._kicking_members.discard(member_id)
@@ -3122,11 +3426,8 @@ class HostConsoleWindow(QWidget):
             return
         runtime = self.runtime
         self._kick_all_in_flight = True
-        self._focus_guard.safe_set_enabled(
-            self._kick_all_btn,
-            False,
-            self._room_card_focus_fallbacks(),
-        )
+        self._relocate_focus_if_within(self._kick_all_btn, self._client_rows)
+        self._kick_all_btn.setEnabled(False)
         self.set_status("正在断开全部在线观看者…")
 
         def _work() -> None:
@@ -3355,7 +3656,6 @@ class HostConsoleWindow(QWidget):
         self._pause_btn.blockSignals(True)
         self._pause_btn.setChecked(flag)
         self._pause_btn.blockSignals(False)
-        self._pause_btn.setText("恢复画面" if flag else "暂停画面")
         self._pause_btn.setProperty("variant", "danger" if flag else "")
         self._pause_btn.style().unpolish(self._pause_btn)
         self._pause_btn.style().polish(self._pause_btn)
@@ -3443,7 +3743,6 @@ class HostConsoleWindow(QWidget):
         if self._act_toggle_pause is not None:
             self._act_toggle_pause.blockSignals(True)
             self._act_toggle_pause.setChecked(self._local_paused)
-            self._act_toggle_pause.setText("恢复画面共享" if self._local_paused else "暂停画面共享")
             self._act_toggle_pause.blockSignals(False)
 
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
@@ -3467,8 +3766,8 @@ class HostConsoleWindow(QWidget):
         """在显示与隐藏到托盘之间切换共享端控制台窗口。"""
         if self.isVisible() and not self.isMinimized():
             if self.is_tray_available():
-                self.hide()
                 self._notify_hidden_to_tray()
+                self.hide()
                 self.sig_hidden_to_tray.emit()
             else:
                 self.showMinimized()
@@ -3477,14 +3776,18 @@ class HostConsoleWindow(QWidget):
             self.show_console()
 
     def _notify_hidden_to_tray(self) -> None:
-        """首次隐藏至系统托盘时弹出一次性气泡提示，说明共享服务仍在后台运行。"""
-        if self._tray_notice_shown or not self.is_tray_available():
+        """隐藏至系统托盘前播报无障碍状态，并仅在首次隐藏时弹出一次性气泡提示。"""
+        if not self.is_tray_available():
+            return
+        msg = "共享端已隐藏到系统托盘，房间与队友连接仍在后台运行；点击托盘图标可重新打开控制台。"
+        get_announcer().announce(self._status_lbl, msg, urgency="assertive", force=True)
+        if self._tray_notice_shown:
             return
         assert self._tray is not None
         self._tray_notice_shown = True
         self._tray.showMessage(
             "%s 共享端" % APP_NAME,
-            "共享端已隐藏到系统托盘，房间与队友连接仍在后台运行；点击托盘图标可重新打开控制台。",
+            msg,
             QSystemTrayIcon.MessageIcon.Information,
             4000,
         )
@@ -3508,8 +3811,8 @@ class HostConsoleWindow(QWidget):
     def closeEvent(self, event: QCloseEvent) -> None:
         if self._hide_to_tray_enabled and not self._force_close and self.is_tray_available():
             event.ignore()
-            self.hide()
             self._notify_hidden_to_tray()
+            self.hide()
             self._sync_tray_menu()
             self.sig_hidden_to_tray.emit()
             return
