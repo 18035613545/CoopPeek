@@ -265,7 +265,7 @@ class OverlayWindow(QWidget):
             mute_btn.setCheckable(True)
             mute_btn.setMinimumSize(T.MIN_TARGET_SIZE, T.MIN_TARGET_SIZE)
             mute_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            mute_btn.setAccessibleName("切换静音")
+            mute_btn.setAccessibleName("静音，点击静音")
             mute_btn.setToolTip("点击静音或恢复伴音")
             mute_btn.clicked.connect(on_toggle_mute)
             qb_lay.addWidget(mute_btn)
@@ -274,9 +274,9 @@ class OverlayWindow(QWidget):
         for text, acc_name, cb, is_stage_btn in (
             ("弹出", "弹出独立舞台窗口", on_open_stage, True),
             ("全屏", "全屏观看当前画面", on_toggle_stage_fullscreen, True),
-            ("切源", "切换下一个画面源", on_next_source, False),
-            ("面板", "显示或隐藏观看端控制面板", on_toggle_panel, False),
-            ("穿透", "切换悬浮窗鼠标穿透", on_toggle_click_through, False),
+            ("切源", "切源，切换下一个画面源", on_next_source, False),
+            ("面板", "面板，显示或隐藏观看端控制面板", on_toggle_panel, False),
+            ("穿透", "穿透，切换悬浮窗鼠标穿透", on_toggle_click_through, False),
             ("隐藏", "隐藏悬浮窗", on_toggle_visible, False),
         ):
             if cb is None:
@@ -364,7 +364,12 @@ class OverlayWindow(QWidget):
             self._mute_btn.setChecked(flag)
             self._mute_btn.setText("已静音" if flag else "静音")
             self._mute_btn.setToolTip("点击恢复伴音" if flag else "点击静音")
+            acc_name = "已静音，点击恢复伴音" if flag else "静音，点击静音"
+            name_changed = self._mute_btn.accessibleName() != acc_name
+            self._mute_btn.setAccessibleName(acc_name)
             self._mute_btn.blockSignals(False)
+            if name_changed:
+                get_announcer().notify_name_changed(self._mute_btn)
 
     def audio_muted(self) -> bool:
         return self._audio_muted
@@ -702,11 +707,20 @@ class OverlayWindow(QWidget):
         self.canvas.set_placeholder(text)
         get_announcer().announce(self, text, urgency="polite")
 
-    def update_status(self, text: str, codec: str = "—", *, warn: bool = False) -> None:
+    def update_status(
+        self,
+        text: str,
+        codec: str = "—",
+        *,
+        warn: bool = False,
+        announce: bool = True,
+    ) -> None:
         if text != self._last_status_text:
             self._last_status_text = text
             self.status_label.setText(text)
-            get_announcer().announce(self.status_label, text, urgency="polite")
+            self.status_label.setAccessibleDescription(text)
+            if announce:
+                get_announcer().announce(self.status_label, text, urgency="polite")
         self.codec_badge.setText(codec or "—")
         if warn:
             self.codec_badge.set_tone("busy")
