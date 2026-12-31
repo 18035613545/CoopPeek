@@ -1131,6 +1131,18 @@ class TestChannelUnit(unittest.TestCase):
                                 "reason": "你已被房主移出\r\n恶意换行\x07" + ("X" * 260),
                             },
                         )
+                        # 等待对端读取 Act.KICK 并主动关闭（同时排空对端发来的探测/心跳，
+                        # 避免 Windows 下未读缓冲区触发 TCP RST 导致客户端丢包后自动重连）
+                        drain_end = time.monotonic() + 2.0
+                        conn.settimeout(0.2)
+                        while not stop_srv.is_set() and time.monotonic() < drain_end:
+                            try:
+                                if not conn.recv(4096):
+                                    break
+                            except TimeoutError:
+                                continue
+                            except OSError:
+                                break
                     else:
                         second_connected.set()
                         end = time.monotonic() + 2.0
